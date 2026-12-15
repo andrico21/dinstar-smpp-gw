@@ -1,0 +1,44 @@
+Task 3: Reference fetcher with checksums and text extraction
+Date: 2026-12-16
+Files: scripts/fetch-refs.sh, docs/references.md, .omo/plans/dinstar-smpp-gw.md (todo 3 -> [x])
+
+Commands run and exit codes:
+
+1. bash scripts/fetch-refs.sh            (fresh run, first attempt)
+   EXIT=28 - curl connection timeout on ts_123038v190000p.pdf (smpp.org
+   downloads had succeeded; transient network stall).
+   Fix: added --connect-timeout 30 --retry 3 --retry-delay 5 to curl.
+
+2. bash scripts/fetch-refs.sh            (re-run)
+   EXIT=0
+   - Downloaded all 5 PDFs (checksums verified) + 11 RFCs.
+   - venv: python3 -m venv failed (no ensurepip on this system, Python
+     3.14.4); fallback path used python3 -m venv --without-pip +
+     get-pip.py (pip 26.3.1), then pip install pypdf==7.4.0.
+   - Extracted 5 PDFs to docs/refs/*.txt with "=== PAGE n ===" markers:
+       SMPP_v3_4_Issue1_2.txt (169 pages)
+       SMPP_v5.txt            (166 pages)
+       UC2000-VEVFVG_GSM-_LTE_VoIP_Gateway_User_Manual.txt (134 pages)
+       ts_123038v190000p.txt  (59 pages)
+       ts_123040v190000p.txt  (221 pages)
+   - Note: pypdf prints fontTools warnings for CFF Type1 fonts (cosmetic;
+     extraction unaffected).
+
+3. Acceptance criteria:
+   ls docs/refs/*.txt | wc -l                 -> 16   (>= 15) EXIT=0
+   grep -c "interface_version" docs/refs/SMPP_v5.txt -> 23 (>= 10) EXIT=0
+   git check-ignore docs/refs/SMPP_v5.pdf     -> matched EXIT=0
+
+4. QA failure scenario (checksum mismatch):
+   sed -i SMPP_v5.pdf expected SHA -> all-zeros; bash scripts/fetch-refs.sh
+     EXIT=1, stderr contains "checksum mismatch: SMPP_v5.pdf"
+   Reverted the SHA (sed back; verified 1 occurrence of 42c0f77c...).
+
+5. Idempotency (happy re-run after revert):
+   bash scripts/fetch-refs.sh
+     EXIT=0; 16x "ok (cached): <name>" (all downloads skipped, checksums
+     matched); extraction re-run and completed.
+
+Commit: docs(refs): add checksum-verified reference fetcher
+Staged: scripts/fetch-refs.sh, docs/references.md, .omo/plans/dinstar-smpp-gw.md,
+        .omo/evidence/task-3-dinstar-smpp-gw.txt

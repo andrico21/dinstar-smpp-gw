@@ -1068,7 +1068,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | ci(local): add lint-policy gate, local CI script, exception register, cargo-vet
   Recommended task executor category: unspecified-high - scripting with exact semantics and negative tests.
 
-- [ ] 3. Reference fetcher with checksums and text extraction (`scripts/fetch-refs.sh`)
+- [x] 3. Reference fetcher with checksums and text extraction (`scripts/fetch-refs.sh`)
   What to do / Must NOT do:
   - Write `scripts/fetch-refs.sh`:
     - download every §R0.4 document to `docs/refs/` (gitignored), verify each SHA-256 (fail on mismatch);
