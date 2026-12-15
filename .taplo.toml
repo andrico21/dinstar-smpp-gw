@@ -1,0 +1,9 @@
+# .taplo.toml - workspace root
+#
+# Align with cargo fmt style: 4-space indentation, no alignment padding
+# (cargo fmt does not align `=` in TOML).
+
+[formatting]
+indent_string = "    "
+align_entries = false
+reorder_keys = false

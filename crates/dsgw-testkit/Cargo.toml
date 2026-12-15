@@ -1,0 +1,15 @@
+[package]
+name = "dsgw-testkit"
+description = "Test fakes for dinstar-smpp-gw: scriptable fake SMSC and fake Bot API"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+version = "0.1.0"
+
+[lints]
+workspace = true

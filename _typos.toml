@@ -1,0 +1,11 @@
+# _typos.toml - workspace root
+#
+# extend-exclude: fetched references (verbatim spec texts), the unreliable
+# raw research dumps, and test fixtures (hex/binary corpora).
+
+[files]
+extend-exclude = [
+    "docs/refs",
+    "docs/research/agent-raw",
+    "**/fixtures/**",
+]

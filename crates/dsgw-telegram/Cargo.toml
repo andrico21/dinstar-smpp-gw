@@ -1,0 +1,15 @@
+[package]
+name = "dsgw-telegram"
+description = "Typed Telegram Bot API client with rate limiting and PQ fallback"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+version = "0.1.0"
+
+[lints]
+workspace = true

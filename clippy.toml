@@ -1,0 +1,30 @@
+# clippy.toml - workspace root
+#
+# Core sample from RUST_GUIDELINES.md section 9 (guidelines commit
+# 5e41bd93dde2791de21dd30ffebe1a98363c5ec4), plus the project additions
+# required by plan .omo/plans/dinstar-smpp-gw.md §R3.2:
+#   - doc-valid-idents proper nouns used in this project's docs;
+#   - disallowed-methods from the hardened-linux-daemons overlay (no exec);
+#   - allowed-duplicate-crates stays empty; every addition needs an owner
+#     ruling in docs/exceptions.toml.
+
+avoid-breaking-exported-api = false   # report even when the fix changes public API
+check-private-items = true            # missing_*_doc lints cover private items too
+allow-unwrap-in-tests = false         # tests follow the same panic rules
+allow-expect-in-tests = false
+allow-panic-in-tests = false
+allow-dbg-in-tests = false
+allow-print-in-tests = false
+allow-indexing-slicing-in-tests = false
+warn-on-all-wildcard-imports = true
+allow-mixed-uninlined-format-args = false
+cognitive-complexity-threshold = 25   # drives `cognitive_complexity`
+too-many-lines-threshold = 100        # drives `too_many_lines`
+max-fn-params-bools = 3               # drives `fn_params_excessive_bools`
+enum-variant-size-threshold = 200     # drives `large_enum_variant`
+allowed-duplicate-crates = []         # each unavoidable duplicate, with a reason comment
+doc-valid-idents = ["..", "SMPP", "ESME", "SMSC", "Dinstar", "UCS-2", "UTF-16", "GSM", "TLV", "PDU", "DLR", "MSISDN", "IMSI", "USSD", "Telegram", "Quadlet", "Podman", "Landlock", "OpenTelemetry", "WhatsApp", "BLAKE3", "ML-KEM", "X25519MLKEM768", "XChaCha20-Poly1305"]
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "hardened daemon: no exec (hardened-linux-daemons overlay)" },
+  { path = "tokio::process::Command::new", reason = "hardened daemon: no exec (hardened-linux-daemons overlay)" },
+]

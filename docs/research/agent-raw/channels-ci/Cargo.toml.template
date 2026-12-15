@@ -1,0 +1,105 @@
+[package]
+name = "smpp-telegram-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"  # Match CI toolchain + lettre MSRV
+publish = false
+
+[dependencies]
+# ============= EMAIL =============
+lettre = { version = "0.11.26", features = ["smtp", "tokio1-rustls-tls", "builder", "hostname", "sendmail"] }
+async-imap = { version = "0.12.0", features = ["tokio"] }
+mail-parser = "1.0.5"
+mail-builder = "2.0.1"
+
+# ============= REST API =============
+axum = { version = "0.8.9", features = ["macros"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["trace", "cors", "compression", "timeout"] }
+tokio = { version = "1", features = ["full"] }
+hyper = "1"
+http = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# OpenAPI documentation
+utoipa = { version = "6.0.0", features = ["axum"] }
+utoipa-swagger-ui = { version = "7.0", features = ["axum"] }
+
+# Problem Details RFC 9457
+problem_details = "0.11.0"
+
+# ============= DATABASE =============
+sqlx = { version = "0.9.1", features = ["postgres", "runtime-tokio-rustls", "macros", "uuid", "chrono"] }
+tokio-postgres = "0.7.19"
+
+# ============= AUTHENTICATION =============
+argon2 = "0.6.0"  # For password hashing
+blake3 = "1.8.9"  # For bearer token hashing
+hmac-sha256 = "1.1"  # For WhatsApp webhook verification
+
+# ============= TLS & SECURITY =============
+rustls = "0.23.49"
+rustls-pemfile = "2"
+rcgen = "0.13"  # For testing self-signed certs
+
+# ============= LOGGING & TRACING =============
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "time", "targets"] }
+tracing-appender = "0.2"
+
+# ============= ASYNC =============
+futures = "0.3"
+pin-project = "1"
+
+# ============= DINSTAR SMPP =============
+smpp = "0.5"  # SMPP protocol library (adjust version as needed)
+# Or build custom: pdus = "0.6", nom = "7"
+
+# ============= TELEGRAM =============
+teloxide = { version = "0.28", features = ["tokio", "rustls", "macros"] }
+
+# ============= SIP (P2+) =============
+# rsipstack = { version = "0.8.13", optional = true }
+
+# ============= HA (P2+, feature-gated) =============
+# kube = { version = "5.3.0", features = ["client", "runtime-tokio"], optional = true }
+# openraft = { version = "0.10.2", optional = true }
+
+# ============= UTILITY =============
+thiserror = "1.0"
+anyhow = "1.0"
+tracing-error = "0.2"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+url = { version = "2", features = ["serde"] }
+
+# ============= HTTP CLIENT =============
+reqwest = { version = "0.12", features = ["json", "cookies", "rustls-tls", "multipart"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+nextest = "0.9.154"
+cargo-llvm-cov = "0.9.4"
+mockall = "0.12"
+httptest = "0.16"  # Mock HTTP server for testing
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+
+# Optional feature groups for future expansion
+# [features]
+# default = []
+# ha = ["kube", "openraft"]
+# sip = ["rsipstack"]
+# email = []
+# whatsapp = []
+# rest = []
+# dinstar-smpp = []

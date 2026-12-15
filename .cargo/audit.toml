@@ -1,0 +1,7 @@
+# .cargo/audit.toml - cargo-audit configuration
+#
+# Plan §R3.7: the ignore list starts empty; every advisory ignore needs an
+# owner ruling in docs/exceptions.toml (kind = "advisory-ignore").
+
+[advisories]
+ignore = []

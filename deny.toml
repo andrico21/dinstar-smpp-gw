@@ -1,0 +1,70 @@
+# deny.toml - workspace root
+#
+# Starts from the RUST_GUIDELINES.md section 10 sample (guidelines commit
+# 5e41bd93dde2791de21dd30ffebe1a98363c5ec4, "DO: Configure cargo deny with a
+# deny.toml"), plus the project additions of plan §R2/§R3.7:
+#   - [graph] targets: the deployment targets (musl containers + native);
+#   - licence allowlist additions: "Apache-2.0 WITH LLVM-exception" (rustix),
+#     "CDLA-Permissive-2.0" (webpki-roots), "MIT-0", "CC0-1.0";
+#   - [bans] deny: the §R2 bans.
+# Any further licence or skip needs an owner ruling in docs/exceptions.toml.
+
+[graph]
+all-features = true           # optional dependencies are held to the same policy
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+]
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Scope, NOT a lint level: one of "all" | "workspace" | "transitive" | "none".
+# "all" - transitive deps are where most RUSTSEC exposure actually lives.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    # Root-certificate data only (webpki-roots).
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "deny"    # unavoidable duplicates go into `skip`, each with a reason
+wildcards = "deny"            # No * version specs
+allow-wildcard-paths = false
+highlight = "all"
+deny = [
+    # A second crypto provider makes ClientConfig::builder() ambiguous
+    # (plan §R2, Metis 33). rustls uses aws-lc-rs exclusively.
+    { name = "ring", reason = "single crypto provider: aws-lc-rs only (plan §R2)" },
+    { name = "openssl", reason = "single crypto provider: aws-lc-rs only (plan §R2)" },
+    { name = "openssl-sys", reason = "single crypto provider: aws-lc-rs only (plan §R2)" },
+    { name = "native-tls", reason = "single crypto provider: rustls only (plan §R2)" },
+    # No FIPS build is used or required.
+    { name = "aws-lc-fips-sys", reason = "no FIPS build (plan §R2)" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "rev"     # git dependencies pinned to a commit
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

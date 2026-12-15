@@ -1,0 +1,13 @@
+# .cargo/config.toml - workspace root
+#
+# Plan §R3.4: warnings are errors everywhere; the registry enforces the
+# 3-day publish cooldown (guidelines core section 10).
+
+[build]
+warnings = "deny"
+
+[registry]
+global-min-publish-age = "3 days"
+
+[resolver]
+incompatible-publish-age = "deny"

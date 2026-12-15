@@ -1,0 +1,11 @@
+target/
+docs/refs/
+.codegraph/
+.omo/run-continuation/
+*.pem
+*.key
+secrets/
+fuzz/target/
+fuzz/corpus/*/
+!fuzz/corpus/*/seed-corpus/
+fuzz/artifacts/

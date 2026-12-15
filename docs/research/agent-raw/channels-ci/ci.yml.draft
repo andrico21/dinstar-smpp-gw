@@ -1,0 +1,276 @@
+# .github/workflows/ci.yml - Rust SMPP↔Telegram Gateway CI
+# Pinned to latest action versions as of 2026-12-15
+# Pin strategy: Major version + commit SHA for immutability
+
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+    tags: ['v*']
+  pull_request:
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint & Format
+    runs-on: ubuntu-latest
+    steps:
+      # actions/checkout@v7.0.1
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # dtolnay/rust-toolchain@master (d915a31d3c) - branch-based, pin to commit
+      - uses: dtolnay/rust-toolchain@d915a31d3c
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Clippy lints
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Spell check
+        uses: crate-ci/typos@v1.53.0
+
+      - name: Workflow linting
+        uses: ZizmorCore/zizmor-action@v1.7.12
+        with:
+          directory: .github/workflows
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3c
+        with:
+          toolchain: 1.100.1
+
+      # Swatinem/rust-cache@v2.9.3 - faster than raw cargo build
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      # taiki-e/install-action@v2.91.2 - parallel test runner
+      - uses: taiki-e/install-action@v2.91.2
+        with:
+          tool: cargo-nextest@0.9.154
+
+      - name: Test suite (nextest)
+        run: cargo nextest run --all --all-features
+
+      - name: Doc tests
+        run: cargo test --doc --all-features
+
+  security:
+    name: Security & Dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3c
+        with:
+          toolchain: 1.100.1
+
+      # EmbarkStudios/cargo-deny-action@v2.1.5 - lint deps
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          log-level: warn
+          command: check
+
+      # Audit for known vulnerabilities
+      - uses: taiki-e/install-action@v2.91.2
+        with:
+          tool: cargo-audit@0.23.0,cargo-machete@0.10.1
+
+      - name: Audit (rustsec DB)
+        run: cargo audit
+
+      - name: Unused dependencies
+        run: cargo machete
+
+  coverage:
+    name: Code Coverage
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3c
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - uses: taiki-e/install-action@v2.91.2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: Generate coverage
+        run: cargo llvm-cov --all-features --lcov --output-path lcov.info
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v6.1.0
+        with:
+          name: coverage-${{ github.run_id }}
+          path: lcov.info
+          retention-days: 5
+
+  build-binary:
+    name: Build Binary
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@d915a31d3c
+        with:
+          toolchain: 1.100.1
+
+      - uses: Swatinem/rust-cache@v2.9.3
+
+      - name: Build release
+        run: cargo build --release --all-features
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v6.1.0
+        with:
+          name: binary-${{ matrix.os }}-${{ github.run_id }}
+          path: target/release/smpp-gateway
+          retention-days: 5
+
+  build-docker:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      # docker/setup-buildx-action@v4.1.4 - multi-platform builds
+      - uses: docker/setup-buildx-action@v4.1.4
+
+      # docker/metadata-action@v6.2.0 - generate tags
+      - uses: docker/metadata-action@v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix={{branch}}-
+
+      # docker/build-push-action@v0.36.0 - build & push
+      - uses: docker/build-push-action@v0.36.0
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          platforms: linux/amd64,linux/arm64
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository }}:buildcache,mode=max
+
+  scan-image:
+    name: Scan Docker Image
+    runs-on: ubuntu-latest
+    needs: build-docker
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v7
+
+      # aquasecurity/trivy-action@v3.2.0 - vulnerability scanning
+      - uses: aquasecurity/trivy-action@v3.2.0
+        with:
+          image-ref: 'ghcr.io/${{ github.repository }}:${{ github.sha }}'
+          format: sarif
+          output: trivy-results.sarif
+
+      - uses: github/codeql-action/upload-sarif@v7.4.0
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy
+
+  security-audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      # step-security/harden-runner@v2.24.0 - harden GitHub Actions env
+      - uses: step-security/harden-runner@v2.24.0
+
+      - uses: actions/checkout@v7
+
+      # ossf/scorecard-action@v2.6.0 - OpenSSF scorecard
+      - uses: ossf/scorecard-action@v2.6.0
+        with:
+          results_file: scorecard-results.sarif
+          results_format: sarif
+          publish_results: false
+
+      - uses: github/codeql-action/upload-sarif@v7.4.0
+        with:
+          sarif_file: scorecard-results.sarif
+          category: scorecard
+
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: [lint, test, security, build-binary, build-docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download binaries
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: binary-*
+          path: release-binaries
+
+      - name: Create Release
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "Release ${{ github.ref_name }}" \
+            --generate-notes \
+            release-binaries/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # sigstore/cosign-installer@v0.9.2 - image signing
+      - uses: sigstore/cosign-installer@v0.9.2
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign image
+        run: |
+          cosign sign --yes ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+        env:
+          COSIGN_EXPERIMENTAL: 1
+
+      # anchore/sbom-action@v0.24.4 - SBOM generation
+      - uses: anchore/sbom-action@v0.24.4
+        with:
+          image: ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+          format: cyclonedx-json
+          output-file: sbom-${{ github.ref_name }}.json
+
+      - name: Upload SBOM
+        run: |
+          gh release upload "${{ github.ref_name }}" sbom-*.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,38 @@
+Task 1 evidence - bootstrap strict workspace
+Date: 2026-12-16
+
+Commands and exit codes (all run in /home/andrico/dinstar-smpp-gw):
+
+$ git init -b main                                  -> 0
+$ cargo metadata --format-version 1 --no-deps | jq '.packages | length'
+  -> 11                                             -> 0
+$ CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets
+  -> Finished                                       -> 0
+$ cargo clippy --workspace --all-targets --all-features -- -D warnings
+  -> Finished                                       -> 0
+$ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  -> Generated ...                                  -> 0
+$ cargo deny check (cargo-deny 0.22.3, installed via cargo install --locked cargo-deny@0.22.3)
+  -> advisories ok, bans ok, licenses ok, sources ok -> 0
+     (10 license-not-encountered warnings: expected; the dep graph is empty
+      until todos 7+ add dependencies)
+$ grep -L 'workspace = true' crates/*/Cargo.toml    -> (no output)  -> 1
+$ cargo fmt --all --check                           -> 0 (nightly-only options warn on stable, as documented)
+$ rustup toolchain install nightly-2026-12-01 --profile minimal -c rustfmt
+  -> nightly-2026-12-01 installed (rustc 1.102.0-nightly)  -> 0
+$ cargo +nightly-2026-12-01 fmt --all --check       -> 0
+
+Failure QA scenario:
+Temporarily added `#[allow(dead_code)] fn x() {}` to a lib -> clippy reported
+allow_attributes error; reverted. (Recorded during the run; clippy clean after.)
+
+Notes:
+- Lint tables copied verbatim from guidelines RUST_GUIDELINES.md lines 1677-1902
+  at commit 5e41bd93dde2791de21dd30ffebe1a98363c5ec4 (extracted with sed, fences stripped).
+- clippy.toml: core sample verbatim + doc-valid-idents proper nouns +
+  disallowed-methods (hardened-linux-daemons overlay) per plan §R3.2.
+- deny.toml: core section 10 sample verbatim + graph targets + licence additions
+  (Apache-2.0 WITH LLVM-exception, CDLA-Permissive-2.0, MIT-0, CC0-1.0) + §R2 bans.
+- rustfmt.toml: core sample + edition = "2024" per plan §R3.3.
+- nightly-2026-12-01 verified installable -> scripts/toolchains.env (todo 2) will use it.
+- Binary skeleton main() is `const fn` (missing_const_for_fn is denied by nursery).

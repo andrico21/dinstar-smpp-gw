@@ -1,0 +1,11 @@
+# rustfmt.toml - workspace root
+#
+# Core sample from RUST_GUIDELINES.md ("DO: Configure rustfmt.toml for import
+# organization"). `imports_granularity` and `group_imports` are nightly-only
+# rustfmt options; scripts/ci-local.sh runs the nightly fmt check when the
+# toolchain from scripts/toolchains.env is installed, and stable
+# `cargo fmt --check` always.
+
+imports_granularity = "Crate"       # Group imports by crate, not individual items
+group_imports = "StdExternalCrate"  # Separate std, external, and crate imports
+edition = "2024"
