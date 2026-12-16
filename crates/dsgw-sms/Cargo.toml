@@ -13,3 +13,9 @@ version = "0.1.0"
 
 [lints]
 workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

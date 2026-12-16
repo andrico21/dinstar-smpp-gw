@@ -1304,7 +1304,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | test(codec): golden vectors, totality properties and fuzz targets
   Recommended task executor category: unspecified-low.
 
-- [ ] 12. `dsgw-sms` GSM 03.38 7-bit and UCS-2/UTF-16 codecs
+- [x] 12. `dsgw-sms` GSM 03.38 7-bit and UCS-2/UTF-16 codecs
   What to do / Must NOT do:
   - TDD in `crates/dsgw-sms/src/gsm7.rs`:
     - tables exactly per §R5.1 (with `\u{...}` escapes);

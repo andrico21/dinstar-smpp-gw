@@ -1,0 +1,48 @@
+Task 12: dsgw-sms GSM 03.38 7-bit and UCS-2/UTF-16 codecs
+Date: 2026-12-16
+Commit: feat(sms): GSM 03.38 and UTF-16 codecs
+
+Commands and exit codes:
+
+1. cargo nextest run -p dsgw-sms
+   -> 19 tests run: 19 passed, 0 skipped (exit 0)
+   Includes the golden tests:
+   - basic_codes_round_trip (all 128 basic codes)
+   - extension_codes_round_trip (all 10 extension codes)
+   - pack_hellohello_golden: pack("hellohello", 0) == E8 32 9B FD 46 97 D9 EC 37
+   - packed_at_sign_is_not_terminator (@ 0x00 is data, not a terminator)
+   - septet_len_euro: septet_len("€") == 2
+   - decode_surrogate_pair: decode_utf16be([0xD8,0x3D,0xDE,0x00]) == "😀"
+   - decode_odd_length_errors: odd length -> Ucs2Error::OddLength
+   - encodable_cyrillic_false: encodable("Привет") == false
+   - decode_unpaired_high_surrogate (QA): [0xD8,0x00] -> Ucs2Error::UnpairedSurrogate
+   - proptests: unpacked_round_trip, packed_round_trip, ucs2_round_trip
+
+2. cargo clippy -p dsgw-sms --all-targets -- -D warnings
+   -> exit 0 (no warnings)
+
+3. RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-sms --no-deps
+   -> exit 0
+
+4. cargo fmt -p dsgw-sms --check
+   -> exit 0
+   cargo +nightly-2026-12-01 fmt -p dsgw-sms --check
+   -> exit 0
+
+5. typos crates/dsgw-sms
+   -> exit 0
+
+6. python3 scripts/check-lint-policy.py
+   -> (a)(b)(d)(e) PASS; (c) SKIP (no fuzz/); (f) FAIL from peer crates
+      (dsgw-harden, dsgw-smpp-codec, dsgw-tls), not dsgw-sms.
+
+7. scripts/ci-local.sh --quick
+   -> workspace-wide FAILs from concurrent peers (dsgw-tls missing policy.rs,
+      dsgw-harden/dsgw-smpp-codec/dsgw-tls typos+clippy); dsgw-sms itself
+      clean on every leg above.
+
+Notes:
+- No `as` casts, no bare `/` or `%` in gsm7.rs/ucs2.rs (checked_*/saturating_*,
+  shifts, split_first_chunk/get, u8::try_from).
+- Deps: thiserror 2.0.21 (workspace), proptest 1.12.0 (dev, workspace).
+- Todo 12 marked [x] in .omo/plans/dinstar-smpp-gw.md in the same commit.
