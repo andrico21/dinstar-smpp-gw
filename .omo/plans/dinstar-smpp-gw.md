@@ -1265,7 +1265,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(codec): SMPP message submission and delivery PDUs
   Recommended task executor category: unspecified-high.
 
-- [ ] 10. `dsgw-smpp-codec` ancillary PDUs: query_sm, cancel_sm, replace_sm, broadcast_sm, query_broadcast_sm, cancel_broadcast_sm (+ resps)
+- [x] 10. `dsgw-smpp-codec` ancillary PDUs: query_sm, cancel_sm, replace_sm, broadcast_sm, query_broadcast_sm, cancel_broadcast_sm (+ resps)
   What to do / Must NOT do:
   - TDD in `pdu/ancillary.rs`, per S5 sections 4.4-4.6 (broadcast operations with mandatory TLVs; `ESME_RMISSINGTLV` semantics are noted in docs, and decode reports `MissingTlv(tag)` when a mandatory TLV is absent).
   - Complete coverage: after this todo every §R4.2 command id has a typed variant.
@@ -1365,7 +1365,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(sms): grapheme-aware segmentation, UDH/SAR and reassembly
   Recommended task executor category: deep-low - several interacting invariants; property tests are the proof.
 
-- [ ] 14. `dsgw-sms` addresses, delivery-receipt parser, PII types and Telegram-safe rendering
+- [x] 14. `dsgw-sms` addresses, delivery-receipt parser, PII types and Telegram-safe rendering
   What to do / Must NOT do:
   - TDD:
     - `address.rs`: `MsisdnE164` (validated), `Address { ton: u8, npi: u8, value }` with `is_reply_target()`, the national-8 normalisation knob function, `MaskedNumber` (§R11.3), a manual masked `Debug` for both types.
@@ -1421,7 +1421,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(tls): unified rustls policy with PQ hybrid groups and negotiated-group observer
   Recommended task executor category: deep-low - security-critical config with trait delegation details.
 
-- [ ] 16. `dsgw-harden`: privilege floor (refuse, drop, verify) and Landlock rulesets
+- [x] 16. `dsgw-harden`: privilege floor (refuse, drop, verify) and Landlock rulesets
   What to do / Must NOT do:
   - TDD. Port the algorithm of `krb-passwd-ui` `crates/portal/src/privileges.rs` (reference copy `/tmp/opencode/refs/krb-passwd-ui/crates/portal/src/privileges.rs`; re-clone `https://github.com/andrico21/krb-passwd-ui` if gone), adapted per §R10.1 and the hardened-linux-daemons overlay:
     - `parse_status(&str) -> Result<Status, PrivilegeError>`;
@@ -1478,7 +1478,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(observe): reloadable structured logging and RFC 5424 syslog sink
   Recommended task executor category: unspecified-high.
 
-- [ ] 18. `dsgw-observe` metrics registry
+- [x] 18. `dsgw-observe` metrics registry
   What to do / Must NOT do:
   - TDD in `metrics.rs`:
     - `Metrics` struct holding every §R11.4 family (prometheus-client), constructor `Metrics::new(version)`, an `encode_text() -> String` method;

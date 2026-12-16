@@ -1,0 +1,76 @@
+# Task 16 evidence: dsgw-harden privilege floor and Landlock rulesets
+
+Date: 2026-12-17. Worker: T16Harden2.
+
+## Scope
+
+crates/dsgw-harden/src/{lib,facade,privileges,landlock_plan,tests}.rs plus
+crates/dsgw-harden/Cargo.toml. Root Cargo.toml [workspace.dependencies]
+(caps 0.5.6, landlock 0.4.8, nix 0.32.0, tempfile 3.27.0) and Cargo.lock were
+already committed by the predecessor (HEAD Cargo.toml lines 27-31; HEAD
+Cargo.lock dsgw-harden entry lists caps/landlock/nix/tempfile/thiserror), so
+this commit stages only crates/dsgw-harden/** and the plan file.
+
+## Implementation
+
+- privileges.rs: parse_status (refuses incomplete/malformed),
+  refuse_privileged_identity (any UID 0 -> RunningAsRoot), check_gid (GID 0
+  refused unless allow_gid_zero), drop_privileges (caps cleared for non-empty
+  sets only, order Ambient, Bounding, Inheritable, Effective, Permitted;
+  then NNP, dumpable 0, RLIMIT_CORE 0, umask 0o077), verify (UIDs non-zero,
+  CapPrm/CapEff/CapInh/CapAmb == 0, CapBnd == 0 iff bounding drop succeeded,
+  NoNewPrivs == 1, Threads == 1), held, CLEAR_ORDER.
+- landlock_plan.rs: LandlockPlan builders per subcommand (for_run, for_probe,
+  for_export, for_import, for_check_config, healthcheck, build),
+  apply_landlock (BestEffort/Required), LandlockOutcome with the kernel ABI
+  reported from RestrictSelf::default().apply().landlock (the ruleset status
+  reports only the effective ABI of the ruleset call).
+- facade.rs re-exports; lib.rs module docs carry the testing limits (live
+  drop+verify exercised only in the container smoke, todo 38; apply_landlock
+  tested in its own nextest process against a TempDir).
+- MUST NOT honoured: capability/prctl/setrlimit/umask calls only in this
+  crate; no unsafe; no threads spawned.
+
+## Clippy blockers fixed (predecessor list)
+
+1. Redundant `use alloc::vec::Vec;` in landlock_plan.rs - removed (std Vec
+   used via prelude).
+2. Leftover unsafe block (raw_abi_query remnants) - removed; ABI now from
+   status.landlock via the domain-less RestrictSelf probe.
+3. Status fields pub(crate) -> plain pub (struct is pub + non_exhaustive) -
+   clears 17 test E0616s and field_scoped_visibility_modifiers.
+4. tests.rs: assert!(false) -> assert!(!cond)/assert!(result.is_ok()) in
+   let-else arms; leftover expect_err -> assert_error; § -> \u{a7} in the
+   clear-order assertion string; over-long first doc paragraphs split;
+   min_ident_chars closures |s: &mut Status| -> |status: &mut Status|;
+   absolute_paths std::fs::read_to_string -> fs::read_to_string with
+   `use std::{fs, io::ErrorKind, path::Path}`; shadowed `error` ->
+   `read_error`.
+5. Module-level expects added (sanctioned §R3.6 forms, mirroring
+   dsgw-tls/src/tests.rs): unnecessary_wraps (test fns keep the Result shape
+   for uniformity), assertions_on_constants (let-else else-arms),
+   rest_pattern_accessible_field (error-variant rest patterns),
+   too_long_first_doc_paragraph (test helper docs carry rationale up front).
+
+## Gates
+
+- cargo nextest run -p dsgw-harden: 15 tests, 15 passed, 0 skipped
+  (fixture cases: BARE_HOST, CONTAINER_DROPPED, ROOT, HELD_CAPS, GID 0,
+  threads > 1, NNP 0, retained caps, malformed hex, truncated file, clear
+  order == [Ambient, Bounding, Inheritable, Effective, Permitted],
+  check_gid table, per-subcommand Landlock plans, apply_landlock TempDir
+  sandbox).
+- cargo clippy -p dsgw-harden --all-targets -- -D warnings: exit 0.
+- RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-harden --no-deps: exit 0.
+- cargo fmt --all --check (stable): exit 0.
+- cargo +nightly-2026-12-01 fmt --all --check: exit 0.
+- rg -n 'caps::|prctl|setrlimit|umask' crates --glob '!crates/dsgw-harden/**':
+  no output (exit 1).
+- Plan todo 16 marked [x] (verified already marked in the working tree).
+
+## Commit
+
+feat(harden): privilege floor and Landlock rulesets
+Staged: crates/dsgw-harden/** and .omo/plans/dinstar-smpp-gw.md (todo 16 [x]
+plus the peers' todo 10/14 marks, which are part of the same plan-file diff).
+Root Cargo.toml and Cargo.lock needed no change (already committed).
