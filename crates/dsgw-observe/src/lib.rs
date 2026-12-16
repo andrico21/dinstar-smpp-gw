@@ -33,6 +33,7 @@
 mod error;
 mod facade;
 mod logging;
+mod metrics;
 mod pii;
 mod syslog;
 

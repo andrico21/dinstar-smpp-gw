@@ -12,7 +12,10 @@ authors.workspace = true
 version = "0.1.0"
 
 [dependencies]
+dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
+dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 jiff = { workspace = true }
+prometheus-client = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
@@ -23,7 +26,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

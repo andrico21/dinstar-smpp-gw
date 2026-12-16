@@ -52,6 +52,7 @@
 use std::{
     error::Error,
     fmt::{self, Debug, Formatter},
+    io::Error as IoError,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -77,9 +78,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    EventField, EventFields, Facility, MaskedNumber, Severity, SyslogConfig, SyslogSender,
-    SyslogTransport, format_rfc5424, msgid_from_target, octet_counting_frame, run_syslog_sender,
-    truncate_udp,
+    Command, Direction, EventField, EventFields, Facility, FinalState, MaskedNumber, Metrics,
+    Severity, SmsKind, StoreOp, SubmitResult, SyslogConfig, SyslogSender, SyslogTransport,
+    TelegramMethod, TelegramResult, command_from_raw, format_rfc5424, msgid_from_target,
+    octet_counting_frame, run_syslog_sender, truncate_udp,
 };
 
 /// The fixed timestamp of the golden test: 2026-12-16T10:00:00.000000Z.
@@ -526,4 +528,138 @@ fn masked_number_renders() {
     let short: MaskedNumber<'static> = MaskedNumber::new("+12");
     let short_rendered: String = format!("{:?}", DebugWrapper(&short));
     assert_eq!(short_rendered, "+12", "short number mismatch");
+}
+
+/// Every §R11.4 family is registered, incremented once, and rendered with
+/// its `_total` suffix (counters) or bare name (gauges, info).
+#[test]
+fn metrics_encode_every_family() -> Result<(), Box<dyn Error>> {
+    let metrics: Metrics = Metrics::new("0.1.0-test");
+    metrics.record_pdu(Direction::Inbound, Command::DeliverSm);
+    metrics.set_session_state("personal", 1_i64);
+    metrics.record_submit("personal", SubmitResult::Accepted);
+    metrics.record_inbound_sms("personal", SmsKind::Mo);
+    metrics.record_outbound_sms("personal", FinalState::Delivered);
+    metrics.record_telegram_request(TelegramMethod::SendMessage, TelegramResult::Ok);
+    metrics.set_destination_paused("personal", 1_i64);
+    metrics.set_inbound_backlog(3_i64);
+    metrics.record_backlog_full();
+    metrics.record_kx_completed("smpp", "X25519");
+    metrics.record_pq_fallback("telegram");
+    metrics.sync_syslog_dropped();
+    metrics.record_store_error(StoreOp::Inbound);
+
+    let encoded: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    for name in [
+        "dsgw_smpp_pdus_total",
+        "dsgw_smpp_session_state",
+        "dsgw_smpp_submit_total",
+        "dsgw_sms_inbound_total",
+        "dsgw_sms_outbound_total",
+        "dsgw_telegram_requests_total",
+        "dsgw_destination_paused",
+        "dsgw_inbound_backlog",
+        "dsgw_inbound_backlog_full_total",
+        "dsgw_tls_kx_completed_total",
+        "dsgw_tls_pq_fallback_total",
+        "dsgw_syslog_dropped_total",
+        "dsgw_store_errors_total",
+        "dsgw_build_info",
+    ] {
+        assert!(
+            encoded.contains(name),
+            "metric {name} missing from the exposition"
+        );
+    }
+    assert!(
+        encoded.contains("dsgw_build_info_info{version=\"0.1.0-test\"} 1"),
+        "build info label missing from the exposition"
+    );
+    assert!(
+        encoded.contains("dsgw_tls_kx_completed_total{endpoint=\"smpp\",group=\"X25519\"} 1"),
+        "kx completion label missing from the exposition"
+    );
+    Ok(())
+}
+
+/// The `KxObserver` impl records the negotiated group; an unknown group
+/// collapses to the `unknown` label value.
+#[test]
+fn kx_observer_records_group() -> Result<(), Box<dyn Error>> {
+    let metrics: Metrics = Metrics::new("0.1.0-test");
+    KxObserver::completed(&metrics, "smpp", NamedGroup::X25519);
+    KxObserver::completed(&metrics, "telegram", NamedGroup::Unknown(0x0010_u16));
+    let encoded: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(
+        encoded.contains("dsgw_tls_kx_completed_total{endpoint=\"smpp\",group=\"X25519\"} 1"),
+        "named group missing from the exposition"
+    );
+    assert!(
+        encoded.contains("dsgw_tls_kx_completed_total{endpoint=\"telegram\",group=\"unknown\"} 1"),
+        "unknown group missing from the exposition"
+    );
+    Ok(())
+}
+
+/// The outbound counters carry a fixture line id, never a phone number:
+/// with `personal` and `+79991234512` in scope, the exposition contains no
+/// `+` followed by a digit.
+#[test]
+fn metrics_exposition_has_no_phone_numbers() -> Result<(), Box<dyn Error>> {
+    let line: &str = "personal";
+    let number: &str = "+79991234512";
+    let metrics: Metrics = Metrics::new("0.1.0-test");
+    metrics.record_outbound_sms(line, FinalState::Delivered);
+    metrics.record_submit(line, SubmitResult::Accepted);
+    metrics.set_destination_paused(line, 0_i64);
+    let encoded: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(
+        !encoded.contains(number),
+        "fixture phone number leaked into the exposition"
+    );
+    let chars: Vec<char> = encoded.chars().collect();
+    let mut index: usize = 0_usize;
+    while index + 1_usize < chars.len() {
+        if chars[index] == '+' && chars[index + 1_usize].is_ascii_digit() {
+            let context: String = chars
+                .iter()
+                .skip(index.saturating_sub(10_usize))
+                .take(24_usize)
+                .collect();
+            #[expect(
+                clippy::assertions_on_constants,
+                reason = "the branch only runs on a hit; the constant assert! is the failure message (OR-30 shape)"
+            )]
+            {
+                assert!(
+                    false,
+                    "phone-number-shaped label value in the exposition: {context}"
+                );
+            }
+        }
+        index += 1_usize;
+    }
+    Ok(())
+}
+
+/// `command_from_raw` maps known ids onto their label value and collapses
+/// unknown ids onto `Other`.
+#[test]
+fn command_label_mapping() {
+    assert_eq!(
+        command_from_raw(0x0000_0005_u32),
+        Command::DeliverSm,
+        "known command mapping"
+    );
+    assert_eq!(
+        command_from_raw(0x0000_9999_u32),
+        Command::Other,
+        "unknown command mapping"
+    );
 }

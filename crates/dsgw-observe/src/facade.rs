@@ -4,6 +4,12 @@
 pub use crate::{
     error::ObserveError,
     logging::{LogFormat, LogHandle, LoggingConfig, PiiMode, init_logging},
+    metrics::{
+        BuildLabels, Command, Direction, EndpointLabels, FinalState, InboundSmsLabels, KxLabels,
+        LineLabels, Metrics, OutboundSmsLabels, PduLabels, SmsKind, StoreOp, StoreOpLabels,
+        SubmitLabels, SubmitResult, TelegramLabels, TelegramMethod, TelegramResult,
+        command_from_known, command_from_raw,
+    },
     pii::MaskedNumber,
     syslog::{
         APP_NAME, DEFAULT_MAX_MESSAGE_LEN, DEFAULT_SYSLOG_CHANNEL_CAPACITY, EventField,

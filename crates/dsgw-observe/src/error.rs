@@ -1,5 +1,9 @@
 //! Errors of the observability crate (plan §R11).
 
+extern crate alloc;
+
+use alloc::fmt;
+
 use tracing_subscriber::{
     EnvFilter,
     filter::ParseError,
@@ -43,6 +47,14 @@ pub enum ObserveError {
         /// The underlying registry-install failure.
         #[source]
         source: TryInitError,
+    },
+
+    /// The Prometheus text exposition failed to render.
+    #[error("metrics encoding failed: {source}")]
+    Encode {
+        /// The underlying formatter failure.
+        #[source]
+        source: fmt::Error,
     },
 }
 
