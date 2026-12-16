@@ -146,7 +146,9 @@ fn extension_septet_of(ch: char) -> Option<u8> {
         .iter()
         .enumerate()
         .find_map(|(index, &tabled)| {
-            (tabled == ch && tabled != '\u{0000}').then_some(u8::try_from(index).unwrap_or(0_u8))
+            (tabled == ch && tabled != '\u{0000}')
+                .then(|| u8::try_from(index).ok())
+                .flatten()
         })
 }
 
@@ -249,6 +251,7 @@ pub fn unpack(octets: &[u8], fill_bits: u32, septet_count: usize) -> Option<Vec<
 
 #[cfg(test)]
 mod tests {
+
     use proptest::prelude::*;
 
     use super::{

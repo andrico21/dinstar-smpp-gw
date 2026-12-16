@@ -1337,7 +1337,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(sms): GSM 03.38 and UTF-16 codecs
   Recommended task executor category: unspecified-high - bit-level correctness under arithmetic lints.
 
-- [ ] 13. `dsgw-sms` segmentation, UDH/SAR concatenation and reassembly logic
+- [x] 13. `dsgw-sms` segmentation, UDH/SAR concatenation and reassembly logic
   What to do / Must NOT do:
   - TDD:
     - `segment.rs`: `plan_segments` per §R5.3-§R5.4, returning `Vec<Segment { user_data: Vec<u8>, udh: Option<Udh> }>` for the encodings Gsm7Unpacked/Gsm7Packed/Ucs2 and the concatenation modes Udh8/Udh16/Sar/Payload/None.

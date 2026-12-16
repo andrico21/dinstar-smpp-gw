@@ -84,6 +84,7 @@ pub fn decode_ia5(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+
     use proptest::prelude::*;
 
     use super::{

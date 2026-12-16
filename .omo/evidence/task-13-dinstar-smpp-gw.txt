@@ -1,0 +1,36 @@
+Task 13: dsgw-sms segmentation, UDH/SAR concatenation and reassembly logic
+Date: 2026-12-16
+
+Commands and exit codes:
+
+1. cargo nextest run -p dsgw-sms
+   -> 46 tests run: 46 passed, 0 skipped (exit 0)
+
+2. cargo clippy -p dsgw-sms --all-targets -- -D warnings
+   -> Finished, no warnings (exit 0)
+
+3. RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-sms --no-deps
+   -> Generated target/doc/dsgw_sms/index.html (exit 0)
+
+4. cargo fmt -p dsgw-sms --check (stable)
+   -> clean (exit 0)
+
+5. cargo +nightly-2026-12-01 fmt -p dsgw-sms --check
+   -> clean (exit 0)
+
+Notes:
+- Stripped ~470 lines of debug modules (dbg1-dbg135 + dbg_trace*) appended to
+  crates/dsgw-sms/src/udh.rs after line ~480.
+- Fixed the parse_16bit failure: parse_concat_8bit/parse_concat_16bit returned
+  the tail BEFORE the element data (after_data was taken before the field
+  takes, then the chain read fields from after_data and returned after_seq);
+  now the fields are read from `data` (the 3/4-octet element body) and the
+  tail returned is `after_data`, so trailing IEIs parse correctly.
+- Test-module lint expects adjusted to the fulfilled set per file
+  (missing_errors_doc where Result tests exist, panic_in_result_fn where
+  assertions exist in Result tests; missing_panics_doc dropped where unfulfilled).
+- segment.rs test helpers: assert!(false, ..) -> assert!(!cond, ..),
+  indexing -> split_first/split_at with assert+unreachable fallbacks,
+  shadowed bindings renamed (text/segments/first_seg/second_seg -> *_161/_71,
+  first_pair/second_pair).
+- proptest-regressions/segment.txt (untracked, belongs to todo 13) staged.
