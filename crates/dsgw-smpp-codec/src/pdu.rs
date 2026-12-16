@@ -13,8 +13,14 @@ use crate::{
     tlv::{Tlv, encode_tlvs},
 };
 
+pub(crate) mod message;
 pub(crate) mod session;
 
+pub use message::{
+    DataSm, DeliverSm, DeliverSmResponse, DestAddress, DestFlag, MessageFields, MessageResponse,
+    SubmitMulti, SubmitMultiResponse, SubmitSm, SubmitSmSpecific, UnsuccessSme, esm_class_udhi,
+    esm_message_type,
+};
 pub use session::{AlertNotification, BindRequest, BindResponse, Outbind};
 
 /// A decoded PDU: the header plus the typed (or raw) body.
@@ -70,6 +76,30 @@ pub enum Pdu {
     /// `alert_notification` (`0x0000_0102`): the alert notification body
     /// (S5 section 4.1.3.1); no response PDU exists.
     AlertNotification(AlertNotification),
+    /// `submit_sm` (`0x0000_0004`): the `submit_sm` body
+    /// (S5 section 4.2.1.1).
+    SubmitSm(SubmitSm),
+    /// `submit_sm_resp` (`0x8000_0004`): the `submit_sm` response body
+    /// (S5 section 4.2.1.2).
+    SubmitSmResp(MessageResponse),
+    /// `submit_multi` (`0x0000_0021`): the `submit_multi` body
+    /// (S5 section 4.2.3.1).
+    SubmitMulti(SubmitMulti),
+    /// `submit_multi_resp` (`0x8000_0021`): the `submit_multi` response body
+    /// (S5 section 4.2.3.2).
+    SubmitMultiResp(SubmitMultiResponse),
+    /// `deliver_sm` (`0x0000_0005`): the `deliver_sm` body
+    /// (S5 section 4.3.1.1).
+    DeliverSm(DeliverSm),
+    /// `deliver_sm_resp` (`0x8000_0005`): the `deliver_sm` response body
+    /// (S5 section 4.3.1.2).
+    DeliverSmResp(DeliverSmResponse),
+    /// `data_sm` (`0x0000_0103`): the `data_sm` body
+    /// (S5 section 4.2.2.1).
+    DataSm(DataSm),
+    /// `data_sm_resp` (`0x8000_0103`): the `data_sm` response body
+    /// (S5 section 4.2.2.2).
+    DataSmResp(MessageResponse),
     /// A command id whose typed body is not modelled yet (or a vendor id):
     /// the raw id and the body after the header, verbatim.
     Unknown {
@@ -167,6 +197,30 @@ pub fn decode_pdu(frame: &[u8], max_pdu_len: u32) -> Result<Command, DecodeError
         CommandId::Known(KnownCommand::AlertNotification) => {
             Pdu::AlertNotification(AlertNotification::decode(&mut body_reader)?)
         }
+        CommandId::Known(KnownCommand::SubmitSm) if !is_response => {
+            Pdu::SubmitSm(SubmitSm::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::SubmitSm) if is_response => Pdu::SubmitSmResp(
+            MessageResponse::decode(&mut body_reader, header.command_status)?,
+        ),
+        CommandId::Known(KnownCommand::SubmitMulti) if !is_response => {
+            Pdu::SubmitMulti(SubmitMulti::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::SubmitMulti) if is_response => Pdu::SubmitMultiResp(
+            SubmitMultiResponse::decode(&mut body_reader, header.command_status)?,
+        ),
+        CommandId::Known(KnownCommand::DeliverSm) if !is_response => {
+            Pdu::DeliverSm(DeliverSm::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::DeliverSm) if is_response => {
+            Pdu::DeliverSmResp(DeliverSmResponse::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::DataSm) if !is_response => {
+            Pdu::DataSm(DataSm::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::DataSm) if is_response => Pdu::DataSmResp(
+            MessageResponse::decode(&mut body_reader, header.command_status)?,
+        ),
         CommandId::Known(_) | CommandId::Other(_) => Pdu::Unknown {
             command_id: raw_command_id,
             body,
@@ -208,6 +262,21 @@ pub fn encode_pdu(
         Pdu::AlertNotification(alert) => {
             alert.encode(&mut writer, options.tlvs_allowed)?;
         }
+        Pdu::SubmitSm(submit) => submit.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::SubmitSmResp(response) | Pdu::DataSmResp(response) => {
+            response.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::SubmitMulti(submit_multi) => {
+            submit_multi.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::SubmitMultiResp(response) => {
+            response.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::DeliverSm(deliver) => deliver.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::DeliverSmResp(response) => {
+            response.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::DataSm(data_sm) => data_sm.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::GenericNack
         | Pdu::Unbind
         | Pdu::UnbindResp
@@ -249,6 +318,14 @@ const fn raw_command_id(pdu: &Pdu) -> u32 {
         Pdu::EnquireLink => KnownCommand::EnquireLink.raw(),
         Pdu::EnquireLinkResp => KnownCommand::EnquireLink.raw() | 0x8000_0000,
         Pdu::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
+        Pdu::SubmitSm(_) => KnownCommand::SubmitSm.raw(),
+        Pdu::SubmitSmResp(_) => KnownCommand::SubmitSm.raw() | 0x8000_0000,
+        Pdu::SubmitMulti(_) => KnownCommand::SubmitMulti.raw(),
+        Pdu::SubmitMultiResp(_) => KnownCommand::SubmitMulti.raw() | 0x8000_0000,
+        Pdu::DeliverSm(_) => KnownCommand::DeliverSm.raw(),
+        Pdu::DeliverSmResp(_) => KnownCommand::DeliverSm.raw() | 0x8000_0000,
+        Pdu::DataSm(_) => KnownCommand::DataSm.raw(),
+        Pdu::DataSmResp(_) => KnownCommand::DataSm.raw() | 0x8000_0000,
         Pdu::Unknown {
             command_id,
             body: _,

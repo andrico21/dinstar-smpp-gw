@@ -1236,7 +1236,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(codec): SMPP session management PDUs with version negotiation helper
   Recommended task executor category: unspecified-high - exact byte layouts.
 
-- [ ] 9. `dsgw-smpp-codec` message PDUs: submit_sm, submit_multi, deliver_sm, data_sm (+ resps)
+- [x] 9. `dsgw-smpp-codec` message PDUs: submit_sm, submit_multi, deliver_sm, data_sm (+ resps)
   What to do / Must NOT do:
   - TDD in `pdu/message.rs`. Full mandatory field sets per S5 sections 4.2-4.3:
     - `service_type` C6;

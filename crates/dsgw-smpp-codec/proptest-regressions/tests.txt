@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 65449a2a5bd3491819743e67e1d49560906691928411645b70566184c7cfc6bc # shrinks to system_id = b"", tlvs = []
 cc 5cc7376a926a96309f57b8447d62341bf554ac63d4822f2620f628e2ccbf3228 # shrinks to command_id = 2147483648
+cc 4a4ecd5d1a9adce2c787e93ab675f2b073c9c5820dd7c6739448b1260a1b0607 # shrinks to message_id = b"", unsuccess = [(0, 0, b"", Known(EsmeRok))], tlvs = []

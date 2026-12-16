@@ -74,6 +74,9 @@ pub enum DecodeError {
         /// The failure detail.
         detail: &'static str,
     },
+    /// `short_message` and the `message_payload` TLV are both present (§R4.6).
+    #[error("payload conflict: short_message and the message_payload TLV are mutually exclusive")]
+    PayloadConflict,
 }
 
 /// Errors produced while encoding a PDU into a frame buffer.
