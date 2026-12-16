@@ -1091,7 +1091,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | docs(refs): add checksum-verified reference fetcher
   Recommended task executor category: quick - one script plus a doc.
 
-- [ ] 4. Lint-trap spike: prove every test and derive pattern under the full profile, and request owner rulings once
+- [x] 4. Lint-trap spike: prove every test and derive pattern under the full profile, and request owner rulings once
   What to do / Must NOT do:
   - Create a temporary crate `spikes/lint-traps` (excluded from the workspace; give it its own `[workspace]` with the lint tables copied verbatim, and delete the directory at the end of the todo). Inside it, prove compiling and clippy-clean (`cargo clippy --all-targets -- -D warnings`) patterns for:
     - (a) a unit test module with the sanctioned expects and `Result`-returning tests;

@@ -83,3 +83,170 @@ lint_or_item = "FMT_NIGHTLY"
 reason = "imports_granularity and group_imports are nightly-only rustfmt options"
 owner_ruling_date = "2026-12-16"
 ruling = "date-pinned nightly rustfmt for the cargo fmt --check leg only"
+# OR-7..OR-27: duplicate crates from the §R2 dependency set (todo 4
+# duplicate-crate batch). Measured with `cargo tree -d` over the complete
+# §R2 set in spikes/lint-traps-deps for BOTH musl targets; the duplicate
+# sets are identical for x86_64-unknown-linux-musl and
+# aarch64-unknown-linux-musl. Every entry is mirrored into
+# clippy.toml allowed-duplicate-crates and deny.toml [bans] skip.
+[[entry]]
+id = "OR-7"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "block-buffer"
+reason = "age (legacy) pulls block-buffer 0.12.2 via rust-embed-utils->sha2, and via cipher/chacha20poly1305; both chains resolve the same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls block-buffer 0.12.2 via rust-embed-utils->sha2, and via cipher/chacha20poly1305; both chains resolve the same version"
+
+[[entry]]
+id = "OR-8"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "crypto-common"
+reason = "age (legacy) pulls crypto-common 0.2.2 via rust-embed-utils->sha2 and via aead/cipher/kem/primefield/universal-hash; both chains resolve the same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls crypto-common 0.2.2 via rust-embed-utils->sha2 and via aead/cipher/kem/primefield/universal-hash; both chains resolve the same version"
+
+[[entry]]
+id = "OR-9"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "digest"
+reason = "age (legacy) pulls digest 0.11.3 via rust-embed-utils->sha2 and via elliptic-curve/hmac/pbkdf2/sha3; both chains resolve the same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls digest 0.11.3 via rust-embed-utils->sha2 and via elliptic-curve/hmac/pbkdf2/sha3; both chains resolve the same version"
+
+[[entry]]
+id = "OR-10"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "hybrid-array"
+reason = "age (legacy) pulls hybrid-array 0.4.16 via block-buffer/crypto-common and via crypto-bigint/elliptic-curve/hpke/ml-kem; both chains resolve the same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls hybrid-array 0.4.16 via block-buffer/crypto-common and via crypto-bigint/elliptic-curve/hpke/ml-kem; both chains resolve the same version"
+
+[[entry]]
+id = "OR-11"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "i18n-embed"
+reason = "age (legacy) pulls i18n-embed 0.16.0 twice: directly and via i18n-embed-fl (proc-macro); same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls i18n-embed 0.16.0 twice: directly and via i18n-embed-fl (proc-macro); same version"
+
+[[entry]]
+id = "OR-12"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "libc"
+reason = "libc 0.2.191 is reached through the normal graph (caps, tokio, getrandom, nix, landlock, redb, ...) and through the build-dependency chain cc->cmake->aws-lc-sys->aws-lc-rs; same version"
+owner_ruling_date = "2026-12-16"
+ruling = "libc 0.2.191 is reached through the normal graph (caps, tokio, getrandom, nix, landlock, redb, ...) and through the build-dependency chain cc->cmake->aws-lc-sys->aws-lc-rs; same version"
+
+[[entry]]
+id = "OR-13"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "serde"
+reason = "serde 1.0.230 is reached through the normal graph and through age's i18n stack (basic-toml, toml 0.5.11, unic-langid-impl); same version"
+owner_ruling_date = "2026-12-16"
+ruling = "serde 1.0.230 is reached through the normal graph and through age's i18n stack (basic-toml, toml 0.5.11, unic-langid-impl); same version"
+
+[[entry]]
+id = "OR-14"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "serde_core"
+reason = "serde_core 1.0.230 appears once under serde and once standalone (axum, config, serde_json, toml); same version"
+owner_ruling_date = "2026-12-16"
+ruling = "serde_core 1.0.230 appears once under serde and once standalone (axum, config, serde_json, toml); same version"
+
+[[entry]]
+id = "OR-15"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "sha2"
+reason = "age (legacy) pulls sha2 0.11.3 via rust-embed-utils and via age-core/hpke/scrypt; both chains resolve the same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls sha2 0.11.3 via rust-embed-utils and via age-core/hpke/scrypt; both chains resolve the same version"
+
+[[entry]]
+id = "OR-16"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "smallvec"
+reason = "smallvec 1.16.6 is reached through fluent-bundle/parking_lot_core (age i18n stack) and through hyper/idna; same version"
+owner_ruling_date = "2026-12-16"
+ruling = "smallvec 1.16.6 is reached through fluent-bundle/parking_lot_core (age i18n stack) and through hyper/idna; same version"
+
+[[entry]]
+id = "OR-17"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "syn"
+reason = "syn 2.0.119 (curve25519-dalek-derive, enumflags2_derive, i18n-embed-*, rust-embed-impl, thiserror-impl 1, zeroize_derive) and syn 3.0.10 (clap_derive, displaydoc, futures-macro, proc-macro-error3, thiserror-impl 2) are genuinely different major versions"
+owner_ruling_date = "2026-12-16"
+ruling = "syn 2.0.119 (curve25519-dalek-derive, enumflags2_derive, i18n-embed-*, rust-embed-impl, thiserror-impl 1, zeroize_derive) and syn 3.0.10 (clap_derive, displaydoc, futures-macro, proc-macro-error3, thiserror-impl 2) are genuinely different major versions"
+
+[[entry]]
+id = "OR-18"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "thiserror"
+reason = "thiserror 1.0.69 (age i18n stack) and 2.0.21 (first-party + clap_derive/thiserror-impl 2) are genuinely different major versions"
+owner_ruling_date = "2026-12-16"
+ruling = "thiserror 1.0.69 (age i18n stack) and 2.0.21 (first-party + clap_derive/thiserror-impl 2) are genuinely different major versions"
+
+[[entry]]
+id = "OR-19"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "tinystr"
+reason = "tinystr 0.8.5 is reached through unic-langid-impl (age i18n stack) and through icu_locale_core/icu_provider; same version"
+owner_ruling_date = "2026-12-16"
+ruling = "tinystr 0.8.5 is reached through unic-langid-impl (age i18n stack) and through icu_locale_core/icu_provider; same version"
+
+[[entry]]
+id = "OR-20"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "toml"
+reason = "toml 0.5.11 (find-crate, age i18n stack) and toml 1.2.3 (config + first-party) are genuinely different major versions"
+owner_ruling_date = "2026-12-16"
+ruling = "toml 0.5.11 (find-crate, age i18n stack) and toml 1.2.3 (config + first-party) are genuinely different major versions"
+
+[[entry]]
+id = "OR-21"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "tower-http"
+reason = "tower-http 0.6.11 (reqwest) and 0.7.1 (first-party) are genuinely different minor versions"
+owner_ruling_date = "2026-12-16"
+ruling = "tower-http 0.6.11 (reqwest) and 0.7.1 (first-party) are genuinely different minor versions"
+
+[[entry]]
+id = "OR-22"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "unic-langid"
+reason = "age (legacy) pulls unic-langid 0.9.6 twice: via fluent and via fluent-bundle/fluent-langneg; same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls unic-langid 0.9.6 twice: via fluent and via fluent-bundle/fluent-langneg; same version"
+
+[[entry]]
+id = "OR-23"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "unic-langid-impl"
+reason = "age (legacy) pulls unic-langid-impl 0.9.6 twice under unic-langid chains; same version"
+owner_ruling_date = "2026-12-16"
+ruling = "age (legacy) pulls unic-langid-impl 0.9.6 twice under unic-langid chains; same version"
+
+[[entry]]
+id = "OR-24"
+kind = "duplicate-crate"
+location = "Cargo.lock"
+lint_or_item = "thiserror-impl"
+reason = "thiserror-impl 1.0.69 and 2.0.21 track their thiserror majors (age i18n stack vs first-party)"
+owner_ruling_date = "2026-12-16"
+ruling = "thiserror-impl 1.0.69 and 2.0.21 track their thiserror majors (age i18n stack vs first-party)"
