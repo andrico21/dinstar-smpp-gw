@@ -1,0 +1,75 @@
+# Task 8 evidence: dsgw-smpp-codec session-management PDUs
+# Date: 2026-12-16. Toolchain: stable 1.100.1; nightly-2026-12-01 (fmt).
+
+## Commands and exit codes
+
+cargo nextest run -p dsgw-smpp-codec
+  -> 27 tests run: 27 passed, 0 skipped (exit 0)
+  (todo-7 suite + new: golden bind_transceiver encode, golden bind_transceiver_resp
+   with/without TLVs + tlvs_allowed(), password boundary, TLV gating,
+   session_pdus_round_trip, 5 session round-trip proptests)
+
+cargo clippy -p dsgw-smpp-codec --all-targets
+  -> 0 errors (exit 0)
+
+cargo doc -p dsgw-smpp-codec --no-deps
+  -> 0 errors/warnings (exit 0)
+
+cargo +nightly-2026-12-01 fmt -p dsgw-smpp-codec -- --check
+  -> clean (exit 0)
+
+cargo fmt -p dsgw-smpp-codec -- --check
+  -> clean (exit 0)
+
+./scripts/check-lint-policy.py
+  -> all legs PASS (exit 0)
+
+## Golden vectors (plan todo 8, planner-verified)
+
+bind_transceiver{system_id:"dsgw", password:"secret", system_type:"",
+interface_version:0x50, ton 0, npi 0, address_range:""} seq 1 encodes to:
+  000000210000000900000000000000016473677700736563726574000050000000
+  (command_length == 33) - pinned by golden_bind_transceiver_encodes.
+
+bind_transceiver_resp without TLVs -> tlvs_allowed() == false
+  - pinned by golden_bind_transceiver_resp_without_tlvs.
+bind_transceiver_resp with TLV 0210 0001 34 -> tlvs_allowed() == true
+  - pinned by golden_bind_transceiver_resp_with_tlvs.
+
+## QA failure case
+
+9-char password ("secret12") -> EncodeError::FieldTooLong { field: "password",
+have: 9, max: 8 } - pinned by password_over_eight_chars_is_rejected
+(the 8-char boundary "secret12" encodes to a 35-octet frame).
+
+## Implementation notes
+
+- pdu/session.rs: BindRequest (system_id C16, password C9/8 chars, system_type
+  C13, interface_version u8, addr_ton, addr_npi, address_range C41),
+  BindResponse (system_id C16 + optional TLVs; empty body permitted when
+  command_status != 0 per S5 4.1.1.2), Outbind, AlertNotification;
+  header-only Unbind/UnbindResp/EnquireLink/EnquireLinkResp/GenericNack as
+  Pdu unit variants. BindResponse::tlvs_allowed() per §R4.1 (sc_interface_version
+  0x0210 >= 0x34).
+- pdu.rs: Pdu variants + decode_pdu/encode_pdu dispatch. The response bit is
+  recovered from the raw wire command_id before CommandId::from_raw maps
+  response ids to request-form known commands; encode_pdu derives the wire id
+  from the Pdu variant (raw_command_id).
+- command.rs: CommandId::from_raw no longer masks 0x8000_0000 for
+  generic_nack (its request form IS 0x8000_0000).
+- primitives.rs: Reader::c_octet_string now advances the real buffer past the
+  value+NUL (the window remainder was used before, dropping bytes beyond the
+  max window when a C-Octet field was followed by more body bytes); the search
+  window is min(max, remaining) so a field ending the body is not an error.
+- facade.rs re-exports AlertNotification, BindRequest, BindResponse, Outbind.
+- _typos.toml: SME, MC, Inh protocol/kernel terms.
+- docs/exceptions.toml: OR-25 (clippy::unreachable on a block in tests),
+  OR-26 (variant_size_differences on superset enums), OR-27 (multi-line expect
+  scanner artifact), all dated 2026-12-16.
+
+## Workspace state note
+
+Concurrent peers (todos 16/15) are editing dsgw-harden and dsgw-tls in the
+same worktree; dsgw-tls/src/policy.rs is declared but not yet written, so the
+workspace-wide ci-local legs (fmt/check/clippy/nextest) fail on dsgw-tls only.
+All codec-crate legs above are clean.

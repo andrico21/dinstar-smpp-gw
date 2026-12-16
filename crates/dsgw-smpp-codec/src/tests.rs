@@ -14,7 +14,11 @@ use proptest::prelude::*;
 use crate::{
     command::{CommandId, KnownCommand},
     error::{DecodeError, EncodeError},
-    pdu::{Command, EncodeOptions, Pdu, decode_pdu, encode_pdu, encode_tlvs_checked},
+    header::Header,
+    pdu::{
+        AlertNotification, BindRequest, BindResponse, Command, EncodeOptions, Outbind, Pdu,
+        decode_pdu, encode_pdu, encode_tlvs_checked,
+    },
     primitives::{Reader, Writer},
     sequence::SequenceNumber,
     status::{CommandStatus, KnownStatus},
@@ -55,13 +59,7 @@ fn header_decodes_enquire_link_resp() -> Result<(), Box<dyn Error>> {
         CommandStatus::Known(KnownStatus::EsmeRok)
     );
     assert_eq!(decoded.header.sequence_number, 1_u32);
-    assert_eq!(
-        decoded.pdu,
-        Pdu::Unknown {
-            command_id: 0x0000_0015,
-            body: bytes::Bytes::new(),
-        }
-    );
+    assert_eq!(decoded.pdu, Pdu::EnquireLinkResp);
     Ok(())
 }
 
@@ -260,8 +258,18 @@ fn unknown_command_id_decodes_to_unknown_pdu() -> Result<(), Box<dyn Error>> {
 /// Pins `CommandId::is_response` and `response_id` (§R4.2).
 #[test]
 fn command_id_response_mapping() {
-    assert!(!CommandId::Known(KnownCommand::SubmitSm).is_response());
-    assert!(CommandId::Known(KnownCommand::GenericNack).is_response());
+    assert!(
+        !CommandId::Known(KnownCommand::SubmitSm).is_response(),
+        "a request-form command id is not a response"
+    );
+    assert!(
+        CommandId::Known(KnownCommand::GenericNack).is_response(),
+        "generic_nack is a response"
+    );
+    assert!(
+        CommandId::Other(0x8000_0015).is_response(),
+        "bit 31 marks a response"
+    );
     assert_eq!(
         CommandId::Known(KnownCommand::SubmitSm).response_id(),
         CommandId::Known(KnownCommand::SubmitSm)
@@ -352,12 +360,568 @@ fn tlv_round_trip_preserves_unknown_tags() {
     assert_eq!(decoded, Ok(vec![tlv]));
 }
 
+/// Pins the golden `bind_transceiver` encode of the plan (todo 8): the exact
+/// 33-octet frame `000000210000000900000000000000016473677700736563726574000050000000`.
+#[test]
+fn golden_bind_transceiver_encodes() -> Result<(), Box<dyn Error>> {
+    let command = Command {
+        header: Header {
+            command_length: 33_u32,
+            command_id: CommandId::Known(KnownCommand::BindTransceiver),
+            command_status: CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number: 1_u32,
+        },
+        pdu: Pdu::BindTransceiver(BindRequest {
+            system_id: bytes::Bytes::from_static(b"dsgw"),
+            password: bytes::Bytes::from_static(b"secret"),
+            system_type: bytes::Bytes::new(),
+            interface_version: 0x50_u8,
+            addr_ton: 0_u8,
+            addr_npi: 0_u8,
+            address_range: bytes::Bytes::new(),
+        }),
+    };
+    let mut out = BytesMut::new();
+    let result = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
+    assert!(result.is_ok(), "the golden bind must encode");
+    let expected: [u8; 33] = [
+        0x00, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x00, 0x00, 0x50,
+        0x00, 0x00, 0x00,
+    ];
+    assert_eq!(
+        out.as_ref(),
+        &expected,
+        "the frame must equal the planner-verified golden bytes"
+    );
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(
+        decoded.header.command_length, 33_u32,
+        "the golden frame declares command_length 33"
+    );
+    Ok(())
+}
+
+/// Pins the golden `bind_transceiver_resp` decode without TLVs:
+/// `tlvs_allowed() == false` (§R4.1).
+#[test]
+fn golden_bind_transceiver_resp_without_tlvs() -> Result<(), Box<dyn Error>> {
+    let decoded = decode_pdu(
+        &[
+            0x00, 0x00, 0x00, 0x15, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00,
+        ],
+        66_560,
+    )?;
+    let Pdu::BindTransceiverResp(response) = decoded.pdu else {
+        let is_resp = matches!(decoded.pdu, Pdu::BindTransceiverResp(_));
+        assert!(is_resp, "the frame must decode to a bind_transceiver_resp");
+        #[expect(clippy::unreachable, reason = "the assert above always fails")]
+        {
+            unreachable!()
+        }
+    };
+    assert_eq!(
+        response.system_id,
+        bytes::Bytes::from_static(b"dsgw"),
+        "the MC system_id must decode"
+    );
+    assert!(response.tlvs.is_empty(), "no TLVs are present");
+    assert!(
+        !response.tlvs_allowed(),
+        "a bind_resp without sc_interface_version forbids TLVs"
+    );
+    Ok(())
+}
+
+/// Pins the golden `bind_transceiver_resp` decode with the TLV
+/// `0210 0001 34`: `tlvs_allowed() == true` (§R4.1).
+#[test]
+fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
+    let decoded = decode_pdu(
+        &[
+            0x00, 0x00, 0x00, 0x1C, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x01, 0x34,
+        ],
+        66_560,
+    )?;
+    let Pdu::BindTransceiverResp(response) = decoded.pdu else {
+        let is_resp = matches!(decoded.pdu, Pdu::BindTransceiverResp(_));
+        assert!(is_resp, "the frame must decode to a bind_transceiver_resp");
+        #[expect(clippy::unreachable, reason = "the assert above always fails")]
+        {
+            unreachable!()
+        }
+    };
+    assert_eq!(
+        response.tlvs.len(),
+        1_usize,
+        "the sc_interface_version TLV must decode"
+    );
+    assert!(
+        response.tlvs_allowed(),
+        "sc_interface_version 0x34 enables TLVs"
+    );
+    Ok(())
+}
+
+/// Pins the 9-octet password boundary: 9 characters fit, 10 characters are
+/// `EncodeError::FieldTooLong { field: "password", max: 8 }` (§R4.6).
+#[test]
+fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
+    let command = Command {
+        header: Header {
+            command_length: 37_u32,
+            command_id: CommandId::Known(KnownCommand::BindTransceiver),
+            command_status: CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number: 1_u32,
+        },
+        pdu: Pdu::BindTransceiver(BindRequest {
+            system_id: bytes::Bytes::from_static(b"dsgw"),
+            password: bytes::Bytes::from_static(b"secret1234"),
+            system_type: bytes::Bytes::new(),
+            interface_version: 0x50_u8,
+            addr_ton: 0_u8,
+            addr_npi: 0_u8,
+            address_range: bytes::Bytes::new(),
+        }),
+    };
+    let mut out = BytesMut::new();
+    let result = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
+    assert_eq!(
+        result,
+        Err(EncodeError::FieldTooLong {
+            field: "password",
+            have: 10_usize,
+            max: 8_usize,
+        }),
+        "a 10-character password exceeds the 8-character maximum"
+    );
+
+    // The 8-character boundary encodes cleanly.
+    let command_ok = Command {
+        header: Header {
+            command_length: 35_u32,
+            command_id: CommandId::Known(KnownCommand::BindTransceiver),
+            command_status: CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number: 1_u32,
+        },
+        pdu: Pdu::BindTransceiver(BindRequest {
+            system_id: bytes::Bytes::from_static(b"dsgw"),
+            password: bytes::Bytes::from_static(b"secret12"),
+            system_type: bytes::Bytes::new(),
+            interface_version: 0x50_u8,
+            addr_ton: 0_u8,
+            addr_npi: 0_u8,
+            address_range: bytes::Bytes::new(),
+        }),
+    };
+    let mut out_ok = BytesMut::new();
+    encode_pdu(&command_ok, &mut out_ok, EncodeOptions::tlvs())?;
+    assert_eq!(
+        out_ok.len(),
+        35_usize,
+        "the 8-character password frame is 35 octets"
+    );
+    Ok(())
+}
+
+/// Pins that `encode_pdu` emits no TLV bytes when
+/// `EncodeOptions.tlvs_allowed == false` (§R4.1).
+#[test]
+fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
+    let command = Command {
+        header: Header {
+            command_length: 28_u32,
+            command_id: CommandId::Known(KnownCommand::BindTransceiver),
+            command_status: CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number: 1_u32,
+        },
+        pdu: Pdu::BindTransceiverResp(BindResponse {
+            system_id: bytes::Bytes::from_static(b"dsgw"),
+            tlvs: vec![Tlv {
+                tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+                value: bytes::Bytes::from_static(&[0x34_u8]),
+            }],
+        }),
+    };
+    let mut out = BytesMut::new();
+    let result = encode_pdu(&command, &mut out, EncodeOptions::no_tlvs());
+    assert_eq!(
+        result,
+        Err(EncodeError::TlvNotAllowed),
+        "a TLV stream with tlvs_allowed == false must be rejected"
+    );
+
+    let mut out_allowed = BytesMut::new();
+    let result_allowed = encode_pdu(&command, &mut out_allowed, EncodeOptions::tlvs());
+    assert!(result_allowed.is_ok(), "tlvs_allowed permits the stream");
+    assert_eq!(
+        out_allowed.len(),
+        28_usize,
+        "the frame carries the header plus the 7-octet TLV"
+    );
+    let decoded = decode_pdu(&out_allowed, 66_560)?;
+    let Pdu::BindTransceiverResp(response) = decoded.pdu else {
+        let is_resp = matches!(decoded.pdu, Pdu::BindTransceiverResp(_));
+        assert!(
+            is_resp,
+            "the gated frame must decode to a bind_transceiver_resp"
+        );
+        #[expect(clippy::unreachable, reason = "the assert above always fails")]
+        {
+            unreachable!()
+        }
+    };
+    assert!(
+        response.tlvs_allowed(),
+        "the decoded TLV stream enables TLVs"
+    );
+    Ok(())
+}
+
+/// The session-management PDU cases of todo 8: `(command_id, body)`.
+fn session_pdu_cases() -> Vec<(u32, Pdu)> {
+    vec![
+        (
+            0x0000_0002_u32,
+            Pdu::BindTransmitter(BindRequest {
+                system_id: bytes::Bytes::from_static(b"esme"),
+                password: bytes::Bytes::from_static(b"pw"),
+                system_type: bytes::Bytes::from_static(b"VMS"),
+                interface_version: 0x34_u8,
+                addr_ton: 1_u8,
+                addr_npi: 1_u8,
+                address_range: bytes::Bytes::from_static(b"^1234"),
+            }),
+        ),
+        (
+            0x0000_0001_u32,
+            Pdu::BindReceiver(BindRequest {
+                system_id: bytes::Bytes::from_static(b"esme"),
+                password: bytes::Bytes::from_static(b"pw"),
+                system_type: bytes::Bytes::new(),
+                interface_version: 0x50_u8,
+                addr_ton: 0_u8,
+                addr_npi: 0_u8,
+                address_range: bytes::Bytes::new(),
+            }),
+        ),
+        (
+            0x0000_0009_u32,
+            Pdu::BindTransceiver(BindRequest {
+                system_id: bytes::Bytes::from_static(b"esme"),
+                password: bytes::Bytes::from_static(b"pw"),
+                system_type: bytes::Bytes::new(),
+                interface_version: 0x50_u8,
+                addr_ton: 0_u8,
+                addr_npi: 0_u8,
+                address_range: bytes::Bytes::new(),
+            }),
+        ),
+        (
+            0x8000_0002_u32,
+            Pdu::BindTransmitterResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: vec![Tlv {
+                    tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+                    value: bytes::Bytes::from_static(&[0x34_u8]),
+                }],
+            }),
+        ),
+        (
+            0x8000_0001_u32,
+            Pdu::BindReceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: vec![],
+            }),
+        ),
+        (
+            0x8000_0009_u32,
+            Pdu::BindTransceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: vec![],
+            }),
+        ),
+        (
+            0x0000_000B_u32,
+            Pdu::Outbind(Outbind {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                password: bytes::Bytes::from_static(b"pw"),
+            }),
+        ),
+        (0x0000_0006_u32, Pdu::Unbind),
+        (0x8000_0006_u32, Pdu::UnbindResp),
+        (0x0000_0015_u32, Pdu::EnquireLink),
+        (0x8000_0015_u32, Pdu::EnquireLinkResp),
+        (
+            0x0000_0102_u32,
+            Pdu::AlertNotification(AlertNotification {
+                source_addr_ton: 1_u8,
+                source_addr_npi: 1_u8,
+                source_addr: bytes::Bytes::from_static(b"+1234567890"),
+                esme_addr_ton: 1_u8,
+                esme_addr_npi: 1_u8,
+                esme_addr: bytes::Bytes::from_static(b"+0987654321"),
+                tlvs: vec![Tlv {
+                    tag: TlvTag::Known(KnownTag::MsAvailabilityStatus),
+                    value: bytes::Bytes::from_static(&[0x00_u8]),
+                }],
+            }),
+        ),
+    ]
+}
+
+/// Pins the round trip of every session-management PDU of todo 8.
+#[test]
+fn session_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    for (command_id, pdu) in session_pdu_cases() {
+        let command = session_command(command_id, pdu.clone());
+        let mut out = BytesMut::new();
+        let result = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
+        assert!(
+            result.is_ok(),
+            "encoding command {command_id:#010x} must succeed: {result:?}"
+        );
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, pdu,
+            "the round trip of command {command_id:#010x} must preserve the body"
+        );
+    }
+    Ok(())
+}
+
+/// A C-Octet string value of at most `max` octets, NUL-free.
+fn arb_c_octet(max: usize) -> impl Strategy<Value = bytes::Bytes> {
+    prop::collection::vec(
+        any::<u8>().prop_filter("no NUL", |byte| *byte != 0_u8),
+        0..max,
+    )
+    .prop_map(bytes::Bytes::from)
+}
+
+/// A TLV stream of 0..=2 TLVs with random tags and 0..=8-octet values.
+fn arb_tlvs() -> impl Strategy<Value = Vec<Tlv>> {
+    prop::collection::vec(
+        (
+            prop::sample::select(vec![
+                TlvTag::Known(KnownTag::ScInterfaceVersion),
+                TlvTag::Known(KnownTag::MessagePayload),
+                TlvTag::Other(0x7F00),
+            ]),
+            prop::collection::vec(any::<u8>(), 0..8),
+        ),
+        0..3,
+    )
+    .prop_map(|pairs| {
+        pairs
+            .into_iter()
+            .map(|(tag, value)| Tlv {
+                tag,
+                value: bytes::Bytes::from(value),
+            })
+            .collect()
+    })
+}
+
+/// Builds a `Command` with a valid `command_length` for a session PDU.
+fn session_command(command_id: u32, pdu: Pdu) -> Command {
+    let body_len: u32 = match &pdu {
+        Pdu::BindTransmitter(request)
+        | Pdu::BindReceiver(request)
+        | Pdu::BindTransceiver(request) => u32::try_from(
+            request
+                .system_id
+                .len()
+                .saturating_add(1)
+                .saturating_add(request.password.len().saturating_add(1))
+                .saturating_add(request.system_type.len().saturating_add(1))
+                .saturating_add(3_usize)
+                .saturating_add(request.address_range.len().saturating_add(1)),
+        )
+        .unwrap_or(u32::MAX),
+        Pdu::BindTransmitterResp(response)
+        | Pdu::BindReceiverResp(response)
+        | Pdu::BindTransceiverResp(response) => {
+            let system_id_len: u32 = if response.system_id.is_empty() {
+                0_u32
+            } else {
+                u32::try_from(response.system_id.len().saturating_add(1)).unwrap_or(u32::MAX)
+            };
+            let tlvs_len: u32 = u32::try_from(
+                response
+                    .tlvs
+                    .iter()
+                    .map(|tlv| 6_usize.saturating_add(tlv.value.len()))
+                    .sum::<usize>(),
+            )
+            .unwrap_or(u32::MAX);
+            system_id_len.saturating_add(tlvs_len)
+        }
+        Pdu::Outbind(outbind) => u32::try_from(
+            outbind
+                .system_id
+                .len()
+                .saturating_add(1)
+                .saturating_add(outbind.password.len().saturating_add(1)),
+        )
+        .unwrap_or(u32::MAX),
+        Pdu::AlertNotification(alert) => u32::try_from(
+            2_usize
+                .saturating_add(alert.source_addr.len().saturating_add(1))
+                .saturating_add(2_usize)
+                .saturating_add(alert.esme_addr.len().saturating_add(1))
+                .saturating_add(
+                    alert
+                        .tlvs
+                        .iter()
+                        .map(|tlv| 6_usize.saturating_add(tlv.value.len()))
+                        .sum::<usize>(),
+                ),
+        )
+        .unwrap_or(u32::MAX),
+        Pdu::GenericNack
+        | Pdu::Unbind
+        | Pdu::UnbindResp
+        | Pdu::EnquireLink
+        | Pdu::EnquireLinkResp => 0_u32,
+        Pdu::Unknown {
+            body,
+            command_id: _,
+        } => u32::try_from(body.len()).unwrap_or(u32::MAX),
+    };
+    Command {
+        header: Header {
+            command_length: 16_u32.saturating_add(body_len),
+            command_id: CommandId::from_raw(command_id),
+            command_status: CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number: 1_u32,
+        },
+        pdu,
+    }
+}
+
 proptest! {
     /// Pins that `decode_pdu` never panics over arbitrary frames (S5 section 4.5).
     #[test]
     fn decode_never_panics(data in prop::collection::vec(any::<u8>(), 0..300)) {
         let max: u32 = 1024;
         let _result: Result<Command, DecodeError> = decode_pdu(&data, max);
+    }
+
+    /// Pins the `bind_*` request round trip over random field values (todo 8).
+    #[test]
+    fn bind_request_round_trips(
+        system_id in arb_c_octet(15),
+        password in arb_c_octet(8),
+        system_type in arb_c_octet(12),
+        interface_version in any::<u8>(),
+        addr_ton in any::<u8>(),
+        addr_npi in any::<u8>(),
+        address_range in arb_c_octet(40),
+    ) {
+        let request = BindRequest {
+            system_id,
+            password,
+            system_type,
+            interface_version,
+            addr_ton,
+            addr_npi,
+            address_range,
+        };
+        let command = session_command(0x0000_0009_u32, Pdu::BindTransceiver(request.clone()));
+        let mut out = BytesMut::new();
+        prop_assert!(encode_pdu(&command, &mut out, EncodeOptions::tlvs()).is_ok());
+        let decoded = decode_pdu(&out, 66_560)?;
+        prop_assert_eq!(decoded.pdu, Pdu::BindTransceiver(request));
+    }
+
+    /// Pins the `bind_*_resp` round trip over random TLV streams (todo 8).
+    #[test]
+    fn bind_response_round_trips(
+        system_id in arb_c_octet(15).prop_map(|value| {
+            if value.is_empty() {
+                bytes::Bytes::from_static(b"mc")
+            } else {
+                value
+            }
+        }),
+        tlvs in arb_tlvs(),
+    ) {
+        let response = BindResponse { system_id, tlvs };
+        let command = session_command(0x8000_0009_u32, Pdu::BindTransceiverResp(response.clone()));
+        let mut out = BytesMut::new();
+        prop_assert!(encode_pdu(&command, &mut out, EncodeOptions::tlvs()).is_ok());
+        let decoded = decode_pdu(&out, 66_560)?;
+        prop_assert_eq!(decoded.pdu, Pdu::BindTransceiverResp(response));
+    }
+
+    /// Pins the `outbind` round trip over random field values (todo 8).
+    #[test]
+    fn outbind_round_trips(
+        system_id in arb_c_octet(15),
+        password in arb_c_octet(8),
+    ) {
+        let outbind = Outbind { system_id, password };
+        let command = session_command(0x0000_000B_u32, Pdu::Outbind(outbind.clone()));
+        let mut out = BytesMut::new();
+        prop_assert!(encode_pdu(&command, &mut out, EncodeOptions::tlvs()).is_ok());
+        let decoded = decode_pdu(&out, 66_560)?;
+        prop_assert_eq!(decoded.pdu, Pdu::Outbind(outbind));
+    }
+
+    /// Pins the `alert_notification` round trip over random field values and
+    /// TLV streams (todo 8).
+    #[test]
+    fn alert_notification_round_trips(
+        source_addr_ton in any::<u8>(),
+        source_addr_npi in any::<u8>(),
+        source_addr in arb_c_octet(64),
+        esme_addr_ton in any::<u8>(),
+        esme_addr_npi in any::<u8>(),
+        esme_addr in arb_c_octet(64),
+        tlvs in arb_tlvs(),
+    ) {
+        let alert = AlertNotification {
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            esme_addr_ton,
+            esme_addr_npi,
+            esme_addr,
+            tlvs,
+        };
+        let command = session_command(0x0000_0102_u32, Pdu::AlertNotification(alert.clone()));
+        let mut out = BytesMut::new();
+        prop_assert!(encode_pdu(&command, &mut out, EncodeOptions::tlvs()).is_ok());
+        let decoded = decode_pdu(&out, 66_560)?;
+        prop_assert_eq!(decoded.pdu, Pdu::AlertNotification(alert));
+    }
+
+    /// Pins the header-only session PDUs round trip (todo 8).
+    #[test]
+    fn header_only_session_pdus_round_trip(
+        command_id in prop::sample::select(vec![
+            0x8000_0000_u32,
+            0x0000_0006_u32,
+            0x8000_0006_u32,
+            0x0000_0015_u32,
+            0x8000_0015_u32,
+        ]),
+    ) {
+        let pdu = match command_id {
+            0x8000_0000_u32 => Pdu::GenericNack,
+            0x0000_0006_u32 => Pdu::Unbind,
+            0x8000_0006_u32 => Pdu::UnbindResp,
+            0x0000_0015_u32 => Pdu::EnquireLink,
+            _ => Pdu::EnquireLinkResp,
+        };
+        let command = session_command(command_id, pdu.clone());
+        let mut out = BytesMut::new();
+        prop_assert!(encode_pdu(&command, &mut out, EncodeOptions::tlvs()).is_ok());
+        let decoded = decode_pdu(&out, 66_560)?;
+        prop_assert_eq!(decoded.pdu, pdu);
     }
 
     /// Pins that `decode_tlvs` never panics over arbitrary streams.

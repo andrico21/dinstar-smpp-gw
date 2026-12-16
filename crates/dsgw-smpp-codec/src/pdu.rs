@@ -13,6 +13,10 @@ use crate::{
     tlv::{Tlv, encode_tlvs},
 };
 
+pub(crate) mod session;
+
+pub use session::{AlertNotification, BindRequest, BindResponse, Outbind};
+
 /// A decoded PDU: the header plus the typed (or raw) body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -25,14 +29,47 @@ pub struct Command {
 
 /// A PDU body.
 ///
-/// `GenericNack` and `Unknown` are the only variants until todos 8-10 add
-/// the typed bodies; every other command id with a valid length decodes to
-/// [`Pdu::Unknown`], preserving the raw body for later dispatch.
+/// The session-management bodies (todo 8) are typed; the message and
+/// ancillary bodies land in todos 9-10. Every other command id with a valid
+/// length decodes to [`Pdu::Unknown`], preserving the raw body for later
+/// dispatch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Pdu {
     /// `generic_nack` (`0x8000_0000`): header only, no body (S5 section 4.1.4.1).
     GenericNack,
+    /// `bind_transmitter` (`0x0000_0002`): the bind request body
+    /// (S5 section 4.1.1.1).
+    BindTransmitter(BindRequest),
+    /// `bind_receiver` (`0x0000_0001`): the bind request body
+    /// (S5 section 4.1.1.3).
+    BindReceiver(BindRequest),
+    /// `bind_transceiver` (`0x0000_0009`): the bind request body
+    /// (S5 section 4.1.1.5).
+    BindTransceiver(BindRequest),
+    /// `bind_transmitter_resp` (`0x8000_0002`): the bind response body
+    /// (S5 section 4.1.1.2).
+    BindTransmitterResp(BindResponse),
+    /// `bind_receiver_resp` (`0x8000_0001`): the bind response body
+    /// (S5 section 4.1.1.4).
+    BindReceiverResp(BindResponse),
+    /// `bind_transceiver_resp` (`0x8000_0009`): the bind response body
+    /// (S5 section 4.1.1.6).
+    BindTransceiverResp(BindResponse),
+    /// `outbind` (`0x0000_000B`): the outbind body (S5 section 4.1.1.7).
+    Outbind(Outbind),
+    /// `unbind` (`0x0000_0006`): header only (S5 section 4.1.1.8).
+    Unbind,
+    /// `unbind_resp` (`0x8000_0006`): header only (S5 section 4.1.1.9).
+    UnbindResp,
+    /// `enquire_link` (`0x0000_0015`): header only (S5 section 4.1.2.1).
+    EnquireLink,
+    /// `enquire_link_resp` (`0x8000_0015`): header only
+    /// (S5 section 4.1.2.2).
+    EnquireLinkResp,
+    /// `alert_notification` (`0x0000_0102`): the alert notification body
+    /// (S5 section 4.1.3.1); no response PDU exists.
+    AlertNotification(AlertNotification),
     /// A command id whose typed body is not modelled yet (or a vendor id):
     /// the raw id and the body after the header, verbatim.
     Unknown {
@@ -94,10 +131,44 @@ pub fn decode_pdu(frame: &[u8], max_pdu_len: u32) -> Result<Command, DecodeError
                 max_pdu_len,
             ))?;
     let body = reader.bytes(body_len)?;
+    let mut body_reader = Reader::new(&body);
+    // `CommandId::from_raw` maps a response id onto the known request-form
+    // command, so the response bit is recovered from the wire value before
+    // the header parse loses it (S5 section 3.2.1.2).
+    let mut probe = Reader::new(frame);
+    let _command_length: u32 = probe.u32()?;
+    let raw_command_id: u32 = probe.u32()?;
+    let is_response = raw_command_id & 0x8000_0000 != 0;
     let pdu = match header.command_id {
         CommandId::Known(KnownCommand::GenericNack) => Pdu::GenericNack,
+        CommandId::Known(KnownCommand::BindTransmitter) if !is_response => {
+            Pdu::BindTransmitter(BindRequest::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::BindReceiver) if !is_response => {
+            Pdu::BindReceiver(BindRequest::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::BindTransceiver) if !is_response => {
+            Pdu::BindTransceiver(BindRequest::decode(&mut body_reader)?)
+        }
+        CommandId::Known(KnownCommand::BindTransmitter) if is_response => Pdu::BindTransmitterResp(
+            BindResponse::decode(&mut body_reader, header.command_status)?,
+        ),
+        CommandId::Known(KnownCommand::BindReceiver) if is_response => Pdu::BindReceiverResp(
+            BindResponse::decode(&mut body_reader, header.command_status)?,
+        ),
+        CommandId::Known(KnownCommand::BindTransceiver) if is_response => Pdu::BindTransceiverResp(
+            BindResponse::decode(&mut body_reader, header.command_status)?,
+        ),
+        CommandId::Known(KnownCommand::Outbind) => Pdu::Outbind(Outbind::decode(&mut body_reader)?),
+        CommandId::Known(KnownCommand::Unbind) if !is_response => Pdu::Unbind,
+        CommandId::Known(KnownCommand::Unbind) if is_response => Pdu::UnbindResp,
+        CommandId::Known(KnownCommand::EnquireLink) if !is_response => Pdu::EnquireLink,
+        CommandId::Known(KnownCommand::EnquireLink) if is_response => Pdu::EnquireLinkResp,
+        CommandId::Known(KnownCommand::AlertNotification) => {
+            Pdu::AlertNotification(AlertNotification::decode(&mut body_reader)?)
+        }
         CommandId::Known(_) | CommandId::Other(_) => Pdu::Unknown {
-            command_id: header.command_id.raw(),
+            command_id: raw_command_id,
             body,
         },
     };
@@ -119,24 +190,37 @@ pub fn encode_pdu(
 ) -> Result<(), EncodeError> {
     let mut writer = Writer::new(out);
     writer.u32(command.header.command_length);
-    writer.u32(command.header.command_id.raw());
+    writer.u32(raw_command_id(&command.pdu));
     writer.u32(command.header.command_status.raw());
     writer.u32(command.header.sequence_number);
     match &command.pdu {
-        Pdu::GenericNack => {}
+        Pdu::BindTransmitter(request)
+        | Pdu::BindReceiver(request)
+        | Pdu::BindTransceiver(request) => {
+            request.encode(&mut writer, &[], options.tlvs_allowed)?;
+        }
+        Pdu::BindTransmitterResp(response)
+        | Pdu::BindReceiverResp(response)
+        | Pdu::BindTransceiverResp(response) => {
+            response.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::Outbind(outbind) => outbind.encode(&mut writer)?,
+        Pdu::AlertNotification(alert) => {
+            alert.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::GenericNack
+        | Pdu::Unbind
+        | Pdu::UnbindResp
+        | Pdu::EnquireLink
+        | Pdu::EnquireLinkResp => {}
         Pdu::Unknown { command_id, body } => {
             debug_assert_eq!(
-                *command_id,
-                command.header.command_id.raw(),
-                "the header carries the same command id"
+                *command_id & 0x7FFF_FFFF,
+                command.header.command_id.raw() & 0x7FFF_FFFF,
+                "the header and the body carry the same command id"
             );
             writer.raw(body);
         }
-    }
-    // The skeleton bodies carry no TLVs; typed bodies (todos 8-10) route
-    // their TLV streams through `encode_tlvs_checked`.
-    if !options.tlvs_allowed {
-        // No TLVs to gate: the skeleton bodies never carry any.
     }
     let frame_len: usize = out.len();
     let declared: usize = usize::try_from(command.header.command_length).unwrap_or(usize::MAX);
@@ -144,6 +228,32 @@ pub fn encode_pdu(
         return Err(EncodeError::FrameTooLarge { need: declared });
     }
     Ok(())
+}
+
+/// The raw wire `command_id` of a PDU body: response variants carry bit 31
+/// (S5 section 3.2.1.2), [`Pdu::Unknown`] carries the verbatim wire id.
+#[must_use]
+#[inline]
+const fn raw_command_id(pdu: &Pdu) -> u32 {
+    match pdu {
+        Pdu::GenericNack => KnownCommand::GenericNack.raw(),
+        Pdu::BindTransmitter(_) => KnownCommand::BindTransmitter.raw(),
+        Pdu::BindReceiver(_) => KnownCommand::BindReceiver.raw(),
+        Pdu::BindTransceiver(_) => KnownCommand::BindTransceiver.raw(),
+        Pdu::BindTransmitterResp(_) => KnownCommand::BindTransmitter.raw() | 0x8000_0000,
+        Pdu::BindReceiverResp(_) => KnownCommand::BindReceiver.raw() | 0x8000_0000,
+        Pdu::BindTransceiverResp(_) => KnownCommand::BindTransceiver.raw() | 0x8000_0000,
+        Pdu::Outbind(_) => KnownCommand::Outbind.raw(),
+        Pdu::Unbind => KnownCommand::Unbind.raw(),
+        Pdu::UnbindResp => KnownCommand::Unbind.raw() | 0x8000_0000,
+        Pdu::EnquireLink => KnownCommand::EnquireLink.raw(),
+        Pdu::EnquireLinkResp => KnownCommand::EnquireLink.raw() | 0x8000_0000,
+        Pdu::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
+        Pdu::Unknown {
+            command_id,
+            body: _,
+        } => *command_id,
+    }
 }
 
 /// Encodes a TLV stream after the standard fields of a PDU body (§R4.1).

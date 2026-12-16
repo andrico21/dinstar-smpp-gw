@@ -133,7 +133,14 @@ impl CommandId {
     #[must_use]
     #[inline]
     pub const fn from_raw(raw: u32) -> Self {
-        match KnownCommand::from_raw(raw & 0x7FFF_FFFF) {
+        // `generic_nack` (`0x8000_0000`) is its own request form: mask the
+        // response bit only for the commands that have a distinct request
+        // form (S5 section 3.2.1.2).
+        match KnownCommand::from_raw(if raw == 0x8000_0000 {
+            raw
+        } else {
+            raw & 0x7FFF_FFFF
+        }) {
             Some(command) => Self::Known(command),
             None => Self::Other(raw),
         }

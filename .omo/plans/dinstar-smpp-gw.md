@@ -1211,7 +1211,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(codec): SMPP header, status, primitives and TLV framework
   Recommended task executor category: unspecified-high - careful protocol transcription under strict lints.
 
-- [ ] 8. `dsgw-smpp-codec` session-management PDUs: bind_* (+resp), outbind, unbind (+resp), enquire_link (+resp), generic_nack, alert_notification
+- [x] 8. `dsgw-smpp-codec` session-management PDUs: bind_* (+resp), outbind, unbind (+resp), enquire_link (+resp), generic_nack, alert_notification
   What to do / Must NOT do:
   - TDD in `crates/dsgw-smpp-codec/src/pdu/session.rs`. Typed bodies and encode/decode for:
     - `BindTransmitter`/`BindReceiver`/`BindTransceiver` (`system_id` C16, `password` C9, `system_type` C13, `interface_version` u8, `addr_ton`, `addr_npi`, `address_range` C41; limits per S5 section 4.1.1);

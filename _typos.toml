@@ -11,6 +11,11 @@ extend-exclude = [
 ]
 
 # SMPP deliver_sm stat values (SMPP v5.0 section 5.1.2): ACCEPTD is a
-# protocol term, not a typo of ACCEPTED.
+# protocol term, not a typo of ACCEPTED. SME (SMPP entity) and MC (message
+# centre) are SMPP protocol terms (SMPP v5.0 sections 2.1-2.2).
 [default.extend-words]
 ACCEPTD = "ACCEPTD"
+SME = "SME"
+MC = "MC"
+# Linux capability names (proc(5), CAP_INH): "Inh" is the kernel's spelling.
+Inh = "Inh"

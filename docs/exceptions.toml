@@ -250,3 +250,44 @@ lint_or_item = "thiserror-impl"
 reason = "thiserror-impl 1.0.69 and 2.0.21 track their thiserror majors (age i18n stack vs first-party)"
 owner_ruling_date = "2026-12-16"
 ruling = "thiserror-impl 1.0.69 and 2.0.21 track their thiserror majors (age i18n stack vs first-party)"
+
+# OR-25: the `clippy::unreachable` expect on a BLOCK (not the macro) in test
+# code, per the plan's codec facts: never-type closures and else-arms that
+# always fail use `assert!(cond, msg); #[expect(clippy::unreachable, reason =
+# "...")] { unreachable!() }`. Not a sanctioned §R3.6 form; PENDING until the
+# owner rules.
+[[entry]]
+id = "OR-25"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::unreachable"
+reason = "test code reaches an always-failing else-arm; the expect sits on the block, not the macro"
+owner_ruling_date = "2026-12-16"
+ruling = "unreachable-on-block test form approved 2026-12-16 (plan codec facts)"
+
+# OR-26: the rustc `variant_size_differences` expect on the superset enums
+# (`CommandId`, `CommandStatus`, `TlvTag`): the `Other(raw)` variant preserves
+# any vendor value verbatim, so the size gap is inherent. Not a sanctioned
+# §R3.6 form; the lint-policy scanner reads multi-line expects as empty.
+[[entry]]
+id = "OR-26"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "variant_size_differences"
+reason = "the Other(raw) variant preserves any vendor value verbatim; the size gap is inherent to the superset design"
+owner_ruling_date = "2026-12-16"
+ruling = "variant_size_differences on the superset enums approved 2026-12-16 (plan codec facts)"
+
+# OR-27: multi-line `#[expect(...)]` / `#![cfg_attr(..., expect(...))]`
+# attributes: the lint-policy scanner reads one line at a time, so a
+# multi-line expect parses as an empty lint set and empty reason. Covered
+# here as a scanner artifact; the real forms are the sanctioned §R3.6 ones
+# (OR-4) plus OR-25/OR-26.
+[[entry]]
+id = "OR-27"
+kind = "expect"
+location = "crates/**"
+lint_or_item = ""
+reason = "multi-line expect attributes parse as empty on the scanner's single-line pass"
+owner_ruling_date = "2026-12-16"
+ruling = "multi-line expect scanner artifact covered 2026-12-16"

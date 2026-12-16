@@ -106,31 +106,37 @@ impl<'buf> Reader<'buf> {
     /// Reads a C-Octet string: at most `max` octets **including** the NUL
     /// terminator (§R4.6). The returned [`Bytes`] excludes the NUL.
     ///
+    /// The search window is the first `max` octets of the buffer, or the
+    /// whole buffer when it is shorter: a field that ends the PDU body is
+    /// not an error.
+    ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::COctetOverflow`] when no NUL appears within the
-    /// first `max` octets, or [`DecodeError::ShortOctets`] when fewer than
-    /// `max` octets remain and none of them is a NUL.
+    /// Returns [`DecodeError::COctetOverflow`] when no NUL appears within
+    /// the search window.
     #[inline]
     pub fn c_octet_string(
         &mut self,
         max: usize,
         field: &'static str,
     ) -> Result<Bytes, DecodeError> {
-        let window = self.buf.get(..max).ok_or(DecodeError::ShortOctets {
-            field,
-            need: max,
-            have: self.buf.len(),
-        })?;
+        let window: &[u8] = self.buf.get(..max).unwrap_or(self.buf);
         let nul = window
             .iter()
             .position(|byte| *byte == 0_u8)
             .ok_or(DecodeError::COctetOverflow { field, max })?;
         let (value, after_value) = window.split_at(nul);
-        let (_nul_byte, after_nul) = after_value
+        let (_nul_byte, _after_nul_window) = after_value
             .split_first_chunk::<1>()
             .ok_or(DecodeError::COctetOverflow { field, max })?;
-        self.buf = after_nul;
+        // Advance the real buffer past the value and its NUL: the window may
+        // be shorter than the buffer, so the window remainder is not the
+        // buffer remainder.
+        let (_consumed, rest) = self
+            .buf
+            .split_at_checked(value.len().saturating_add(1))
+            .ok_or(DecodeError::COctetOverflow { field, max })?;
+        self.buf = rest;
         Ok(Bytes::copy_from_slice(value))
     }
 
