@@ -1,0 +1,54 @@
+# deploy/Containerfile.draft - production container, draft stage.
+#
+# Todo 5 of .omo/plans/dinstar-smpp-gw.md; finalised (and this file deleted)
+# by todo 37 per §R16.1. Findings behind every choice:
+# docs/research/build-spike.md.
+#
+# Builder: docker.io/library/rust:1.100.1-alpine bakes the C toolchain
+# (cc -> gcc, crt objects, binutils) into the image; aws-lc-sys needs no
+# extra apk packages (minimal set: none - verified by removal ladder).
+#
+# arm64 (aarch64-unknown-linux-musl) is verified only in the release
+# workflow (native ubuntu-24.04-arm runner, §R16.4).
+
+# Builder image, pinned 2026-12-16 (podman manifest inspect; amd64 digest;
+# the index digest resolves per-arch at build time).
+FROM docker.io/library/rust:1.100.1-alpine@sha256:f591aca0861d3f65e216266d3fbc12a79985c6dce9f07c36ce18fe6f32eb8bfa AS builder
+
+ARG TARGETARCH
+ARG DSGW_GIT_SHA=unknown
+
+# Map the build platform to the musl target triple (§R16.1).
+RUN case "${TARGETARCH}" in \
+      amd64) echo x86_64-unknown-linux-musl > /target.txt ;; \
+      arm64) echo aarch64-unknown-linux-musl > /target.txt ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    rustup target add "$(cat /target.txt)"
+
+WORKDIR /src
+COPY . .
+RUN mkdir -p /out
+
+# cargo auditable is installed by todo 40's workflow; locally cargo suffices.
+RUN cargo build --release --locked --target "$(cat /target.txt)" -p dinstar-smpp-gw && \
+    strip "/src/target/$(cat /target.txt)/release/dinstar-smpp-gw" && \
+    # Static assertion (§R16.1): no NEEDED entries means statically linked.
+    test "$(readelf -d "/src/target/$(cat /target.txt)/release/dinstar-smpp-gw" | grep -c NEEDED)" = 0 && \
+    # Fixed hand-off path: the runtime stage copies from here, so no
+    # arch-dependent path expansion is needed below.
+    cp "/src/target/$(cat /target.txt)/release/dinstar-smpp-gw" /out/dinstar-smpp-gw
+
+# Runtime image, pinned 2026-12-16 (podman manifest inspect):
+#   amd64: sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6
+#   arm64: sha256:1bc76f0b74a48a40fc9856f2d412d6dded9c796c5bd36d7a3f4381f24b5f6bd3
+# The amd64 digest below is the per-arch manifest; todo 37/40 may pin the
+# multi-arch index instead once the release workflow exists.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6
+
+COPY --from=builder /out/dinstar-smpp-gw /usr/local/bin/dinstar-smpp-gw
+
+USER 65532:65532
+EXPOSE 9464
+ENTRYPOINT ["/usr/local/bin/dinstar-smpp-gw"]
+CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]

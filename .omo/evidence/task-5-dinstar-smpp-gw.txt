@@ -1,0 +1,90 @@
+Task 5 - build spike: static musl binary with rustls/aws-lc-rs in distroless
+Date: 2026-12-16; Podman 5.7.0; rust 1.100.1; x86_64 (WSL2)
+Spike crate: spikes/build (deleted at the end of the task)
+
+== Image digests (skopeo absent; podman manifest inspect / image inspect) ==
+
+$ podman pull docker.io/library/rust:1.100.1-alpine && podman pull gcr.io/distroless/static-debian13:nonroot
+exit 0
+
+$ podman manifest inspect docker.io/library/rust:1.100.1-alpine | jq -r '.manifests[] | select(.platform.architecture=="amd64" and (.annotations["vnd.docker.reference.type"] // "image")=="image") | .digest'
+sha256:f591aca0861d3f65e216266d3fbc12a79985c6dce9f07c36ce18fe6f32eb8bfa
+
+$ podman manifest inspect gcr.io/distroless/static-debian13:nonroot | jq -r '.manifests[] | select(.platform.architecture=="amd64") | .digest'
+sha256:89e00a7e78df216bcbf495e7f43135f03ddbd3e98024a4104731872d6c8cf3c6
+
+$ podman manifest inspect gcr.io/distroless/static-debian13:nonroot | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest'
+sha256:1bc76f0b74a48a40fc9856f2d412d6dded9c796c5bd36d7a3f4381f24b5f6bd3
+
+== Minimal apk package ladder (full podman build per step, from spikes/build) ==
+
+Each Containerfile: FROM rust:1.100.1-alpine@sha256:f591aca0... ;
+RUN apk add --no-cache <set> ; RUN rustup target add x86_64-unknown-linux-musl ;
+WORKDIR /src ; COPY . . ; RUN cargo build --release --target x86_64-unknown-linux-musl
+
+  set                                          | podman build | binary
+  ---------------------------------------------+--------------+-----------------------------
+  musl-dev gcc g++ make cmake perl clang       | exit 0       | ok (handshake X25519MLKEM768)
+  musl-dev gcc g++ make clang        (-cmake -perl) | exit 0 | ok
+  musl-dev gcc g++ make clang        (-g++)    | exit 0       | ok
+  musl-dev gcc make               (-g++ -clang)| exit 0       | ok
+  musl-dev gcc                              (-make) | exit 0 | ok
+  musl-dev                                 (-gcc) | exit 0   | ok
+  (none)                                 (-musl-dev) | exit 0 | ok
+  (none) (x5..x37 reruns, all exit 0)          | exit 0       | ok
+
+minimal packages: none (empty set). The rust:1.100.1-alpine image bakes the
+C toolchain into the image (not apk-managed):
+
+$ podman run --rm --platform linux/amd64 spike-x9 sh -c 'command -v cc; ls /usr/lib/gcc/x86_64-alpine-linux-musl/*/ | head -3'
+/usr/bin/cc
+crtbegin.o
+crtbeginS.o
+crtbeginT.o
+
+$ podman run --rm --platform linux/amd64 spike-x5 sh -c 'apk info -e | wc -l'
+0
+
+QA failure scenario: no removal in the ladder broke the build (aws-lc-sys
+0.48.0 compiles its C through cc; no cmake/make/perl needed). One run of the
+finished binary hit a transient runtime error when example.com closed the
+connection; a rerun succeeded:
+
+  thread 'main' (1) panicked at src/main.rs:36:10:
+  write: Kind(UnexpectedEof)
+
+== Static check ==
+
+$ podman run --rm --platform linux/amd64 spike-x5 sh -c 'readelf -d /src/target/x86_64-unknown-linux-musl/release/build-spike | grep -c NEEDED'
+0
+
+$ podman run --rm --platform linux/amd64 spike-x5 sh -c 'ls -la /src/target/x86_64-unknown-linux-musl/release/build-spike'
+-rwxr-xr-x    2 root     root       3843024 Dec 15 23:55 /src/target/x86_64-unknown-linux-musl/release/build-spike
+
+== Distroless run (acceptance line) ==
+
+$ podman run --rm --platform linux/amd64 --user 65532:65532 --read-only \
+    --cap-drop=all --security-opt no-new-privileges spike-x5 \
+    /src/target/x86_64-unknown-linux-musl/release/build-spike
+handshake ok; negotiated kx group: X25519MLKEM768; first bytes: [72, 84, 84, 80, 47, 49, 46, 49, 32, 50, 48, 48, 32, 79, 75, 13, 10, 68, 97, 116, 101, 58, 32, 87, 101, 100, 44, 32, 49, 54, 32, 68, 101, 99, 32, 50, 48, 50, 54, 32, 50, 51, 58, 53, 53, 58, 50, 55, 32, 71, 77, 84, 13, 10, 67, 111, 110, 116, 101, 110, 116, 45, 84, 121]
+exit 0
+
+== rustls 0.23.49 API facts (settled by compiling the spike) ==
+
+- Kx groups: set on the provider, not the builder:
+    let mut provider = default_provider();
+    provider.kx_groups = vec![X25519MLKEM768];
+    ClientConfig::builder_with_provider(Arc::new(provider)) ...
+  (no ConfigBuilder::with_kx_groups; no ClientConfig.kx_groups field)
+- Roots: with_root_certificates takes impl Into<Arc<rustls::RootCertStore>>;
+  webpki-roots 1.0.12 TLS_SERVER_ROOTS is &[TrustAnchor]:
+    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+- Negotiated group: ClientConnection::negotiated_key_exchange_group()
+  -> Option<&'static dyn SupportedKxGroup>; .name() -> NamedGroup (Debug,
+  not Display).
+
+== Deliverables ==
+
+- docs/research/build-spike.md (minimal packages, digests, commands, size)
+- deploy/Containerfile.draft (multi-stage draft; todo 37 finalises)
+- spikes/build deleted; spikes/lint-traps* left for todo 4.

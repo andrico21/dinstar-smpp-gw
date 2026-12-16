@@ -1129,7 +1129,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | docs(research): record lint-compatible patterns for tests, derives and fuzzing
   Recommended task executor category: deep-low - discovery work against the compiler; must settle each pattern from evidence.
 
-- [ ] 5. Build spike: a static musl binary with rustls/aws-lc-rs running in distroless static under rootless Podman
+- [x] 5. Build spike: a static musl binary with rustls/aws-lc-rs running in distroless static under rootless Podman
   What to do / Must NOT do:
   - In a temporary crate (`spikes/build`, deleted at the end), write a binary that builds a rustls `ClientConfig` with the aws-lc-rs provider and the `X25519MLKEM768` group, then connects to `example.com:443` (or, offline, does a handshake against an in-process rustls server on loopback).
   - Build it inside `docker.io/library/rust:1.100.1-alpine` with `podman build` for `x86_64-unknown-linux-musl`. Determine the **minimal** apk package set needed by `aws-lc-sys` (start with `musl-dev gcc g++ make cmake perl clang`, and remove packages one at a time until the build fails; record the minimal set).
