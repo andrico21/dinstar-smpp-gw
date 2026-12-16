@@ -1392,7 +1392,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(sms): addresses, PII-safe types, receipt parser, Telegram rendering
   Recommended task executor category: unspecified-low.
 
-- [ ] 15. `dsgw-tls`: the single crypto policy, kx observer and PQ-fallback classifier
+- [x] 15. `dsgw-tls`: the single crypto policy, kx observer and PQ-fallback classifier
   What to do / Must NOT do:
   - TDD:
     - `TlsPolicy { min_tls: Tls12|Tls13, pq_mode: Require|Prefer|Off, roots: Webpki|File(PathBuf)|WebpkiPlusFile(PathBuf), client_auth: Option<(cert_pem_path, key_pem_path)> }`;
@@ -1450,7 +1450,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(harden): privilege floor and Landlock rulesets
   Recommended task executor category: deep-low - security ordering details from a reference implementation.
 
-- [ ] 17. `dsgw-observe` logging: stdout JSON/text, reloadable filter, RFC 5424 syslog sink (UDP/TCP/TLS)
+- [x] 17. `dsgw-observe` logging: stdout JSON/text, reloadable filter, RFC 5424 syslog sink (UDP/TCP/TLS)
   What to do / Must NOT do:
   - TDD in `crates/dsgw-observe/src/logging.rs` and `syslog.rs`:
     - `init_logging(&LoggingConfig, syslog: Option<SyslogSender>) -> Result<LogHandle, ObserveError>`: registry + reloadable `EnvFilter` + fmt layer (json/text) + optional syslog layer;

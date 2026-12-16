@@ -86,6 +86,10 @@ skip = [
     { name = "tower-http", version = "=0.7.1", reason = "reqwest pin vs first-party 0.7 (OR-21)" },
     { name = "unic-langid", version = "=0.9.6", reason = "age legacy i18n stack (OR-22)" },
     { name = "unic-langid-impl", version = "=0.9.6", reason = "age legacy i18n stack (OR-23)" },
+    # OR-28: the §R2 crypto set (OR-5) forces these; ring is lock-only via
+    # the dsgw-tls dev-dependency chain.
+    { name = "untrusted", version = "=0.7.1", reason = "aws-lc-rs pins untrusted 0.7 (OR-28)" },
+    { name = "windows-sys", version = "=0.52.0", reason = "ring (lock-only) pins windows-sys 0.52 (OR-28)" },
 ]
 skip-tree = []
 

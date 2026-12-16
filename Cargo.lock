@@ -286,6 +286,8 @@ version = "0.1.0"
 name = "dsgw-tls"
 version = "0.1.0"
 dependencies = [
+ "nix",
+ "pem",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -787,7 +789,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

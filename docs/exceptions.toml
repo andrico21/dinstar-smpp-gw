@@ -278,6 +278,45 @@ reason = "the Other(raw) variant preserves any vendor value verbatim; the size g
 owner_ruling_date = "2026-12-16"
 ruling = "variant_size_differences on the superset enums approved 2026-12-16 (plan codec facts)"
 
+# OR-28: the crate-root `#![expect(clippy::multiple_crate_versions)]` in
+# crates/dsgw-observe/src/lib.rs and crates/dsgw-tls/src/lib.rs: the §R2
+# crypto set (OR-5: aws-lc-rs as the single provider) forces untrusted 0.7.1
+# (aws-lc-rs) and windows-sys 0.52.0 (ring, lock-only via the dsgw-tls
+# dev-dependency chain).
+[[entry]]
+id = "OR-28"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::multiple_crate_versions"
+reason = "untrusted 0.7.1 (aws-lc-rs) and windows-sys 0.52.0 (ring) are forced by the §R2 crypto set"
+owner_ruling_date = "2026-12-16"
+ruling = "multiple_crate_versions on the crypto set approved 2026-12-16 (OR-5 crypto provider ruling)"
+
+# OR-29: the `#[expect(dead_code)]` on SingleCertResolver in
+# crates/dsgw-tls/src/policy.rs: the resolver is referenced only by the
+# dsgw-tls test server config, so the lib build sees it as dead.
+[[entry]]
+id = "OR-29"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "dead_code"
+reason = "SingleCertResolver is used by the dsgw-tls test server config only"
+owner_ruling_date = "2026-12-16"
+ruling = "dead_code on the test-only resolver approved 2026-12-16 (todo 15)"
+
+# OR-30: the `#[expect(clippy::assertions_on_constants)]` on the BLOCK
+# wrapping `assert!(false, ...)` in the else-arm of a `let Some(..) = .. else`
+# in dsgw-tls test code: the else-arm always fails, so the constant assertion
+# is the failure message. Same shape as OR-25 (unreachable on a block).
+[[entry]]
+id = "OR-30"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::assertions_on_constants"
+reason = "the else-arm of a let-else always fails; the constant assert! is the failure message"
+owner_ruling_date = "2026-12-16"
+ruling = "assertions_on_constants on the always-failing else-arm approved 2026-12-16 (OR-25 shape)"
+
 # OR-27: multi-line `#[expect(...)]` / `#![cfg_attr(..., expect(...))]`
 # attributes: the lint-policy scanner reads one line at a time, so a
 # multi-line expect parses as an empty lint set and empty reason. Covered
