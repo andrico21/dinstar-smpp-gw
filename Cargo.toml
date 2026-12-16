@@ -21,6 +21,9 @@ categories = ["command-line-utilities", "network-programming"]
 authors = ["andrico21"]
 
 [workspace.dependencies]
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 # Every rustc lint group, at deny (individual entries below override at priority 0)

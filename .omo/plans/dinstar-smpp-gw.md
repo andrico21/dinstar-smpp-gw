@@ -1176,7 +1176,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 1 - sans-IO libraries
 
-- [ ] 7. `dsgw-smpp-codec` foundations: header, command ids, status, primitives, TLV stream, sequence numbers, errors, PDU dispatch skeleton
+- [x] 7. `dsgw-smpp-codec` foundations: header, command ids, status, primitives, TLV stream, sequence numbers, errors, PDU dispatch skeleton
   What to do / Must NOT do:
   - TDD. In `crates/dsgw-smpp-codec/src/`:
     - `header.rs`: `Header { command_length: u32, command_id: CommandId, command_status: CommandStatus, sequence_number: u32 }`, decoded with `split_first_chunk::<4>()` and `u32::from_be_bytes`; bounds per §R4.5 against a caller-supplied `max_pdu_len`.

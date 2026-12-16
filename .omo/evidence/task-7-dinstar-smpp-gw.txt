@@ -1,0 +1,46 @@
+Task 7 evidence - dsgw-smpp-codec foundations
+Date: 2026-12-16
+
+Delivered: crates/dsgw-smpp-codec/src/{lib,facade,header,command,status,primitives,tlv,sequence,error,pdu,tests}.rs
+
+Commands and exit codes:
+$ cargo nextest run -p dsgw-smpp-codec
+  -> Summary: 16 tests run: 16 passed, 0 skipped   -> 0
+$ cargo clippy -p dsgw-smpp-codec --all-targets -- -D warnings
+  -> Finished                                      -> 0
+$ RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-smpp-codec --no-deps
+  -> Generated ...                                 -> 0
+$ cargo fmt --all --check && cargo +nightly-2026-12-01 fmt --all --check
+  -> 0 (nightly applied import grouping)
+
+Test coverage (all 16 pass):
+- header_decodes_enquire_link_resp: golden frame 00000010 80000015 00000000 00000001
+  -> command_length 16, CommandId::Known(EnquireLink) (response ids map to the
+  known command of their request form, S5 3.2.1.2), EsmeRok, seq 1, Pdu::Unknown
+  with the request-form raw id.
+- command_length_bounds: 15 -> InvalidCommandLength(15, 16); max_pdu_len+1 ->
+  InvalidCommandLength; truncated frame -> error.
+- c_octet_string_boundaries: max-1/max/max+1 and missing-NUL cases.
+- fixed_octets_round_trip.
+- tlv_decode_and_overrun: valid TLV + a length field overrunning the body ->
+  ShortHeader; truncated stream decodes cleanly.
+- typed TLV accessors (sc_interface_version, receipted_message_id).
+- sequence_number_wraps_at_max: 0x7FFFFFFF.next() == 1; 0 and 0x80000000 -> None.
+- command_id_response_mapping, status mappings.
+- encode_pdu_round_trips_unknown, tlvs_not_allowed_is_rejected,
+  tlv_round_trip_preserves_unknown_tags, unknown_command_id_decodes_to_unknown_pdu.
+- proptests: decode_never_panics, decode_tlvs_never_panics, c_octet_string_never_panics
+  (QA failure scenario: the never-panic proptests are the transcript).
+
+Design decisions recorded:
+- CommandId::from_raw maps response ids (bit 31 set) to the known command of the
+  request form; Pdu::Unknown carries the request-form raw id. generic_nack is its
+  own request form.
+- CommandId/CommandStatus carry #[expect(clippy::variant_size_differences)] on the
+  Other(u32) variant: the superset design preserves any vendor value verbatim.
+- lib.rs carries the sanctioned #![expect(clippy::pub_use, ...)] facade form and
+  the cfg_attr(test, expect(dead_code_pub_in_binary)) form.
+
+Dependencies added (root [workspace.dependencies] + crate manifest):
+  bytes 1.12.2 (std), thiserror 2.0.21 (std); dev: proptest 1.12.0.
+  (3-day cooldown: versions resolved by cargo add; recorded in Cargo.lock.)
