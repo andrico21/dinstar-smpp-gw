@@ -1,0 +1,16 @@
+# gitleaks configuration (plan §R17.1 leg 13: `gitleaks detect --no-banner --redact`).
+#
+# The agent-raw research dumps quote curl examples with inline credentials;
+# they are untrusted raw material (plan Must NOT: agent-raw is never
+# evidence), so they are excluded from the secret scan.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "agent-raw research dumps quote curl examples with inline credentials"
+paths = [
+    '''docs/research/agent-raw''',
+    '''docs/refs''',
+    '''target''',
+]

@@ -1038,7 +1038,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | chore(workspace): bootstrap strict workspace with guideline lint profile
   Recommended task executor category: unspecified-high - many config files that must match external sources exactly.
 
-- [ ] 2. Gate scripts, exception register and supply-chain bootstrap (`scripts/`, `docs/exceptions.toml`, `supply-chain/`)
+- [x] 2. Gate scripts, exception register and supply-chain bootstrap (`scripts/`, `docs/exceptions.toml`, `supply-chain/`)
   What to do / Must NOT do:
   - Write `scripts/check-lint-policy.py` with checks (a)-(f) of §R3.5. Python 3 stdlib only (`tomllib`, `re`, `subprocess`, `urllib`); each check prints one `PASS`/`FAIL` line and the reasons.
     - The (e) completeness check ports the core section 9 "Keeping the profile complete" snippet (`RUST_GUIDELINES.md` lines 2018-2040) and compares the printed set with the 27 names in the exclusions table (lines 1967-1997).

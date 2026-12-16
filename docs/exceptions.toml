@@ -1,0 +1,85 @@
+# docs/exceptions.toml - the owner-controlled exception register (plan §R3.6).
+#
+# Fields per entry: id, kind (expect | deny-skip | duplicate-crate |
+# advisory-ignore | license | other), location (path or crate), lint_or_item,
+# reason, owner_ruling_date (YYYY-MM-DD or PENDING), ruling (text).
+#
+# scripts/check-lint-policy.py fails on any PENDING date and on any `expect(`
+# attribute (crates/ and fuzz/) that is neither a sanctioned §R3.6 form nor
+# covered by an entry whose location and lint_or_item match.
+
+# OR-1: cargo-semver-checks runs informational only (scheduled job,
+# continue-on-error); it never blocks a merge.
+[[entry]]
+id = "OR-1"
+kind = "other"
+location = ".github/workflows/scheduled.yml"
+lint_or_item = "cargo-semver-checks"
+reason = "semver-checks is informational until the first published release"
+owner_ruling_date = "2026-12-16"
+ruling = "semver-checks informational; scheduled job with continue-on-error"
+
+# OR-2: the dated nightly is used for the fuzz job and the local fuzz leg
+# only (cargo-fuzz requires nightly); everything else stays on stable.
+[[entry]]
+id = "OR-2"
+kind = "other"
+location = "scripts/toolchains.env"
+lint_or_item = "FUZZ_NIGHTLY"
+reason = "cargo-fuzz 0.13.2 requires a nightly toolchain"
+owner_ruling_date = "2026-12-16"
+ruling = "nightly for the fuzz job and local fuzz script only"
+
+# OR-3: the gate tools are pinned at the latest releases as of 2026-12-16
+# (cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-vet 0.10.5); the other gate
+# tools stay at their latest verified versions from §R3.8.
+[[entry]]
+id = "OR-3"
+kind = "other"
+location = "scripts/install-tools.sh"
+lint_or_item = "gate tool pins"
+reason = "gate tools decide whether a merge is allowed; pins bump deliberately"
+owner_ruling_date = "2026-12-16"
+ruling = "gate tools pinned: cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-vet 0.10.5"
+
+# OR-4: the sanctioned core §9 expect forms (§R3.6) need no per-occurrence
+# entry: the test-module pair, the lib.rs dead_code_pub_in_binary cfg_attr
+# (removed by todo 46), missing_copy_implementations on secret material, and
+# pub_use on re-export modules.
+[[entry]]
+id = "OR-4"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "sanctioned core §9 expect forms"
+reason = "the forms below are pre-approved and need no per-occurrence entry"
+owner_ruling_date = "2026-12-16"
+ruling = """sanctioned expect forms:
+- #[expect(clippy::missing_errors_doc, clippy::missing_panics_doc, reason = "test code is not rendered API documentation")] (optionally with clippy::too_long_first_doc_paragraph)
+- #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+- #![cfg_attr(test, expect(dead_code_pub_in_binary, reason = "public API: unused inside the unit-test harness"))]
+- #[expect(missing_copy_implementations, reason = "secret material must not be implicitly copied")]
+- #![expect(clippy::pub_use, reason = "public facade")]"""
+
+# OR-5: aws-lc-rs is the single crypto provider (rustls aws-lc-rs feature);
+# ring and openssl are banned in deny.toml.
+[[entry]]
+id = "OR-5"
+kind = "other"
+location = "deny.toml"
+lint_or_item = "aws-lc-rs"
+reason = "one crypto provider keeps ClientConfig::builder() unambiguous"
+owner_ruling_date = "2026-12-16"
+ruling = "aws-lc-rs provider; ring and openssl banned"
+
+# OR-6: the date-pinned nightly rustfmt (scripts/toolchains.env FMT_NIGHTLY)
+# runs for the `cargo fmt --check` leg only, because the import-grouping
+# options of rustfmt.toml are nightly-only. Approved 2026-12-16 in a separate
+# question.
+[[entry]]
+id = "OR-6"
+kind = "other"
+location = "scripts/toolchains.env"
+lint_or_item = "FMT_NIGHTLY"
+reason = "imports_granularity and group_imports are nightly-only rustfmt options"
+owner_ruling_date = "2026-12-16"
+ruling = "date-pinned nightly rustfmt for the cargo fmt --check leg only"

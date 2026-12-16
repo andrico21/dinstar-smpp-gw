@@ -2,6 +2,12 @@
 #
 # Plan §R3.7: the ignore list starts empty; every advisory ignore needs an
 # owner ruling in docs/exceptions.toml (kind = "advisory-ignore").
+#
+# db-path: cargo-audit 0.23 wants ~/.cargo/advisory-db to BE a git clone,
+# but cargo-deny 0.22 stores its clone there as advisory-db-<hash>/
+# subdirectories, so cargo-audit refuses to init the non-empty directory.
+# A separate path (CLI flag, the config file has no db-path key) keeps both
+# tools happy with the guideline defaults.
 
 [advisories]
 ignore = []

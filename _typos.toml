@@ -9,3 +9,8 @@ extend-exclude = [
     "docs/research/agent-raw",
     "**/fixtures/**",
 ]
+
+# SMPP deliver_sm stat values (SMPP v5.0 section 5.1.2): ACCEPTD is a
+# protocol term, not a typo of ACCEPTED.
+[default.extend-words]
+ACCEPTD = "ACCEPTD"

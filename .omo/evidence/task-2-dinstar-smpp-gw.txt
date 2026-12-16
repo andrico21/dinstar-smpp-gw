@@ -1,0 +1,39 @@
+Task 2 evidence - gate scripts, exception register, supply-chain bootstrap
+Date: 2026-12-16
+
+Delivered:
+- scripts/check-lint-policy.py (checks a-f per plan §R3.5; stdlib Python 3)
+- scripts/toolchains.env (FMT_NIGHTLY=nightly-2026-12-01, FUZZ_NIGHTLY=nightly-2026-12-01; both verified installable)
+- scripts/install-tools.sh (§R3.8 versions, --locked; actionlint/gitleaks via GitHub releases + sha256)
+- scripts/ci-local.sh (§R17.1 legs 1-16, modes --quick/--ci/--container, one-screen summary)
+- scripts/install-git-hooks.sh (pre-push -> ci-local.sh --quick)
+- docs/exceptions.toml (OR-1..OR-6, owner rulings 2026-12-16)
+- supply-chain/ (cargo vet init + 5 audit imports)
+- .gitleaks.toml (agent-raw/docs-refs/target allowlist; agent-raw is never evidence)
+- _typos.toml: added ACCEPTD (SMPP v5.0 §5.1.2 protocol term)
+
+Commands and exit codes:
+$ bash scripts/install-tools.sh                          -> 0 (idempotent)
+$ python3 scripts/check-lint-policy.py                   -> 0, prints:
+    PASS (a: root lint tables == guideline profile)
+    PASS (b: every member inherits the profile)
+    SKIP (c: fuzz tables == root tables) (no fuzz/)
+    PASS (d: no allow attributes in crates/ fuzz/)
+    PASS (e: profile completeness == 27 exclusion names)
+    PASS (f: expect gate (0 occurrences))
+$ bash scripts/ci-local.sh                               -> 0 (7 PASS lines, <= 24 lines output)
+$ bash scripts/ci-local.sh --ci                          -> 0 (13 PASS, 2 SKIP: workflows, fuzz - no .github/ and no fuzz/ yet)
+$ cargo vet --locked                                     -> 0 ("Vetting Succeeded")
+
+QA failure scenarios:
+1. #![allow(unused)] added to a lib -> check (d) FAIL, exit != 0; reverted.
+2. #[expect(clippy::unwrap_used, reason = "x")] with no register entry -> check (f) FAIL; reverted.
+3. workspace = true removed from one member -> check (b) FAIL; reverted.
+4. An entry's owner_ruling_date set to PENDING -> FAIL; reverted.
+
+Fix found during acceptance (kept):
+- cargo-audit 0.23 refuses ~/.cargo/advisory-db because cargo-deny 0.22 stores
+  its clone there as advisory-db-<hash>/ subdirs ("Refusing to initialize the
+  non-empty directory"). The audit.toml has no db-path key in 0.23, so the
+  ci-local audit leg uses `cargo audit -d ~/.cargo/advisory-db-cargo-audit`.
+  Both tools then pass with the guideline defaults.
