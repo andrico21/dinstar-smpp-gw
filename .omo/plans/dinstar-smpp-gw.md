@@ -1151,7 +1151,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | docs(research): prove static musl build with aws-lc-rs in distroless
   Recommended task executor category: deep-low - toolchain discovery with an empirical exit criterion.
 
-- [ ] 6. TLS/PQ and age spike: Telegram PQ handshake statistics, reqwest preconfigured TLS, `age::pq` round-trip
+- [x] 6. TLS/PQ and age spike: Telegram PQ handshake statistics, reqwest preconfigured TLS, `age::pq` round-trip
   What to do / Must NOT do:
   - In a temporary crate `spikes/tls-age` (deleted at the end):
     - (a) Using tokio-rustls directly, do N=50 handshakes each to `api.telegram.org:443` with `pq_mode` `prefer`, `off` and `require` (§R9.2). Record success/failure counts, error kinds, and the negotiated group (`ClientConnection::negotiated_key_exchange_group()`). If there is no network, record `SKIPPED: no network` and keep the §R9.6 default.

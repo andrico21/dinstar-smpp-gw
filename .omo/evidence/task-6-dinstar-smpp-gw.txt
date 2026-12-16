@@ -1,0 +1,123 @@
+Task 6 - TLS/PQ and age spike: Telegram PQ handshakes, reqwest preconfigured TLS, age pq
+Date: 2026-12-16; rust 1.100.1; x86_64 (WSL2)
+Spike crate: spikes/tls-age (own [workspace], root excludes spikes; deleted at the end)
+
+== Setup ==
+
+$ mkdir -p spikes/tls-age/src
+$ cat > spikes/tls-age/Cargo.toml   # own [workspace]; deps per §R2 minimums
+$ cargo update                      # 3-day cooldown active via .cargo/config.toml
+exit 0
+
+Resolved versions (Cargo.lock):
+  rustls 0.23.49 (std, tls12, aws-lc-rs, logging)
+  tokio-rustls 0.26.6 (aws-lc-rs)
+  webpki-roots 1.0.12
+  rustls-pki-types 1.16.0 (std)
+  reqwest 0.13.5 (default-features=false; rustls-no-provider, json, socks)
+  age 0.13.0 (default-features=false; legacy)
+  axum 0.8.9 (tokio, http1)
+  tokio 1.54.2, serde_json 1.0.157
+
+== (a) tokio-rustls handshakes to api.telegram.org:443, N=50 per pq_mode ==
+
+$ cargo run --bin tls-age-spike
+== (a) tokio-rustls handshakes to api.telegram.org:443, N=50 ==
+pq_mode=prefer   ok=48/50 groups={"X25519MLKEM768": 48} errors={"connect": 1, "handshake": 1}
+pq_mode=off      ok=50/50 groups={"X25519": 50} errors={}
+pq_mode=require  ok=50/50 groups={"X25519MLKEM768": 50} errors={}
+exit 0
+
+Reruns across the task (same binary): prefer 50/50 (X25519MLKEM768 x50),
+off 50/50 (X25519 x50), require 50/50 (X25519MLKEM768 x50); occasional
+single-attempt connect/handshake failures in any mode (transient network
+noise; the 17% RST hypothesis of tdlib/telegram-bot-api#896 not reproduced).
+Negotiated group via ClientConnection::negotiated_key_exchange_group()
+(Option<&dyn SupportedKxGroup>; .name() -> NamedGroup, Debug only).
+Certificate verification ON everywhere (webpki-roots, no insecure switch).
+
+== (b) reqwest 0.13 with preconfigured rustls::ClientConfig ==
+
+$ cargo run --bin tls-age-spike
+== (b) reqwest 0.13 with preconfigured rustls::ClientConfig ==
+getMe over loopback: {"ok":true,"result":{"id":1,"is_bot":true,"username":"spike_bot"}}
+reqwest-preconfigured: yes
+reqwest https to telegram: status 200 OK
+exit 0
+
+API facts settled:
+- tls_backend_preconfigured(impl Any) downcasts Option<rustls::ClientConfig>
+  from Some(tls): pass the BARE rustls::ClientConfig. Arc<ClientConfig> or a
+  pre-wrapped Option fall through to TlsBackend::UnknownPreconfigured and
+  build() fails with "Unknown TLS backend passed to `use_preconfigured_tls`".
+- One rustls copy:
+$ cargo tree -d | grep -cE '^(rustls|reqwest|tokio-rustls|hyper-rustls|ring) v'
+0
+$ cargo tree -i rustls | grep 'rustls v'
+rustls v0.23.49        (single copy; all paths resolve to it)
+exit 0
+
+== (c) age 0.13 pq round-trip ==
+
+$ cargo run --bin tls-age-spike
+== (c) age 0.13 pq round-trip ==
+pq identity: AGE-SECRET-KEY-PQ-1JWD64...
+pq recipient: age1pq1eer5wf6yh9kgwd0m02uvms6sjvcjp3pmcjq8czvvvs0a5qneyjp97qgvgcyxyl9ttw9e37caqk5mxlycxj0tknfltgr0cu35takzaszzwwwwsx0k75r03sahacruwtnr5dfnjelhuu7hn523qyundnsghwdqy8nxtp7me74k04tgwa99f0v3v9t7wxwwkdcy37etk3u9wpy9w8vf439xh76ey84t4gyz5h23wfsmy2d8f3s82y7ysme45czkz42cv3lgrxm3tfcelrygj2x3e065w907hvu2nwnguu3qq8jv0rs20v999p3ctaz4hm3uzer5dt4q2wghre4duec5lslvrz9hnn367v7s3k687ldhx3lt4qty88hpdxu22szx96cz7qcsea62nv9zmd74rn9gx35cns56d9xc39694svh4uvvd59za7cjwl74jagjmpx6r6s892d95vhc8w8n5g4ha2egl5v772vpqvhqwphk3y34s4xya29uy4dk3qz4epp99w8quqgqcc52wv53yh88jax8x5nc3g8ezknxjvasta5jjhz94p5pkcqsg42g3sdv53pxd0raj636upwjjymn0sjt558684435qp98wfwy6fg0ec8rd55hxtthpcjgeyqg5nca894546cdrj5x7grjzzla3w2t4f2w7z2qexc5fcn03duaf36c72rd3dqwj6wg6l07aq0w3mp744547exkzmsywldkd7de2sj...
+x25519 identity: AGE-SECRET-KEY-18649...
+encrypted 1048576 bytes -> 1050577 bytes
+age-pq-roundtrip: yes
+exit 0
+
+API facts settled:
+- age::pq::Identity::generate() ok; identity string AGE-SECRET-KEY-PQ-1...
+- PqRecipient::from_str on the IDENTITY string fails ("incorrect HRP");
+  recipient comes from Identity::to_public() and prints age1pq...
+  (tag mlkem768x25519); recipient string round-trips through FromStr.
+- Encryptor::with_recipients(iter) -> wrap_output(&mut Vec<u8>) ->
+  write_all(1 MiB) -> finish(); Decryptor::new + decrypt + read_to_end
+  reproduces the payload byte-for-byte.
+- age::x25519::Identity::generate() works (legacy feature on; deprecated).
+$ age --version
+bash: age: command not found   -> "CLI interop not tested"
+
+== (d) kx trait method list vs §R9.5 (rustls 0.23.49) ==
+
+$ cargo run --bin tls-age-spike
+== (d) kx trait method list (rustls 0.23.43) ==
+kx-trait-methods: matches (all 10 methods callable via dyn SupportedKxGroup)
+exit 0
+
+Confirmed by calling every method through dyn SupportedKxGroup /
+dyn ActiveKeyExchange:
+  SupportedKxGroup::{start, start_and_complete, name, usable_for_version}
+  ActiveKeyExchange::{complete, complete_for_tls_version, hybrid_component,
+                      complete_hybrid_component, pub_key, group}
+Facts for todo 15:
+- complete_for_tls_version takes &SupportedProtocolVersion
+  (rustls::version::TLS13); usable_for_version takes ProtocolVersion by value.
+- complete_hybrid_component is unreachable! unless hybrid_component()
+  returned Some (only ML-KEM hybrids implement it).
+- Extra provided methods beyond §R9.5's list: ffdhe_group on BOTH traits
+  (default impls); ObservedKxGroup must delegate them too ("every method").
+
+== QA failure: ring ban ==
+
+$ sed -i 's/features = \["std", "tls12", "aws-lc-rs", "logging"\]/features = ["std", "tls12", "aws-lc-rs", "ring", "logging"]/' Cargo.toml
+$ cargo update && cargo deny check bans
+error[banned]: crate 'ring = 0.17.14' is explicitly banned
+   ┌─ deny.toml:55
+55 │     { name = "ring", reason = "single crypto provider: aws-lc-rs only (plan §R2)" },
+   └ ring v0.17.14 <- rustls v0.23.49 <- {hyper-rustls, reqwest, tokio-rustls, rustls-platform-verifier, tls-age-spike}
+exit 2
+(ring enters via rustls -> rustls-webpki; drags a second getrandom 0.2.17
+alongside getrandom 0.4.4.)
+
+$ sed -i back to no-ring && cargo update && cargo deny check bans
+exit 0   (remaining unnecessary-skip warnings are OR-7..OR-24 skips that
+         match the full workspace graph, not the spike's smaller one)
+
+== Teardown ==
+
+$ rm -rf spikes/tls-age
+$ test ! -d spikes/tls-age && echo ok
+ok
