@@ -16,10 +16,13 @@ use crate::{
     error::{DecodeError, EncodeError},
     header::Header,
     pdu::{
-        AlertNotification, BindRequest, BindResponse, Command, DataSm, DeliverSm,
-        DeliverSmResponse, DestAddress, DestFlag, EncodeOptions, MessageFields, MessageResponse,
-        Outbind, Pdu, SubmitMulti, SubmitMultiResponse, SubmitSm, SubmitSmSpecific, UnsuccessSme,
-        decode_pdu, encode_pdu, encode_tlvs_checked, esm_class_udhi, esm_message_type,
+        AlertNotification, BindRequest, BindResponse, BroadcastSm, BroadcastSmResponse,
+        CancelBroadcastSm, CancelBroadcastSmResponse, CancelSm, CancelSmResponse, Command, DataSm,
+        DeliverSm, DeliverSmResponse, DestAddress, DestFlag, EncodeOptions, MessageFields,
+        MessageResponse, Outbind, Pdu, QueryBroadcastSm, QueryBroadcastSmResponse, QuerySm,
+        QuerySmResponse, ReplaceSm, ReplaceSmResponse, SubmitMulti, SubmitMultiResponse, SubmitSm,
+        SubmitSmSpecific, UnsuccessSme, decode_pdu, encode_pdu, encode_tlvs_checked,
+        esm_class_udhi, esm_message_type,
     },
     primitives::{Reader, Writer},
     sequence::SequenceNumber,
@@ -799,7 +802,19 @@ fn session_body_len(pdu: &Pdu) -> u32 {
                 .unwrap_or(u32::MAX),
             )
         }
-        Pdu::SubmitSm(_)
+        Pdu::QuerySm(_)
+        | Pdu::QuerySmResp(_)
+        | Pdu::CancelSm(_)
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSm(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::BroadcastSm(_)
+        | Pdu::BroadcastSmResp(_)
+        | Pdu::QueryBroadcastSm(_)
+        | Pdu::QueryBroadcastSmResp(_)
+        | Pdu::CancelBroadcastSm(_)
+        | Pdu::CancelBroadcastSmResp(_)
+        | Pdu::SubmitSm(_)
         | Pdu::SubmitSmResp(_)
         | Pdu::SubmitMulti(_)
         | Pdu::SubmitMultiResp(_)
@@ -948,7 +963,10 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
         | Pdu::Unbind
         | Pdu::UnbindResp
         | Pdu::EnquireLink
-        | Pdu::EnquireLinkResp => 0_u32,
+        | Pdu::EnquireLinkResp
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::CancelBroadcastSmResp(_) => 0_u32,
         Pdu::Unknown {
             body,
             command_id: _,
@@ -961,7 +979,586 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
         | Pdu::BindTransceiverResp(_)
         | Pdu::Outbind(_)
         | Pdu::AlertNotification(_) => session_body_len(pdu),
+        Pdu::QuerySm(_) => query_sm_body_len(pdu),
+        Pdu::QuerySmResp(_) => query_sm_resp_body_len(pdu),
+        Pdu::CancelSm(_) => cancel_sm_body_len(pdu),
+        Pdu::ReplaceSm(_) => replace_sm_body_len(pdu),
+        Pdu::BroadcastSm(_) => broadcast_sm_body_len(pdu),
+        Pdu::BroadcastSmResp(_) => broadcast_sm_resp_body_len(pdu),
+        Pdu::QueryBroadcastSm(_) => query_broadcast_sm_body_len(pdu),
+        Pdu::QueryBroadcastSmResp(_) => query_broadcast_sm_resp_body_len(pdu),
+        Pdu::CancelBroadcastSm(_) => cancel_broadcast_sm_body_len(pdu),
     }
+}
+
+/// The wire length of a `query_sm` body (S5 section 4.5.2.1).
+fn query_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::QuerySm(query) = pdu else {
+        return 0_u32;
+    };
+    u32::try_from(
+        query
+            .message_id
+            .len()
+            .saturating_add(1)
+            .saturating_add(2_usize)
+            .saturating_add(query.source_addr.len().saturating_add(1)),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The wire length of a `query_sm_resp` body (S5 section 4.5.2.2).
+fn query_sm_resp_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::QuerySmResp(response) = pdu else {
+        return 0_u32;
+    };
+    u32::try_from(
+        response
+            .message_id
+            .len()
+            .saturating_add(1)
+            .saturating_add(response.final_date.len().saturating_add(1))
+            .saturating_add(2_usize),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The wire length of a `cancel_sm` body (S5 section 4.5.1.1).
+fn cancel_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::CancelSm(cancel) = pdu else {
+        return 0_u32;
+    };
+    u32::try_from(
+        cancel
+            .service_type
+            .len()
+            .saturating_add(1)
+            .saturating_add(cancel.message_id.len().saturating_add(1))
+            .saturating_add(2_usize)
+            .saturating_add(cancel.source_addr.len().saturating_add(1))
+            .saturating_add(2_usize)
+            .saturating_add(cancel.destination_addr.len().saturating_add(1)),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The wire length of a `replace_sm` body (S5 section 4.5.3.1).
+fn replace_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::ReplaceSm(replace) = pdu else {
+        return 0_u32;
+    };
+    let specific_len: u32 = u32::try_from(
+        replace
+            .schedule_delivery_time
+            .len()
+            .saturating_add(1)
+            .saturating_add(replace.validity_period.len().saturating_add(1)),
+    )
+    .unwrap_or(u32::MAX);
+    let tlvs_len: u32 = replace.tlvs.iter().map(tlv_len).sum();
+    specific_len.saturating_add(tlvs_len).saturating_add(
+        u32::try_from(
+            replace
+                .message_id
+                .len()
+                .saturating_add(1)
+                .saturating_add(2_usize)
+                .saturating_add(replace.source_addr.len().saturating_add(1))
+                .saturating_add(2_usize)
+                .saturating_add(replace.short_message.len())
+                .saturating_add(1_usize),
+        )
+        .unwrap_or(u32::MAX),
+    )
+}
+
+/// The wire length of a `broadcast_sm` body (S5 section 4.4.1.1).
+fn broadcast_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::BroadcastSm(broadcast) = pdu else {
+        return 0_u32;
+    };
+    let specific_len: u32 = u32::try_from(
+        broadcast
+            .schedule_delivery_time
+            .len()
+            .saturating_add(1)
+            .saturating_add(broadcast.validity_period.len().saturating_add(1)),
+    )
+    .unwrap_or(u32::MAX);
+    let tlvs_len: u32 = broadcast.tlvs.iter().map(tlv_len).sum();
+    specific_len.saturating_add(tlvs_len).saturating_add(
+        u32::try_from(
+            broadcast
+                .service_type
+                .len()
+                .saturating_add(1)
+                .saturating_add(2_usize)
+                .saturating_add(broadcast.source_addr.len().saturating_add(1))
+                .saturating_add(broadcast.message_id.len().saturating_add(1))
+                .saturating_add(4_usize),
+        )
+        .unwrap_or(u32::MAX),
+    )
+}
+
+/// The wire length of a `broadcast_sm_resp` body (S5 section 4.4.1.2).
+fn broadcast_sm_resp_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::BroadcastSmResp(response) = pdu else {
+        return 0_u32;
+    };
+    let message_id_len: u32 =
+        u32::try_from(response.message_id.len().saturating_add(1)).unwrap_or(u32::MAX);
+    message_id_len.saturating_add(response.tlvs.iter().map(tlv_len).sum())
+}
+
+/// The wire length of a `query_broadcast_sm` body (S5 section 4.6.1.1).
+fn query_broadcast_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::QueryBroadcastSm(query) = pdu else {
+        return 0_u32;
+    };
+    let tlvs_len: u32 = query.tlvs.iter().map(tlv_len).sum();
+    tlvs_len.saturating_add(
+        u32::try_from(
+            query
+                .message_id
+                .len()
+                .saturating_add(1)
+                .saturating_add(2_usize)
+                .saturating_add(query.source_addr.len().saturating_add(1)),
+        )
+        .unwrap_or(u32::MAX),
+    )
+}
+
+/// The wire length of a `query_broadcast_sm_resp` body
+/// (S5 section 4.6.1.3).
+fn query_broadcast_sm_resp_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::QueryBroadcastSmResp(response) = pdu else {
+        return 0_u32;
+    };
+    let message_id_len: u32 =
+        u32::try_from(response.message_id.len().saturating_add(1)).unwrap_or(u32::MAX);
+    message_id_len.saturating_add(response.tlvs.iter().map(tlv_len).sum())
+}
+
+/// The wire length of a `cancel_broadcast_sm` body (S5 section 4.6.2.1).
+fn cancel_broadcast_sm_body_len(pdu: &Pdu) -> u32 {
+    let Pdu::CancelBroadcastSm(cancel) = pdu else {
+        return 0_u32;
+    };
+    let tlvs_len: u32 = cancel.tlvs.iter().map(tlv_len).sum();
+    tlvs_len.saturating_add(
+        u32::try_from(
+            cancel
+                .service_type
+                .len()
+                .saturating_add(1)
+                .saturating_add(cancel.message_id.len().saturating_add(1))
+                .saturating_add(2_usize)
+                .saturating_add(cancel.source_addr.len().saturating_add(1)),
+        )
+        .unwrap_or(u32::MAX),
+    )
+}
+
+/// Builds a sample PDU for every `KnownCommand`: the input of the exhaustive
+/// round-trip test (todo 10).
+fn sample_pdu_for(command: KnownCommand) -> Pdu {
+    match command {
+        KnownCommand::GenericNack => Pdu::GenericNack,
+        KnownCommand::BindReceiver
+        | KnownCommand::BindTransmitter
+        | KnownCommand::BindTransceiver => sample_bind_pdu_for(command),
+        KnownCommand::QuerySm => Pdu::QuerySm(sample_query_sm()),
+        KnownCommand::DeliverSm => Pdu::DeliverSm(sample_deliver_sm()),
+        KnownCommand::Unbind => Pdu::Unbind,
+        KnownCommand::ReplaceSm => Pdu::ReplaceSm(sample_replace_sm()),
+        KnownCommand::CancelSm => Pdu::CancelSm(sample_cancel_sm()),
+        KnownCommand::Outbind => Pdu::Outbind(Outbind {
+            system_id: bytes::Bytes::from_static(b"mc"),
+            password: bytes::Bytes::from_static(b"pw"),
+        }),
+        KnownCommand::EnquireLink => Pdu::EnquireLink,
+        KnownCommand::AlertNotification => Pdu::AlertNotification(AlertNotification {
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"+1234567890"),
+            esme_addr_ton: 1_u8,
+            esme_addr_npi: 1_u8,
+            esme_addr: bytes::Bytes::from_static(b"+0987654321"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::BroadcastSm
+        | KnownCommand::QueryBroadcastSm
+        | KnownCommand::CancelBroadcastSm => sample_broadcast_pdu_for(command),
+        KnownCommand::SubmitSm | KnownCommand::SubmitMulti | KnownCommand::DataSm => {
+            sample_message_pdu_for(command)
+        }
+    }
+}
+
+/// The `bind_receiver` / `bind_transmitter` / `bind_transceiver` sample of
+/// `sample_pdu_for`: the input of the exhaustive round-trip test (todo 10).
+fn sample_bind_pdu_for(command: KnownCommand) -> Pdu {
+    match command {
+        KnownCommand::BindReceiver => Pdu::BindReceiver(BindRequest {
+            system_id: bytes::Bytes::from_static(b"esme"),
+            password: bytes::Bytes::from_static(b"pw"),
+            system_type: bytes::Bytes::new(),
+            interface_version: 0x50_u8,
+            addr_ton: 0_u8,
+            addr_npi: 0_u8,
+            address_range: bytes::Bytes::new(),
+        }),
+        KnownCommand::BindTransmitter => Pdu::BindTransmitter(BindRequest {
+            system_id: bytes::Bytes::from_static(b"esme"),
+            password: bytes::Bytes::from_static(b"pw"),
+            system_type: bytes::Bytes::from_static(b"VMS"),
+            interface_version: 0x34_u8,
+            addr_ton: 1_u8,
+            addr_npi: 1_u8,
+            address_range: bytes::Bytes::from_static(b"^1234"),
+        }),
+        KnownCommand::BindTransceiver => Pdu::BindTransceiver(BindRequest {
+            system_id: bytes::Bytes::from_static(b"esme"),
+            password: bytes::Bytes::from_static(b"pw"),
+            system_type: bytes::Bytes::new(),
+            interface_version: 0x50_u8,
+            addr_ton: 0_u8,
+            addr_npi: 0_u8,
+            address_range: bytes::Bytes::new(),
+        }),
+        KnownCommand::GenericNack
+        | KnownCommand::QuerySm
+        | KnownCommand::SubmitSm
+        | KnownCommand::DeliverSm
+        | KnownCommand::Unbind
+        | KnownCommand::ReplaceSm
+        | KnownCommand::CancelSm
+        | KnownCommand::Outbind
+        | KnownCommand::EnquireLink
+        | KnownCommand::SubmitMulti
+        | KnownCommand::AlertNotification
+        | KnownCommand::DataSm
+        | KnownCommand::BroadcastSm
+        | KnownCommand::QueryBroadcastSm
+        | KnownCommand::CancelBroadcastSm => Pdu::EnquireLink,
+    }
+}
+
+/// The `query_sm` sample of `sample_pdu_for` (todo 10).
+fn sample_query_sm() -> QuerySm {
+    QuerySm {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+    }
+}
+
+/// The `deliver_sm` sample of `sample_pdu_for` (todo 10).
+fn sample_deliver_sm() -> DeliverSm {
+    DeliverSm {
+        fields: MessageFields {
+            service_type: bytes::Bytes::new(),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"56982337484"),
+            dest_addr_ton: 1_u8,
+            dest_addr_npi: 1_u8,
+            destination_addr: bytes::Bytes::from_static(b"00000000000"),
+            esm_class: 0_u8,
+            protocol_id: 0_u8,
+            priority_flag: 0_u8,
+            schedule_delivery_time: bytes::Bytes::new(),
+            validity_period: bytes::Bytes::new(),
+            registered_delivery: 1_u8,
+            replace_if_present_flag: 0_u8,
+            data_coding: 0_u8,
+            sm_default_msg_id: 0_u8,
+            sm_length: 0_u8,
+            short_message: bytes::Bytes::new(),
+        },
+        tlvs: Vec::new(),
+    }
+}
+
+/// The `replace_sm` sample of `sample_pdu_for` (todo 10).
+fn sample_replace_sm() -> ReplaceSm {
+    ReplaceSm {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+        schedule_delivery_time: bytes::Bytes::new(),
+        validity_period: bytes::Bytes::new(),
+        registered_delivery: 1_u8,
+        sm_default_msg_id: 0_u8,
+        sm_length: 0_u8,
+        short_message: bytes::Bytes::new(),
+        tlvs: Vec::new(),
+    }
+}
+
+/// The `cancel_sm` sample of `sample_pdu_for` (todo 10).
+fn sample_cancel_sm() -> CancelSm {
+    CancelSm {
+        service_type: bytes::Bytes::new(),
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+        dest_addr_ton: 1_u8,
+        dest_addr_npi: 1_u8,
+        destination_addr: bytes::Bytes::from_static(b"00000000000"),
+    }
+}
+
+/// The message-family sample of every message `KnownCommand`: the input of
+/// the exhaustive round-trip test (todo 10).
+fn sample_message_pdu_for(command: KnownCommand) -> Pdu {
+    match command {
+        KnownCommand::SubmitSm => Pdu::SubmitSm(SubmitSm {
+            fields: MessageFields {
+                service_type: bytes::Bytes::new(),
+                source_addr_ton: 1_u8,
+                source_addr_npi: 1_u8,
+                source_addr: bytes::Bytes::from_static(b"00000000000"),
+                dest_addr_ton: 1_u8,
+                dest_addr_npi: 1_u8,
+                destination_addr: bytes::Bytes::from_static(b"56982337484"),
+                esm_class: 0_u8,
+                protocol_id: 0_u8,
+                priority_flag: 0_u8,
+                schedule_delivery_time: bytes::Bytes::new(),
+                validity_period: bytes::Bytes::new(),
+                registered_delivery: 1_u8,
+                replace_if_present_flag: 0_u8,
+                data_coding: 0_u8,
+                sm_default_msg_id: 0_u8,
+                sm_length: 0_u8,
+                short_message: bytes::Bytes::new(),
+            },
+            specific: SubmitSmSpecific {
+                protocol_id: 0_u8,
+                priority_flag: 0_u8,
+                schedule_delivery_time: bytes::Bytes::new(),
+                validity_period: bytes::Bytes::new(),
+                replace_if_present_flag: 0_u8,
+                sm_default_msg_id: 0_u8,
+            },
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::SubmitMulti => Pdu::SubmitMulti(SubmitMulti {
+            service_type: bytes::Bytes::new(),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"00000000000"),
+            number_of_dests: 1_u8,
+            destinations: vec![DestAddress {
+                dest_flag: DestFlag::SmAddress,
+                dest_addr_ton: 1_u8,
+                dest_addr_npi: 1_u8,
+                address: bytes::Bytes::from_static(b"56982337484"),
+            }],
+            esm_class: 0_u8,
+            protocol_id: 0_u8,
+            priority_flag: 0_u8,
+            schedule_delivery_time: bytes::Bytes::new(),
+            validity_period: bytes::Bytes::new(),
+            registered_delivery: 1_u8,
+            replace_if_present_flag: 0_u8,
+            data_coding: 0_u8,
+            sm_default_msg_id: 0_u8,
+            sm_length: 0_u8,
+            short_message: bytes::Bytes::new(),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::DataSm => Pdu::DataSm(DataSm {
+            fields: MessageFields {
+                service_type: bytes::Bytes::new(),
+                source_addr_ton: 1_u8,
+                source_addr_npi: 1_u8,
+                source_addr: bytes::Bytes::from_static(b"00000000000"),
+                dest_addr_ton: 1_u8,
+                dest_addr_npi: 1_u8,
+                destination_addr: bytes::Bytes::from_static(b"56982337484"),
+                esm_class: 0_u8,
+                protocol_id: 0_u8,
+                priority_flag: 0_u8,
+                schedule_delivery_time: bytes::Bytes::new(),
+                validity_period: bytes::Bytes::new(),
+                registered_delivery: 1_u8,
+                replace_if_present_flag: 0_u8,
+                data_coding: 0_u8,
+                sm_default_msg_id: 0_u8,
+                sm_length: 0_u8,
+                short_message: bytes::Bytes::new(),
+            },
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::GenericNack
+        | KnownCommand::BindReceiver
+        | KnownCommand::BindTransmitter
+        | KnownCommand::QuerySm
+        | KnownCommand::DeliverSm
+        | KnownCommand::Unbind
+        | KnownCommand::ReplaceSm
+        | KnownCommand::CancelSm
+        | KnownCommand::BindTransceiver
+        | KnownCommand::Outbind
+        | KnownCommand::EnquireLink
+        | KnownCommand::AlertNotification
+        | KnownCommand::BroadcastSm
+        | KnownCommand::QueryBroadcastSm
+        | KnownCommand::CancelBroadcastSm => Pdu::GenericNack,
+    }
+}
+
+/// The broadcast-family sample of every broadcast `KnownCommand`: the input
+/// of the exhaustive round-trip test (todo 10).
+fn sample_broadcast_pdu_for(command: KnownCommand) -> Pdu {
+    match command {
+        KnownCommand::BroadcastSm => Pdu::BroadcastSm(BroadcastSm {
+            service_type: bytes::Bytes::new(),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"56982337484"),
+            message_id: bytes::Bytes::new(),
+            priority_flag: 0_u8,
+            schedule_delivery_time: bytes::Bytes::new(),
+            validity_period: bytes::Bytes::new(),
+            replace_if_present_flag: 0_u8,
+            data_coding: 0_u8,
+            sm_default_msg_id: 0_u8,
+            tlvs: broadcast_mandatory_tlvs(),
+        }),
+        KnownCommand::QueryBroadcastSm => Pdu::QueryBroadcastSm(QueryBroadcastSm {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"56982337484"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::CancelBroadcastSm => Pdu::CancelBroadcastSm(CancelBroadcastSm {
+            service_type: bytes::Bytes::new(),
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"56982337484"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::GenericNack
+        | KnownCommand::BindReceiver
+        | KnownCommand::BindTransmitter
+        | KnownCommand::QuerySm
+        | KnownCommand::SubmitSm
+        | KnownCommand::DeliverSm
+        | KnownCommand::Unbind
+        | KnownCommand::ReplaceSm
+        | KnownCommand::CancelSm
+        | KnownCommand::BindTransceiver
+        | KnownCommand::Outbind
+        | KnownCommand::EnquireLink
+        | KnownCommand::SubmitMulti
+        | KnownCommand::AlertNotification
+        | KnownCommand::DataSm => Pdu::GenericNack,
+    }
+}
+
+/// The response-form sample of every `KnownCommand`: the input of the
+/// exhaustive round-trip test (todo 10).
+fn sample_response_pdu_for(command: KnownCommand) -> Pdu {
+    match command {
+        KnownCommand::GenericNack => Pdu::GenericNack,
+        KnownCommand::BindReceiver => Pdu::BindReceiverResp(BindResponse {
+            system_id: bytes::Bytes::from_static(b"mc"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::BindTransmitter => Pdu::BindTransmitterResp(BindResponse {
+            system_id: bytes::Bytes::from_static(b"mc"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::QuerySm => Pdu::QuerySmResp(QuerySmResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            final_date: bytes::Bytes::new(),
+            message_state: 2_u8,
+            error_code: 0_u8,
+        }),
+        KnownCommand::SubmitSm => Pdu::SubmitSmResp(MessageResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::DeliverSm => Pdu::DeliverSmResp(DeliverSmResponse { tlvs: Vec::new() }),
+        KnownCommand::Unbind => Pdu::UnbindResp,
+        KnownCommand::ReplaceSm => Pdu::ReplaceSmResp(ReplaceSmResponse),
+        KnownCommand::CancelSm => Pdu::CancelSmResp(CancelSmResponse),
+        KnownCommand::BindTransceiver => Pdu::BindTransceiverResp(BindResponse {
+            system_id: bytes::Bytes::from_static(b"mc"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::Outbind => Pdu::Outbind(Outbind {
+            system_id: bytes::Bytes::from_static(b"mc"),
+            password: bytes::Bytes::from_static(b"pw"),
+        }),
+        KnownCommand::EnquireLink => Pdu::EnquireLinkResp,
+        KnownCommand::SubmitMulti => Pdu::SubmitMultiResp(SubmitMultiResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            no_unsuccess: 0_u8,
+            unsuccess: Vec::new(),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::AlertNotification => Pdu::AlertNotification(AlertNotification {
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"+1234567890"),
+            esme_addr_ton: 1_u8,
+            esme_addr_npi: 1_u8,
+            esme_addr: bytes::Bytes::from_static(b"+0987654321"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::DataSm => Pdu::DataSmResp(MessageResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::BroadcastSm => Pdu::BroadcastSmResp(BroadcastSmResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::QueryBroadcastSm => Pdu::QueryBroadcastSmResp(QueryBroadcastSmResponse {
+            message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+            tlvs: Vec::new(),
+        }),
+        KnownCommand::CancelBroadcastSm => Pdu::CancelBroadcastSmResp(CancelBroadcastSmResponse),
+    }
+}
+
+/// The mandatory `broadcast_sm` TLV stream of S5 section 4.4.1.1:
+/// `broadcast_area_identifier`, `broadcast_content_type`,
+/// `broadcast_rep_num`, `broadcast_frequency_interval` and `message_payload`.
+fn broadcast_mandatory_tlvs() -> Vec<Tlv> {
+    vec![
+        Tlv {
+            tag: TlvTag::Known(KnownTag::BroadcastAreaIdentifier),
+            value: bytes::Bytes::from_static(&[0x00_u8, 0x01, 0x02]),
+        },
+        Tlv {
+            tag: TlvTag::Known(KnownTag::BroadcastContentType),
+            value: bytes::Bytes::from_static(&[0x00_u8, 0x00, 0x10]),
+        },
+        Tlv {
+            tag: TlvTag::Known(KnownTag::BroadcastRepNum),
+            value: bytes::Bytes::from_static(&[0x00, 0x01]),
+        },
+        Tlv {
+            tag: TlvTag::Known(KnownTag::BroadcastFrequencyInterval),
+            value: bytes::Bytes::from_static(&[0x09, 0x00, 0x1F]),
+        },
+        Tlv {
+            tag: TlvTag::Known(KnownTag::MessagePayload),
+            value: bytes::Bytes::from_static(b"cell broadcast payload"),
+        },
+    ]
 }
 
 /// Builds a `Command` with a valid `command_length` for a PDU.
@@ -1741,6 +2338,325 @@ fn payload_conflict_on_decode() {
         Some(DecodeError::PayloadConflict),
         "a non-empty short_message plus a payload TLV must conflict on decode"
     );
+}
+
+/// Pins the exhaustive round trip: every `KnownCommand` (request and
+/// response form) round-trips through `encode_pdu` / `decode_pdu` (todo 10).
+///
+/// The exhaustive match over `KnownCommand` forces a new command id to gain
+/// a sample here, so a future variant cannot slip through untyped.
+#[test]
+fn every_known_command_round_trips() -> Result<(), Box<dyn Error>> {
+    let commands = [
+        KnownCommand::GenericNack,
+        KnownCommand::BindReceiver,
+        KnownCommand::BindTransmitter,
+        KnownCommand::QuerySm,
+        KnownCommand::SubmitSm,
+        KnownCommand::DeliverSm,
+        KnownCommand::Unbind,
+        KnownCommand::ReplaceSm,
+        KnownCommand::CancelSm,
+        KnownCommand::BindTransceiver,
+        KnownCommand::Outbind,
+        KnownCommand::EnquireLink,
+        KnownCommand::SubmitMulti,
+        KnownCommand::AlertNotification,
+        KnownCommand::DataSm,
+        KnownCommand::BroadcastSm,
+        KnownCommand::QueryBroadcastSm,
+        KnownCommand::CancelBroadcastSm,
+    ];
+    for command in commands {
+        for pdu in [sample_pdu_for(command), sample_response_pdu_for(command)] {
+            let wire_id = raw_command_id_of(&pdu);
+            let encoded = session_command(wire_id, pdu.clone());
+            let mut out = BytesMut::new();
+            let result = encode_pdu(&encoded, &mut out, EncodeOptions::tlvs());
+            assert!(
+                result.is_ok(),
+                "encoding {command:?} must succeed: {result:?}"
+            );
+            let decoded = decode_pdu(&out, 66_560)?;
+            assert_eq!(
+                decoded.pdu, pdu,
+                "the round trip of {command:?} must preserve the body"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The wire `command_id` a PDU encodes with: the request id, or the request
+/// id with bit 31 set for a response variant (S5 section 3.2.1.2).
+fn raw_command_id_of(pdu: &Pdu) -> u32 {
+    match pdu {
+        Pdu::GenericNack
+        | Pdu::BindReceiver(_)
+        | Pdu::BindTransmitter(_)
+        | Pdu::BindTransceiver(_)
+        | Pdu::Outbind(_)
+        | Pdu::Unbind
+        | Pdu::EnquireLink
+        | Pdu::AlertNotification(_)
+        | Pdu::SubmitSm(_)
+        | Pdu::SubmitMulti(_)
+        | Pdu::DeliverSm(_)
+        | Pdu::DataSm(_)
+        | Pdu::QuerySm(_)
+        | Pdu::CancelSm(_)
+        | Pdu::ReplaceSm(_)
+        | Pdu::BroadcastSm(_)
+        | Pdu::QueryBroadcastSm(_)
+        | Pdu::CancelBroadcastSm(_) => pdu_command_id(pdu) & 0x7FFF_FFFF,
+        Pdu::BindReceiverResp(_)
+        | Pdu::BindTransmitterResp(_)
+        | Pdu::BindTransceiverResp(_)
+        | Pdu::UnbindResp
+        | Pdu::EnquireLinkResp
+        | Pdu::SubmitSmResp(_)
+        | Pdu::SubmitMultiResp(_)
+        | Pdu::DeliverSmResp(_)
+        | Pdu::DataSmResp(_)
+        | Pdu::QuerySmResp(_)
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::BroadcastSmResp(_)
+        | Pdu::QueryBroadcastSmResp(_)
+        | Pdu::CancelBroadcastSmResp(_) => pdu_command_id(pdu) | 0x8000_0000,
+        Pdu::Unknown {
+            command_id,
+            body: _,
+        } => *command_id,
+    }
+}
+
+/// The request-form wire `command_id` of a PDU body.
+fn pdu_command_id(pdu: &Pdu) -> u32 {
+    match pdu {
+        Pdu::GenericNack => KnownCommand::GenericNack.raw(),
+        Pdu::BindReceiver(_) | Pdu::BindReceiverResp(_) => KnownCommand::BindReceiver.raw(),
+        Pdu::BindTransmitter(_) | Pdu::BindTransmitterResp(_) => {
+            KnownCommand::BindTransmitter.raw()
+        }
+        Pdu::BindTransceiver(_) | Pdu::BindTransceiverResp(_) => {
+            KnownCommand::BindTransceiver.raw()
+        }
+        Pdu::Outbind(_) => KnownCommand::Outbind.raw(),
+        Pdu::Unbind | Pdu::UnbindResp => KnownCommand::Unbind.raw(),
+        Pdu::EnquireLink | Pdu::EnquireLinkResp => KnownCommand::EnquireLink.raw(),
+        Pdu::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
+        Pdu::SubmitSm(_) | Pdu::SubmitSmResp(_) => KnownCommand::SubmitSm.raw(),
+        Pdu::SubmitMulti(_) | Pdu::SubmitMultiResp(_) => KnownCommand::SubmitMulti.raw(),
+        Pdu::DeliverSm(_) | Pdu::DeliverSmResp(_) => KnownCommand::DeliverSm.raw(),
+        Pdu::DataSm(_) | Pdu::DataSmResp(_) => KnownCommand::DataSm.raw(),
+        Pdu::QuerySm(_) | Pdu::QuerySmResp(_) => KnownCommand::QuerySm.raw(),
+        Pdu::CancelSm(_) | Pdu::CancelSmResp(_) => KnownCommand::CancelSm.raw(),
+        Pdu::ReplaceSm(_) | Pdu::ReplaceSmResp(_) => KnownCommand::ReplaceSm.raw(),
+        Pdu::BroadcastSm(_) | Pdu::BroadcastSmResp(_) => KnownCommand::BroadcastSm.raw(),
+        Pdu::QueryBroadcastSm(_) | Pdu::QueryBroadcastSmResp(_) => {
+            KnownCommand::QueryBroadcastSm.raw()
+        }
+        Pdu::CancelBroadcastSm(_) | Pdu::CancelBroadcastSmResp(_) => {
+            KnownCommand::CancelBroadcastSm.raw()
+        }
+        Pdu::Unknown {
+            command_id,
+            body: _,
+        } => *command_id,
+    }
+}
+
+/// Pins the `broadcast_sm` mandatory-TLV check on decode: a `broadcast_sm`
+/// missing `broadcast_area_identifier` decodes to `MissingTlv(0x0606)`
+/// (todo 10, S5 section 4.4.1.1).
+#[test]
+fn broadcast_sm_missing_area_identifier_is_missing_tlv() {
+    let mut body = BytesMut::new();
+    let mut writer = Writer::new(&mut body);
+    writer.c_octet_string(b"");
+    writer.u8(1_u8);
+    writer.u8(1_u8);
+    writer.c_octet_string(b"56982337484");
+    writer.c_octet_string(b"");
+    writer.u8(0_u8);
+    writer.c_octet_string(b"");
+    writer.c_octet_string(b"");
+    writer.u8(0_u8);
+    writer.u8(0_u8);
+    writer.u8(0_u8);
+    // The mandatory TLVs minus `broadcast_area_identifier`.
+    for tlv in broadcast_mandatory_tlvs() {
+        if tlv.tag == TlvTag::Known(KnownTag::BroadcastAreaIdentifier) {
+            continue;
+        }
+        let encoded = tlv_to_bytes(&tlv);
+        writer.raw(&encoded);
+    }
+    let mut frame = BytesMut::new();
+    let mut frame_writer = Writer::new(&mut frame);
+    let body_len: u32 = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    frame_writer.u32(16_u32.saturating_add(body_len));
+    frame_writer.u32(0x0000_0111_u32);
+    frame_writer.u32(0_u32);
+    frame_writer.u32(1_u32);
+    frame_writer.raw(&body);
+    let decoded = decode_pdu(&frame, 66_560);
+    assert_eq!(
+        decoded.err(),
+        Some(DecodeError::MissingTlv(0x0606_u16)),
+        "a broadcast_sm without broadcast_area_identifier must report MissingTlv(0x0606)"
+    );
+}
+
+/// Encodes `pdu` under `command_id` and asserts the decode returns the same
+/// PDU (todo 10).
+fn assert_round_trip(command_id: u32, pdu: &Pdu, label: &str) -> Result<(), Box<dyn Error>> {
+    let command = session_command(command_id, pdu.clone());
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(&decoded.pdu, pdu, "{label} must round-trip");
+    Ok(())
+}
+
+/// Pins the `query_sm` / `query_sm_resp` round trips over random field
+/// values (todo 10).
+#[test]
+fn query_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    assert_round_trip(
+        0x0000_0003_u32,
+        &Pdu::QuerySm(sample_query_sm()),
+        "query_sm",
+    )?;
+    let query_resp = QuerySmResponse {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        final_date: bytes::Bytes::from_static(b"261217120000000"),
+        message_state: 2_u8,
+        error_code: 0_u8,
+    };
+    assert_round_trip(
+        0x8000_0003_u32,
+        &Pdu::QuerySmResp(query_resp),
+        "query_sm_resp",
+    )
+}
+
+/// Pins the `cancel_sm` / `cancel_sm_resp` round trips (todo 10).
+#[test]
+fn cancel_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    assert_round_trip(
+        0x0000_0008_u32,
+        &Pdu::CancelSm(sample_cancel_sm()),
+        "cancel_sm",
+    )?;
+    assert_round_trip(
+        0x8000_0008_u32,
+        &Pdu::CancelSmResp(CancelSmResponse),
+        "cancel_sm_resp",
+    )
+}
+
+/// Pins the `replace_sm` / `replace_sm_resp` round trips (todo 10).
+#[test]
+fn replace_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    assert_round_trip(
+        0x0000_0007_u32,
+        &Pdu::ReplaceSm(sample_replace_sm()),
+        "replace_sm",
+    )?;
+    assert_round_trip(
+        0x8000_0007_u32,
+        &Pdu::ReplaceSmResp(ReplaceSmResponse),
+        "replace_sm_resp",
+    )
+}
+
+/// Pins the `broadcast_sm` / `broadcast_sm_resp` round trips (todo 10).
+#[test]
+fn broadcast_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    let broadcast = BroadcastSm {
+        service_type: bytes::Bytes::new(),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+        message_id: bytes::Bytes::new(),
+        priority_flag: 0_u8,
+        schedule_delivery_time: bytes::Bytes::new(),
+        validity_period: bytes::Bytes::new(),
+        replace_if_present_flag: 0_u8,
+        data_coding: 0_u8,
+        sm_default_msg_id: 0_u8,
+        tlvs: broadcast_mandatory_tlvs(),
+    };
+    assert_round_trip(
+        0x0000_0111_u32,
+        &Pdu::BroadcastSm(broadcast),
+        "broadcast_sm",
+    )?;
+    let broadcast_resp = BroadcastSmResponse {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        tlvs: Vec::new(),
+    };
+    assert_round_trip(
+        0x8000_0111_u32,
+        &Pdu::BroadcastSmResp(broadcast_resp),
+        "broadcast_sm_resp",
+    )
+}
+
+/// Pins the `query_broadcast_sm` / `query_broadcast_sm_resp` round trips
+/// (todo 10).
+#[test]
+fn query_broadcast_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    let query_broadcast = QueryBroadcastSm {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+        tlvs: Vec::new(),
+    };
+    assert_round_trip(
+        0x0000_0112_u32,
+        &Pdu::QueryBroadcastSm(query_broadcast),
+        "query_broadcast_sm",
+    )?;
+    let query_broadcast_resp = QueryBroadcastSmResponse {
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        tlvs: vec![Tlv {
+            tag: TlvTag::Known(KnownTag::BroadcastAreaSuccess),
+            value: bytes::Bytes::from_static(&[100_u8]),
+        }],
+    };
+    assert_round_trip(
+        0x8000_0112_u32,
+        &Pdu::QueryBroadcastSmResp(query_broadcast_resp),
+        "query_broadcast_sm_resp",
+    )
+}
+
+/// Pins the `cancel_broadcast_sm` / `cancel_broadcast_sm_resp` round trips
+/// (todo 10).
+#[test]
+fn cancel_broadcast_sm_pdus_round_trip() -> Result<(), Box<dyn Error>> {
+    let cancel_broadcast = CancelBroadcastSm {
+        service_type: bytes::Bytes::new(),
+        message_id: bytes::Bytes::from_static(b"83dd046d-4125-499b-ae02-346c1f469917"),
+        source_addr_ton: 1_u8,
+        source_addr_npi: 1_u8,
+        source_addr: bytes::Bytes::from_static(b"56982337484"),
+        tlvs: Vec::new(),
+    };
+    assert_round_trip(
+        0x0000_0113_u32,
+        &Pdu::CancelBroadcastSm(cancel_broadcast),
+        "cancel_broadcast_sm",
+    )?;
+    assert_round_trip(
+        0x8000_0113_u32,
+        &Pdu::CancelBroadcastSmResp(CancelBroadcastSmResponse),
+        "cancel_broadcast_sm_resp",
+    )
 }
 
 /// Decodes a hex string into its bytes.

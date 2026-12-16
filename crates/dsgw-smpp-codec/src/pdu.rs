@@ -13,9 +13,15 @@ use crate::{
     tlv::{Tlv, encode_tlvs},
 };
 
+pub(crate) mod ancillary;
 pub(crate) mod message;
 pub(crate) mod session;
 
+pub use ancillary::{
+    BroadcastSm, BroadcastSmResponse, CancelBroadcastSm, CancelBroadcastSmResponse, CancelSm,
+    CancelSmResponse, QueryBroadcastSm, QueryBroadcastSmResponse, QuerySm, QuerySmResponse,
+    ReplaceSm, ReplaceSmResponse,
+};
 pub use message::{
     DataSm, DeliverSm, DeliverSmResponse, DestAddress, DestFlag, MessageFields, MessageResponse,
     SubmitMulti, SubmitMultiResponse, SubmitSm, SubmitSmSpecific, UnsuccessSme, esm_class_udhi,
@@ -100,6 +106,42 @@ pub enum Pdu {
     /// `data_sm_resp` (`0x8000_0103`): the `data_sm` response body
     /// (S5 section 4.2.2.2).
     DataSmResp(MessageResponse),
+    /// `query_sm` (`0x0000_0003`): the `query_sm` body
+    /// (S5 section 4.5.2.1).
+    QuerySm(QuerySm),
+    /// `query_sm_resp` (`0x8000_0003`): the `query_sm` response body
+    /// (S5 section 4.5.2.2).
+    QuerySmResp(QuerySmResponse),
+    /// `cancel_sm` (`0x0000_0008`): the `cancel_sm` body
+    /// (S5 section 4.5.1.1).
+    CancelSm(CancelSm),
+    /// `cancel_sm_resp` (`0x8000_0008`): the `cancel_sm` response body
+    /// (S5 section 4.5.1.2).
+    CancelSmResp(CancelSmResponse),
+    /// `replace_sm` (`0x0000_0007`): the `replace_sm` body
+    /// (S5 section 4.5.3.1).
+    ReplaceSm(ReplaceSm),
+    /// `replace_sm_resp` (`0x8000_0007`): the `replace_sm` response body
+    /// (S5 section 4.5.3.2).
+    ReplaceSmResp(ReplaceSmResponse),
+    /// `broadcast_sm` (`0x0000_0111`): the `broadcast_sm` body
+    /// (S5 section 4.4.1.1).
+    BroadcastSm(BroadcastSm),
+    /// `broadcast_sm_resp` (`0x8000_0111`): the `broadcast_sm` response body
+    /// (S5 section 4.4.1.2).
+    BroadcastSmResp(BroadcastSmResponse),
+    /// `query_broadcast_sm` (`0x0000_0112`): the `query_broadcast_sm` body
+    /// (S5 section 4.6.1.1).
+    QueryBroadcastSm(QueryBroadcastSm),
+    /// `query_broadcast_sm_resp` (`0x8000_0112`): the `query_broadcast_sm`
+    /// response body (S5 section 4.6.1.3).
+    QueryBroadcastSmResp(QueryBroadcastSmResponse),
+    /// `cancel_broadcast_sm` (`0x0000_0113`): the `cancel_broadcast_sm` body
+    /// (S5 section 4.6.2.1).
+    CancelBroadcastSm(CancelBroadcastSm),
+    /// `cancel_broadcast_sm_resp` (`0x8000_0113`): the `cancel_broadcast_sm`
+    /// response body (S5 section 4.6.2.3).
+    CancelBroadcastSmResp(CancelBroadcastSmResponse),
     /// A command id whose typed body is not modelled yet (or a vendor id):
     /// the raw id and the body after the header, verbatim.
     Unknown {
@@ -161,7 +203,8 @@ pub fn decode_pdu(frame: &[u8], max_pdu_len: u32) -> Result<Command, DecodeError
                 max_pdu_len,
             ))?;
     let body = reader.bytes(body_len)?;
-    let mut body_reader = Reader::new(&body);
+    let body_for_reader = body.clone();
+    let mut body_reader = Reader::new(&body_for_reader);
     // `CommandId::from_raw` maps a response id onto the known request-form
     // command, so the response bit is recovered from the wire value before
     // the header parse loses it (S5 section 3.2.1.2).
@@ -170,63 +213,182 @@ pub fn decode_pdu(frame: &[u8], max_pdu_len: u32) -> Result<Command, DecodeError
     let raw_command_id: u32 = probe.u32()?;
     let is_response = raw_command_id & 0x8000_0000 != 0;
     let pdu = match header.command_id {
-        CommandId::Known(KnownCommand::GenericNack) => Pdu::GenericNack,
-        CommandId::Known(KnownCommand::BindTransmitter) if !is_response => {
-            Pdu::BindTransmitter(BindRequest::decode(&mut body_reader)?)
+        CommandId::Known(
+            KnownCommand::QuerySm
+            | KnownCommand::CancelSm
+            | KnownCommand::ReplaceSm
+            | KnownCommand::BroadcastSm
+            | KnownCommand::QueryBroadcastSm
+            | KnownCommand::CancelBroadcastSm,
+        ) => decode_ancillary_body(header, &mut body_reader, is_response)?,
+        CommandId::Known(
+            KnownCommand::GenericNack
+            | KnownCommand::BindReceiver
+            | KnownCommand::BindTransmitter
+            | KnownCommand::SubmitSm
+            | KnownCommand::DeliverSm
+            | KnownCommand::Unbind
+            | KnownCommand::BindTransceiver
+            | KnownCommand::Outbind
+            | KnownCommand::EnquireLink
+            | KnownCommand::SubmitMulti
+            | KnownCommand::AlertNotification
+            | KnownCommand::DataSm,
+        )
+        | CommandId::Other(_) => {
+            decode_body(header, &mut body_reader, raw_command_id, is_response, body)?
         }
-        CommandId::Known(KnownCommand::BindReceiver) if !is_response => {
-            Pdu::BindReceiver(BindRequest::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::BindTransceiver) if !is_response => {
-            Pdu::BindTransceiver(BindRequest::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::BindTransmitter) if is_response => Pdu::BindTransmitterResp(
-            BindResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(KnownCommand::BindReceiver) if is_response => Pdu::BindReceiverResp(
-            BindResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(KnownCommand::BindTransceiver) if is_response => Pdu::BindTransceiverResp(
-            BindResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(KnownCommand::Outbind) => Pdu::Outbind(Outbind::decode(&mut body_reader)?),
-        CommandId::Known(KnownCommand::Unbind) if !is_response => Pdu::Unbind,
-        CommandId::Known(KnownCommand::Unbind) if is_response => Pdu::UnbindResp,
-        CommandId::Known(KnownCommand::EnquireLink) if !is_response => Pdu::EnquireLink,
-        CommandId::Known(KnownCommand::EnquireLink) if is_response => Pdu::EnquireLinkResp,
-        CommandId::Known(KnownCommand::AlertNotification) => {
-            Pdu::AlertNotification(AlertNotification::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::SubmitSm) if !is_response => {
-            Pdu::SubmitSm(SubmitSm::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::SubmitSm) if is_response => Pdu::SubmitSmResp(
-            MessageResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(KnownCommand::SubmitMulti) if !is_response => {
-            Pdu::SubmitMulti(SubmitMulti::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::SubmitMulti) if is_response => Pdu::SubmitMultiResp(
-            SubmitMultiResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(KnownCommand::DeliverSm) if !is_response => {
-            Pdu::DeliverSm(DeliverSm::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::DeliverSm) if is_response => {
-            Pdu::DeliverSmResp(DeliverSmResponse::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::DataSm) if !is_response => {
-            Pdu::DataSm(DataSm::decode(&mut body_reader)?)
-        }
-        CommandId::Known(KnownCommand::DataSm) if is_response => Pdu::DataSmResp(
-            MessageResponse::decode(&mut body_reader, header.command_status)?,
-        ),
-        CommandId::Known(_) | CommandId::Other(_) => Pdu::Unknown {
-            command_id: raw_command_id,
-            body,
-        },
     };
     Ok(Command { header, pdu })
+}
+
+/// Decodes the PDU body dispatched by [`CommandId`] (S5 sections 4.1-4.6).
+///
+/// # Errors
+///
+/// Propagates the body decoders' errors and reports an untyped command id as
+/// [`Pdu::Unknown`].
+#[inline]
+fn decode_body(
+    header: Header,
+    body_reader: &mut Reader<'_>,
+    raw_command_id: u32,
+    is_response: bool,
+    body: Bytes,
+) -> Result<Pdu, DecodeError> {
+    match header.command_id {
+        CommandId::Known(KnownCommand::GenericNack) => Ok(Pdu::GenericNack),
+        CommandId::Known(KnownCommand::BindTransmitter) if !is_response => {
+            Ok({ Pdu::BindTransmitter(BindRequest::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::BindReceiver) if !is_response => {
+            Ok({ Pdu::BindReceiver(BindRequest::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::BindTransceiver) if !is_response => {
+            Ok({ Pdu::BindTransceiver(BindRequest::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::BindTransmitter) if is_response => Ok(
+            Pdu::BindTransmitterResp(BindResponse::decode(body_reader, header.command_status)?),
+        ),
+        CommandId::Known(KnownCommand::BindReceiver) if is_response => Ok(Pdu::BindReceiverResp(
+            BindResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(KnownCommand::BindTransceiver) if is_response => Ok(
+            Pdu::BindTransceiverResp(BindResponse::decode(body_reader, header.command_status)?),
+        ),
+        CommandId::Known(KnownCommand::Outbind) => Ok(Pdu::Outbind(Outbind::decode(body_reader)?)),
+        CommandId::Known(KnownCommand::Unbind) if !is_response => Ok(Pdu::Unbind),
+        CommandId::Known(KnownCommand::Unbind) if is_response => Ok(Pdu::UnbindResp),
+        CommandId::Known(KnownCommand::EnquireLink) if !is_response => Ok(Pdu::EnquireLink),
+        CommandId::Known(KnownCommand::EnquireLink) if is_response => Ok(Pdu::EnquireLinkResp),
+        CommandId::Known(KnownCommand::AlertNotification) => {
+            Ok({ Pdu::AlertNotification(AlertNotification::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::SubmitSm) if !is_response => {
+            Ok({ Pdu::SubmitSm(SubmitSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::SubmitSm) if is_response => Ok(Pdu::SubmitSmResp(
+            MessageResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(KnownCommand::SubmitMulti) if !is_response => {
+            Ok({ Pdu::SubmitMulti(SubmitMulti::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::SubmitMulti) if is_response => Ok(Pdu::SubmitMultiResp(
+            SubmitMultiResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(KnownCommand::DeliverSm) if !is_response => {
+            Ok({ Pdu::DeliverSm(DeliverSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::DeliverSm) if is_response => {
+            Ok({ Pdu::DeliverSmResp(DeliverSmResponse::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::DataSm) if !is_response => {
+            Ok({ Pdu::DataSm(DataSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::DataSm) if is_response => Ok(Pdu::DataSmResp(
+            MessageResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(_) | CommandId::Other(_) => Ok(Pdu::Unknown {
+            command_id: raw_command_id,
+            body,
+        }),
+    }
+}
+
+/// Decodes the ancillary PDU bodies dispatched by [`CommandId`]
+/// (S5 sections 4.4-4.6).
+///
+/// # Errors
+///
+/// Propagates the body decoders' errors.
+#[inline]
+fn decode_ancillary_body(
+    header: Header,
+    body_reader: &mut Reader<'_>,
+    is_response: bool,
+) -> Result<Pdu, DecodeError> {
+    match header.command_id {
+        CommandId::Known(KnownCommand::QuerySm) if !is_response => {
+            Ok({ Pdu::QuerySm(QuerySm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::QuerySm) if is_response => Ok(Pdu::QuerySmResp(
+            QuerySmResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(KnownCommand::CancelSm) if !is_response => {
+            Ok({ Pdu::CancelSm(CancelSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::CancelSm) if is_response => {
+            Ok({ Pdu::CancelSmResp(CancelSmResponse::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::ReplaceSm) if !is_response => {
+            Ok({ Pdu::ReplaceSm(ReplaceSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::ReplaceSm) if is_response => {
+            Ok({ Pdu::ReplaceSmResp(ReplaceSmResponse::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::BroadcastSm) if !is_response => {
+            Ok({ Pdu::BroadcastSm(BroadcastSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::BroadcastSm) if is_response => Ok(Pdu::BroadcastSmResp(
+            BroadcastSmResponse::decode(body_reader, header.command_status)?,
+        )),
+        CommandId::Known(KnownCommand::QueryBroadcastSm) if !is_response => {
+            Ok({ Pdu::QueryBroadcastSm(QueryBroadcastSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::QueryBroadcastSm) if is_response => Ok({
+            Pdu::QueryBroadcastSmResp(QueryBroadcastSmResponse::decode(
+                body_reader,
+                header.command_status,
+            )?)
+        }),
+        CommandId::Known(KnownCommand::CancelBroadcastSm) if !is_response => {
+            Ok({ Pdu::CancelBroadcastSm(CancelBroadcastSm::decode(body_reader)?) })
+        }
+        CommandId::Known(KnownCommand::CancelBroadcastSm) if is_response => {
+            Ok({ Pdu::CancelBroadcastSmResp(CancelBroadcastSmResponse::decode(body_reader)?) })
+        }
+        CommandId::Known(
+            KnownCommand::GenericNack
+            | KnownCommand::BindReceiver
+            | KnownCommand::BindTransmitter
+            | KnownCommand::SubmitSm
+            | KnownCommand::DeliverSm
+            | KnownCommand::Unbind
+            | KnownCommand::BindTransceiver
+            | KnownCommand::Outbind
+            | KnownCommand::EnquireLink
+            | KnownCommand::SubmitMulti
+            | KnownCommand::AlertNotification
+            | KnownCommand::DataSm
+            | KnownCommand::QuerySm
+            | KnownCommand::CancelSm
+            | KnownCommand::ReplaceSm
+            | KnownCommand::BroadcastSm
+            | KnownCommand::QueryBroadcastSm
+            | KnownCommand::CancelBroadcastSm,
+        )
+        | CommandId::Other(_) => Ok(Pdu::GenericNack),
+    }
 }
 
 /// Encodes one PDU into `out` (S5 section 3.2.1: header first, then the body
@@ -277,6 +439,24 @@ pub fn encode_pdu(
             response.encode(&mut writer, options.tlvs_allowed)?;
         }
         Pdu::DataSm(data_sm) => data_sm.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::QuerySm(query) => query.encode(&mut writer)?,
+        Pdu::QuerySmResp(response) => response.encode(&mut writer)?,
+        Pdu::CancelSm(cancel) => cancel.encode(&mut writer)?,
+        Pdu::CancelSmResp(_) => CancelSmResponse::encode(&mut writer)?,
+        Pdu::ReplaceSm(replace) => replace.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::ReplaceSmResp(_) => ReplaceSmResponse::encode(&mut writer)?,
+        Pdu::BroadcastSm(broadcast) => broadcast.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::BroadcastSmResp(response) => response.encode(&mut writer, options.tlvs_allowed)?,
+        Pdu::QueryBroadcastSm(query_broadcast) => {
+            query_broadcast.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::QueryBroadcastSmResp(response) => {
+            response.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::CancelBroadcastSm(cancel_broadcast) => {
+            cancel_broadcast.encode(&mut writer, options.tlvs_allowed)?;
+        }
+        Pdu::CancelBroadcastSmResp(_) => CancelBroadcastSmResponse::encode(&mut writer)?,
         Pdu::GenericNack
         | Pdu::Unbind
         | Pdu::UnbindResp
@@ -326,6 +506,18 @@ const fn raw_command_id(pdu: &Pdu) -> u32 {
         Pdu::DeliverSmResp(_) => KnownCommand::DeliverSm.raw() | 0x8000_0000,
         Pdu::DataSm(_) => KnownCommand::DataSm.raw(),
         Pdu::DataSmResp(_) => KnownCommand::DataSm.raw() | 0x8000_0000,
+        Pdu::QuerySm(_) => KnownCommand::QuerySm.raw(),
+        Pdu::QuerySmResp(_) => KnownCommand::QuerySm.raw() | 0x8000_0000,
+        Pdu::CancelSm(_) => KnownCommand::CancelSm.raw(),
+        Pdu::CancelSmResp(_) => KnownCommand::CancelSm.raw() | 0x8000_0000,
+        Pdu::ReplaceSm(_) => KnownCommand::ReplaceSm.raw(),
+        Pdu::ReplaceSmResp(_) => KnownCommand::ReplaceSm.raw() | 0x8000_0000,
+        Pdu::BroadcastSm(_) => KnownCommand::BroadcastSm.raw(),
+        Pdu::BroadcastSmResp(_) => KnownCommand::BroadcastSm.raw() | 0x8000_0000,
+        Pdu::QueryBroadcastSm(_) => KnownCommand::QueryBroadcastSm.raw(),
+        Pdu::QueryBroadcastSmResp(_) => KnownCommand::QueryBroadcastSm.raw() | 0x8000_0000,
+        Pdu::CancelBroadcastSm(_) => KnownCommand::CancelBroadcastSm.raw(),
+        Pdu::CancelBroadcastSmResp(_) => KnownCommand::CancelBroadcastSm.raw() | 0x8000_0000,
         Pdu::Unknown {
             command_id,
             body: _,

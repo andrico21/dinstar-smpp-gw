@@ -1,0 +1,45 @@
+Task 10: dsgw-smpp-codec ancillary PDUs (query_sm, cancel_sm, replace_sm, broadcast_sm, query_broadcast_sm, cancel_broadcast_sm + resps)
+Date: 2026-12-17
+Branch: main
+
+Changes:
+- crates/dsgw-smpp-codec/src/pdu/ancillary.rs (new): typed bodies QuerySm,
+  QuerySmResponse, CancelSm, CancelSmResponse, ReplaceSm, ReplaceSmResponse,
+  BroadcastSm, BroadcastSmResponse, QueryBroadcastSm, QueryBroadcastSmResponse,
+  CancelBroadcastSm, CancelBroadcastSmResponse; decode/encode per S5.
+  Body-length pins: query_sm_resp = message_id+1 + final_date+1 + 2
+  (message_state + error_code are 1 octet each); replace_sm = message_id+1
+  + 2 + source_addr+1 + 2 + short_message.
+- crates/dsgw-smpp-codec/src/pdu.rs: Pdu variants + decode/encode dispatch.
+- crates/dsgw-smpp-codec/src/facade.rs: re-exports.
+- crates/dsgw-smpp-codec/src/tests.rs: todo 10 unit tests + exhaustive
+  sample_pdu_for round-trip coverage.
+
+Sanctioned #[expect] per §R3.6 (inline, reason = "..."):
+- crates/dsgw-smpp-codec/src/pdu/ancillary.rs: three
+  #[expect(clippy::unnecessary_wraps, reason = "the PDU encode surface is
+  uniformly Result; a header-only body has nothing to fail")] on the
+  header-only const fn encode methods (CancelSmResponse, ReplaceSmResponse,
+  CancelBroadcastSmResponse). No docs/exceptions.toml entry needed (sanctioned form).
+
+Finish work (this worker, T10Anc2):
+- Fixed two clippy::too_many_lines errors in tests.rs:
+  - sample_pdu_for (103/100): extracted sample_bind_pdu_for, sample_query_sm,
+    sample_deliver_sm, sample_replace_sm, sample_cancel_sm helpers (pattern of
+    sample_message_pdu_for/sample_broadcast_pdu_for).
+  - ancillary_pdus_round_trip (204/100): split into six per-family tests
+    (query_sm, cancel_sm, replace_sm, broadcast_sm, query_broadcast_sm,
+    cancel_broadcast_sm) over a shared assert_round_trip helper.
+- cargo +nightly-2026-12-01 fmt --all re-run after edits.
+
+Gates (all run in /home/andrico/dinstar-smpp-gw):
+- cargo nextest run -p dsgw-smpp-codec                        -> exit 0 (47/47 pass;
+  43 at hand-off, +4 from splitting ancillary_pdus_round_trip into six tests)
+- cargo clippy -p dsgw-smpp-codec --all-targets -- -D warnings -> exit 0
+- RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-smpp-codec --no-deps -> exit 0
+- cargo fmt --all --check                                     -> exit 0
+- cargo +nightly-2026-12-01 fmt --all --check                 -> exit 0
+
+Commit: feat(codec): SMPP query, cancel, replace and broadcast PDUs
+(staged only crates/dsgw-smpp-codec/** + plan file; Cargo.toml/Cargo.lock
+untouched - no new deps; todo 10 already marked [x]).
