@@ -10,11 +10,15 @@
 //! Counters are registered WITHOUT the `_total` suffix (the encoder adds
 //! it), so `dsgw_smpp_pdus` encodes as `dsgw_smpp_pdus_total`.
 
-use core::{fmt::Debug, hash::Hash};
+use core::{
+    fmt,
+    fmt::{Debug, Write as _},
+    hash::Hash,
+};
 
 use dsgw_smpp_codec::KnownCommand;
 use prometheus_client::{
-    encoding::{EncodeLabelSet, EncodeLabelValue, text},
+    encoding::{EncodeLabelKey, EncodeLabelSet, EncodeLabelValue, LabelSetEncoder, text},
     metrics::{counter::Counter, family::Family, gauge::Gauge, info::Info},
     registry::Registry,
 };
@@ -30,6 +34,17 @@ pub enum Direction {
     Outbound,
     /// SMSC to gateway (inbound).
     Inbound,
+}
+
+impl fmt::Display for Direction {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Outbound => "outbound",
+            Self::Inbound => "inbound",
+        };
+        f.write_str(name)
+    }
 }
 
 /// An SMPP command label value.
@@ -78,6 +93,34 @@ pub enum Command {
     CancelBroadcastSm,
     /// A vendor or future command id.
     Other,
+}
+
+impl fmt::Display for Command {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::GenericNack => "generic_nack",
+            Self::BindReceiver => "bind_receiver",
+            Self::BindTransmitter => "bind_transmitter",
+            Self::QuerySm => "query_sm",
+            Self::SubmitSm => "submit_sm",
+            Self::DeliverSm => "deliver_sm",
+            Self::Unbind => "unbind",
+            Self::ReplaceSm => "replace_sm",
+            Self::CancelSm => "cancel_sm",
+            Self::BindTransceiver => "bind_transceiver",
+            Self::Outbind => "outbind",
+            Self::EnquireLink => "enquire_link",
+            Self::SubmitMulti => "submit_multi",
+            Self::AlertNotification => "alert_notification",
+            Self::DataSm => "data_sm",
+            Self::BroadcastSm => "broadcast_sm",
+            Self::QueryBroadcastSm => "query_broadcast_sm",
+            Self::CancelBroadcastSm => "cancel_broadcast_sm",
+            Self::Other => "other",
+        };
+        f.write_str(name)
+    }
 }
 
 /// Maps a [`KnownCommand`] onto its [`Command`] label value.
@@ -227,13 +270,33 @@ pub enum StoreOp {
 }
 
 /// The `direction` and `command` labels of `dsgw_smpp_pdus_total`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct PduLabels {
     /// The SMPP direction.
     pub direction: Direction,
     /// The SMPP command.
     pub command: Command,
+}
+
+impl EncodeLabelSet for PduLabels {
+    #[inline]
+    fn encode(&self, encoder: &mut LabelSetEncoder<'_>) -> Result<(), fmt::Error> {
+        let mut direction_encoder = encoder.encode_label();
+        let mut direction_key = direction_encoder.encode_label_key()?;
+        EncodeLabelKey::encode(&"direction", &mut direction_key)?;
+        let mut direction_value = direction_key.encode_label_value()?;
+        write!(direction_value, "{}", self.direction)?;
+        direction_value.finish()?;
+
+        let mut command_encoder = encoder.encode_label();
+        let mut command_key = command_encoder.encode_label_key()?;
+        EncodeLabelKey::encode(&"command", &mut command_key)?;
+        let mut command_value = command_key.encode_label_value()?;
+        write!(command_value, "{}", self.command)?;
+        command_value.finish()?;
+        Ok(())
+    }
 }
 
 /// The `line` and `result` labels of `dsgw_smpp_submit_total`.

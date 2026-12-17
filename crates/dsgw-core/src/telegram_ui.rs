@@ -1,0 +1,5 @@
+//! Telegram ingestion, commands, rendering, reactions and Retry (todo 31):
+//! `TelegramMessenger` over `dsgw_telegram::BotClient`, `UpdateIngest`,
+//! the `/sms` commands and the Retry callback (plan §R6.4-§R6.9).
+//!
+//! Module body filled by todo 31.

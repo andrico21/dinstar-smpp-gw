@@ -183,7 +183,12 @@ pub fn receipt_acceptd() -> Bytes {
     let payload = gsm7(text);
     fields.sm_length = u8::try_from(payload.len()).unwrap_or(u8::MAX);
     fields.short_message = Bytes::copy_from_slice(&payload);
-    encode_fixture(&deliver_command(5_u32, fields, Vec::new()))
+    // The `message_state` TLV (0x0427): 6 = ACCEPTED (§R4.12, Table 4-50).
+    let tlvs = vec![Tlv::new(
+        TlvTag::Known(KnownTag::MessageState),
+        Bytes::from_static(&[6_u8]),
+    )];
+    encode_fixture(&deliver_command(5_u32, fields, tlvs))
 }
 
 /// A canonical delivery receipt `deliver_sm` frame for the DELIVRD state:
@@ -197,7 +202,12 @@ pub fn receipt_delivrd() -> Bytes {
     let payload = gsm7(text);
     fields.sm_length = u8::try_from(payload.len()).unwrap_or(u8::MAX);
     fields.short_message = Bytes::copy_from_slice(&payload);
-    encode_fixture(&deliver_command(6_u32, fields, Vec::new()))
+    // The `message_state` TLV (0x0427): 2 = DELIVERED (§R4.12, Table 4-50).
+    let tlvs = vec![Tlv::new(
+        TlvTag::Known(KnownTag::MessageState),
+        Bytes::from_static(&[2_u8]),
+    )];
+    encode_fixture(&deliver_command(6_u32, fields, tlvs))
 }
 
 /// A canonical `alert_notification` frame: `source_addr` 56982337484,

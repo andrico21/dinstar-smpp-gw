@@ -13,3 +13,41 @@ version = "0.1.0"
 
 [lints]
 workspace = true
+
+[features]
+# Test fakes (`src/fakes.rs`) compiled into the library, for the `dsgw-fakes`
+# bin (todo 38) and downstream test harnesses.
+test-fakes = []
+
+[dependencies]
+arc-swap = "1.9.5"
+base64 = { version = "0.23.1", features = ["std"] }
+bytes = { version = "1.12.2", features = ["std"] }
+dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
+dsgw-smpp = { version = "0.1.0", path = "../dsgw-smpp" }
+dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
+dsgw-sms = { version = "0.1.0", path = "../dsgw-sms" }
+dsgw-store = { version = "0.1.0", path = "../dsgw-store" }
+dsgw-telegram = { version = "0.1.0", path = "../dsgw-telegram" }
+dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
+getrandom = { version = "0.4.4", features = ["std"] }
+jiff = { version = "1.1.1", features = ["std", "tzdb-bundle-always"] }
+serde = { version = "1.0.230", features = ["derive", "std"] }
+serde_json = { version = "1.0.157", features = ["std"] }
+thiserror = { version = "2.0.21", features = ["std"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
+tracing = { version = "0.1.45", features = ["std", "attributes"] }
+uuid = { version = "1.29.3", features = ["v7", "std"] }
+
+[dev-dependencies]
+dsgw-harden = { version = "0.1.0", path = "../dsgw-harden" }
+dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
+proptest = { version = "1.12.0", features = ["std"] }
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { workspace = true }
+serde_json = { version = "1.0.157", features = ["std"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "test-util"] }
+tracing-subscriber = { version = "0.3.24", features = ["std", "fmt", "registry"] }

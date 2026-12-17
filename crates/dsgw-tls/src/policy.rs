@@ -26,6 +26,7 @@ use rustls::{
     version::{TLS12, TLS13},
 };
 use rustls_pki_types::pem::PemObject as _;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     TlsError,
@@ -36,20 +37,24 @@ use crate::{
 ///
 /// `Tls13` is the default (TLS 1.3 only). `Tls12` adds TLS 1.2 with the
 /// ECDHE cipher suites, needed for some syslog collectors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
+#[serde(rename_all = "lowercase")]
 pub enum Tls12 {
     /// TLS 1.2 and TLS 1.3, with the ECDHE cipher suites.
+    #[serde(rename = "1.2")]
     Tls12,
     /// TLS 1.3 only.
+    #[serde(rename = "1.3")]
     Tls13,
 }
 
 /// The post-quantum key-exchange policy (plan §R9.2).
 ///
 /// Pure `MLKEM768`/`MLKEM1024` are never offered.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
+#[serde(rename_all = "lowercase")]
 pub enum PqMode {
     /// The three ML-KEM hybrids only: a server without hybrid support fails.
     Require,
@@ -62,19 +67,21 @@ pub enum PqMode {
 
 /// The root-of-trust source for server-certificate verification
 /// (plan §R9.4).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
+#[serde(rename_all = "lowercase")]
 pub enum Roots {
     /// The bundled `webpki-roots` trust anchors.
     Webpki,
     /// A PEM file that replaces the bundled anchors.
     File(PathBuf),
     /// The bundled anchors plus a PEM file.
+    #[serde(rename = "webpki+file")]
     WebpkiPlusFile(PathBuf),
 }
 
 /// A client certificate and key for mutual TLS (plan §R9.4, syslog mTLS).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ClientAuth {
     /// The PEM file holding the client certificate chain.
     cert: PathBuf,
@@ -106,7 +113,7 @@ impl ClientAuth {
 }
 
 /// The full crypto policy for one endpoint (plan §R9).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TlsPolicy {
     /// The minimum TLS protocol version.
@@ -203,7 +210,7 @@ pub fn client_config(
         .map_err(|source| TlsError::Config { source })?
         .with_root_certificates(roots);
 
-    let config = match &policy.client_auth {
+    let mut config = match &policy.client_auth {
         Some(client_auth) => {
             let (certs, key) = load_client_auth(client_auth)?;
             builder
@@ -212,6 +219,7 @@ pub fn client_config(
         }
         None => builder.with_no_client_auth(),
     };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))
 }

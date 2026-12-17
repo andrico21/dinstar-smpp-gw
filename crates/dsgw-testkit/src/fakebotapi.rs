@@ -153,6 +153,8 @@ struct Shared {
     default_response: Mutex<Value>,
     /// Notified after every recorded request.
     recorded: Notify,
+    /// Notified to shut the server down gracefully.
+    shutdown: Notify,
     /// The outcome of the server task, resolved when it finishes.
     done: Mutex<Option<oneshot::Receiver<Result<(), FakeBotApiError>>>>,
 }
@@ -214,6 +216,7 @@ impl FakeBotApi {
             responses: Mutex::new(HashMap::new()),
             default_response: Mutex::new(json!({ "ok": true, "result": [] })),
             recorded: Notify::new(),
+            shutdown: Notify::new(),
             done: Mutex::new(Some(done_rx)),
         });
         let task_shared = Arc::clone(&shared);
@@ -315,6 +318,13 @@ impl FakeBotApi {
             .await
             .map_err(|_err| FakeBotApiError::ServerVanished)?
     }
+
+    /// Shuts the server down gracefully: the listener stops accepting and
+    /// [`done`](Self::done) resolves with the server outcome.
+    #[inline]
+    pub fn shutdown(&self) {
+        self.shared.shutdown.notify_one();
+    }
 }
 
 /// A deadline `Instant` for the `checked_add` fallback (never reached).
@@ -336,11 +346,17 @@ where
 ///
 /// Propagates the listener's [`FakeBotApiError::Server`] errors.
 async fn run_server(listener: TcpListener, shared: Arc<Shared>) -> Result<(), FakeBotApiError> {
-    let state = AppState { shared };
+    let state = AppState {
+        shared: Arc::clone(&shared),
+    };
     let app = Router::new()
         .route("/bot{token}/{method}", post(handle))
         .with_state(state);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shared.shutdown.notified().await;
+        })
+        .await?;
     Ok(())
 }
 

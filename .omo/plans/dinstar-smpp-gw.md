@@ -1598,7 +1598,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | test(testkit): scriptable fake SMSC and fake Bot API
   Recommended task executor category: unspecified-low.
 
-- [ ] 22. `dsgw-core` configuration model, validation, isolation and authorization rules
+- [x] 22. `dsgw-core` configuration model, validation, isolation and authorization rules
   What to do / Must NOT do:
   - TDD in `crates/dsgw-core/src/config.rs`, `model.rs`, `authz.rs`, `resolve.rs`:
     - config structs exactly per §R12 (`deny_unknown_fields`), with domain newtypes (`LineId`, `PortIndex`, `TgUserId`, `DigitString`, `DurationStr`);

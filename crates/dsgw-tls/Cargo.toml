@@ -12,6 +12,7 @@ authors.workspace = true
 version = "0.1.0"
 
 [dependencies]
+serde = { version = "1.0.230", features = ["derive", "std"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }

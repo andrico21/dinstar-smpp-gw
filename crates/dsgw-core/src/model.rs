@@ -1,0 +1,401 @@
+//! Domain model: newtypes, entities, destinations, renderings and the
+//! transport/messenger seam types (plan §R6.1, §R19).
+//!
+//! Pure data: no I/O. [`Destination`] and [`DestinationKey`] are the
+//! isolation unit (D4): every inbound SMS is delivered to exactly one
+//! destination, and a paused destination stops deliveries for one line only.
+
+use core::fmt::{Debug, Formatter, Result as FmtResult};
+
+use dsgw_smpp_codec::{CommandStatus, DeliverSm};
+use dsgw_sms::{Address, SmsText};
+use serde::{Deserialize, Serialize, de::Error as DeError};
+use tokio::sync::{mpsc, mpsc::error::TrySendError};
+use uuid::Uuid;
+
+use crate::config::{DigitString, LineId, PortIndex, TgUserId};
+
+/// A SIM line as configured (`[[lines]]`, plan §R6.1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Line {
+    /// The line identifier.
+    pub id: LineId,
+    /// The ESME port index (0..=31).
+    pub port: PortIndex,
+    /// The human-readable label (Telegram topic name, `/lines`).
+    pub label: String,
+    /// The line MSISDN, when the device reports one (inbound line
+    /// resolution `destination-addr`).
+    pub msisdn: Option<String>,
+    /// The SMS Routing prefix steering prefix (0..=8 digits).
+    pub routing_prefix: DigitString,
+    /// The owning Telegram user.
+    pub owner: TgUserId,
+    /// Whether the line may send at all.
+    pub send_enabled: bool,
+    /// The per-day send cap for this line.
+    pub daily_send_cap: u32,
+    /// The national-8 to `+7` rewrite knob (§R5.6).
+    pub national_prefix_8_to_plus7: bool,
+}
+
+/// A configured Telegram user (`[[telegram.users]]`, plan §R6.1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct TelegramUser {
+    /// The Telegram user id.
+    pub id: TgUserId,
+    /// The display name.
+    pub name: String,
+    /// The lines bound to this user.
+    pub lines: Vec<LineId>,
+    /// Whether the user may select a line with `/sms @<line-id>`.
+    pub may_select_line: bool,
+    /// The allowed destination prefixes (`+` digits; empty = may not send).
+    pub allowed_destination_prefixes: Vec<String>,
+    /// The per-minute send rate limit.
+    pub per_minute: u32,
+    /// The per-day send cap.
+    pub per_day: u32,
+}
+
+/// How a destination chat is used (plan §R6.1).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "lowercase")]
+pub enum ChatMode {
+    /// A private chat with the user (`chat_id == user id`).
+    Direct,
+    /// A forum supergroup (`chat_id < 0`).
+    Forum,
+}
+
+/// A delivery destination: one user's view of one line (plan §R6.1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Destination {
+    /// The owning Telegram user.
+    pub user: TgUserId,
+    /// The SIM line.
+    pub line: LineId,
+    /// The Telegram chat id.
+    pub chat_id: i64,
+    /// The chat mode.
+    pub mode: ChatMode,
+    /// Whether this destination is the default for a shared chat.
+    pub default_for_chat: bool,
+    /// Whether the chat may be shared between destinations.
+    pub allow_shared_chat: bool,
+    /// Extra chat members allowed by the membership guard (plan §R6.8).
+    pub allowed_extra_member_ids: Vec<TgUserId>,
+}
+
+impl Destination {
+    /// The stable identity of this destination (the paused registry key).
+    #[must_use]
+    #[inline]
+    pub fn key(&self) -> DestinationKey {
+        DestinationKey {
+            user: self.user,
+            line: self.line.clone(),
+            chat_id: self.chat_id,
+        }
+    }
+}
+
+/// The identity of a destination: user, line and chat (plan §R6.1).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct DestinationKey {
+    /// The owning Telegram user.
+    pub user: TgUserId,
+    /// The SIM line.
+    pub line: LineId,
+    /// The Telegram chat id.
+    pub chat_id: i64,
+}
+
+/// A conversation: one correspondent on one line (plan §R6.1).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct Conversation {
+    /// The SIM line.
+    pub line: LineId,
+    /// The correspondent address.
+    pub remote: Address,
+    /// The owning Telegram user.
+    pub owner: TgUserId,
+    /// The forum topic id, when the conversation lives in a forum.
+    pub topic_id: Option<i32>,
+    /// The last activity timestamp (UTC).
+    pub last_activity: jiff::Timestamp,
+    /// Whether the conversation keeps message history (opt-in).
+    pub history_opt_in: bool,
+}
+
+/// A rendered inbound SMS ready for Telegram (plan §R6.6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct InboundRender {
+    /// The rendered text (plain, no `parse_mode`).
+    pub text: SmsText,
+    /// The forum topic name (`<full number or sender>`, at most 128 chars).
+    pub topic_name: String,
+    /// The number of missing segments, when the message is partial.
+    pub segments_missing: Option<(u32, u32)>,
+}
+
+/// The Telegram message ids returned for a delivered inbound SMS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct DeliveryIds {
+    /// The chat the message was delivered to.
+    pub chat_id: i64,
+    /// The delivered message id.
+    pub message_id: i32,
+}
+
+/// An outbound SMS request handed to a [`crate::transport::DeviceTransport`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OutboundSms {
+    /// The outbound row id.
+    pub outbound_id: Uuid,
+    /// The SIM line.
+    pub line: LineId,
+    /// The destination number.
+    pub destination: MsisdnE164,
+    /// The message text.
+    pub text: SmsText,
+    /// The segment index (1-based).
+    pub segment: u32,
+    /// The total segment count.
+    pub segments_total: u32,
+    /// The concatenation reference, when the message is multipart.
+    pub udh_ref: Option<u16>,
+}
+
+/// The SMPP submission of one segment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct SubmitReceipt {
+    /// The SMSC message id.
+    pub message_id: String,
+}
+
+/// A decoded inbound PDU as the transport delivers it (plan §R19).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct RawDeliver {
+    /// The decoded `deliver_sm` body.
+    pub pdu: DeliverSm,
+    /// The line the PDU arrived on.
+    pub line: LineId,
+}
+
+/// The acknowledgement handle of one inbound PDU (plan §R4.13).
+///
+/// Dropping the handle without calling [`AckHandle::ok`],
+/// [`AckHandle::temp_error`] or [`AckHandle::status`] sends
+/// `ESME_RX_T_APPN` (0x64): the MC retries.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct AckHandle {
+    /// The acknowledgement channel of the session.
+    sender: mpsc::Sender<CommandStatus>,
+}
+
+impl Debug for AckHandle {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str("AckHandle")
+    }
+}
+
+impl AckHandle {
+    /// Builds an acknowledgement handle over `sender`.
+    #[must_use]
+    #[inline]
+    pub const fn new(sender: mpsc::Sender<CommandStatus>) -> Self {
+        Self { sender }
+    }
+
+    /// Acknowledges with `ESME_ROK`.
+    #[inline]
+    pub fn ok(&self) {
+        let _result: Result<(), TrySendError<CommandStatus>> = self
+            .sender
+            .try_send(CommandStatus::from_raw(0x0000_0000_u32));
+    }
+
+    /// Acknowledges with `ESME_RTMPERROR` (0x64, temporary failure).
+    #[inline]
+    pub fn temp_error(&self) {
+        let _result: Result<(), TrySendError<CommandStatus>> = self
+            .sender
+            .try_send(CommandStatus::from_raw(0x0000_0064_u32));
+    }
+
+    /// Acknowledges with an explicit status.
+    #[inline]
+    pub fn status(&self, status: u32) {
+        let _result: Result<(), TrySendError<CommandStatus>> =
+            self.sender.try_send(CommandStatus::from_raw(status));
+    }
+}
+
+/// The connection state of a device transport (plan §R7.4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TransportState {
+    /// Not connected.
+    Disconnected,
+    /// Connecting (TCP/TLS).
+    Connecting,
+    /// Binding.
+    Binding,
+    /// Bound; `tlvs_allowed` reflects the `bind_resp` TLV rule.
+    Bound {
+        /// Whether the peer allowed TLVs (`bind_resp` carried
+        /// `sc_interface_version`).
+        tlvs_allowed: bool,
+    },
+    /// Unbinding.
+    Unbinding,
+}
+
+/// An event from a device transport (plan §R19).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum TransportEvent {
+    /// An inbound `deliver_sm` with its acknowledgement handle.
+    Deliver {
+        /// The decoded PDU and its line.
+        raw: Box<RawDeliver>,
+        /// The acknowledgement handle.
+        ack: AckHandle,
+    },
+    /// The connection state changed.
+    StateChanged(TransportState),
+}
+
+/// A submission failure (plan §R7.1, §R19).
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SubmitError {
+    /// A definite non-OK `command_status`.
+    #[error("rejected with status {0:#010x}")]
+    Rejected(u32),
+    /// `ESME_RTHROTTLED`: the MC asked the ESME to slow down.
+    #[error("throttled by the MC")]
+    Throttled,
+    /// The outcome is unknown (connection lost mid-submit).
+    #[error("ambiguous: {0}")]
+    Ambiguous(String),
+    /// The session is not bound.
+    #[error("session not bound")]
+    NotBound,
+}
+
+/// A delivery failure towards Telegram (plan §R7.3).
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DeliverError {
+    /// A retryable Telegram error (backoff, then retry).
+    #[error("retryable Telegram error: {0}")]
+    Retryable(String),
+    /// A permanent Telegram error.
+    #[error("permanent Telegram error: {0}")]
+    Permanent(String),
+}
+
+/// The E.164 destination of an outbound SMS (plan §R6.4).
+///
+/// Newtype over [`dsgw_sms::MsisdnE164`] so the core crate owns its own
+/// `Serialize`/`Deserialize` and masked `Debug` without touching the SMS
+/// crate's public API.
+#[derive(Clone, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub struct MsisdnE164 {
+    /// The wrapped SMS-crate MSISDN.
+    inner: dsgw_sms::MsisdnE164,
+}
+
+impl MsisdnE164 {
+    /// Parses and validates an E.164 MSISDN.
+    ///
+    /// # Errors
+    ///
+    /// [`ModelError::NotE164`] when the input is not a `+` followed by
+    /// 1..=15 digits with the first digit 1-9.
+    #[inline]
+    pub fn parse(input: &str) -> Result<Self, ModelError> {
+        dsgw_sms::MsisdnE164::parse(input)
+            .map_err(|_parse_error| ModelError::NotE164 {
+                input: input.to_owned(),
+            })
+            .map(|inner| Self { inner })
+    }
+
+    /// The full E.164 string, leading `+` included.
+    #[must_use]
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.inner.as_str()
+    }
+
+    /// The digits after the `+`.
+    #[must_use]
+    #[inline]
+    pub fn digits(&self) -> &str {
+        self.inner.digits()
+    }
+
+    /// The masked form (§R11.3).
+    #[must_use]
+    #[inline]
+    pub fn masked(&self) -> String {
+        self.inner.masked()
+    }
+}
+
+impl Debug for MsisdnE164 {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(&self.masked())
+    }
+}
+
+impl Serialize for MsisdnE164 {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for MsisdnE164 {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(DeError::custom)
+    }
+}
+
+/// Model-level errors (plan §R6).
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ModelError {
+    /// The input is not a `+` followed by 1..=15 digits, first digit 1-9.
+    #[error("not an E.164 MSISDN: {input:?}")]
+    NotE164 {
+        /// The offending input.
+        input: String,
+    },
+}

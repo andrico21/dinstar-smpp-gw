@@ -1,0 +1,79 @@
+Todo 22: dsgw-core — configuration model, validation, isolation and authorization rules
+========================================================================================
+
+Date: 2026-12-17
+Crate: dsgw-core
+Files: crates/dsgw-core/src/{lib,facade,config,model,authz,resolve,inbound,
+       transport,messenger,paused,wake,audit,fakes,transport_smpp,
+       outbound,dlr,telegram_ui,guard,retention,tests}.rs,
+       crates/dsgw-core/Cargo.toml, deploy/config.example.toml
+
+Gates
+-----
+cargo nextest run -p dsgw-core --no-fail-fast
+  -> 221 tests run: 221 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-core -p dsgw-tls -p dsgw-observe -p dsgw-testkit
+  -> 271 tests run: 271 passed, 0 skipped  (exit 0)
+
+cargo clippy -p dsgw-core --all-targets -- -D warnings        -> exit 0
+cargo clippy -p dsgw-tls  --all-targets -- -D warnings        -> exit 0
+cargo clippy -p dsgw-observe --all-targets -- -D warnings     -> exit 0
+cargo clippy -p dsgw-testkit --all-targets -- -D warnings     -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-core -p dsgw-tls \
+  -p dsgw-observe -p dsgw-testkit --no-deps                   -> exit 0
+cargo +nightly-2026-12-01 fmt --all                           -> exit 0
+cargo fmt --all --check                                       -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check                   -> exit 0
+python3 scripts/check-lint-policy.py                          -> exit 0 (a-f PASS, 217 expects)
+bash scripts/ci-local.sh --quick                              -> exit 0 (7/7 legs PASS)
+
+Implementation notes
+--------------------
+- config.rs: §R12 structs (deny_unknown_fields) with domain newtypes
+  (LineId, PortIndex, TgUserId, DigitString, DurationStr); validate()
+  implements §R6.2 + §R12 (forbidden [gateway] keys, prefix ambiguity,
+  shared-chat rules, port uniqueness, owner/line binding); parse_config
+  strips forbidden keys from the parsed toml::Table before deserialize.
+- authz.rs: authorize_outbound (§R6.4 order: user configured -> chat is a
+  destination -> resolve target -> line in user.lines + send_enabled ->
+  destination prefix -> per-minute/per-day user and per-day line caps ->
+  text non-empty + segments within max_segments); denial_message.
+- resolve.rs: resolve_target (§R6.5: line selection via @<line-id> with
+  may_select_line, conversation resolution, E.164 parsing, MissingText);
+  route_inbound (§R6.3).
+- model.rs: Line, TelegramUser, Destination, Conversation, OutboundSms,
+  RawDeliver, SubmitReceipt, SubmitError, TransportEvent, TransportState,
+  MsisdnE164, InboundRender, DeliveryIds, DeliverError, AckHandle.
+- Seams (§R19): transport.rs (DeviceTransport trait + TransportEvent +
+  SubmitError), messenger.rs (Messenger trait + Reaction + RetryButton +
+  TopicId), paused.rs (PausedDestinations), wake.rs (DlrWake), audit.rs
+  (§R11.6 helpers), transport_smpp.rs (ack_status, session_state_name).
+- fakes.rs (cfg test/test-fakes): FakeTransport (scriptable submit incl.
+  Deferred with a synchronous release channel + in-flight set) and
+  FakeMessenger (scriptable deliver).
+- Doc-only modules filled by their owning todos: outbound, dlr,
+  telegram_ui, guard, retention.
+- deploy/config.example.toml: §R12 content; example_config_validates test.
+
+Cross-crate edits staged with this commit
+-----------------------------------------
+- crates/dsgw-tls/src/policy.rs: client_config sets alpn_protocols =
+  ["http/1.1"] (telegram is HTTP/1.1 JSON; reqwest rustls-tls does not set
+  ALPN on a preconfigured ClientConfig).
+- crates/dsgw-observe/src/metrics.rs: Display impls on Command/Direction +
+  manual EncodeLabelSet for PduLabels (snake_case label values).
+- crates/dsgw-observe/src/syslog.rs: EventField/EventFields constructors.
+- crates/dsgw-testkit/src/fakebotapi.rs: graceful shutdown (Notify +
+  with_graceful_shutdown) so done() resolves; shutdown() method.
+- crates/dsgw-testkit/src/fixtures.rs: message_state TLV (0x0427).
+
+QA failure scenarios
+--------------------
+- A config with key [gateway] admin_password_file -> ConfigViolation::
+  ForbiddenKey (forbidden_keys_in test).
+- /sms @work with may_select_line=false -> Denial::LineSelectionDisabled.
+- Empty text -> Denial::MissingText (resolve_target) / EmptyText (authz
+  after a non-empty resolve).
+- A line not bound to the user -> Denial::LineNotBound.
+- A destination prefix not allowed -> Denial::PrefixNotAllowed.
+- An empty prefix list -> Denial::SendingDisabled.

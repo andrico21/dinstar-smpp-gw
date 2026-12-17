@@ -231,6 +231,15 @@ pub struct EventField<'value> {
     pub value: &'value str,
 }
 
+impl<'value> EventField<'value> {
+    /// Builds an [`EventField`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(key: &'value str, value: &'value str) -> Self {
+        Self { key, value }
+    }
+}
+
 /// The event fields of one syslog message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -241,6 +250,23 @@ pub struct EventFields<'event> {
     pub pid: &'event str,
     /// The event fields (`key=value` pairs in the `MSG`).
     pub fields: &'event [EventField<'event>],
+}
+
+impl<'event> EventFields<'event> {
+    /// Builds an [`EventFields`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        target: &'event str,
+        pid: &'event str,
+        fields: &'event [EventField<'event>],
+    ) -> Self {
+        Self {
+            target,
+            pid,
+            fields,
+        }
+    }
 }
 
 /// Formats one RFC 5424 syslog line (plan §R11.2).
