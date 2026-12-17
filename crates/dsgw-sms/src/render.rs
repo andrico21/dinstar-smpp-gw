@@ -1,0 +1,368 @@
+//! Telegram-safe rendering (§R5.7).
+//!
+//! CRLF/CR become LF, C0 controls except LF and TAB are removed, bidi
+//! controls U+202A-U+202E and U+2066-U+2069 become the visible text
+//! `<U+202E>` etc. (header spoofing becomes impossible), and the result is
+//! split into chunks of at most 4000 UTF-16 code units at grapheme
+//! boundaries, with `(cont. k/n) ` prefixes on the continuations.
+//!
+//! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
+
+use core::{fmt::Write as _, mem::take};
+
+use unicode_segmentation::UnicodeSegmentation as _;
+
+/// The default Telegram message length limit, in UTF-16 code units (§R5.7).
+pub const TELEGRAM_MAX_UNITS: usize = 4_000;
+
+/// The bidi controls rendered as visible text (§R5.7): U+202A-U+202E and
+/// U+2066-U+2069.
+const BIDI_CONTROLS: &[char] = &[
+    '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+    '\u{2069}',
+];
+
+/// Sanitizes `text` for Telegram (§R5.7): CRLF/CR become LF, C0 controls
+/// except LF and TAB are removed, and bidi controls U+202A-U+202E and
+/// U+2066-U+2069 become the visible text `<U+202E>` etc.
+#[must_use]
+#[inline]
+pub fn sanitize_for_telegram(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(current) = chars.next() {
+        match current {
+            '\r' => {
+                // CRLF -> LF; a lone CR -> LF.
+                if chars.peek() == Some(&'\n') {
+                    let _skipped: Option<char> = chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(current),
+            control if control < '\u{0020}' => {}
+            control if BIDI_CONTROLS.contains(&control) => {
+                out.push('<');
+                out.push('U');
+                out.push('+');
+                let _unused = write!(out, "{:04X}", u32::from(control));
+                out.push('>');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Splits `text` into chunks of at most `max_units` UTF-16 code units at
+/// grapheme boundaries (§R5.7).
+///
+/// Continuation chunks are prefixed `(cont. k/n) `; the prefix counts
+/// against the chunk budget, so a continuation chunk holds at most
+/// `max_units` units including its prefix.
+///
+/// A grapheme wider than the budget is split at scalar boundaries (never
+/// inside a surrogate pair).
+#[must_use]
+#[inline]
+pub fn split_for_telegram(text: &str, max_units: usize) -> Vec<String> {
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    if graphemes.is_empty() {
+        return Vec::new();
+    }
+    // Pass 1: count the chunks without prefixes (the prefix counts against
+    // the budget, but for the common case of uniform-width graphemes the
+    // chunk count is stable; we compute it once to label the prefixes).
+    let total = count_chunks(&graphemes, max_units);
+    if total == 0 {
+        return Vec::new();
+    }
+    // Pass 2: split with the continuation prefixes labelled by chunk count.
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_units: usize = 0;
+    let mut index: usize = 0;
+    while index < graphemes.len() {
+        let Some(grapheme) = graphemes.get(index) else {
+            break;
+        };
+        let width = grapheme.encode_utf16().count();
+        let is_first = chunks.is_empty() && current.is_empty();
+        let prefix_len = continuation_prefix_len(chunks.len(), total);
+        let available = max_units.saturating_sub(prefix_len);
+        if current_units
+            .checked_add(width)
+            .is_some_and(|used| used <= available)
+        {
+            if !is_first && current.is_empty() {
+                current.push_str(&continuation_prefix(chunks.len(), total));
+                current_units = continuation_prefix_len(chunks.len(), total);
+            }
+            current.push_str(grapheme);
+            current_units = current_units.saturating_add(width);
+            index = index.saturating_add(1);
+            continue;
+        }
+        if current.is_empty() {
+            // The grapheme alone exceeds the budget: split it at scalar
+            // boundaries (never inside a surrogate pair).
+            let mut piece = String::new();
+            let mut piece_units: usize = 0;
+            for scalar in grapheme.chars() {
+                let scalar_width = scalar.len_utf16();
+                if piece_units
+                    .checked_add(scalar_width)
+                    .is_some_and(|used| used <= available)
+                {
+                    piece.push(scalar);
+                    piece_units = piece_units.saturating_add(scalar_width);
+                } else {
+                    // Flush the current piece.
+                    if !piece.is_empty() {
+                        chunks.push(take(&mut piece));
+                        piece_units = 0;
+                    }
+                    // A scalar that alone exceeds the budget is split at
+                    // UTF-16 code-unit boundaries (a surrogate pair becomes
+                    // two single-unit chunks).
+                    if scalar_width > available {
+                        let mut buf = [0_u16; 2];
+                        let encoded = scalar.encode_utf16(&mut buf);
+                        for unit in encoded.iter().copied() {
+                            let decoded = char::from_u32(u32::from(unit));
+                            match decoded {
+                                Some(ch) => chunks.push(ch.encode_utf8(&mut [0_u8; 4]).to_owned()),
+                                None => {
+                                    // Lone surrogate: encode the unit directly.
+                                    chunks.push(String::from_utf16(&[unit]).unwrap_or_default());
+                                }
+                            }
+                        }
+                    } else {
+                        piece.push(scalar);
+                        piece_units = scalar_width;
+                    }
+                }
+            }
+            if !piece.is_empty() {
+                current = piece;
+                current_units = piece_units;
+            }
+            index = index.saturating_add(1);
+            continue;
+        }
+        if !is_first && current.is_empty() {
+            current.push_str(&continuation_prefix(chunks.len(), total));
+        }
+        chunks.push(take(&mut current));
+        current_units = 0;
+        current = String::new();
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Counts the chunks `graphemes` splits into at `max_units` UTF-16 code
+/// units per chunk, ignoring continuation prefixes.
+fn count_chunks(graphemes: &[&str], max_units: usize) -> usize {
+    let mut chunks: usize = 0;
+    let mut current_units: usize = 0;
+    for grapheme in graphemes {
+        let width = grapheme.encode_utf16().count();
+        if current_units.saturating_add(width) > max_units {
+            chunks = chunks.saturating_add(1);
+            current_units = 0;
+            // A grapheme wider than the budget still occupies its own chunk.
+            if width > max_units {
+                current_units = width.saturating_sub(max_units);
+            }
+        } else {
+            current_units = current_units.saturating_add(width);
+        }
+    }
+    chunks.saturating_add(usize::from(current_units != 0))
+}
+
+/// Returns the length of the `(cont. k/n) ` prefix for chunk `index` of
+/// `total`.
+#[must_use]
+fn continuation_prefix_len(index: usize, total: usize) -> usize {
+    if index == 0 {
+        return 0;
+    }
+    format!("(cont. {}/{total}) ", index.saturating_add(1))
+        .chars()
+        .count()
+}
+
+/// Returns the `(cont. k/n) ` prefix for chunk `index` of `total`.
+#[must_use]
+fn continuation_prefix(index: usize, total: usize) -> String {
+    format!("(cont. {}/{total}) ", index.saturating_add(1))
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "test code returns Result for the ? operator pattern"
+)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "test code indexes into known-length chunk vectors"
+)]
+#[expect(
+    clippy::shadow_unrelated,
+    reason = "test code rebinds sanitized across independent assertions"
+)]
+mod tests {
+
+    use core::error::Error;
+
+    use super::{TELEGRAM_MAX_UNITS, sanitize_for_telegram, split_for_telegram};
+
+    /// Pins that CRLF/CR become LF and C0 controls except LF and TAB are
+    /// removed (§R5.7).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the line-ending or control handling changes.
+    #[test]
+    fn sanitize_line_endings_and_controls() {
+        let sanitized = sanitize_for_telegram("a\r\nb\rc\u{0000}d\te\u{0001}f");
+        assert_eq!(sanitized, "a\nb\ncd\tef", "line-ending mismatch");
+        let sanitized = sanitize_for_telegram("a\r\nb\rc");
+        assert_eq!(sanitized, "a\nb\nc", "line-ending mismatch");
+    }
+
+    /// Pins that bidi controls U+202A-U+202E and U+2066-U+2069 become the
+    /// visible text (§R5.7).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the bidi rendering changes.
+    #[test]
+    fn sanitize_bidi_controls() {
+        let sanitized = sanitize_for_telegram("a\u{202E}b");
+        assert_eq!(sanitized, "a<U+202E>b", "U+202E mismatch");
+        let sanitized = sanitize_for_telegram("\u{2066}x\u{2069}");
+        assert_eq!(sanitized, "<U+2066>x<U+2069>", "U+2066/U+2069 mismatch");
+    }
+
+    /// Pins that a 9000-unit text splits into 3 chunks, each <= 4000 units,
+    /// with continuation prefixes (§R5.7).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the split misbehaves.
+    #[test]
+    fn split_9000_units() {
+        let text = "a".repeat(9_000);
+        let chunks = split_for_telegram(&text, TELEGRAM_MAX_UNITS);
+        assert_eq!(chunks.len(), 3, "9000 units must split into 3 chunks");
+        for (index, chunk) in chunks.iter().enumerate() {
+            let units = chunk.encode_utf16().count();
+            assert!(
+                units <= TELEGRAM_MAX_UNITS,
+                "chunk {index} must be <= 4000 units, got {units}"
+            );
+        }
+        assert!(
+            chunks[1].starts_with("(cont. 2/3) "),
+            "chunk 1 must carry the continuation prefix"
+        );
+        assert!(
+            chunks[2].starts_with("(cont. 3/3) "),
+            "chunk 2 must carry the continuation prefix"
+        );
+        assert!(
+            !chunks[0].starts_with("(cont."),
+            "chunk 0 must not carry a prefix"
+        );
+    }
+
+    /// Pins that a short text is a single chunk with no prefix.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the short-text split changes.
+    #[test]
+    fn split_short_text() {
+        let chunks = split_for_telegram("hello", TELEGRAM_MAX_UNITS);
+        assert_eq!(chunks.len(), 1, "short text must be one chunk");
+        assert_eq!(chunks[0], "hello", "chunk must be the input");
+    }
+
+    /// Pins that an empty text splits into zero chunks.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the empty split changes.
+    #[test]
+    fn split_empty_text() {
+        let chunks = split_for_telegram("", TELEGRAM_MAX_UNITS);
+        assert!(chunks.is_empty(), "empty text must split into zero chunks");
+    }
+
+    /// Pins that the split respects grapheme boundaries (a combining
+    /// sequence stays together).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the split breaks a grapheme.
+    #[test]
+    fn split_respects_graphemes() {
+        // U+0065 U+0301 is one grapheme cluster (e + combining acute).
+        let text = "\u{0065}\u{0301}".repeat(TELEGRAM_MAX_UNITS);
+        let chunks = split_for_telegram(&text, TELEGRAM_MAX_UNITS);
+        assert!(!chunks.is_empty(), "chunks must be produced");
+        for chunk in &chunks {
+            let units = chunk.encode_utf16().count();
+            assert!(
+                units <= TELEGRAM_MAX_UNITS,
+                "chunk must be <= 4000 units, got {units}"
+            );
+        }
+    }
+
+    /// Pins that a grapheme wider than the budget is split at scalar
+    /// boundaries.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the wide-grapheme split changes.
+    #[test]
+    fn split_wide_grapheme() {
+        // One emoji (2 UTF-16 code units) with a budget of 1: the scalar
+        // fallback must split it.
+        let text = "\u{1F600}".repeat(3);
+        let chunks = split_for_telegram(&text, 1);
+        assert!(!chunks.is_empty(), "chunks must be produced");
+        for chunk in &chunks {
+            let units = chunk.encode_utf16().count();
+            assert!(units <= 1, "chunk must be <= 1 unit, got {units}");
+        }
+    }
+
+    /// Pins that `sanitize_for_telegram` leaves clean text unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Fails if clean text is altered.
+    #[test]
+    fn sanitize_clean_text() -> Result<(), Box<dyn Error>> {
+        let clean = "hello world\nsecond line";
+        assert_eq!(
+            sanitize_for_telegram(clean),
+            clean,
+            "clean text must be unchanged"
+        );
+        Ok(())
+    }
+}

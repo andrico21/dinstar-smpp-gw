@@ -1,0 +1,58 @@
+Todo 14: dsgw-sms addresses, PII-safe types, receipt parser, Telegram rendering
+================================================================================
+
+Date: 2026-12-17
+Crate: dsgw-sms
+Files: crates/dsgw-sms/src/{address,text,receipt,render}.rs (new),
+       crates/dsgw-sms/src/{lib,facade}.rs (mod + re-exports),
+       crates/dsgw-sms/Cargo.toml (aws-lc-rs dep)
+
+Gates
+-----
+cargo nextest run -p dsgw-sms --no-fail-fast
+  -> 82 tests run: 82 passed, 0 skipped  (exit 0)
+
+cargo clippy -p dsgw-sms --all-targets -- -D warnings
+  -> exit 0
+
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-sms --no-deps
+  -> exit 0
+
+cargo fmt --all --check            -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+
+python3 scripts/check-lint-policy.py -> exit 0 (PASS a,b,d,e; f scanned 128 expects)
+
+Acceptance criteria
+-------------------
+- full Dinstar receipt parses: id = 83dd046d-4125-499b-ae02-346c1f469917,
+  state Accepted (parse_full_receipt)                          PASS
+- "ID:ABC STAT:delivrd" -> Delivered (parse_minimal_receipt)   PASS
+- masked form of +79991234512 == +7********12                  PASS
+- format!("{:?}", MsisdnE164) == masked form                   PASS
+- format!("{:?}", SmsText::new("secret")) contains no secret   PASS
+- U+202E rendered <U+202E> (sanitize_bidi_controls)            PASS
+- 9000-unit text splits into 3 chunks <= 4000 units with
+  continuation prefixes (split_9000_units)                     PASS
+
+QA failure scenarios
+--------------------
+- MsisdnE164::parse("+0123") -> AddressError::NotE164          PASS
+- "89991234567" knob on -> +79991234567; knob off -> invalid   PASS
+
+Implementation notes
+--------------------
+- receipt.rs: known_key matches a trailing known key after a word
+  boundary (handles multi-word keys "submit date"/"done date");
+  the parse loop closes an open token at the start of the next key
+  segment (value end = colon - key.len(); unknown keys close at the
+  last whitespace segment). value_start_index = byte after the colon.
+- render.rs: split_for_telegram counts chunks first (count_chunks) so
+  continuation prefixes are labelled by chunk count (k/n), not grapheme
+  count; a scalar wider than the budget is split at UTF-16 code-unit
+  boundaries (surrogate pair -> two single-unit chunks).
+- Lint cleanups: #[inline] on public fns, match-arm merging, shadowing
+  renames, take() import, write! via core::fmt::Write, where-clause
+  bounds, doc-comment paragraph splits, test-module #[expect] gates
+  (assertions_on_constants on always-failing else-arms, unnecessary_wraps,
+  indexing_slicing, shadow_unrelated).

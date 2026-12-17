@@ -15,6 +15,7 @@ version = "0.1.0"
 workspace = true
 
 [dependencies]
+aws-lc-rs = { workspace = true }
 thiserror = { workspace = true }
 unicode-segmentation = { workspace = true }
 

@@ -12,9 +12,13 @@
 )]
 #![expect(clippy::pub_use, reason = "public facade")]
 
+mod address;
 mod gsm7;
 mod reassembly;
+mod receipt;
+mod render;
 mod segment;
+mod text;
 mod ucs2;
 mod udh;
 
