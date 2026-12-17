@@ -994,7 +994,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 0 - bootstrap and spikes
 
-- [ ] 1. Bootstrap the strict workspace: git repo, manifests, lint profile, tooling configs, crate skeletons
+- [x] 1. Bootstrap the strict workspace: git repo, manifests, lint profile, tooling configs, crate skeletons
   What to do / Must NOT do:
   - `git init -b main` in `/home/andrico/dinstar-smpp-gw`.
   - `.gitignore`: `target/`, `docs/refs/`, `.codegraph/`, `.omo/run-continuation/`, `*.pem`, `*.key`, `secrets/`, `fuzz/target/`, `fuzz/corpus/*/` except the seed dirs, `fuzz/artifacts/`.
