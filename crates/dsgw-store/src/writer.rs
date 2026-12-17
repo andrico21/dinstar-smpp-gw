@@ -1,0 +1,1092 @@
+//! The single-writer actor thread (§R8.2): owns all write transactions.
+//!
+//! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
+
+use alloc::sync::Arc;
+use core::fmt::{self, Debug, Formatter};
+use std::sync::Mutex;
+
+use redb::{Database, ReadableTable as _, ReadableTableMetadata as _, WriteTransaction};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::{
+    envelope::{Envelope, open_bytes},
+    error::StoreError,
+    keyring::{DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY, DOMAIN_SMPP_MSGID, KeyRing},
+    records::{
+        DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord, OutboundState,
+        ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
+    },
+    store::{
+        ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
+        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, SweepPolicy, SweepReport,
+        TransitionOutcome, WriterCommand,
+    },
+    tables::{
+        CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_TABLE, META_TABLE,
+        META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE,
+        PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
+        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
+    },
+};
+
+/// The writer actor: receives commands, runs write transactions, replies.
+pub struct StoreWriter {
+    /// The database.
+    db: Arc<Mutex<Database>>,
+    /// The keys.
+    keyring: Arc<KeyRing>,
+}
+
+impl Debug for StoreWriter {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("StoreWriter { .. }")
+    }
+}
+
+impl StoreWriter {
+    /// Builds the writer.
+    #[must_use]
+    pub const fn new(db: Arc<Mutex<Database>>, keyring: Arc<KeyRing>) -> Self {
+        Self { db, keyring }
+    }
+
+    /// Runs the actor loop until a `Shutdown` command or a closed channel.
+    pub fn run(self, mut rx: mpsc::UnboundedReceiver<WriterCommand>) {
+        while let Some(command) = rx.blocking_recv() {
+            let shutdown = matches!(command.command, Command::Shutdown);
+            let result = self.execute(command.command);
+            drop(command.reply.send(result));
+            if shutdown {
+                break;
+            }
+        }
+    }
+
+    /// Executes one command in a write transaction.
+    fn execute(&self, command: Command) -> Result<CommandResult, StoreError> {
+        let db = self.db.lock().unwrap_or_else(|err| err.into_inner());
+        let txn = db.begin_write()?;
+        let result = self.execute_in_txn(&txn, command)?;
+        txn.commit()?;
+        Ok(result)
+    }
+
+    /// Executes one command inside an open write transaction.
+    fn execute_in_txn(
+        &self,
+        txn: &WriteTransaction,
+        command: Command,
+    ) -> Result<CommandResult, StoreError> {
+        match command {
+            Command::IngestUpdate {
+                offset,
+                action,
+                tg_replies,
+            } => self.ingest_update(txn, offset, action, tg_replies),
+            Command::Transition { id, from, to } => self.transition(txn, id, &from, to),
+            Command::RecordSegmentResult {
+                id,
+                segment,
+                message_id,
+                status,
+            } => self.record_segment_result(txn, id, segment, message_id, status),
+            Command::RecordDeliver { delivery } => self.record_deliver(txn, &delivery),
+            Command::ApplyReceipt {
+                key,
+                outbound_id,
+                segment,
+            } => self.apply_receipt(txn, &key, outbound_id, segment),
+            Command::ExpirePendingDlr { now } => self.expire_pending_dlr(txn, now),
+            Command::MarkInbound {
+                id,
+                from,
+                to,
+                retry_at,
+                tg_ids,
+            } => self.mark_inbound(txn, id, &from, to, retry_at, tg_ids),
+            Command::RecoverDelivering => self.recover_delivering(txn),
+            Command::TakeReassemblyPartial { key } => self.take_reassembly_partial(txn, &key),
+            Command::PersistThrottleResume {
+                id,
+                accepted_ids,
+                next_segment,
+                reference,
+                pause_started_at,
+                not_before,
+            } => self.persist_throttle_resume(
+                txn,
+                id,
+                accepted_ids,
+                next_segment,
+                reference,
+                pause_started_at,
+                not_before,
+            ),
+            Command::RecordMessageIds {
+                id,
+                segment,
+                message_id,
+            } => self.record_message_ids(txn, id, segment, &message_id),
+            Command::MapTgMessage {
+                chat,
+                msg_id,
+                conversation,
+            } => self.map_tg_message(txn, chat, msg_id, &conversation),
+            Command::MapTgTopic {
+                chat,
+                topic_id,
+                conversation,
+            } => self.map_tg_topic(txn, chat, topic_id, &conversation),
+            Command::AckTgOutbox { id } => self.ack_tg_outbox(txn, id),
+            Command::CheckAndIncrement { scopes, limits } => {
+                self.check_and_increment(txn, &scopes, &limits)
+            }
+            Command::NextUdh8Ref => self.next_udh8_ref(txn),
+            Command::NextUdh16Ref => self.next_udh16_ref(txn),
+            Command::RecordHistoryIfOptedIn { record, policy } => {
+                self.record_history_if_opted_in(txn, record, &policy)
+            }
+            Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
+            Command::Shutdown => Ok(CommandResult::Shutdown),
+        }
+    }
+
+    /// Inserts one Telegram outbox reply (§R6.4).
+    fn insert_tg_outbox(
+        &self,
+        txn: &WriteTransaction,
+        reply: &TgOutboxRecord,
+    ) -> Result<(), StoreError> {
+        let mut tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
+        let record = TgOutboxRecord {
+            schema: SCHEMA_VERSION,
+            id: reply.id,
+            chat: reply.chat,
+            text: reply.text.clone(),
+            reply_to: reply.reply_to,
+            keyboard: reply.keyboard.clone(),
+        };
+        let sealed = seal(self, "tg_outbox", reply.id.as_bytes(), &record)?;
+        drop(tg_outbox.insert(reply.id, sealed.as_slice())?);
+        Ok(())
+    }
+
+    /// Ingests one Telegram update atomically (§R6.4).
+    fn ingest_update(
+        &self,
+        txn: &WriteTransaction,
+        offset: i64,
+        action: IngestAction,
+        tg_replies: Vec<TgOutboxRecord>,
+    ) -> Result<CommandResult, StoreError> {
+        let mut meta = txn.open_table(META_TABLE)?;
+        drop(meta.insert(META_TG_OFFSET, offset.to_le_bytes().as_slice())?);
+        drop(meta);
+        match action {
+            IngestAction::None => {}
+            IngestAction::NewOutbound(request) => {
+                self.insert_outbound(txn, &request)?;
+            }
+            IngestAction::RetryCas { outbound_id, user } => {
+                self.retry_cas(txn, outbound_id, user)?;
+            }
+        }
+        for reply in tg_replies {
+            self.insert_tg_outbox(txn, &reply)?;
+        }
+        Ok(CommandResult::IngestUpdate)
+    }
+
+    /// Inserts one outbound row plus its blind index (§R6.4).
+    fn insert_outbound(
+        &self,
+        txn: &WriteTransaction,
+        request: &NewOutboundRequest,
+    ) -> Result<(), StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
+        let blind = self.keyring.blind(
+            DOMAIN_OUTBOUND_BY_TG,
+            &tg_key_bytes(request.chat, request.tg_message).as_slice(),
+        );
+        if outbound_by_tg.get(blind.as_slice())?.is_some() {
+            return Ok(());
+        }
+        let sealed = seal(
+            self,
+            "outbound",
+            request.record.id.as_bytes(),
+            &request.record,
+        )?;
+        drop(outbound.insert(request.record.id, sealed.as_slice())?);
+        drop(outbound_by_tg.insert(blind.as_slice(), request.record.id.as_bytes().as_slice())?);
+        Ok(())
+    }
+
+    /// The Retry compare-and-set `Unknown -> Pending` (§R6.7).
+    fn retry_cas(
+        &self,
+        txn: &WriteTransaction,
+        outbound_id: Uuid,
+        user: i64,
+    ) -> Result<(), StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", outbound_id.as_bytes())?
+        else {
+            return Ok(());
+        };
+        if existing.state != OutboundState::Unknown || existing.user != user {
+            return Ok(());
+        }
+        let mut record = existing;
+        record.state = OutboundState::Pending;
+        record.not_before = None;
+        let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
+        drop(outbound.insert(outbound_id, sealed.as_slice())?);
+        Ok(())
+    }
+
+    /// Transitions one outbound row (§R7.1).
+    fn transition(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        from: &[OutboundState],
+        to: OutboundState,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(mut record) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        };
+        if !from.contains(&record.state) {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        }
+        record.state = to;
+        if to.is_final() {
+            record.final_at = Some(jiff::Timestamp::now());
+        }
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+    }
+
+    /// Records one segment submit result (§R7.1).
+    fn record_segment_result(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        segment: u16,
+        message_id: Option<String>,
+        status: Option<u32>,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::SegmentResult);
+        };
+        let mut record = existing;
+        if let Some(message_id) = message_id {
+            record.message_ids.push(message_id);
+        }
+        if let Some(_status) = status {
+            record.state = OutboundState::Rejected;
+            record.final_at = Some(jiff::Timestamp::now());
+        }
+        let _ = segment;
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::SegmentResult)
+    }
+
+    /// Records one inbound delivery (§R4.13, §R4.14).
+    fn record_deliver(
+        &self,
+        txn: &WriteTransaction,
+        delivery: &DeliverRequest,
+    ) -> Result<CommandResult, StoreError> {
+        if let Some(receipt) = &delivery.receipt {
+            return self.record_receipt(txn, receipt, delivery);
+        }
+        if let Some(raw_pdu) = &delivery.raw_pdu {
+            return self.record_quarantine(txn, raw_pdu, delivery);
+        }
+        let Some(text) = &delivery.text else {
+            return Ok(CommandResult::Deliver(DeliverOutcome::Acknowledged));
+        };
+        self.record_inbound(txn, delivery, text)
+    }
+
+    /// Records a receipt into pending_dlr (§R4.12, §R8.6).
+    fn record_receipt(
+        &self,
+        txn: &WriteTransaction,
+        receipt: &ReceiptRecord,
+        delivery: &DeliverRequest,
+    ) -> Result<CommandResult, StoreError> {
+        let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+        let key = self
+            .keyring
+            .blind(DOMAIN_SMPP_MSGID, delivery.source.as_bytes());
+        let sealed = seal(self, "pending_dlr", &key, receipt)?;
+        drop(pending_dlr.insert(key.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored))
+    }
+
+    /// Records an undecodable PDU into quarantine (§R7.3).
+    fn record_quarantine(
+        &self,
+        txn: &WriteTransaction,
+        raw_pdu: &[u8],
+        delivery: &DeliverRequest,
+    ) -> Result<CommandResult, StoreError> {
+        let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
+        let id = Uuid::now_v7();
+        let record = crate::records::QuarantineRecord {
+            schema: SCHEMA_VERSION,
+            id,
+            raw_pdu: raw_pdu.to_vec(),
+            reason: "undecodable".to_owned(),
+            created_at: delivery.received_at,
+        };
+        let sealed = seal(self, "quarantine", id.as_bytes(), &record)?;
+        drop(quarantine.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::Deliver(DeliverOutcome::Quarantined(id)))
+    }
+
+    /// Records a decodable inbound message (§R4.13, §R4.14).
+    fn record_inbound(
+        &self,
+        txn: &WriteTransaction,
+        delivery: &DeliverRequest,
+        text: &str,
+    ) -> Result<CommandResult, StoreError> {
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
+        let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+
+        let dedup_key = self.keyring.blind(DOMAIN_DEDUP, &dedup_key_bytes(delivery));
+        if let Some(entry) =
+            read_blind_record::<DedupEntry>(self, &dedup, "inbound_dedup", &dedup_key)?
+            && entry.expires_at > delivery.received_at.as_second()
+        {
+            return Ok(CommandResult::Deliver(DeliverOutcome::Duplicate));
+        }
+
+        let backlog = inbound.len()?;
+        if backlog >= delivery.backlog_max {
+            return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
+        }
+
+        if let (Some(_ref), Some(total), Some(seq)) =
+            (delivery.udh_ref, delivery.udh_total, delivery.udh_seq)
+            && total > 1_u16
+            && seq < total
+        {
+            let part = crate::records::ReassemblyPart {
+                schema: SCHEMA_VERSION,
+                segment: seq,
+                total,
+                text: text.to_owned(),
+                received_at: delivery.received_at,
+            };
+            let reassembly_key = self
+                .keyring
+                .blind(DOMAIN_REASSEMBLY, &dedup_key_bytes(delivery));
+            let sealed = seal(self, "reassembly", &reassembly_key, &part)?;
+            drop(reassembly.insert(reassembly_key.as_slice(), sealed.as_slice())?);
+            return Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending));
+        }
+
+        let id = Uuid::now_v7();
+        let record = InboundRecord {
+            schema: SCHEMA_VERSION,
+            id,
+            line: delivery.line.clone(),
+            source: delivery.source.clone(),
+            destination: delivery.destination.clone(),
+            text: text.to_owned(),
+            state: InboundState::Stored,
+            created_at: delivery.received_at,
+            tg_ids: Vec::new(),
+            retry_at: None,
+            body_deleted: false,
+        };
+        let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
+        drop(inbound.insert(id, sealed.as_slice())?);
+
+        let entry = DedupEntry {
+            schema: SCHEMA_VERSION,
+            expires_at: delivery.received_at.as_second().saturating_add(
+                i64::try_from(delivery.dedup_ttl_secs).unwrap_or_else(|_| unreachable!()),
+            ),
+            id,
+        };
+        let sealed = seal(self, "inbound_dedup", &dedup_key, &entry)?;
+        drop(dedup.insert(dedup_key.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::Deliver(DeliverOutcome::Stored(id)))
+    }
+
+    /// Applies one pending receipt (§R4.12).
+    fn apply_receipt(
+        &self,
+        txn: &WriteTransaction,
+        key: &[u8],
+        outbound_id: Uuid,
+        segment: u16,
+    ) -> Result<CommandResult, StoreError> {
+        let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+        let Some(receipt) =
+            read_blind_record::<ReceiptRecord>(self, &pending_dlr, "pending_dlr", key)?
+        else {
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Missing));
+        };
+        drop(pending_dlr.remove(key)?);
+
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", outbound_id.as_bytes())?
+        else {
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Missing));
+        };
+        let mut record = existing;
+        if record.state.is_final() {
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::AlreadyFinal));
+        }
+        let _ = segment;
+        record.state = match receipt.state {
+            ReceiptState::Delivered => OutboundState::Delivered,
+            ReceiptState::Failed => OutboundState::Failed,
+            ReceiptState::Accepted => OutboundState::Accepted,
+            ReceiptState::EnRoute => OutboundState::EnRoute,
+            ReceiptState::ReportUnknown => OutboundState::ReportUnknown,
+        };
+        if record.state.is_final() {
+            record.final_at = Some(jiff::Timestamp::now());
+        }
+        let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
+        drop(outbound.insert(outbound_id, sealed.as_slice())?);
+        Ok(CommandResult::ApplyReceipt(ApplyOutcome::Applied))
+    }
+
+    /// Expires pending DLR rows (§R8.7).
+    fn expire_pending_dlr(
+        &self,
+        txn: &WriteTransaction,
+        now: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+        let cutoff = now.as_second().saturating_sub(3600_i64);
+        let mut deleted = 0_u64;
+        let entries: Vec<(Vec<u8>, ReceiptRecord)> = pending_dlr
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let receipt: ReceiptRecord =
+                    open_record(self, "pending_dlr", key.value(), value.value()).ok()?;
+                Some((key.value().to_vec(), receipt))
+            })
+            .collect();
+        for (key, receipt) in entries {
+            if receipt.received_at.as_second() < cutoff {
+                drop(pending_dlr.remove(key.as_slice())?);
+                deleted = deleted.saturating_add(1_u64);
+            }
+        }
+        Ok(CommandResult::ExpirePendingDlr(deleted))
+    }
+
+    /// Marks one inbound row (§R7.3).
+    fn mark_inbound(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        from: &[InboundState],
+        to: InboundState,
+        retry_at: Option<jiff::Timestamp>,
+        tg_ids: Vec<i64>,
+    ) -> Result<CommandResult, StoreError> {
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<InboundRecord>(self, &inbound, "inbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::MarkInbound(TransitionOutcome::Conflict));
+        };
+        let mut record = existing;
+        if !from.contains(&record.state) {
+            return Ok(CommandResult::MarkInbound(TransitionOutcome::Conflict));
+        }
+        record.state = to;
+        record.retry_at = retry_at;
+        record.tg_ids = tg_ids;
+        let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
+        drop(inbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned))
+    }
+
+    /// Recovers Delivering rows at startup (§R7.3).
+    fn recover_delivering(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let entries: Vec<(Uuid, InboundRecord)> = inbound
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: InboundRecord =
+                    open_record(self, "inbound", key.value().as_ref(), value.value()).ok()?;
+                Some((uuid_from_slice(key.value().as_ref()), record))
+            })
+            .collect();
+        let mut recovered = 0_u32;
+        for (id, mut record) in entries {
+            if record.state == InboundState::Delivering {
+                record.state = InboundState::Stored;
+                let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
+                drop(inbound.insert(id, sealed.as_slice())?);
+                recovered = recovered.saturating_add(1_u32);
+            }
+        }
+        Ok(CommandResult::RecoverDelivering(recovered))
+    }
+
+    /// Takes a reassembly partial (§R8.6).
+    fn take_reassembly_partial(
+        &self,
+        txn: &WriteTransaction,
+        key: &[u8],
+    ) -> Result<CommandResult, StoreError> {
+        let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+        let Some(part) = read_blind_record::<crate::records::ReassemblyPart>(
+            self,
+            &reassembly,
+            "reassembly",
+            key,
+        )?
+        else {
+            return Ok(CommandResult::TakeReassemblyPartial(None));
+        };
+        drop(reassembly.remove(key)?);
+        let id = Uuid::now_v7();
+        let record = InboundRecord {
+            schema: SCHEMA_VERSION,
+            id,
+            line: String::new(),
+            source: String::new(),
+            destination: String::new(),
+            text: part.text,
+            state: InboundState::Stored,
+            created_at: part.received_at,
+            tg_ids: Vec::new(),
+            retry_at: None,
+            body_deleted: false,
+        };
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
+        drop(inbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::TakeReassemblyPartial(Some(record)))
+    }
+
+    /// Persists a throttle resume (§R7.1).
+    fn persist_throttle_resume(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        accepted_ids: Vec<String>,
+        next_segment: u16,
+        reference: u16,
+        pause_started_at: jiff::Timestamp,
+        not_before: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::PersistThrottleResume);
+        };
+        let mut record = existing;
+        record.accepted_ids = accepted_ids;
+        record.next_segment = Some(next_segment);
+        record.concat_ref = Some(reference);
+        record.pause_started_at = Some(pause_started_at);
+        record.not_before = Some(not_before);
+        record.state = OutboundState::Submitting;
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::PersistThrottleResume)
+    }
+
+    /// Records SMPP message ids (§R8.6).
+    fn record_message_ids(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        segment: u16,
+        message_id: &str,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut smpp_msgid = txn.open_table(SMPP_MSGID_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::RecordMessageIds);
+        };
+        let mut record = existing;
+        record.message_ids.push(message_id.to_owned());
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        let blind = self
+            .keyring
+            .blind(DOMAIN_SMPP_MSGID, message_id.to_lowercase().as_bytes());
+        let entry = MsgIdEntry {
+            schema: SCHEMA_VERSION,
+            outbound_id: id,
+            segment,
+        };
+        let sealed = seal(self, "smpp_msgid", &blind, &entry)?;
+        drop(smpp_msgid.insert(blind.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::RecordMessageIds)
+    }
+
+    /// Maps a Telegram message to a conversation (§R8.6).
+    fn map_tg_message(
+        &self,
+        txn: &WriteTransaction,
+        chat: i64,
+        msg_id: i64,
+        conversation: &[u8],
+    ) -> Result<CommandResult, StoreError> {
+        let mut tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
+        let blind = self
+            .keyring
+            .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
+        let sealed = seal(self, "tg_msg_map", &blind, &conversation.to_vec())?;
+        drop(tg_msg_map.insert(blind.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::MapTgMessage)
+    }
+
+    /// Maps a Telegram topic to a conversation (§R8.6).
+    fn map_tg_topic(
+        &self,
+        txn: &WriteTransaction,
+        chat: i64,
+        topic_id: i32,
+        conversation: &[u8],
+    ) -> Result<CommandResult, StoreError> {
+        let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+        let mut bytes = chat.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&topic_id.to_le_bytes());
+        let blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
+        let sealed = seal(self, "tg_topic_map", &blind, &conversation.to_vec())?;
+        drop(tg_topic_map.insert(blind.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::MapTgTopic)
+    }
+
+    /// Acknowledges a Telegram outbox row (§R8.6).
+    fn ack_tg_outbox(&self, txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
+        let mut tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
+        drop(tg_outbox.remove(id)?);
+        Ok(CommandResult::AckTgOutbox)
+    }
+
+    /// Checks and increments rate counters (§R6.4).
+    fn check_and_increment(
+        &self,
+        txn: &WriteTransaction,
+        scopes: &[RateScope],
+        limits: &[u32],
+    ) -> Result<CommandResult, StoreError> {
+        let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
+        let mut new_values = Vec::with_capacity(scopes.len());
+        for (index, scope) in scopes.iter().enumerate() {
+            let blind = self
+                .keyring
+                .blind(crate::keyring::DOMAIN_RATE, scope.name.as_bytes());
+            let current =
+                read_u32(self, &rate_counters, "rate_counters", &blind)?.unwrap_or_default();
+            let limit = limits.get(index).copied().unwrap_or(u32::MAX);
+            if current >= limit {
+                return Ok(CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(
+                    index,
+                )));
+            }
+            new_values.push(current.saturating_add(1_u32));
+        }
+        for (index, scope) in scopes.iter().enumerate() {
+            let blind = self
+                .keyring
+                .blind(crate::keyring::DOMAIN_RATE, scope.name.as_bytes());
+            let Some(&value) = new_values.get(index) else {
+                continue;
+            };
+            let sealed = seal(self, "rate_counters", &blind, &u64::from(value))?;
+            drop(rate_counters.insert(blind.as_slice(), sealed.as_slice())?);
+        }
+        Ok(CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed))
+    }
+
+    /// Takes the next 8-bit UDH reference (§R8.6).
+    fn next_udh8_ref(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let mut meta = txn.open_table(META_TABLE)?;
+        let current = read_udh8(&meta)?;
+        let next = current.wrapping_add(1_u8);
+        drop(meta.insert(META_UDH8_REF, next.to_le_bytes().as_slice())?);
+        Ok(CommandResult::NextUdh8Ref(next))
+    }
+
+    /// Takes the next 16-bit UDH reference (§R8.6).
+    fn next_udh16_ref(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let mut meta = txn.open_table(META_TABLE)?;
+        let current = read_udh16(&meta)?;
+        let next = current.wrapping_add(1_u16);
+        drop(meta.insert(META_UDH16_REF, next.to_le_bytes().as_slice())?);
+        Ok(CommandResult::NextUdh16Ref(next))
+    }
+
+    /// Records a history row when opted in (§R8.7).
+    fn record_history_if_opted_in(
+        &self,
+        txn: &WriteTransaction,
+        record: crate::records::HistoryRecord,
+        policy: &HistoryPolicy,
+    ) -> Result<CommandResult, StoreError> {
+        let mut history = txn.open_table(HISTORY_TABLE)?;
+        if !policy.line.is_empty() && policy.line != record.line {
+            return Ok(CommandResult::RecordHistoryIfOptedIn);
+        }
+        if !policy.numbers.is_empty() && !policy.numbers.contains(&record.remote) {
+            return Ok(CommandResult::RecordHistoryIfOptedIn);
+        }
+        let sealed = seal(self, "history", record.id.as_bytes(), &record)?;
+        drop(history.insert(record.id, sealed.as_slice())?);
+        Ok(CommandResult::RecordHistoryIfOptedIn)
+    }
+
+    /// Runs the retention sweep (§R8.7).
+    fn sweep(
+        &self,
+        txn: &WriteTransaction,
+        now: jiff::Timestamp,
+        policy: &SweepPolicy,
+    ) -> Result<CommandResult, StoreError> {
+        let mut report = SweepReport::default();
+        let now_secs = now.as_second();
+
+        let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
+        let dedup_cutoff = now_secs.saturating_sub(
+            i64::try_from(policy.dedup_ttl_secs).unwrap_or_else(|_| unreachable!()),
+        );
+        let dedup_keys: Vec<Vec<u8>> = dedup
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let decoded: DedupEntry =
+                    open_record(self, "inbound_dedup", key.value(), value.value()).ok()?;
+                (decoded.expires_at < dedup_cutoff).then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &dedup_keys {
+            drop(dedup.remove(key.as_slice())?);
+        }
+        report.dedup_deleted = u64::try_from(dedup_keys.len()).unwrap_or_else(|_| unreachable!());
+        drop(dedup);
+
+        let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+        let dlr_cutoff = now_secs.saturating_sub(
+            i64::try_from(policy.pending_dlr_ttl_secs).unwrap_or_else(|_| unreachable!()),
+        );
+        let dlr_keys: Vec<Vec<u8>> = pending_dlr
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let receipt: ReceiptRecord =
+                    open_record(self, "pending_dlr", key.value(), value.value()).ok()?;
+                (receipt.received_at.as_second() < dlr_cutoff).then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &dlr_keys {
+            drop(pending_dlr.remove(key.as_slice())?);
+        }
+        report.pending_dlr_deleted =
+            u64::try_from(dlr_keys.len()).unwrap_or_else(|_| unreachable!());
+        drop(pending_dlr);
+
+        let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
+        let quarantine_cutoff = now_secs.saturating_sub(i64::from(
+            policy.quarantine_ttl_days.saturating_mul(86_400_u32),
+        ));
+        let quarantine_keys: Vec<Uuid> = quarantine
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: crate::records::QuarantineRecord =
+                    open_record(self, "quarantine", key.value().as_ref(), value.value()).ok()?;
+                (record.created_at.as_second() < quarantine_cutoff)
+                    .then(|| uuid_from_slice(key.value().as_ref()))
+            })
+            .collect();
+        for key in &quarantine_keys {
+            drop(quarantine.remove(*key)?);
+        }
+        report.quarantine_deleted =
+            u64::try_from(quarantine_keys.len()).unwrap_or_else(|_| unreachable!());
+        drop(quarantine);
+
+        let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
+        let rate_cutoff = now_secs.saturating_sub(i64::from(
+            policy.rate_counter_ttl_days.saturating_mul(86_400_u32),
+        ));
+        let rate_keys: Vec<Vec<u8>> = rate_counters
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let day = open_record::<u64>(self, "rate_counters", key.value(), value.value())
+                    .ok()
+                    .map_or(0_i64, |value| i64::try_from(value).unwrap_or(i64::MAX));
+                (day < rate_cutoff).then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &rate_keys {
+            drop(rate_counters.remove(key.as_slice())?);
+        }
+        report.rate_deleted = u64::try_from(rate_keys.len()).unwrap_or_else(|_| unreachable!());
+        drop(rate_counters);
+
+        let mut history = txn.open_table(HISTORY_TABLE)?;
+        let mut history_keys: Vec<Uuid> = Vec::new();
+        for rule in &policy.history {
+            let cutoff =
+                now_secs.saturating_sub(i64::from(rule.keep_days.saturating_mul(86_400_u32)));
+            history_keys.extend(
+                history
+                    .range(..)
+                    .map_err(StoreError::from)?
+                    .filter_map(|entry| {
+                        let (key, value) = entry.map_err(StoreError::from).ok()?;
+                        let record: crate::records::HistoryRecord =
+                            open_record(self, "history", key.value().as_ref(), value.value())
+                                .ok()?;
+                        (record.created_at.as_second() < cutoff
+                            && (rule.line.is_empty() || rule.line == record.line)
+                            && (rule.numbers.is_empty() || rule.numbers.contains(&record.remote)))
+                        .then(|| uuid_from_slice(key.value().as_ref()))
+                    }),
+            );
+        }
+        for key in &history_keys {
+            drop(history.remove(*key)?);
+        }
+        report.history_deleted =
+            u64::try_from(history_keys.len()).unwrap_or_else(|_| unreachable!());
+        drop(history);
+
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+
+        let metadata_cutoff = now_secs.saturating_sub(i64::from(
+            policy.metadata_ttl_days.saturating_mul(86_400_u32),
+        ));
+        let unknown_cutoff = now_secs.saturating_sub(i64::from(
+            policy.unknown_body_ttl_days.saturating_mul(86_400_u32),
+        ));
+        let conversation_cutoff = now_secs.saturating_sub(i64::from(
+            policy.conversation_ttl_days.saturating_mul(86_400_u32),
+        ));
+
+        let inbound_keys: Vec<Uuid> = inbound
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: InboundRecord =
+                    open_record(self, "inbound", key.value().as_ref(), value.value()).ok()?;
+                let final_at = record.created_at;
+                (record.state == InboundState::Delivered && final_at.as_second() < metadata_cutoff)
+                    .then(|| uuid_from_slice(key.value().as_ref()))
+            })
+            .collect();
+        for key in &inbound_keys {
+            drop(inbound.remove(*key)?);
+        }
+        report.inbound_deleted =
+            u64::try_from(inbound_keys.len()).unwrap_or_else(|_| unreachable!());
+
+        let outbound_keys: Vec<Uuid> = outbound
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: OutboundRecord =
+                    open_record(self, "outbound", key.value().as_ref(), value.value()).ok()?;
+                let cutoff = if record.state == OutboundState::Unknown {
+                    unknown_cutoff
+                } else {
+                    metadata_cutoff
+                };
+                record
+                    .final_at
+                    .is_some_and(|final_at| final_at.as_second() < cutoff)
+                    .then(|| uuid_from_slice(key.value().as_ref()))
+            })
+            .collect();
+        for key in &outbound_keys {
+            drop(outbound.remove(*key)?);
+        }
+        report.outbound_deleted =
+            u64::try_from(outbound_keys.len()).unwrap_or_else(|_| unreachable!());
+
+        let conversation_keys: Vec<Vec<u8>> = conversations
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: crate::records::ConversationRecord =
+                    open_record(self, "conversations", key.value(), value.value()).ok()?;
+                (record.last_activity.as_second() < conversation_cutoff)
+                    .then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &conversation_keys {
+            drop(conversations.remove(key.as_slice())?);
+        }
+        report.conversations_deleted =
+            u64::try_from(conversation_keys.len()).unwrap_or_else(|_| unreachable!());
+
+        Ok(CommandResult::Sweep(report))
+    }
+}
+
+/// Seals `value` (postcard-encoded) under the active kid with the
+/// `(table, row_key)` AAD (§R8.5).
+fn seal<T>(
+    writer: &StoreWriter,
+    table: &str,
+    row_key: &[u8],
+    value: &T,
+) -> Result<Vec<u8>, StoreError>
+where
+    T: serde::Serialize,
+{
+    let plaintext = postcard::to_allocvec(value)?;
+    let envelope = Envelope::seal(&writer.keyring, table, row_key, &plaintext)?;
+    Ok(envelope.bytes().to_vec())
+}
+
+/// Opens a sealed row value and postcard-decodes it (§R8.5).
+fn open_record<T>(
+    writer: &StoreWriter,
+    table: &str,
+    row_key: &[u8],
+    bytes: &[u8],
+) -> Result<T, StoreError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let plaintext: Vec<u8> = open_bytes(&writer.keyring, table, row_key, bytes)?;
+    Ok(postcard::from_bytes(&plaintext)?)
+}
+
+/// Reads and opens one sealed row, or `None` when the row is missing.
+fn read_record<T>(
+    writer: &StoreWriter,
+    table: &redb::Table<'_, Uuid, &[u8]>,
+    name: &str,
+    row_key: &[u8],
+) -> Result<Option<T>, StoreError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let key = Uuid::from_slice(row_key).map_err(StoreError::from)?;
+    let Some(guard) = table.get(key)? else {
+        return Ok(None);
+    };
+    Ok(Some(open_record(writer, name, row_key, guard.value())?))
+}
+
+/// Reads and opens one sealed byte-keyed row, or `None` when missing.
+fn read_blind_record<T>(
+    writer: &StoreWriter,
+    table: &redb::Table<'_, &[u8], &[u8]>,
+    name: &str,
+    row_key: &[u8],
+) -> Result<Option<T>, StoreError>
+where
+    T: serde::de::DeserializeOwned,
+{
+    let Some(guard) = table.get(row_key)? else {
+        return Ok(None);
+    };
+    Ok(Some(open_record(writer, name, row_key, guard.value())?))
+}
+
+/// Reads and opens one sealed `u32` counter row, or `None` when missing.
+fn read_u32(
+    writer: &StoreWriter,
+    table: &redb::Table<'_, &[u8], &[u8]>,
+    name: &str,
+    row_key: &[u8],
+) -> Result<Option<u32>, StoreError> {
+    let Some(guard) = table.get(row_key)? else {
+        return Ok(None);
+    };
+    let value = open_record::<u64>(writer, name, row_key, guard.value())?;
+    Ok(Some(u32::try_from(value).unwrap_or(u32::MAX)))
+}
+
+/// Reads the 8-bit UDH reference from meta (plaintext).
+fn read_udh8(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u8, StoreError> {
+    let guard = meta.get(META_UDH8_REF)?;
+    Ok(guard
+        .map(|guard| u8::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!())))
+        .unwrap_or_default())
+}
+
+/// Reads the 16-bit UDH reference from meta (plaintext).
+fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
+    let guard = meta.get(META_UDH16_REF)?;
+    Ok(guard
+        .map(|guard| {
+            u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+        })
+        .unwrap_or_default())
+}
+
+/// Builds the canonical bytes of a `(chat, message)` pair.
+fn tg_key_bytes(chat: i64, msg_id: i64) -> Vec<u8> {
+    let mut bytes = chat.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&msg_id.to_le_bytes());
+    bytes
+}
+
+/// Builds the canonical dedup key bytes (§R4.14).
+fn dedup_key_bytes(delivery: &DeliverRequest) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(delivery.line.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(delivery.source.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(delivery.destination.as_bytes());
+    bytes.push(0_u8);
+    bytes.push(delivery.data_coding);
+    bytes.push(delivery.esm_class & 0x40_u8);
+    bytes.extend_from_slice(&delivery.udh_ref.unwrap_or_default().to_le_bytes());
+    bytes.extend_from_slice(&delivery.udh_total.unwrap_or_default().to_le_bytes());
+    bytes.extend_from_slice(&delivery.udh_seq.unwrap_or_default().to_le_bytes());
+    bytes.extend_from_slice(&delivery.user_data);
+    bytes
+}
+
+/// Parses 16 raw bytes into a `Uuid`.
+fn uuid_from_slice(bytes: &[u8]) -> Uuid {
+    Uuid::from_slice(bytes).unwrap_or_else(|_| unreachable!())
+}

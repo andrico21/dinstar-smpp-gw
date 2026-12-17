@@ -87,6 +87,43 @@ pub struct BroadcastSm {
 }
 
 impl BroadcastSm {
+    /// Builds a [`BroadcastSm`] from its parts.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the 12 wire fields of the S5 section 4.3.1.3 broadcast layout"
+    )]
+    pub const fn new(
+        service_type: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        message_id: Bytes,
+        priority_flag: u8,
+        schedule_delivery_time: Bytes,
+        validity_period: Bytes,
+        replace_if_present_flag: u8,
+        data_coding: u8,
+        sm_default_msg_id: u8,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            service_type,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            message_id,
+            priority_flag,
+            schedule_delivery_time,
+            validity_period,
+            replace_if_present_flag,
+            data_coding,
+            sm_default_msg_id,
+            tlvs,
+        }
+    }
+
     /// Decodes the `broadcast_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -172,6 +209,13 @@ pub struct BroadcastSmResponse {
 }
 
 impl BroadcastSmResponse {
+    /// Builds a [`BroadcastSmResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(message_id: Bytes, tlvs: Vec<Tlv>) -> Self {
+        Self { message_id, tlvs }
+    }
+
     /// Decodes the `broadcast_sm_resp` body after the 16-octet header.
     ///
     /// An empty body is permitted when `command_status != 0` (S5 section
@@ -239,6 +283,35 @@ pub struct CancelSm {
 }
 
 impl CancelSm {
+    /// Builds a [`CancelSm`] from its parts.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the 8 wire fields of the S5 section 4.3.1.4 broadcast response layout"
+    )]
+    pub const fn new(
+        service_type: Bytes,
+        message_id: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        dest_addr_ton: u8,
+        dest_addr_npi: u8,
+        destination_addr: Bytes,
+    ) -> Self {
+        Self {
+            service_type,
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            dest_addr_ton,
+            dest_addr_npi,
+            destination_addr,
+        }
+    }
+
     /// Decodes the `cancel_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -340,6 +413,23 @@ pub struct QuerySm {
 }
 
 impl QuerySm {
+    /// Builds a [`QuerySm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        message_id: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+    ) -> Self {
+        Self {
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+        }
+    }
+
     /// Decodes the `query_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -395,6 +485,23 @@ pub struct QuerySmResponse {
 }
 
 impl QuerySmResponse {
+    /// Builds a [`QuerySmResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        message_id: Bytes,
+        final_date: Bytes,
+        message_state: u8,
+        error_code: u8,
+    ) -> Self {
+        Self {
+            message_id,
+            final_date,
+            message_state,
+            error_code,
+        }
+    }
+
     /// Decodes the `query_sm_resp` body after the 16-octet header.
     ///
     /// An empty body is permitted when `command_status != 0` (S5 section
@@ -485,6 +592,41 @@ pub struct ReplaceSm {
 }
 
 impl ReplaceSm {
+    /// Builds a [`ReplaceSm`] from its parts.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the 11 wire fields of the S5 section 4.3.1.5 cancel layout"
+    )]
+    pub const fn new(
+        message_id: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        schedule_delivery_time: Bytes,
+        validity_period: Bytes,
+        registered_delivery: u8,
+        sm_default_msg_id: u8,
+        sm_length: u8,
+        short_message: Bytes,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            schedule_delivery_time,
+            validity_period,
+            registered_delivery,
+            sm_default_msg_id,
+            sm_length,
+            short_message,
+            tlvs,
+        }
+    }
+
     /// Decodes the `replace_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -617,6 +759,25 @@ pub struct QueryBroadcastSm {
 }
 
 impl QueryBroadcastSm {
+    /// Builds a [`QueryBroadcastSm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        message_id: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            tlvs,
+        }
+    }
+
     /// Decodes the `query_broadcast_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -670,6 +831,13 @@ pub struct QueryBroadcastSmResponse {
 }
 
 impl QueryBroadcastSmResponse {
+    /// Builds a [`QueryBroadcastSmResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(message_id: Bytes, tlvs: Vec<Tlv>) -> Self {
+        Self { message_id, tlvs }
+    }
+
     /// Decodes the `query_broadcast_sm_resp` body after the 16-octet header.
     ///
     /// An empty body is permitted when `command_status != 0` (S5 section
@@ -733,6 +901,27 @@ pub struct CancelBroadcastSm {
 }
 
 impl CancelBroadcastSm {
+    /// Builds a [`CancelBroadcastSm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        service_type: Bytes,
+        message_id: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            service_type,
+            message_id,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            tlvs,
+        }
+    }
+
     /// Decodes the `cancel_broadcast_sm` body after the 16-octet header.
     ///
     /// # Errors

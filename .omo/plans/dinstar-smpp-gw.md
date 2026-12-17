@@ -1498,7 +1498,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 2 - stateful libraries and fakes
 
-- [ ] 19. `dsgw-store`: encrypted redb store, single-writer actor, typed repositories
+- [x] 19. `dsgw-store`: encrypted redb store, single-writer actor, typed repositories
   What to do / Must NOT do:
   - TDD, per §R8.1-§R8.7 exactly:
     - `KeyRing::load(path)` (format, 32-byte check, kid range, zeroize on drop, `SecretBox`);

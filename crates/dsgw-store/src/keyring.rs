@@ -1,0 +1,235 @@
+//! The storage keys file: parsing, HKDF derivation and blind indexes (§R8.3, §R8.4).
+//!
+//! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
+
+use alloc::collections::BTreeMap;
+use core::fmt::{self, Debug, Formatter};
+use std::{fs, path::Path};
+
+use base64::Engine as _;
+use chacha20poly1305::{KeyInit as _, XChaCha20Poly1305};
+use digest::{Mac as _, Update};
+use hkdf::Hkdf;
+use hmac::Hmac;
+use secrecy::{ExposeSecret as _, SecretBox};
+use sha2::Sha256;
+use zeroize::Zeroize;
+
+use crate::error::StoreError;
+
+/// The HKDF salt and the AAD domain prefix (§R8.4, §R8.5).
+const DOMAIN: &[u8] = b"dinstar-smpp-gw/v1";
+
+/// The HKDF info for the AEAD keys (§R8.4).
+const INFO_AEAD: &[u8] = b"store-aead";
+
+/// The HKDF info for the blind-index HMAC keys (§R8.4).
+const INFO_BLIND: &[u8] = b"blind-index";
+
+/// The blind-index length in bytes (§R8.4).
+pub(crate) const BLIND_LEN: usize = 16_usize;
+
+/// The blind-index domain tags (§R8.4).
+#[expect(
+    dead_code,
+    reason = "reserved for the conversations blind index (todo 28+)"
+)]
+pub(crate) const DOMAIN_CONV: &[u8] = b"conv";
+/// The blind-index domain tag for Telegram message maps.
+pub(crate) const DOMAIN_TGMSG: &[u8] = b"tgmsg";
+/// The blind-index domain tag for Telegram topic maps.
+pub(crate) const DOMAIN_TGTOPIC: &[u8] = b"tgtopic";
+/// The blind-index domain tag for outbound-by-Telegram maps.
+pub(crate) const DOMAIN_OUTBOUND_BY_TG: &[u8] = b"outbound-by-tg";
+/// The blind-index domain tag for the dedup index.
+pub(crate) const DOMAIN_DEDUP: &[u8] = b"dedup";
+/// The blind-index domain tag for SMPP message ids.
+pub(crate) const DOMAIN_SMPP_MSGID: &[u8] = b"smpp-msgid";
+/// The blind-index domain tag for reassembly parts.
+pub(crate) const DOMAIN_REASSEMBLY: &[u8] = b"reassembly";
+/// The blind-index domain tag for rate counters.
+pub(crate) const DOMAIN_RATE: &[u8] = b"rate";
+
+/// The derived key material of one kid (§R8.3, §R8.4).
+#[derive(Zeroize)]
+#[zeroize(drop)]
+struct DerivedKey {
+    /// The kid this material belongs to.
+    kid: u8,
+    /// The 32-byte XChaCha20-Poly1305 key.
+    aead: SecretBox<[u8; 32]>,
+    /// The 32-byte blind-index HMAC key.
+    blind: SecretBox<[u8; 32]>,
+}
+
+impl DerivedKey {
+    /// Derives the AEAD and blind-index keys for one kid via HKDF (§R8.4).
+    fn derive(kid: u8, ikm: &[u8]) -> Result<Self, StoreError> {
+        let (prk, hkdf) = Hkdf::<Sha256>::extract(Some(DOMAIN), ikm);
+        let mut aead = [0_u8; 32];
+        hkdf.expand(INFO_AEAD, &mut aead)
+            .map_err(|err| StoreError::keys_file(format!("hkdf aead expand: {err}")))?;
+        let mut blind = [0_u8; 32];
+        hkdf.expand(INFO_BLIND, &mut blind)
+            .map_err(|err| StoreError::keys_file(format!("hkdf blind expand: {err}")))?;
+        let _ = prk;
+        Ok(Self {
+            kid,
+            aead: SecretBox::new(Box::new(aead)),
+            blind: SecretBox::new(Box::new(blind)),
+        })
+    }
+}
+
+/// The loaded storage keys: the active write key plus read-only rotation
+/// keys (§R8.3). Never logged; zeroized on drop.
+pub struct KeyRing {
+    /// The active kid (first line of the file).
+    active_kid: u8,
+    /// Every kid's derived material, ordered by kid.
+    keys: BTreeMap<u8, DerivedKey>,
+}
+
+impl KeyRing {
+    /// Loads and validates the keys file (§R8.3): UTF-8 lines
+    /// `"<kid> <base64 standard of exactly 32 bytes>"`, kid 1..=255, at
+    /// least one line. The first line is the active write key.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::KeysFile`] when the file is missing, unreadable,
+    /// malformed, empty, or holds a bad kid or key length.
+    pub fn load(path: &Path) -> Result<Self, StoreError> {
+        let text = fs::read_to_string(path)
+            .map_err(|err| StoreError::keys_file(format!("{}: {err}", path.display())))?;
+        let mut keys = BTreeMap::new();
+        let mut active_kid: Option<u8> = None;
+        for (line_no, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (kid_raw, key_raw) = trimmed.split_once(' ').ok_or_else(|| {
+                StoreError::keys_file(format!("line {}: expected \"<kid> <base64>\"", line_no + 1))
+            })?;
+            let kid: u8 = kid_raw.parse().map_err(|err| {
+                StoreError::keys_file(format!("line {}: bad kid: {err}", line_no + 1))
+            })?;
+            if kid == 0_u8 {
+                return Err(StoreError::keys_file(format!(
+                    "line {}: kid {kid} outside 1..=255",
+                    line_no + 1
+                )));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(key_raw.trim())
+                .map_err(|err| {
+                    StoreError::keys_file(format!("line {}: bad base64: {err}", line_no + 1))
+                })?;
+            if decoded.len() != 32_usize {
+                return Err(StoreError::keys_file(format!(
+                    "line {}: key is {} bytes, expected 32",
+                    line_no + 1,
+                    decoded.len()
+                )));
+            }
+            let mut fixed = [0_u8; 32];
+            fixed.copy_from_slice(&decoded);
+            let derived = DerivedKey::derive(kid, &fixed)?;
+            if keys.insert(kid, derived).is_some() {
+                return Err(StoreError::keys_file(format!(
+                    "line {}: duplicate kid {kid}",
+                    line_no + 1
+                )));
+            }
+            if line_no == 0 {
+                active_kid = Some(kid);
+            }
+        }
+        let Some(active_kid) = active_kid else {
+            return Err(StoreError::keys_file("no key lines".to_owned()));
+        };
+        Ok(Self { active_kid, keys })
+    }
+
+    /// The active (write) kid.
+    #[must_use]
+    pub fn active_kid(&self) -> u8 {
+        self.active_kid
+    }
+
+    /// Derives the AEAD key of `kid` and builds the cipher.
+    #[must_use]
+    pub fn cipher(&self, kid: u8) -> XChaCha20Poly1305 {
+        let derived = self
+            .keys
+            .get(&kid)
+            .unwrap_or_else(|| self.keys.values().next().unwrap_or_else(|| unreachable!()));
+        XChaCha20Poly1305::new(&chacha20poly1305::Key::from(*derived.aead.expose_secret()))
+    }
+
+    /// The blind-index HMAC key of `kid`.
+    #[must_use]
+    pub fn blind_key(&self, kid: u8) -> SecretBox<[u8; 32]> {
+        let derived = self
+            .keys
+            .get(&kid)
+            .unwrap_or_else(|| self.keys.values().next().unwrap_or_else(|| unreachable!()));
+        SecretBox::new(Box::new(*derived.blind.expose_secret()))
+    }
+
+    /// `HMAC-SHA256(blind_key_of_active_kid, domain ++ 0x00 ++ bytes)`,
+    /// truncated to the first 16 bytes (§R8.4).
+    #[must_use]
+    pub fn blind(&self, domain: &[u8], bytes: &[u8]) -> [u8; BLIND_LEN] {
+        let blind_key = self.blind_key(self.active_kid);
+        let mut mac = Hmac::<Sha256>::new_from_slice(blind_key.expose_secret())
+            .unwrap_or_else(|_| unreachable!());
+        Update::update(&mut mac, domain);
+        Update::update(&mut mac, &[0_u8]);
+        Update::update(&mut mac, bytes);
+        let output = mac.finalize();
+        let mut out = [0_u8; BLIND_LEN];
+        out.copy_from_slice(&output.as_bytes()[..BLIND_LEN]);
+        out
+    }
+
+    /// Whether `kid` is present (read-only keys included).
+    #[must_use]
+    pub fn has_kid(&self, kid: u8) -> bool {
+        self.keys.contains_key(&kid)
+    }
+}
+
+impl Debug for KeyRing {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyRing { active_kid: <redacted> }")
+    }
+}
+
+impl Drop for KeyRing {
+    fn drop(&mut self) {
+        for key in self.keys.values_mut() {
+            key.aead.zeroize();
+            key.blind.zeroize();
+        }
+    }
+}
+
+/// Builds the AAD of one row (§R8.5): `DOMAIN ++ 0x00 ++ table ++ 0x00 ++ key`.
+#[must_use]
+pub(crate) fn aad(table: &str, key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DOMAIN.len() + 1 + table.len() + 1 + key.len());
+    out.extend_from_slice(DOMAIN);
+    out.push(0_u8);
+    out.extend_from_slice(table.as_bytes());
+    out.push(0_u8);
+    out.extend_from_slice(key);
+    out
+}
+
+/// The envelope version byte (§R8.5).
+pub(crate) const ENVELOPE_VERSION: u8 = 1_u8;
+
+/// The nonce length of XChaCha20-Poly1305 (§R8.5).
+pub(crate) const NONCE_LEN: usize = 24_usize;

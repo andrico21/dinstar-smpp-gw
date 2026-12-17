@@ -45,5 +45,5 @@ allowed-duplicate-crates = [          # owner rulings OR-7..OR-24 (docs/exceptio
 doc-valid-idents = ["..", "SMPP", "ESME", "SMSC", "Dinstar", "UCS-2", "UTF-16", "GSM", "TLV", "PDU", "DLR", "MSISDN", "IMSI", "USSD", "Telegram", "Quadlet", "Podman", "Landlock", "OpenTelemetry", "WhatsApp", "BLAKE3", "ML-KEM", "X25519MLKEM768", "XChaCha20-Poly1305"]
 disallowed-methods = [
   { path = "std::process::Command::new", reason = "hardened daemon: no exec (hardened-linux-daemons overlay)" },
-  { path = "tokio::process::Command::new", reason = "hardened daemon: no exec (hardened-linux-daemons overlay)" },
+  { path = "tokio::process::Command::new", reason = "hardened daemon: no exec (hardened-linux-daemons overlay)", allow-invalid = true },
 ]

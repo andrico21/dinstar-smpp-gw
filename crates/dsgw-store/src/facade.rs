@@ -1,0 +1,25 @@
+//! The public facade of the store crate.
+#![expect(clippy::pub_use, reason = "public facade")]
+
+pub use crate::{
+    envelope::{Envelope, open_bytes as open_envelope_for_test},
+    error::StoreError,
+    keyring::KeyRing,
+    pdu_decode::{
+        MAX_PDU_LEN, decode_deliver_sm, decode_frame, decode_receipt, ucs2_text, udh_reference,
+        udh_sequence, udh_total, user_data_text,
+    },
+    records::{
+        ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
+        InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateValue,
+        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
+    },
+    store::{
+        ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
+        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, Store, StoreHandle,
+        SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
+    },
+    sweep::default_sweep_policy,
+    tables::{INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE},
+    writer::StoreWriter,
+};

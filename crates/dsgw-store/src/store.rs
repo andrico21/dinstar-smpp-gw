@@ -1,0 +1,638 @@
+//! `Store::open`: instance lock, schema check, table creation, the
+//! single-writer actor and the async `StoreHandle` (§R8.1, §R8.2, §R8.6).
+//!
+//! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
+
+use alloc::sync::Arc;
+use core::fmt::{self, Debug, Formatter};
+use std::{
+    fs::{File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use redb::{Database, ReadableTable as _};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::{
+    error::StoreError,
+    keyring::KeyRing,
+    records::{InboundState, OutboundState, SCHEMA_VERSION},
+    tables::{
+        DB_FILE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA, META_TABLE, open_key_check, seal_key_check,
+    },
+};
+
+/// The open store: redb database, keys and the writer actor handle.
+pub struct Store {
+    /// The redb database.
+    db: Arc<Mutex<Database>>,
+    /// The keys.
+    keyring: Arc<KeyRing>,
+    /// The data directory.
+    data_dir: PathBuf,
+    /// The instance lock file (kept alive for its lifetime).
+    _lock: File,
+    /// The writer command sender.
+    writer_tx: mpsc::UnboundedSender<WriterCommand>,
+    /// The writer join handle.
+    writer_join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A writer command: the command plus its reply channel.
+#[derive(Debug)]
+pub struct WriterCommand {
+    /// The command payload.
+    pub command: Command,
+    /// The reply sender.
+    pub reply: oneshot::Sender<Result<CommandResult, StoreError>>,
+}
+
+/// A store command (the writer actor's input).
+#[derive(Debug)]
+pub enum Command {
+    /// Ingest one Telegram update atomically (§R6.4).
+    IngestUpdate {
+        /// The new Telegram offset.
+        offset: i64,
+        /// The action to perform.
+        action: IngestAction,
+        /// Telegram replies to queue.
+        tg_replies: Vec<crate::records::TgOutboxRecord>,
+    },
+    /// Compare-and-set an outbound state transition.
+    Transition {
+        /// The outbound row id.
+        id: Uuid,
+        /// The allowed source states.
+        from: Vec<OutboundState>,
+        /// The target state.
+        to: OutboundState,
+    },
+    /// Record one segment submit result.
+    RecordSegmentResult {
+        /// The outbound row id.
+        id: Uuid,
+        /// The segment index.
+        segment: u16,
+        /// The SMPP message id, when accepted.
+        message_id: Option<String>,
+        /// The command status, when rejected.
+        status: Option<u32>,
+    },
+    /// Record one inbound delivery (§R4.13, §R4.14).
+    RecordDeliver {
+        /// The delivery to record.
+        delivery: DeliverRequest,
+    },
+    /// Apply one pending receipt.
+    ApplyReceipt {
+        /// The pending DLR key.
+        key: Vec<u8>,
+        /// The outbound row id.
+        outbound_id: Uuid,
+        /// The segment index.
+        segment: u16,
+    },
+    /// Expire pending DLR rows.
+    ExpirePendingDlr {
+        /// The expiry cutoff.
+        now: jiff::Timestamp,
+    },
+    /// Mark one inbound row (§R7.3).
+    MarkInbound {
+        /// The inbound row id.
+        id: Uuid,
+        /// The allowed source states.
+        from: Vec<InboundState>,
+        /// The target state.
+        to: InboundState,
+        /// The retry time, when storing.
+        retry_at: Option<jiff::Timestamp>,
+        /// The Telegram ids, when delivered.
+        tg_ids: Vec<i64>,
+    },
+    /// Recover Delivering rows at startup.
+    RecoverDelivering,
+    /// Take a reassembly partial (§R8.6).
+    TakeReassemblyPartial {
+        /// The reassembly key.
+        key: Vec<u8>,
+    },
+    /// Persist a throttle resume (§R7.1).
+    PersistThrottleResume {
+        /// The outbound row id.
+        id: Uuid,
+        /// The accepted segment ids.
+        accepted_ids: Vec<String>,
+        /// The next segment.
+        next_segment: u16,
+        /// The concatenation reference.
+        reference: u16,
+        /// When the pause started.
+        pause_started_at: jiff::Timestamp,
+        /// The resume time.
+        not_before: jiff::Timestamp,
+    },
+    /// Record SMPP message ids (§R8.6).
+    RecordMessageIds {
+        /// The outbound row id.
+        id: Uuid,
+        /// The segment index.
+        segment: u16,
+        /// The SMPP message id.
+        message_id: String,
+    },
+    /// Map a Telegram message to a conversation.
+    MapTgMessage {
+        /// The chat id.
+        chat: i64,
+        /// The message id.
+        msg_id: i64,
+        /// The conversation blind key.
+        conversation: Vec<u8>,
+    },
+    /// Map a Telegram topic to a conversation.
+    MapTgTopic {
+        /// The chat id.
+        chat: i64,
+        /// The topic id.
+        topic_id: i32,
+        /// The conversation blind key.
+        conversation: Vec<u8>,
+    },
+    /// Ack a Telegram outbox row.
+    AckTgOutbox {
+        /// The outbox row id.
+        id: Uuid,
+    },
+    /// Check and increment rate counters (§R6.4).
+    CheckAndIncrement {
+        /// The scopes to check.
+        scopes: Vec<RateScope>,
+        /// The limits per scope.
+        limits: Vec<u32>,
+    },
+    /// Take the next 8-bit UDH reference.
+    NextUdh8Ref,
+    /// Take the next 16-bit UDH reference.
+    NextUdh16Ref,
+    /// Record a history row when opted in (§R8.7).
+    RecordHistoryIfOptedIn {
+        /// The history record.
+        record: crate::records::HistoryRecord,
+        /// The retention policy.
+        policy: HistoryPolicy,
+    },
+    /// Run the retention sweep (§R8.7).
+    Sweep {
+        /// The sweep time.
+        now: jiff::Timestamp,
+        /// The sweep policy.
+        policy: SweepPolicy,
+    },
+    /// Stop the writer actor: the loop exits after replying to this command.
+    Shutdown,
+}
+
+/// A rate counter scope (§R6.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RateScope {
+    /// The scope name.
+    pub name: String,
+    /// The UTC day key.
+    pub day: i64,
+}
+
+/// The history retention policy (§R8.7).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryPolicy {
+    /// The line to match.
+    pub line: String,
+    /// The numbers to match (empty = all).
+    pub numbers: Vec<String>,
+    /// The keep duration in days.
+    pub keep_days: u32,
+}
+
+/// The sweep policy (§R8.7).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SweepPolicy {
+    /// The unknown body TTL in days.
+    pub unknown_body_ttl_days: u32,
+    /// The metadata TTL in days.
+    pub metadata_ttl_days: u32,
+    /// The conversation TTL in days.
+    pub conversation_ttl_days: u32,
+    /// The dedup TTL in seconds.
+    pub dedup_ttl_secs: u64,
+    /// The pending DLR TTL in seconds.
+    pub pending_dlr_ttl_secs: u64,
+    /// The quarantine TTL in days.
+    pub quarantine_ttl_days: u32,
+    /// The rate counter TTL in days.
+    pub rate_counter_ttl_days: u32,
+    /// The history rules.
+    pub history: Vec<HistoryPolicy>,
+}
+
+impl Default for SweepPolicy {
+    fn default() -> Self {
+        Self {
+            unknown_body_ttl_days: 7_u32,
+            metadata_ttl_days: 7_u32,
+            conversation_ttl_days: 30_u32,
+            dedup_ttl_secs: 600_u64,
+            pending_dlr_ttl_secs: 3600_u64,
+            quarantine_ttl_days: 7_u32,
+            rate_counter_ttl_days: 2_u32,
+            history: Vec::new(),
+        }
+    }
+}
+
+/// The sweep report (§R8.7).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SweepReport {
+    /// The number of inbound rows deleted.
+    pub inbound_deleted: u64,
+    /// The number of outbound rows deleted.
+    pub outbound_deleted: u64,
+    /// The number of conversations deleted.
+    pub conversations_deleted: u64,
+    /// The number of dedup rows deleted.
+    pub dedup_deleted: u64,
+    /// The number of pending DLR rows deleted.
+    pub pending_dlr_deleted: u64,
+    /// The number of quarantine rows deleted.
+    pub quarantine_deleted: u64,
+    /// The number of rate counter rows deleted.
+    pub rate_deleted: u64,
+    /// The number of history rows deleted.
+    pub history_deleted: u64,
+}
+
+/// The ingest action (§R6.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum IngestAction {
+    /// No action (offset only).
+    None,
+    /// A new outbound message.
+    NewOutbound(Box<NewOutboundRequest>),
+    /// A Retry compare-and-set (§R6.7).
+    RetryCas {
+        /// The outbound row id.
+        outbound_id: Uuid,
+        /// The Telegram user.
+        user: i64,
+    },
+}
+
+/// A new outbound request (§R6.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NewOutboundRequest {
+    /// The outbound row to insert.
+    pub record: crate::records::OutboundRecord,
+    /// The Telegram chat id.
+    pub chat: i64,
+    /// The Telegram message id.
+    pub tg_message: i64,
+}
+
+/// The deliver request (§R4.13, §R4.14).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliverRequest {
+    /// The line id.
+    pub line: String,
+    /// The source address.
+    pub source: String,
+    /// The destination address.
+    pub destination: String,
+    /// The data coding.
+    pub data_coding: u8,
+    /// The esm class.
+    pub esm_class: u8,
+    /// The UDH/SAR reference.
+    pub udh_ref: Option<u16>,
+    /// The UDH/SAR total.
+    pub udh_total: Option<u16>,
+    /// The UDH/SAR sequence.
+    pub udh_seq: Option<u16>,
+    /// The user data bytes.
+    pub user_data: Vec<u8>,
+    /// The decoded text, when decodable.
+    pub text: Option<String>,
+    /// The receipt, when this is a receipt PDU.
+    pub receipt: Option<crate::records::ReceiptRecord>,
+    /// The raw PDU, when undecodable.
+    pub raw_pdu: Option<Vec<u8>>,
+    /// The backlog limit.
+    pub backlog_max: u64,
+    /// The dedup TTL in seconds.
+    pub dedup_ttl_secs: u64,
+    /// The receive time.
+    pub received_at: jiff::Timestamp,
+}
+
+/// The deliver outcome (§R4.13, §R4.14).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeliverOutcome {
+    /// Stored as a new inbound row.
+    Stored(Uuid),
+    /// Duplicate within the dedup TTL.
+    Duplicate,
+    /// The backlog is full.
+    BacklogFull,
+    /// Quarantined (undecodable).
+    Quarantined(Uuid),
+    /// A reassembly part was stored.
+    ReassemblyPending,
+    /// A reassembly completed.
+    ReassemblyComplete(Uuid),
+    /// A receipt was stored in pending_dlr.
+    ReceiptStored,
+    /// An SME ack (no store).
+    Acknowledged,
+}
+
+/// The command result (the writer actor's output).
+#[derive(Debug)]
+pub enum CommandResult {
+    /// The ingest result.
+    IngestUpdate,
+    /// The transition result.
+    Transition(TransitionOutcome),
+    /// The segment result.
+    SegmentResult,
+    /// The deliver outcome.
+    Deliver(DeliverOutcome),
+    /// The apply-receipt result.
+    ApplyReceipt(ApplyOutcome),
+    /// The expire-pending-dlr count.
+    ExpirePendingDlr(u64),
+    /// The mark-inbound result.
+    MarkInbound(TransitionOutcome),
+    /// The recover-delivering count.
+    RecoverDelivering(u32),
+    /// The take-reassembly-partial result.
+    TakeReassemblyPartial(Option<crate::records::InboundRecord>),
+    /// The throttle resume result.
+    PersistThrottleResume,
+    /// The record-message-ids result.
+    RecordMessageIds,
+    /// The map-tg-message result.
+    MapTgMessage,
+    /// The map-tg-topic result.
+    MapTgTopic,
+    /// The ack-tg-outbox result.
+    AckTgOutbox,
+    /// The check-and-increment result.
+    CheckAndIncrement(RateCheckOutcome),
+    /// The next 8-bit UDH reference.
+    NextUdh8Ref(u8),
+    /// The next 16-bit UDH reference.
+    NextUdh16Ref(u16),
+    /// The history record result.
+    RecordHistoryIfOptedIn,
+    /// The sweep report.
+    Sweep(SweepReport),
+    /// The shutdown ack.
+    Shutdown,
+}
+
+/// The transition outcome (§R7.1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransitionOutcome {
+    /// The transition was applied.
+    Transitioned,
+    /// The current state did not match any `from` state.
+    Conflict,
+}
+
+/// The apply-receipt outcome (§R4.12).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApplyOutcome {
+    /// The receipt was applied.
+    Applied,
+    /// The segment was already final.
+    AlreadyFinal,
+    /// The pending DLR row was missing.
+    Missing,
+}
+
+/// The rate check outcome (§R6.4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RateCheckOutcome {
+    /// All scopes are within their limits.
+    Allowed,
+    /// The first scope over its limit.
+    Denied(usize),
+}
+
+/// The async store handle (§R8.2).
+#[derive(Clone)]
+pub struct StoreHandle {
+    /// The writer command sender.
+    tx: mpsc::UnboundedSender<WriterCommand>,
+    /// The database (for reads).
+    db: Arc<Mutex<Database>>,
+    /// The keys.
+    keyring: Arc<KeyRing>,
+}
+
+impl Debug for Store {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Store { data_dir: <redacted> }")
+    }
+}
+
+impl Store {
+    /// Opens the store at `data_dir` (§R8.1, §R8.6).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Locked`] when the instance lock is held;
+    /// [`StoreError::Schema`] on a version mismatch;
+    /// [`StoreError::KeyMismatch`] when the sealed key check fails;
+    /// [`StoreError::Redb`] on a redb failure.
+    pub fn open(data_dir: &Path, keyring: Arc<KeyRing>) -> Result<Self, StoreError> {
+        let lock_path = data_dir.join(LOCK_FILE);
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        lock_file.try_lock().map_err(|_| StoreError::Locked {
+            path: lock_path.display().to_string(),
+        })?;
+
+        let db_path = data_dir.join(DB_FILE);
+        let db = if db_path.exists() {
+            Database::open(&db_path)?
+        } else {
+            Database::create(&db_path)?
+        };
+        let db = Arc::new(Mutex::new(db));
+
+        let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+
+        // Initialize the tables BEFORE spawning the writer thread: the writer
+        // locks `db` then `tables` (via `begin_write` -> `open_table`), while
+        // `init_tables` locks `db` then `tables`; with the writer already
+        // running the two lock orders invert and deadlock (redb 5).
+        let mut store = Self {
+            db,
+            keyring,
+            data_dir: data_dir.to_path_buf(),
+            _lock: lock_file,
+            writer_tx,
+            writer_join: None,
+        };
+        store.init_tables()?;
+
+        let writer =
+            crate::writer::StoreWriter::new(Arc::clone(&store.db), Arc::clone(&store.keyring));
+        let writer_join = std::thread::Builder::new()
+            .name("dsgw-store-writer".to_owned())
+            .spawn(move || writer.run(writer_rx))
+            .map_err(|err| StoreError::writer(format!("spawn: {err}")))?;
+
+        tracing::debug!(
+            data_dir = %data_dir.display(),
+            active_kid = store.keyring.active_kid(),
+            "store opened"
+        );
+        store.writer_join = Some(writer_join);
+        Ok(store)
+    }
+
+    /// Initializes the tables and checks the schema (§R8.6).
+    fn init_tables(&self) -> Result<(), StoreError> {
+        let db = self.db.lock().unwrap_or_else(|err| err.into_inner());
+        let txn = db.begin_write()?;
+        {
+            let mut meta = txn.open_table(META_TABLE)?;
+            crate::tables::open_all_tables(&txn)?;
+            let existing_schema = meta.get(META_SCHEMA)?.map(|guard| {
+                u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+            });
+            let key_check = meta
+                .get(META_KEY_CHECK)?
+                .map(|guard| guard.value().to_vec());
+            if let Some(found) = existing_schema {
+                if found != SCHEMA_VERSION {
+                    return Err(StoreError::Schema {
+                        found,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+                if let Some(bytes) = key_check {
+                    open_key_check(&self.keyring, &bytes)?;
+                } else {
+                    let sealed = seal_key_check(&self.keyring)?;
+                    drop(meta.insert(META_KEY_CHECK, sealed.as_slice())?);
+                }
+            } else {
+                let now = jiff::Timestamp::now();
+                drop(meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())?);
+                drop(meta.insert(META_TG_OFFSET, 0_i64.to_le_bytes().as_slice())?);
+                drop(meta.insert(META_UDH8_REF, 0_u8.to_le_bytes().as_slice())?);
+                drop(meta.insert(META_UDH16_REF, 0_u16.to_le_bytes().as_slice())?);
+                drop(meta.insert(META_CREATED_AT, now.as_second().to_le_bytes().as_slice())?);
+                let sealed = seal_key_check(&self.keyring)?;
+                drop(meta.insert(META_KEY_CHECK, sealed.as_slice())?);
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// The async handle for this store.
+    #[must_use]
+    pub fn handle(&self) -> StoreHandle {
+        StoreHandle {
+            tx: self.writer_tx.clone(),
+            db: Arc::clone(&self.db),
+            keyring: Arc::clone(&self.keyring),
+        }
+    }
+
+    /// The data directory.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// The keys.
+    #[must_use]
+    pub fn keyring(&self) -> &Arc<KeyRing> {
+        &self.keyring
+    }
+}
+
+impl Debug for StoreHandle {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("StoreHandle { .. }")
+    }
+}
+
+impl StoreHandle {
+    /// Sends a command and awaits the reply.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Writer`] when the writer actor is gone.
+    pub async fn send(&self, command: Command) -> Result<CommandResult, StoreError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(WriterCommand {
+                command,
+                reply: reply_tx,
+            })
+            .map_err(|err| StoreError::writer(format!("writer gone: {err}")))?;
+        reply_rx
+            .await
+            .map_err(|err| StoreError::writer(format!("reply gone: {err}")))?
+    }
+
+    /// The database (for read helpers).
+    #[must_use]
+    pub const fn db(&self) -> &Arc<Mutex<Database>> {
+        &self.db
+    }
+
+    /// The keys.
+    #[must_use]
+    pub const fn keyring(&self) -> &Arc<KeyRing> {
+        &self.keyring
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Tell the writer to stop: a `Shutdown` command makes the actor loop
+        // exit after replying, so the join does not depend on every sender
+        // (including any live `StoreHandle`) being dropped first.
+        drop(self.writer_tx.send(WriterCommand {
+            command: Command::Shutdown,
+            reply: oneshot::channel().0,
+        }));
+        if let Some(join) = self.writer_join.take() {
+            drop(join.join());
+        }
+    }
+}
+
+/// The meta key for the Telegram offset.
+const META_TG_OFFSET: &str = "tg_offset";
+
+/// The meta key for the 8-bit UDH reference.
+const META_UDH8_REF: &str = "udh8_ref";
+
+/// The meta key for the 16-bit UDH reference.
+const META_UDH16_REF: &str = "udh16_ref";
+
+/// The meta key for the creation time.
+const META_CREATED_AT: &str = "created_at";

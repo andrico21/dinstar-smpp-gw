@@ -13,3 +13,28 @@ version = "0.1.0"
 
 [lints]
 workspace = true
+
+[dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+digest = { version = "0.11.3", default-features = false }
+dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
+dsgw-sms = { version = "0.1.0", path = "../dsgw-sms" }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+hkdf = { version = "0.13.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
+jiff = { workspace = true, features = ["serde"] }
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+redb = { version = "5.0.1", default-features = false, features = ["std", "uuid"] }
+secrecy = { version = "0.10.3", default-features = false }
+serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+sha2 = { version = "0.11.3", default-features = false }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1.29.3", default-features = false, features = ["v7", "std", "serde"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["derive"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }

@@ -1,0 +1,70 @@
+Todo 19: dsgw-store — encrypted redb store, single-writer actor, typed repositories
+=====================================================================================
+
+Date: 2026-12-17
+Crate: dsgw-store
+Files: crates/dsgw-store/src/{lib,facade,error,keyring,envelope,records,tables,store,writer,sweep,pdu_decode}.rs,
+       crates/dsgw-store/tests/store.rs, crates/dsgw-store/Cargo.toml
+
+Gates (store-scoped)
+--------------------
+cargo nextest run -p dsgw-store --no-fail-fast
+  -> 11 tests run: 11 passed, 0 skipped  (exit 0)
+  (a) AAD move, (b) KeyMismatch, (c) rotation kid1->kid2, (d) ingest dedup +
+  offset, (e) concurrent CAS one-winner, (f) BacklogFull, (g) dedup TTL,
+  (h) Locked, (i) raw-bytes scan (no plaintext), (j) per-class sweep,
+  + QA txn-atomicity (dropped handle mid-write).
+
+cargo clippy -p dsgw-store --all-targets -- -D warnings   -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-store --no-deps -> exit 0
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS)
+
+Resolved dependency versions (Cargo.lock, all == §R2 minimums)
+--------------------------------------------------------------
+base64 0.23.1 (std), chacha20poly1305 0.11.0 (alloc), getrandom 0.4.4 (std),
+hkdf 0.13.0, hmac 0.13.0, postcard 1.2.0 (alloc), redb 5.0.1 (std, uuid),
+secrecy 0.10.3, sha2 0.11.3, uuid 1.29.3 (v7, std, serde), zeroize 1.9.2
+(derive), digest 0.11, serde 1.0.230 (derive); workspace: jiff 1.1.1,
+thiserror 2.0.21, tokio 1.54.2, tracing 0.1.45; first-party path deps
+dsgw-sms, dsgw-smpp-codec; dev: proptest 1.12.0, tempfile 3.27.0.
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow used for resolution.
+
+Implementation notes
+--------------------
+- Envelope: [0x01][kid][nonce 24][ct||tag], XChaCha20-Poly1305, AAD =
+  "dinstar-smpp-gw/v1" \0 table \0 row-key; HKDF-SHA256 salt
+  "dinstar-smpp-gw/v1", infos "store-aead"/"blind-index"; blind = HMAC-SHA256
+  truncated to 16 bytes (8 domains).
+- StoreWriter: std thread + tokio unbounded mpsc + oneshot replies; one write
+  txn per command; reads via spawn_blocking short read txns.
+- Store::open: instance lock via File::try_lock; init_tables BEFORE spawning
+  the writer (redb 5 lock-order inversion: init_tables holds db->tables while
+  the writer holds tables->db -> deadlock otherwise); writer shutdown via a
+  Command::Shutdown that breaks the actor loop (Store::drop sends it, so the
+  join does not depend on every StoreHandle sender being dropped).
+- redb 5: Table::insert/remove keys via .as_slice(); open_table twice on the
+  same table -> TableAlreadyOpen (META_TABLE opened by init_tables, skipped
+  in open_all_tables); Database file-range lock released only when the last
+  Arc<Database> drops (a live StoreHandle keeps it alive across a reopen).
+- OR-32 added to docs/exceptions.toml: clippy::panic on the dsgw-core and
+  dsgw-testkit test modules (single-line expect, not OR-27-covered).
+
+Cross-crate edits staged with this commit (required for the workspace gate)
+---------------------------------------------------------------------------
+- crates/dsgw-smpp-codec/src/pdu/{message,session,ancillary}.rs: new()
+  constructors (sibling workers) + too_many_arguments expects + duplicate
+  impl merges.
+- clippy.toml: allow-invalid = true on the tokio::process::Command::new
+  disallowed-method entry (no tokio process dep; silences the invalid-candidate
+  warning).
+- docs/exceptions.toml: OR-32.
+
+Workspace gate note
+-------------------
+`bash scripts/ci-local.sh --quick` currently FAILS clippy + nextest on
+dsgw-core and dsgw-testkit (siblings' uncommitted lint fallout: unnested
+or-patterns, else-if-without-else, missing #[inline], shadowing, ok_or fn
+call). dsgw-store itself is clean on every leg. The core/testkit fixes land
+with todos 21/22.

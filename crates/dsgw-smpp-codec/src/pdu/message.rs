@@ -107,6 +107,25 @@ pub struct DestAddress {
     pub address: Bytes,
 }
 
+impl DestAddress {
+    /// Builds a [`DestAddress`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        dest_flag: DestFlag,
+        dest_addr_ton: u8,
+        dest_addr_npi: u8,
+        address: Bytes,
+    ) -> Self {
+        Self {
+            dest_flag,
+            dest_addr_ton,
+            dest_addr_npi,
+            address,
+        }
+    }
+}
+
 /// One `unsuccess_sme` entry of a `submit_multi_resp` (S5 section 4.2.3.2,
 /// Table 4-19): the composite field reporting one failed destination.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +143,25 @@ pub struct UnsuccessSme {
     /// `error_status_code`: outcome of this destination
     /// (S5 section 4.7.6).
     pub error_status_code: CommandStatus,
+}
+
+impl UnsuccessSme {
+    /// Builds an [`UnsuccessSme`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        dest_addr_ton: u8,
+        dest_addr_npi: u8,
+        destination_addr: Bytes,
+        error_status_code: CommandStatus,
+    ) -> Self {
+        Self {
+            dest_addr_ton,
+            dest_addr_npi,
+            destination_addr,
+            error_status_code,
+        }
+    }
 }
 
 /// The shared mandatory fields of the `submit_sm`, `deliver_sm` and
@@ -213,6 +251,29 @@ pub struct SubmitSmSpecific {
     /// `sm_default_msg_id`: index of a pre-defined canned message
     /// (S5 section 4.7.27).
     pub sm_default_msg_id: u8,
+}
+
+impl SubmitSmSpecific {
+    /// Builds a [`SubmitSmSpecific`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        protocol_id: u8,
+        priority_flag: u8,
+        schedule_delivery_time: Bytes,
+        validity_period: Bytes,
+        replace_if_present_flag: u8,
+        sm_default_msg_id: u8,
+    ) -> Self {
+        Self {
+            protocol_id,
+            priority_flag,
+            schedule_delivery_time,
+            validity_period,
+            replace_if_present_flag,
+            sm_default_msg_id,
+        }
+    }
 }
 
 /// A decoded `submit_sm` body (S5 section 4.2.1.1).
@@ -349,6 +410,96 @@ pub struct SubmitMultiResponse {
     /// The optional message submission response TLVs, in wire order
     /// (S5 section 4.2.5).
     pub tlvs: Vec<Tlv>,
+}
+
+impl SubmitMultiResponse {
+    /// Builds a [`SubmitMultiResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        message_id: Bytes,
+        no_unsuccess: u8,
+        unsuccess: Vec<UnsuccessSme>,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            message_id,
+            no_unsuccess,
+            unsuccess,
+            tlvs,
+        }
+    }
+
+    /// Decodes the `submit_multi_resp` body after the 16-octet header.
+    ///
+    /// An empty body is permitted when `command_status != 0` (S5 section
+    /// 3.2.1.2): a failed submission carries no `message_id` and no
+    /// `no_unsuccess` entries.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the C-Octet string, single-octet and TLV stream decode
+    /// errors.
+    #[inline]
+    pub fn decode(
+        reader: &mut Reader<'_>,
+        command_status: CommandStatus,
+    ) -> Result<Self, DecodeError> {
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self {
+                message_id: Bytes::new(),
+                no_unsuccess: 0_u8,
+                unsuccess: Vec::new(),
+                tlvs: decode_tlvs(reader)?,
+            });
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
+        let no_unsuccess = reader.u8()?;
+        let mut unsuccess = Vec::new();
+        for _ in 0..no_unsuccess {
+            let dest_addr_ton = reader.u8()?;
+            let dest_addr_npi = reader.u8()?;
+            let destination_addr = reader.c_octet_string(ADDR_MAX, "destination_addr")?;
+            let error_status_code = CommandStatus::from_raw(reader.u32()?);
+            unsuccess.push(UnsuccessSme {
+                dest_addr_ton,
+                dest_addr_npi,
+                destination_addr,
+                error_status_code,
+            });
+        }
+        let tlvs = decode_tlvs(reader)?;
+        Ok(Self {
+            message_id,
+            no_unsuccess,
+            unsuccess,
+            tlvs,
+        })
+    }
+
+    /// Encodes the `submit_multi_resp` body, then the optional TLV stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::FieldTooLong`] for an oversize `message_id`
+    /// (never a truncation, §R4.6) and propagates the TLV encoder errors.
+    #[inline]
+    pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
+        encode_c_octet(writer, &self.message_id, MESSAGE_ID_MAX, "message_id")?;
+        writer.u8(self.no_unsuccess);
+        for entry in &self.unsuccess {
+            writer.u8(entry.dest_addr_ton);
+            writer.u8(entry.dest_addr_npi);
+            encode_c_octet(
+                writer,
+                &entry.destination_addr,
+                ADDR_MAX,
+                "destination_addr",
+            )?;
+            writer.u32(entry.error_status_code.raw());
+        }
+        encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
+    }
 }
 
 impl MessageFields {
@@ -695,6 +846,55 @@ impl DataSm {
 }
 
 impl SubmitMulti {
+    /// Builds a [`SubmitMulti`] from its parts.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the 18 wire fields of the S5 section 4.2.1.3 submit-multi layout"
+    )]
+    pub const fn new(
+        service_type: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        number_of_dests: u8,
+        destinations: Vec<DestAddress>,
+        esm_class: u8,
+        protocol_id: u8,
+        priority_flag: u8,
+        schedule_delivery_time: Bytes,
+        validity_period: Bytes,
+        registered_delivery: u8,
+        replace_if_present_flag: u8,
+        data_coding: u8,
+        sm_default_msg_id: u8,
+        sm_length: u8,
+        short_message: Bytes,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            service_type,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            number_of_dests,
+            destinations,
+            esm_class,
+            protocol_id,
+            priority_flag,
+            schedule_delivery_time,
+            validity_period,
+            registered_delivery,
+            replace_if_present_flag,
+            data_coding,
+            sm_default_msg_id,
+            sm_length,
+            short_message,
+            tlvs,
+        }
+    }
+
     /// Decodes the `submit_multi` body after the 16-octet header.
     ///
     /// # Errors
@@ -898,79 +1098,6 @@ impl DeliverSmResponse {
     /// Propagates the TLV encoder errors.
     #[inline]
     pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
-        encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
-    }
-}
-
-impl SubmitMultiResponse {
-    /// Decodes the `submit_multi_resp` body after the 16-octet header.
-    ///
-    /// An empty body is permitted when `command_status != 0` (S5 section
-    /// 3.2.1.2): a failed submission carries no `message_id` and no
-    /// `no_unsuccess` entries.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the C-Octet string, single-octet and TLV stream decode
-    /// errors.
-    #[inline]
-    pub fn decode(
-        reader: &mut Reader<'_>,
-        command_status: CommandStatus,
-    ) -> Result<Self, DecodeError> {
-        if command_status.raw() != KnownStatus::EsmeRok.raw() {
-            return Ok(Self {
-                message_id: Bytes::new(),
-                no_unsuccess: 0_u8,
-                unsuccess: Vec::new(),
-                tlvs: decode_tlvs(reader)?,
-            });
-        }
-        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
-        let no_unsuccess = reader.u8()?;
-        let mut unsuccess = Vec::new();
-        for _ in 0..no_unsuccess {
-            let dest_addr_ton = reader.u8()?;
-            let dest_addr_npi = reader.u8()?;
-            let destination_addr = reader.c_octet_string(ADDR_MAX, "destination_addr")?;
-            let error_status_code = CommandStatus::from_raw(reader.u32()?);
-            unsuccess.push(UnsuccessSme {
-                dest_addr_ton,
-                dest_addr_npi,
-                destination_addr,
-                error_status_code,
-            });
-        }
-        let tlvs = decode_tlvs(reader)?;
-        Ok(Self {
-            message_id,
-            no_unsuccess,
-            unsuccess,
-            tlvs,
-        })
-    }
-
-    /// Encodes the `submit_multi_resp` body, then the optional TLV stream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EncodeError::FieldTooLong`] for an oversize `message_id`
-    /// (never a truncation, §R4.6) and propagates the TLV encoder errors.
-    #[inline]
-    pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
-        encode_c_octet(writer, &self.message_id, MESSAGE_ID_MAX, "message_id")?;
-        writer.u8(self.no_unsuccess);
-        for entry in &self.unsuccess {
-            writer.u8(entry.dest_addr_ton);
-            writer.u8(entry.dest_addr_npi);
-            encode_c_octet(
-                writer,
-                &entry.destination_addr,
-                ADDR_MAX,
-                "destination_addr",
-            )?;
-            writer.u32(entry.error_status_code.raw());
-        }
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
 }

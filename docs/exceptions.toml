@@ -342,3 +342,16 @@ lint_or_item = "clippy::mem_forget"
 reason = "the temp CA file/dir must outlive the test; the test forgets the Arc to keep the path alive"
 owner_ruling_date = "2026-12-17"
 ruling = "mem_forget on the test-only CA lifetime extension approved 2026-12-17 (todo 11)"
+
+# OR-32: the `#![expect(clippy::panic, reason = "a test fails by panicking")]`
+# in the dsgw-core and dsgw-testkit test modules: the test code panics on
+# failure, and `clippy::panic` is denied workspace-wide. Same intent as the
+# sanctioned `clippy::panic_in_result_fn` form.
+[[entry]]
+id = "OR-32"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::panic"
+reason = "a test fails by panicking"
+owner_ruling_date = "2026-12-17"
+ruling = "clippy::panic on test modules approved 2026-12-17 (todo 22)"

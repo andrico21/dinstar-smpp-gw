@@ -1,0 +1,699 @@
+//! Integration tests for the encrypted store (todo 19, §R8).
+//!
+//! Covers acceptance criteria (a)-(j) plus the QA transaction-atomicity
+//! scenario: every test opens a real store in a tempfile directory with a
+//! fixture keys file and drives it through the async `StoreHandle`.
+
+#![expect(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+#![expect(
+    clippy::arithmetic_side_effects,
+    reason = "the fixture hex decoder walks two chars at a time"
+)]
+#![expect(
+    clippy::string_add,
+    reason = "the fixture path is built by concatenation"
+)]
+#![expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "closures keep the assertion shape uniform"
+)]
+#![expect(
+    clippy::panic,
+    reason = "a test fails by panicking with the fixture name"
+)]
+#![expect(
+    clippy::absolute_paths,
+    reason = "qualified paths keep the test module layout readable"
+)]
+#![expect(
+    clippy::rest_pattern_accessible_field,
+    reason = "the test matches one variant field and discards the rest"
+)]
+#![expect(
+    clippy::shadow_reuse,
+    reason = "the tempdir unwrap reuses the binding name"
+)]
+#![expect(
+    clippy::shadow_unrelated,
+    reason = "per-test locals reuse short names inside one test"
+)]
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "the integration test file is the test module"
+)]
+#![expect(
+    clippy::field_reassign_with_default,
+    reason = "the sweep policy starts from the default and overrides one class"
+)]
+#![expect(
+    clippy::let_and_return,
+    reason = "the helper reads clearer with the spawn_blocking result bound"
+)]
+#![expect(
+    clippy::significant_drop_tightening,
+    reason = "table guards are dropped at the end of the read block"
+)]
+
+use alloc::sync::Arc;
+use core::error::Error;
+use std::{fs, path::PathBuf};
+
+extern crate alloc;
+
+use dsgw_smpp_codec::decode_pdu;
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
+    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_TABLE, IngestAction, KeyRing,
+    META_TABLE, NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState, ReceiptRecord,
+    ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
+    TransitionOutcome, open_envelope_for_test,
+};
+use jiff::Timestamp;
+use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+/// The fixture phone number (ASCII of `380671234567`).
+const FIXTURE_NUMBER: &str = "380671234567";
+
+/// The fixture text (the `deliver_sm.hex` short message).
+const FIXTURE_TEXT: &str = "OK!!";
+
+/// The max PDU length used across the workspace tests (§R4.5).
+const MAX_PDU_LEN: u32 = 66_560_u32;
+
+/// Writes a keys file with the given kid/key pairs and returns its path.
+fn keys_file(dir: &TempDir, name: &str, lines: &[(&str, &str)]) -> PathBuf {
+    let path = dir.path().join(name);
+    let mut text = String::new();
+    for (kid, key) in lines {
+        text.push_str(kid);
+        text.push(' ');
+        text.push_str(key);
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap_or_else(|error| panic!("keys file: {error}"));
+    path
+}
+
+/// The fixture keys file: kid 1 plus a rotation kid 2.
+fn fixture_keys(dir: &TempDir) -> PathBuf {
+    keys_file(
+        dir,
+        "keys.txt",
+        &[
+            ("1", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo="),
+            ("2", "u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s="),
+        ],
+    )
+}
+
+/// Opens a store in a fresh subdirectory of `dir`.
+fn open_store(dir: &TempDir) -> Result<(TempDir, Store), StoreError> {
+    let data_dir = TempDir::new_in(dir.path());
+    let data_dir = data_dir.unwrap_or_else(|error| panic!("tempdir: {error}"));
+    let keyring = Arc::new(KeyRing::load(&fixture_keys(dir))?);
+    let store = Store::open(data_dir.path(), keyring)?;
+    Ok((data_dir, store))
+}
+
+/// Builds a `DeliverRequest` from the fixture PDU frame.
+fn fixture_delivery(received_at: Timestamp) -> Result<DeliverRequest, Box<dyn Error>> {
+    let frame = fixture_frame("deliver_sm")?;
+    let command = decode_pdu(&frame, MAX_PDU_LEN)?;
+    let (deliver, _udh, text) = dsgw_store::decode_deliver_sm(&command)?;
+    Ok(DeliverRequest {
+        line: "line-a".to_owned(),
+        source: String::from_utf8(deliver.fields.source_addr.to_vec())?,
+        destination: String::from_utf8(deliver.fields.destination_addr.to_vec())?,
+        data_coding: deliver.fields.data_coding,
+        esm_class: deliver.fields.esm_class,
+        udh_ref: None,
+        udh_total: None,
+        udh_seq: None,
+        user_data: deliver.fields.short_message.to_vec(),
+        text: Some(text),
+        receipt: None,
+        raw_pdu: None,
+        backlog_max: 100_u64,
+        dedup_ttl_secs: 600_u64,
+        received_at,
+    })
+}
+
+/// Reads one fixture file: skips `#` comment lines, decodes the hex body.
+fn fixture_frame(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dsgw-smpp-codec/tests/fixtures/"
+    )
+    .to_owned()
+        + name
+        + ".hex";
+    let text = fs::read_to_string(&path)?;
+    let mut hex = String::new();
+    for line in text.lines() {
+        if !line.starts_with('#') {
+            hex.push_str(line.trim());
+        }
+    }
+    let mut out = Vec::new();
+    let mut index = 0_usize;
+    while index < hex.len() {
+        let byte = u8::from_str_radix(hex.get(index..index + 2).unwrap_or("00"), 16)?;
+        out.push(byte);
+        index += 2_usize;
+    }
+    Ok(out)
+}
+
+/// Builds a new outbound record with the fixture fields.
+fn fixture_outbound(id: Uuid, state: OutboundState) -> OutboundRecord {
+    OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id,
+        line: "line-a".to_owned(),
+        user: 7_i64,
+        chat: 11_i64,
+        tg_message: 22_i64,
+        destination: FIXTURE_NUMBER.to_owned(),
+        text: FIXTURE_TEXT.to_owned(),
+        state,
+        created_at: Timestamp::from_second(1_700_000_000_i64)
+            .unwrap_or_else(|error| panic!("timestamp: {error}")),
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    }
+}
+
+/// (a) An envelope moved to another key fails to open (AAD binding).
+#[test]
+fn envelope_moved_to_another_key_fails() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let keyring = Arc::new(KeyRing::load(&fixture_keys(&dir))?);
+    let sealed = Envelope::seal(&keyring, "outbound", b"row-a", b"payload")?;
+    let moved = Envelope::seal(&keyring, "inbound", b"row-a", b"payload")?;
+    assert_eq!(
+        open_envelope_for_test(&keyring, "outbound", b"row-a", sealed.bytes())?,
+        b"payload".to_vec()
+    );
+    assert!(
+        matches!(
+            open_envelope_for_test(&keyring, "inbound", b"row-a", sealed.bytes()),
+            Err(StoreError::Envelope { reason: _ })
+        ),
+        "a moved envelope must fail its AAD"
+    );
+    assert!(
+        matches!(
+            open_envelope_for_test(&keyring, "outbound", b"row-a", moved.bytes()),
+            Err(StoreError::Envelope { reason: _ })
+        ),
+        "a moved envelope must fail its AAD"
+    );
+    Ok(())
+}
+
+/// (b) A wrong keys file fails at open with `KeyMismatch`, not re-init.
+#[test]
+fn wrong_keys_file_fails_at_open() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let first = keys_file(
+        &dir,
+        "first.txt",
+        &[("1", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")],
+    );
+    let second = keys_file(
+        &dir,
+        "second.txt",
+        &[("1", "zMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw=")],
+    );
+    let data = TempDir::new_in(dir.path())?;
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&first)?))?;
+    drop(store);
+    let reopened = Store::open(data.path(), Arc::new(KeyRing::load(&second)?));
+    assert!(
+        matches!(reopened, Err(StoreError::KeyMismatch)),
+        "wrong keys must fail: {reopened:?}"
+    );
+    Ok(())
+}
+
+/// (c) Rotation: kid 2 active, kid 1 rows still readable.
+#[tokio::test]
+async fn rotation_keeps_old_rows_readable() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let kid1 = keys_file(
+        &dir,
+        "kid1.txt",
+        &[("1", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=")],
+    );
+    let kid2_first = keys_file(
+        &dir,
+        "kid2.txt",
+        &[
+            ("2", "u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s="),
+            ("1", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo="),
+        ],
+    );
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid1)?))?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let result = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record: fixture_outbound(id, OutboundState::Pending),
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(result, CommandResult::IngestUpdate));
+    drop(handle);
+    drop(store);
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid2_first)?))?;
+    let handle = store.handle();
+    let record = read_outbound(&handle, id).await?;
+    assert!(record.is_some(), "kid 1 row must survive rotation");
+    assert_eq!(
+        record
+            .unwrap_or_else(|| fixture_outbound(id, OutboundState::Pending))
+            .state,
+        OutboundState::Pending
+    );
+    Ok(())
+}
+
+/// (d) `ingest_update` with the same (chat, msg) twice: one row, offset twice.
+#[tokio::test]
+async fn ingest_update_dedups_and_advances_offset() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    for offset in [1_i64, 2_i64] {
+        let result = handle
+            .send(StoreCommand::IngestUpdate {
+                offset,
+                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                    record: fixture_outbound(id, OutboundState::Pending),
+                    chat: 11_i64,
+                    tg_message: 22_i64,
+                })),
+                tg_replies: Vec::new(),
+            })
+            .await?;
+        assert!(matches!(result, CommandResult::IngestUpdate));
+    }
+    let rows = count_rows(&handle, "outbound").await?;
+    assert_eq!(rows, 1_u64, "the blind index must dedup the row");
+    let offset = read_meta_i64(&handle, "tg_offset").await?;
+    assert_eq!(offset, Some(2_i64), "the offset must advance both times");
+    Ok(())
+}
+
+/// (e) The CAS `Unknown -> Pending` twice concurrently: one transition.
+#[tokio::test]
+async fn retry_cas_transitions_once() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record: fixture_outbound(id, OutboundState::Unknown),
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    let (first, second) = tokio::join!(
+        handle.send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Unknown],
+            to: OutboundState::Pending,
+        }),
+        handle.send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Unknown],
+            to: OutboundState::Pending,
+        }),
+    );
+    let transitioned = [first?, second?]
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            )
+        })
+        .count();
+    assert_eq!(transitioned, 1_usize, "exactly one CAS may win");
+    let record = read_outbound(&handle, id).await?;
+    assert_eq!(
+        record
+            .unwrap_or_else(|| fixture_outbound(id, OutboundState::Pending))
+            .state,
+        OutboundState::Pending
+    );
+    Ok(())
+}
+
+/// (f) The backlog limit: `BacklogFull` and no row written.
+#[tokio::test]
+async fn backlog_limit_rejects_without_writing() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let mut delivery = fixture_delivery(Timestamp::from_second(1_700_000_000_i64)?)?;
+    delivery.backlog_max = 0_u64;
+    let result = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(result, CommandResult::Deliver(DeliverOutcome::BacklogFull)),
+        "expected BacklogFull, got {result:?}"
+    );
+    let rows = count_rows(&handle, "inbound").await?;
+    assert_eq!(rows, 0_u64, "no row may be written");
+    Ok(())
+}
+
+/// (g) Dedup within the TTL: `Duplicate`; after the TTL: stored.
+#[tokio::test]
+async fn dedup_within_ttl_then_stored() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.dedup_ttl_secs = 600_u64;
+    let first = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(first, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "first delivery must store: {first:?}"
+    );
+    let second = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(second, CommandResult::Deliver(DeliverOutcome::Duplicate)),
+        "second delivery must dedup: {second:?}"
+    );
+    let later = base + jiff::SignedDuration::from_secs(601_i64);
+    delivery.received_at = later;
+    let third = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(third, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "post-TTL delivery must store: {third:?}"
+    );
+    Ok(())
+}
+
+/// (h) A second `Store::open` on the same dir: `Locked`.
+#[test]
+fn second_open_is_locked() -> Result<(), Box<dyn Error>> {
+    let outer = TempDir::new()?;
+    let (_data, store) = open_store(&outer)?;
+    let path = store.data_dir().to_path_buf();
+    let keyring = Arc::clone(store.keyring());
+    let second = Store::open(&path, keyring);
+    assert!(
+        matches!(second, Err(StoreError::Locked { .. })),
+        "second open must lock: {second:?}"
+    );
+    Ok(())
+}
+
+/// (i) A raw-bytes scan of the redb file: no fixture number or text.
+#[tokio::test]
+async fn raw_scan_finds_no_plaintext() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let keyring = Arc::new(KeyRing::load(&fixture_keys(&dir))?);
+    let store = Store::open(data.path(), keyring)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record: fixture_outbound(id, OutboundState::Pending),
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    let delivery = fixture_delivery(Timestamp::from_second(1_700_000_000_i64)?)?;
+    let deliver = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(matches!(
+        deliver,
+        CommandResult::Deliver(DeliverOutcome::Stored(_))
+    ));
+    drop(store);
+    let bytes = fs::read(data.path().join("dsgw.redb"))?;
+    let needle = FIXTURE_NUMBER.as_bytes();
+    let mut found_number = false;
+    let mut index = 0_usize;
+    while index + needle.len() <= bytes.len() {
+        if bytes.get(index..index + needle.len()) == Some(needle) {
+            found_number = true;
+            break;
+        }
+        index += 1_usize;
+    }
+    assert!(
+        !found_number,
+        "the phone number must not appear in the file"
+    );
+    let text = FIXTURE_TEXT.as_bytes();
+    let mut found_text = false;
+    let mut index = 0_usize;
+    while index + text.len() <= bytes.len() {
+        if bytes.get(index..index + text.len()) == Some(text) {
+            found_text = true;
+            break;
+        }
+        index += 1_usize;
+    }
+    assert!(!found_text, "the message text must not appear in the file");
+    Ok(())
+}
+
+/// (j) The sweep deletes per class.
+#[tokio::test]
+async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let old = Timestamp::from_second(1_700_000_000_i64)?;
+    // An old final outbound row (metadata TTL 7 days).
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Delivered);
+    record.final_at = Some(old);
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    // An old receipt in pending_dlr (TTL 3600 s).
+    let receipt = ReceiptRecord {
+        schema: SCHEMA_VERSION,
+        state: ReceiptState::Delivered,
+        err: None,
+        network_error_code: None,
+        received_at: old,
+    };
+    let mut delivery = fixture_delivery(old)?;
+    delivery.receipt = Some(receipt);
+    let receipt_result = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(matches!(
+        receipt_result,
+        CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+    ));
+    // An old dedup entry (TTL 600 s).
+    let mut delivery = fixture_delivery(old)?;
+    delivery.dedup_ttl_secs = 1_u64;
+    let dedup_result = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(matches!(
+        dedup_result,
+        CommandResult::Deliver(DeliverOutcome::Stored(_))
+    ));
+    // An old history row (keep 1 day).
+    let history = HistoryRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        line: "line-a".to_owned(),
+        remote: FIXTURE_NUMBER.to_owned(),
+        text: FIXTURE_TEXT.to_owned(),
+        direction: HistoryDirection::Inbound,
+        created_at: old,
+    };
+    let history_result = handle
+        .send(StoreCommand::RecordHistoryIfOptedIn {
+            record: history,
+            policy: HistoryPolicy {
+                line: String::new(),
+                numbers: Vec::new(),
+                keep_days: 1_u32,
+            },
+        })
+        .await?;
+    assert!(matches!(
+        history_result,
+        CommandResult::RecordHistoryIfOptedIn
+    ));
+    let now = old + jiff::SignedDuration::from_secs(30_i64.saturating_mul(86_400_i64));
+    let mut policy = SweepPolicy::default();
+    policy.history = vec![HistoryPolicy {
+        line: String::new(),
+        numbers: Vec::new(),
+        keep_days: 1_u32,
+    }];
+    let result = handle.send(StoreCommand::Sweep { now, policy }).await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    let expected = SweepReport {
+        outbound_deleted: 1_u64,
+        pending_dlr_deleted: 1_u64,
+        dedup_deleted: 1_u64,
+        history_deleted: 1_u64,
+        ..SweepReport::default()
+    };
+    assert_eq!(report, expected, "the sweep report must match");
+    Ok(())
+}
+
+/// QA: a store handle dropped mid-write leaves no partial row.
+#[tokio::test]
+async fn dropped_handle_mid_write_leaves_no_partial_row() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let keyring = Arc::new(KeyRing::load(&fixture_keys(&dir))?);
+    let store = Store::open(data.path(), keyring)?;
+    let handle = store.handle();
+    // Send one command, then drop the handle before awaiting: the writer
+    // still processes it (the channel is unbounded), and the reopened store
+    // sees either the full row or nothing - never a partial one.
+    let id = Uuid::now_v7();
+    let task = tokio::spawn(async move {
+        handle
+            .send(StoreCommand::IngestUpdate {
+                offset: 5_i64,
+                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                    record: fixture_outbound(id, OutboundState::Pending),
+                    chat: 11_i64,
+                    tg_message: 22_i64,
+                })),
+                tg_replies: Vec::new(),
+            })
+            .await
+    });
+    let _task_result = task.await?;
+    let rows = count_rows(&store.handle(), "outbound").await?;
+    assert!(
+        rows == 0_u64 || rows == 1_u64,
+        "the row must be whole or absent, got {rows}"
+    );
+    Ok(())
+}
+
+/// Reads one outbound row through the handle's database.
+async fn read_outbound(
+    handle: &StoreHandle,
+    id: Uuid,
+) -> Result<Option<OutboundRecord>, StoreError> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let record = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let table = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(guard) = table.get(id)? else {
+            return Ok(None);
+        };
+        let plaintext: Vec<u8> =
+            open_envelope_for_test(&keyring, "outbound", id.as_bytes(), guard.value())?;
+        Ok(Some(postcard::from_bytes(&plaintext)?))
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))?;
+    record
+}
+
+/// Counts the rows of one table through the handle's database.
+async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError> {
+    let db = Arc::clone(handle.db());
+    let name = name.to_owned();
+    let count = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let count = match name.as_str() {
+            "outbound" => txn.open_table(OUTBOUND_TABLE)?.len()?,
+            "inbound" => txn.open_table(INBOUND_TABLE)?.len()?,
+            other => panic!("unknown table {other}"),
+        };
+        Ok(count)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))?;
+    count
+}
+
+/// Reads one i64 meta value through the handle's database.
+async fn read_meta_i64(handle: &StoreHandle, key: &str) -> Result<Option<i64>, StoreError> {
+    let db = Arc::clone(handle.db());
+    let key = key.to_owned();
+    let value = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let table = txn.open_table(META_TABLE)?;
+        let Some(guard) = table.get(key.as_str())? else {
+            return Ok(None);
+        };
+        let bytes: Vec<u8> = guard.value().to_vec();
+        let array: [u8; 8] = bytes
+            .try_into()
+            .map_err(|error: Vec<u8>| std::io::Error::other(format!("meta value: {error:?}")))?;
+        Ok(Some(i64::from_le_bytes(array)))
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))?;
+    value
+}

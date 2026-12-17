@@ -60,6 +60,29 @@ pub struct BindRequest {
 }
 
 impl BindRequest {
+    /// Builds a [`BindRequest`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        system_id: Bytes,
+        password: Bytes,
+        system_type: Bytes,
+        interface_version: u8,
+        addr_ton: u8,
+        addr_npi: u8,
+        address_range: Bytes,
+    ) -> Self {
+        Self {
+            system_id,
+            password,
+            system_type,
+            interface_version,
+            addr_ton,
+            addr_npi,
+            address_range,
+        }
+    }
+
     /// Decodes the bind request body after the 16-octet header.
     ///
     /// # Errors
@@ -194,6 +217,16 @@ pub struct Outbind {
 }
 
 impl Outbind {
+    /// Builds an [`Outbind`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(system_id: Bytes, password: Bytes) -> Self {
+        Self {
+            system_id,
+            password,
+        }
+    }
+
     /// Decodes the outbind body after the 16-octet header.
     ///
     /// # Errors
