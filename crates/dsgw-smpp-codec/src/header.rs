@@ -20,6 +20,23 @@ pub struct Header {
 }
 
 impl Header {
+    /// Builds a [`Header`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        command_length: u32,
+        command_id: CommandId,
+        command_status: CommandStatus,
+        sequence_number: u32,
+    ) -> Self {
+        Self {
+            command_length,
+            command_id,
+            command_status,
+            sequence_number,
+        }
+    }
+
     /// Decodes a header from the front of `reader`.
     ///
     /// `max_pdu_len` bounds `command_length` (§R4.5): a peer that lies about

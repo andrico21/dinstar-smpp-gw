@@ -124,6 +124,13 @@ pub struct BindResponse {
 }
 
 impl BindResponse {
+    /// Builds a [`BindResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(system_id: Bytes, tlvs: Vec<Tlv>) -> Self {
+        Self { system_id, tlvs }
+    }
+
     /// Decodes the bind response body after the 16-octet header.
     ///
     /// `command_status` is the header status: a non-`ESME_ROK` status
@@ -240,6 +247,29 @@ pub struct AlertNotification {
 }
 
 impl AlertNotification {
+    /// Builds an [`AlertNotification`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        esme_addr_ton: u8,
+        esme_addr_npi: u8,
+        esme_addr: Bytes,
+        tlvs: Vec<Tlv>,
+    ) -> Self {
+        Self {
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            esme_addr_ton,
+            esme_addr_npi,
+            esme_addr,
+            tlvs,
+        }
+    }
+
     /// Decodes the alert notification body after the 16-octet header.
     ///
     /// # Errors

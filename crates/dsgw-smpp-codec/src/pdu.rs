@@ -39,6 +39,15 @@ pub struct Command {
     pub pdu: Pdu,
 }
 
+impl Command {
+    /// Builds a [`Command`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(header: Header, pdu: Pdu) -> Self {
+        Self { header, pdu }
+    }
+}
+
 /// A PDU body.
 ///
 /// The session-management bodies (todo 8) are typed; the message and

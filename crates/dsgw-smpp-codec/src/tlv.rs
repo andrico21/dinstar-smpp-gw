@@ -334,6 +334,13 @@ pub struct Tlv {
 }
 
 impl Tlv {
+    /// Builds a [`Tlv`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(tag: TlvTag, value: Bytes) -> Self {
+        Self { tag, value }
+    }
+
     /// The raw tag value.
     #[must_use]
     #[inline]

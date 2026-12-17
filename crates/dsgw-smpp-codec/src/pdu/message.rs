@@ -352,6 +352,55 @@ pub struct SubmitMultiResponse {
 }
 
 impl MessageFields {
+    /// Builds a [`MessageFields`] from its parts, in wire field order.
+    #[must_use]
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the constructor mirrors the 18 wire fields of the S5 section 4.2.1.1 layout"
+    )]
+    pub const fn new(
+        service_type: Bytes,
+        source_addr_ton: u8,
+        source_addr_npi: u8,
+        source_addr: Bytes,
+        dest_addr_ton: u8,
+        dest_addr_npi: u8,
+        destination_addr: Bytes,
+        esm_class: u8,
+        protocol_id: u8,
+        priority_flag: u8,
+        schedule_delivery_time: Bytes,
+        validity_period: Bytes,
+        registered_delivery: u8,
+        replace_if_present_flag: u8,
+        data_coding: u8,
+        sm_default_msg_id: u8,
+        sm_length: u8,
+        short_message: Bytes,
+    ) -> Self {
+        Self {
+            service_type,
+            source_addr_ton,
+            source_addr_npi,
+            source_addr,
+            dest_addr_ton,
+            dest_addr_npi,
+            destination_addr,
+            esm_class,
+            protocol_id,
+            priority_flag,
+            schedule_delivery_time,
+            validity_period,
+            registered_delivery,
+            replace_if_present_flag,
+            data_coding,
+            sm_default_msg_id,
+            sm_length,
+            short_message,
+        }
+    }
+
     /// Decodes the fields shared by `submit_sm`, `deliver_sm` and `data_sm`,
     /// then the `submit_sm`/`deliver_sm`-specific fields.
     ///
@@ -463,6 +512,17 @@ impl MessageFields {
 }
 
 impl SubmitSm {
+    /// Builds a [`SubmitSm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(fields: MessageFields, specific: SubmitSmSpecific, tlvs: Vec<Tlv>) -> Self {
+        Self {
+            fields,
+            specific,
+            tlvs,
+        }
+    }
+
     /// Decodes the `submit_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -499,6 +559,13 @@ impl SubmitSm {
 }
 
 impl DeliverSm {
+    /// Builds a [`DeliverSm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(fields: MessageFields, tlvs: Vec<Tlv>) -> Self {
+        Self { fields, tlvs }
+    }
+
     /// Decodes the `deliver_sm` body after the 16-octet header.
     ///
     /// # Errors
@@ -531,6 +598,13 @@ impl DeliverSm {
 }
 
 impl DataSm {
+    /// Builds a [`DataSm`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(fields: MessageFields, tlvs: Vec<Tlv>) -> Self {
+        Self { fields, tlvs }
+    }
+
     /// Decodes the `data_sm` body after the 16-octet header: the reduced
     /// field set of S5 section 4.2.2.1.
     ///
@@ -752,6 +826,13 @@ impl SubmitMulti {
 }
 
 impl MessageResponse {
+    /// Builds a [`MessageResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(message_id: Bytes, tlvs: Vec<Tlv>) -> Self {
+        Self { message_id, tlvs }
+    }
+
     /// Decodes the `submit_sm_resp` / `data_sm_resp` body after the
     /// 16-octet header.
     ///
@@ -790,6 +871,13 @@ impl MessageResponse {
 }
 
 impl DeliverSmResponse {
+    /// Builds a [`DeliverSmResponse`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(tlvs: Vec<Tlv>) -> Self {
+        Self { tlvs }
+    }
+
     /// Decodes the `deliver_sm_resp` body after the 16-octet header: no
     /// `message_id` field exists (S5 section 4.3.1.2).
     ///
