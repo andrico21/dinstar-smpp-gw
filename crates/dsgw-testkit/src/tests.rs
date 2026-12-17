@@ -1,0 +1,714 @@
+//! Unit tests of the testkit fakes (plan §R18.5).
+
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+#![expect(
+    clippy::unnecessary_wraps,
+    reason = "the test harness returns Result for `?`"
+)]
+#![expect(
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#![expect(clippy::panic, reason = "a test fails by panicking")]
+
+use core::{error::Error, time::Duration};
+
+use bytes::{Bytes, BytesMut};
+use dsgw_smpp_codec::{
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, EncodeOptions, HEADER_LEN,
+    Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
+    decode_pdu, encode_pdu, esm_class_udhi,
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt as _, duplex},
+    net::TcpStream,
+    time::timeout,
+};
+
+use crate::{
+    FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, alert_notification,
+    concat_udh_bit, decode_fixture, fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2,
+    receipt_acceptd, receipt_delivrd, sc_interface_version_tlv, script::bind_response_command,
+};
+
+/// The hang guard of every real-time test (10 s).
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Builds a `bind_transmitter` command with the given sequence number.
+#[must_use]
+fn bind_transmitter(sequence_number: u32) -> Command {
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::BindTransmitter),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number,
+        ),
+        Pdu::BindTransmitter(BindRequest::new(
+            Bytes::from_static(b"esme"),
+            Bytes::from_static(b"secret"),
+            Bytes::from_static(b"type"),
+            0x34_u8,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+        )),
+    )
+}
+
+/// Builds a `submit_sm` command with the given sequence number.
+#[must_use]
+fn submit_sm(sequence_number: u32) -> Command {
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"56982337484"),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        5_u8,
+        Bytes::from_static(b"Hello"),
+    );
+    let specific = SubmitSmSpecific::new(
+        fields.protocol_id,
+        fields.priority_flag,
+        fields.schedule_delivery_time.clone(),
+        fields.validity_period.clone(),
+        fields.replace_if_present_flag,
+        fields.sm_default_msg_id,
+    );
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::SubmitSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number,
+        ),
+        Pdu::SubmitSm(SubmitSm::new(fields, specific, Vec::new())),
+    )
+}
+
+/// Encodes a command into its wire frame.
+///
+/// `encode_pdu` writes the header's `command_length` verbatim and then
+/// verifies it against the written frame, so the length is computed by a
+/// probe encode (declared length 0) and patched into the real command.
+///
+/// # Errors
+///
+/// Propagates the codec's encode errors.
+fn frame_of(command: &Command) -> Result<Bytes, Box<dyn Error>> {
+    let mut probe_out = BytesMut::new();
+    let probe = Command::new(
+        Header::new(
+            0_u32,
+            command.header.command_id,
+            command.header.command_status,
+            command.header.sequence_number,
+        ),
+        command.pdu.clone(),
+    );
+    let _probe = encode_pdu(&probe, &mut probe_out, EncodeOptions::tlvs());
+    let frame_len = u32::try_from(probe_out.len())?;
+    let mut patched = command.clone();
+    patched.header.command_length = frame_len;
+    let mut out = BytesMut::new();
+    encode_pdu(&patched, &mut out, EncodeOptions::tlvs())?;
+    Ok(out.freeze())
+}
+
+/// Reads one PDU frame from `stream`: the 4-byte length, then the body.
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+async fn read_frame<S>(stream: &mut S) -> Result<Bytes, Box<dyn Error>>
+where
+    S: AsyncReadExt + Unpin,
+{
+    // The codec frames by `command_length`: the first 4 octets ARE the total
+    // frame length (header included), so read 4, then `command_length - 4`.
+    let mut length_bytes = [0_u8; 4];
+    let _length_read = stream.read_exact(&mut length_bytes).await?;
+    let declared = u32::from_be_bytes(length_bytes);
+    let declared_usize: usize = usize::try_from(declared)?;
+    let rest = declared_usize.saturating_sub(4);
+    let mut body = length_bytes.to_vec();
+    let mut tail = vec![0_u8; rest];
+    let _body_read = stream.read_exact(&mut tail).await?;
+    body.extend_from_slice(&tail);
+    Ok(Bytes::from(body))
+}
+
+/// Decodes a PDU frame.
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+fn decode_frame(frame: &[u8]) -> Result<Command, Box<dyn Error>> {
+    Ok(decode_pdu(frame, crate::FIXTURE_MAX_PDU_LEN)?)
+}
+
+/// Posts a JSON body to `/bot<token>/<method>` over a raw TCP stream and
+/// returns `(status, body)`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+async fn post_json(
+    stream: &mut TcpStream,
+    token: &str,
+    method: &str,
+    body: &Value,
+) -> Result<(u16, Value), Box<dyn Error>> {
+    let serialised = serde_json::to_string(body)?;
+    let request = format!(
+        "POST /bot{token}/{method} HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{serialised}",
+        length = serialised.len(),
+    );
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+    let mut response = Vec::new();
+    let _response_read = stream.read_to_end(&mut response).await?;
+    let mut lines = response.split(|byte| *byte == b'\n');
+    let status_line = lines
+        .next()
+        .ok_or("the response has no status line")?
+        .to_vec();
+    let status = parse_status(&status_line)?;
+    // The header terminator is `\r\n\r\n`; the body starts right after it.
+    let terminator = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or("the response has no header terminator")?;
+    let body_bytes = response
+        .get((terminator.saturating_add(4))..)
+        .ok_or("the response has no body")?;
+    let parsed: Value = serde_json::from_slice(body_bytes)?;
+    Ok((status, parsed))
+}
+
+/// Parses the status code of an HTTP status line.
+///
+/// # Errors
+///
+/// Returns an error when the line carries no digits.
+fn parse_status(line: &[u8]) -> Result<u16, Box<dyn Error>> {
+    let text = str::from_utf8(line)?;
+    let mut parts = text.split(' ');
+    let _version: Option<&str> = parts.next();
+    let code = parts.next().ok_or("the status line has no code")?;
+    Ok(code.parse()?)
+}
+
+/// The fake SMSC serves a bind + `enquire_link` script driven by a raw
+/// codec client over a duplex stream (plan §R18.5 acceptance).
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn fakesmsc_bind_and_enquire_link() -> Result<(), Box<dyn Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: vec![sc_interface_version_tlv()],
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+        ],
+    );
+    let mut client = client_stream;
+
+    // Bind: sequence 1, the fake answers with `ESME_ROK` + `sc_interface_version`.
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let bind_resp_frame = read_frame(&mut client).await?;
+    let bind_resp = decode_frame(&bind_resp_frame)?;
+    assert_eq!(
+        bind_resp.header.command_id,
+        CommandId::Known(KnownCommand::BindTransmitter),
+        "the bind response carries the bind command id"
+    );
+    assert_eq!(
+        bind_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the bind response is ESME_ROK"
+    );
+    assert_eq!(
+        bind_resp.header.sequence_number, 1_u32,
+        "the bind response echoes the request sequence number"
+    );
+    let Pdu::BindTransmitterResp(bind_response) = &bind_resp.pdu else {
+        panic!("the bind response body is a bind response");
+    };
+    assert_eq!(
+        bind_response.system_id.as_ref(),
+        b"mc",
+        "the bind response carries the scripted system_id"
+    );
+    assert_eq!(
+        bind_response.tlvs.len(),
+        1,
+        "the bind response carries the scripted TLV"
+    );
+    assert_eq!(
+        bind_response.tlvs.first().map_or(0_u16, Tlv::tag_raw),
+        0x0210_u16,
+        "the bind response TLV is sc_interface_version"
+    );
+    assert!(
+        bind_response.tlvs_allowed(),
+        "the bind response negotiated TLV support"
+    );
+
+    // Enquire link: sequence 2, the fake answers with `enquire_link_resp`.
+    let enquire = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            2_u32,
+        ),
+        Pdu::EnquireLink,
+    );
+    let enquire_frame = frame_of(&enquire)?;
+    client.write_all(&enquire_frame).await?;
+    let enquire_resp_frame = read_frame(&mut client).await?;
+    let enquire_resp = decode_frame(&enquire_resp_frame)?;
+    assert_eq!(
+        enquire_resp.header.command_id,
+        CommandId::Known(KnownCommand::EnquireLink),
+        "the enquire_link response carries the enquire_link command id"
+    );
+    assert_eq!(
+        enquire_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the enquire_link response is ESME_ROK"
+    );
+    assert_eq!(
+        enquire_resp.header.sequence_number, 2_u32,
+        "the enquire_link response echoes the request sequence number"
+    );
+
+    // The fake recorded both PDUs and finished its script cleanly.
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            fake.wait_for(|pdus| pdus.len() >= 2, Duration::from_secs(5))
+        )
+        .await?,
+        "the fake recorded the bind and the enquire_link"
+    );
+    assert_eq!(
+        fake.received_count(),
+        2,
+        "the fake recorded exactly two PDUs"
+    );
+    timeout(TEST_TIMEOUT, fake.done()).await??;
+    Ok(())
+}
+
+/// A script step mismatch (expect bind, receive submit) surfaces as
+/// [`FakeSmscError::ScriptMismatch`] (plan §R18.5 QA failure).
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn fakesmsc_script_mismatch() -> Result<(), Box<dyn Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+    );
+    let mut client = client_stream;
+
+    let submit_frame = frame_of(&submit_sm(1_u32))?;
+    client.write_all(&submit_frame).await?;
+
+    let outcome = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(
+        matches!(
+            outcome,
+            Err(FakeSmscError::ScriptMismatch {
+                expected: "bind request",
+                received: "submit_sm",
+            })
+        ),
+        "the mismatch is reported as ScriptMismatch: {outcome:?}"
+    );
+    assert_eq!(fake.received_count(), 1, "the fake recorded the submit_sm");
+    Ok(())
+}
+
+/// The fake Bot API returns the queued update and logs the request (plan
+/// §R18.5 acceptance).
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_returns_queued_update_and_logs() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.push_update(json!({
+        "update_id": 1_i32,
+        "message": {
+            "message_id": 10_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+            "text": "hello",
+        },
+    }));
+
+    let mut stream = TcpStream::connect(fake.addr()).await?;
+    let (status, body) = post_json(&mut stream, "123", "getUpdates", &json!({})).await?;
+    assert_eq!(status, 200_u16, "the fake answers with 200 OK");
+    assert_eq!(
+        body.get("ok"),
+        Some(&json!(true)),
+        "the fake answers ok: true"
+    );
+    assert_eq!(
+        body.get("result")
+            .and_then(|result| result.get(0))
+            .and_then(|update| update.get("update_id")),
+        Some(&json!(1_i32)),
+        "the fake returns the queued update"
+    );
+
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            fake.wait_for(|requests| !requests.is_empty(), Duration::from_secs(5))
+        )
+        .await?,
+        "the fake recorded the request"
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1, "the fake logged exactly one request");
+    let recorded = requests.first().ok_or("the fake logged no request")?;
+    assert_eq!(
+        recorded.token, "123",
+        "the recorded token is the path token"
+    );
+    assert_eq!(
+        recorded.method, "getUpdates",
+        "the recorded method is the path method"
+    );
+    Ok(())
+}
+
+/// A scripted `429 Too Many Requests` response carries `retry_after` (plan
+/// §R18.5 QA failure).
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_scripted_error() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response(
+        "sendMessage",
+        ScriptedResponse::RetryAfter {
+            retry_after: 3_u64,
+            description: "Too Many Requests: retry after 3".to_owned(),
+        },
+    );
+
+    let mut stream = TcpStream::connect(fake.addr()).await?;
+    let (status, body) = post_json(
+        &mut stream,
+        "123",
+        "sendMessage",
+        &json!({"chat_id": 100_i32}),
+    )
+    .await?;
+    assert_eq!(
+        status, 429_u16,
+        "the scripted response is 429 Too Many Requests"
+    );
+    assert_eq!(
+        body.get("error_code"),
+        Some(&json!(429_i32)),
+        "the scripted response carries error_code 429"
+    );
+    assert_eq!(
+        body.get("parameters")
+            .and_then(|parameters| parameters.get("retry_after")),
+        Some(&json!(3_i32)),
+        "the scripted response carries retry_after 3"
+    );
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            fake.wait_for(|requests| !requests.is_empty(), Duration::from_secs(5))
+        )
+        .await?,
+        "the fake recorded the request"
+    );
+    Ok(())
+}
+
+/// The MO UCS-2 fixture round-trips through the codec (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+#[test]
+fn fixtures_mo_ucs2_round_trip() -> Result<(), Box<dyn Error>> {
+    let frame = mo_ucs2();
+    let command = decode_fixture(&frame)?;
+    assert_eq!(
+        command.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the UCS-2 fixture is a deliver_sm"
+    );
+    let Pdu::DeliverSm(deliver) = &command.pdu else {
+        panic!("the UCS-2 fixture body is a deliver_sm");
+    };
+    assert_eq!(
+        deliver.fields.data_coding, 8_u8,
+        "the UCS-2 fixture carries data_coding 8"
+    );
+    let expected: Vec<u8> = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        deliver.fields.short_message.as_ref(),
+        expected.as_slice(),
+        "the UCS-2 fixture carries the UCS-2BE bytes of the text"
+    );
+    Ok(())
+}
+
+/// The MO GSM7 fixture round-trips through the codec (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+#[test]
+fn fixtures_mo_gsm7_round_trip() -> Result<(), Box<dyn Error>> {
+    let frame = mo_gsm7();
+    let command = decode_fixture(&frame)?;
+    let Pdu::DeliverSm(deliver) = &command.pdu else {
+        panic!("the GSM7 fixture body is a deliver_sm");
+    };
+    assert_eq!(
+        deliver.fields.data_coding, 0_u8,
+        "the GSM7 fixture carries data_coding 0"
+    );
+    assert_eq!(
+        deliver.fields.short_message.as_ref(),
+        b"Hello",
+        "the GSM7 fixture septets equal the ASCII codes"
+    );
+    Ok(())
+}
+
+/// The concatenated MO fixtures carry the UDH IEI `0x00` prefix and the
+/// `esm_class` UDH bit (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+#[test]
+fn fixtures_concatenated_round_trip() -> Result<(), Box<dyn Error>> {
+    assert!(concat_udh_bit(), "the UDH bit of 0x40 is set");
+    let parts = mo_concatenated();
+    for (index, part) in parts.iter().enumerate() {
+        let command = decode_fixture(part)?;
+        let Pdu::DeliverSm(deliver) = &command.pdu else {
+            panic!("the concatenated fixture body is a deliver_sm");
+        };
+        assert_eq!(
+            deliver.fields.esm_class, 0x40_u8,
+            "the concatenated fixture carries esm_class 0x40"
+        );
+        assert!(
+            esm_class_udhi(deliver.fields.esm_class),
+            "the concatenated fixture carries the UDH bit"
+        );
+        let sequence = u8::try_from(index).unwrap_or(u8::MAX).saturating_add(1_u8);
+        let expected_udh = [0x00_u8, 0x03_u8, 0x2A_u8, 0x02_u8, sequence];
+        assert_eq!(
+            deliver.fields.short_message.get(..5),
+            Some(&expected_udh[..]),
+            "the concatenated fixture carries the UDH prefix"
+        );
+    }
+    Ok(())
+}
+
+/// The receipt fixtures carry the ACCEPTD and DELIVRD states (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+#[test]
+fn fixtures_receipts_round_trip() -> Result<(), Box<dyn Error>> {
+    for (frame, expected) in [
+        (receipt_acceptd(), "ACCEPTD"),
+        (receipt_delivrd(), "DELIVRD"),
+    ] {
+        let command = decode_fixture(&frame)?;
+        let Pdu::DeliverSm(deliver) = &command.pdu else {
+            panic!("the receipt fixture body is a deliver_sm");
+        };
+        assert_eq!(
+            deliver.fields.esm_class, 4_u8,
+            "the receipt fixture carries esm_class 4"
+        );
+        let text = str::from_utf8(deliver.fields.short_message.as_ref())?;
+        assert!(
+            text.contains(expected),
+            "the receipt fixture carries {expected}: {text}"
+        );
+    }
+    Ok(())
+}
+
+/// The `alert_notification` fixture decodes (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+#[test]
+fn fixtures_alert_notification_decodes() -> Result<(), Box<dyn Error>> {
+    let frame = alert_notification();
+    let command = decode_fixture(&frame)?;
+    assert_eq!(
+        command.header.command_id,
+        CommandId::Known(KnownCommand::AlertNotification),
+        "the fixture is an alert_notification"
+    );
+    let Pdu::AlertNotification(alert) = &command.pdu else {
+        panic!("the alert fixture body is an alert_notification");
+    };
+    assert_eq!(
+        alert.source_addr.as_ref(),
+        b"56982337484",
+        "the alert fixture carries the source address"
+    );
+    assert_eq!(
+        alert.esme_addr.as_ref(),
+        b"00000000000",
+        "the alert fixture carries the ESME address"
+    );
+    Ok(())
+}
+
+/// The fixture header length equals the codec header length.
+#[test]
+fn fixtures_header_len() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        fixture_header_len(),
+        HEADER_LEN,
+        "the fixture header length is the codec header length"
+    );
+    Ok(())
+}
+
+/// The bind and submit request builders encode to decodable frames.
+///
+/// # Errors
+///
+/// Propagates the codec's encode and decode errors.
+#[test]
+fn request_builders_encode() -> Result<(), Box<dyn Error>> {
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    let bind_command = decode_frame(&bind_frame)?;
+    assert!(
+        matches!(
+            bind_command.pdu,
+            Pdu::BindTransmitter(BindRequest {
+                system_id: _,
+                password: _,
+                system_type: _,
+                interface_version: _,
+                addr_ton: _,
+                addr_npi: _,
+                address_range: _,
+                ..
+            })
+        ),
+        "the bind builder encodes a bind_transmitter"
+    );
+    let submit_frame = frame_of(&submit_sm(2_u32))?;
+    let submit_command = decode_frame(&submit_frame)?;
+    assert!(
+        matches!(
+            submit_command.pdu,
+            Pdu::SubmitSm(SubmitSm {
+                fields: _,
+                specific: _,
+                tlvs: _,
+                ..
+            })
+        ),
+        "the submit builder encodes a submit_sm"
+    );
+    Ok(())
+}
+
+/// The response builders echo sequence numbers and encode (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the codec's encode and decode errors.
+#[test]
+fn response_builders_encode() -> Result<(), Box<dyn Error>> {
+    let bind_request = bind_transmitter(1_u32);
+    let bind_response = bind_response_command(
+        &bind_request,
+        KnownStatus::EsmeRok,
+        b"mc",
+        &[sc_interface_version_tlv()],
+    );
+    let bind_frame = frame_of(&bind_response)?;
+    let bind_command = decode_frame(&bind_frame)?;
+    assert!(
+        matches!(
+            bind_command.pdu,
+            Pdu::BindTransmitterResp(BindResponse {
+                system_id: _,
+                tlvs: _,
+                ..
+            })
+        ),
+        "the bind response builder encodes a bind response"
+    );
+    assert_eq!(
+        bind_command.header.sequence_number, 1_u32,
+        "the bind response builder echoes the sequence number"
+    );
+    Ok(())
+}

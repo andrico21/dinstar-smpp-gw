@@ -13,3 +13,19 @@ version = "0.1.0"
 
 [lints]
 workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec", "rt"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std", "attributes"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = { version = "3.27.0", default-features = false }

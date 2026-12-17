@@ -1577,7 +1577,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(telegram): typed Bot API client with rate limits, retry_after and PQ fallback
   Recommended task executor category: unspecified-high.
 
-- [ ] 21. `dsgw-testkit`: scriptable FakeSmsc and FakeBotApi
+- [x] 21. `dsgw-testkit`: scriptable FakeSmsc and FakeBotApi
   What to do / Must NOT do:
   - `FakeSmsc` (depends on `dsgw-smpp-codec` only):
     - serves one connection over any `AsyncRead + AsyncWrite` (duplex or TCP);

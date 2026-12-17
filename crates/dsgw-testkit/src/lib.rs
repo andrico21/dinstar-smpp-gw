@@ -1,3 +1,48 @@
-//! Test-only fakes: a scriptable fake SMSC and fake Bot API, plus fixtures.
+//! Test-only fakes for dinstar-smpp-gw (plan §R18.5): a scriptable fake
+//! SMSC ([`FakeSmsc`]), a scriptable fake Bot API ([`FakeBotApi`]) and
+//! canonical PDU fixtures (the `fixtures` module).
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
+//!
+//! # Dependency rule
+//!
+//! `dsgw-testkit` is a dependency of no non-test code: only
+//! `[dev-dependencies]` and the `dsgw-fakes` bin of todo 38 use it.
+//!
+//! # `FakeSmsc`
+//!
+//! [`FakeSmsc`] serves one connection over any `AsyncRead + AsyncWrite`
+//! (duplex or TCP) and walks a [`ScriptStep`] sequence: expect a bind and
+//! respond, respond to a submit, inject a deliver, expect an
+//! `enquire_link`, drop the connection. Every received PDU is recorded;
+//! [`FakeSmsc::wait_for`] blocks until a predicate holds.
+//!
+//! # `FakeBotApi`
+//!
+//! [`FakeBotApi`] runs an axum server on `127.0.0.1:0` with routes
+//! `/bot<token>/<method>`, `serde_json::Value` bodies, a scripted updates
+//! queue, scripted error responses per method and a request log. It does
+//! not depend on `dsgw-telegram`, so no dev-dependency cycle exists.
+
+#![cfg_attr(
+    test,
+    expect(
+        dead_code_pub_in_binary,
+        reason = "public API: unused inside the unit-test harness"
+    )
+)]
+#![expect(clippy::pub_use, reason = "public facade")]
+
+extern crate alloc;
+
+mod error;
+mod facade;
+mod fakebotapi;
+mod fakesmsc;
+mod fixtures;
+mod script;
+
+#[cfg(test)]
+mod tests;
+
+pub use facade::*;
