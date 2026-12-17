@@ -1,0 +1,4 @@
+# submit_sm: submit_sm: full body, short_message "Hello SMPP"
+# S5 section 4.2.1.1 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+0000004300000004000000000000000e000101333830353031323334353637000101333830363731323334353637000000000000010000000a48656c6c6f20534d5050

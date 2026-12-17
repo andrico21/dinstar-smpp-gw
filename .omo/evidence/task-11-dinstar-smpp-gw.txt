@@ -1,0 +1,78 @@
+Todo 11: Codec test obligations — golden vectors, totality properties, fuzz targets
+====================================================================================
+
+Date: 2026-12-17
+Crate: dsgw-smpp-codec (+ new fuzz/ workspace)
+Files: crates/dsgw-smpp-codec/tests/{golden.rs,totality.rs} (new),
+       crates/dsgw-smpp-codec/tests/fixtures/*.hex (33 fixtures, new),
+       fuzz/{Cargo.toml,rust-toolchain.toml} (new),
+       fuzz/fuzz_targets/{decode_pdu.rs,decode_tlvs.rs} (new),
+       fuzz/corpus/{decode_pdu,decode_tlvs}/seed-corpus/*.bin (new),
+       docs/exceptions.toml (OR-31 mem_forget entry)
+
+Gates
+-----
+cargo nextest run -p dsgw-smpp-codec --no-fail-fast
+  -> 85 tests run: 85 passed, 0 skipped  (exit 0)
+  (34 golden + 4 totality proptests + 47 unit tests)
+
+cargo clippy -p dsgw-smpp-codec --all-targets -- -D warnings
+  -> exit 0
+
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-smpp-codec --no-deps
+  -> exit 0
+
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+
+python3 scripts/check-lint-policy.py
+  -> (a) PASS (b) PASS (c) PASS (fuzz tables == root) (d) PASS (e) PASS
+     (f) PASS (132 expects)  exit 0
+
+cd fuzz && cargo +nightly-2026-12-01 fuzz build
+  -> Finished release profile, exit 0
+
+cd fuzz && cargo +nightly-2026-12-01 fuzz run decode-pdu -- -max_total_time=60
+  -> Done 2413595 runs in 61 second(s), exit 0, no crash
+
+Acceptance criteria
+-------------------
+- nextest passes (85/85)                                   PASS
+- check-lint-policy (c) PASS (fuzz tables == root)         PASS
+- 60s fuzz run shows "Done ... runs" with no crash         PASS
+  (Done 2413595 runs in 61 second(s))
+
+QA failure scenario (manual mutation sample)
+--------------------------------------------
+Broke the bound check in header.rs:37 `(min_len..=max_pdu_len)` ->
+`(min_len..max_pdu_len)`; ran golden + totality tests.
+Result: 85/85 still PASS. The `..` vs `..=` difference only matters at
+the upper bound `command_length == max_pdu_len`; every golden fixture is
+16 octets (< the 66_560 default and the u32::MAX fuzz ceiling), and the
+totality boundary property asserts "never panics" (not a specific
+error), so neither test distinguishes the two forms. The mutation is
+therefore not caught by the current corpus — recorded as a known gap.
+Reverted; 85/85 pass again.
+
+Implementation notes
+--------------------
+- golden.rs: 34 golden tests, one per PDU type (GenericNack, Bind
+  Transmitter/Receiver/Transceiver + resps, Outbind, Unbind/UnbindResp,
+  EnquireLink/EnquireLinkResp, AlertNotification, SubmitSm/Resp,
+  SubmitMulti/Resp, DeliverSm/Resp, DataSm/Resp, QuerySm/Resp,
+  CancelSm/Resp, ReplaceSm/Resp, BroadcastSm/Resp, QueryBroadcastSm/Resp,
+  CancelBroadcastSm/Resp), each decoded from a hand-computed hex fixture
+  and round-tripped through encode_pdu. Plus a corruption test proving
+  the round trip is not vacuous.
+- Fixtures: 33 .hex files in tests/fixtures/, each documented with its
+  S5 spec section; seed corpus .bin mirrors them under fuzz/corpus/.
+- totality.rs: 4 proptests (decode_pdu boundary lengths x max_pdu_lens,
+  decode_pdu arbitrary bytes, decode_tlvs arbitrary, decode_tlvs
+  boundary lengths).
+- fuzz/: separate workspace (root excludes it), libfuzzer-sys 0.4,
+  [lints] workspace = true inheriting the root tables byte-identically,
+  rust-toolchain.toml pinning nightly-2026-12-01, kebab-case bin names
+  (decode-pdu/decode-tlvs) per cargo::non_kebab_case_bins.
+- OR-31 added to docs/exceptions.toml: clippy::mem_forget on the
+  dsgw-observe/dsgw-tls test CA lifetime extension (pre-existing,
+  committed in 3d04b1c, no OR entry until now).

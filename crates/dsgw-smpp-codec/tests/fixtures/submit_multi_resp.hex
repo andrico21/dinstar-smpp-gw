@@ -1,0 +1,4 @@
+# submit_multi_resp: submit_multi_resp: message_id + one unsuccess_sme entry
+# S5 section 4.2.3.2 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+000000298000002100000000000000113030303200010101333830363731323334353637000000000a

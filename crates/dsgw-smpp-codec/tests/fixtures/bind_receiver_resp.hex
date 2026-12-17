@@ -1,0 +1,4 @@
+# bind_receiver_resp: bind_receiver_resp: failed bind (ESME_RBINDFAIL), empty body
+# S5 section 4.1.1.4 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+00000010800000010000000d00000006

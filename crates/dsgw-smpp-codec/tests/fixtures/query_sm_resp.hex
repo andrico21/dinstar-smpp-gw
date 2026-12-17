@@ -1,0 +1,4 @@
+# query_sm_resp: query_sm_resp: message_id + final_date + message_state DELIVERED
+# S5 section 4.5.2.2 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+00000027800000030000000000000017303030310032363132313731323030303030302b000200

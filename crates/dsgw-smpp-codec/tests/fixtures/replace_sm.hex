@@ -1,0 +1,4 @@
+# replace_sm: replace_sm: message_id + addresses + short_message
+# S5 section 4.5.3.1 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+0000002f00000007000000000000001a303030310001013338303530313233343536370000000000064e4557212121

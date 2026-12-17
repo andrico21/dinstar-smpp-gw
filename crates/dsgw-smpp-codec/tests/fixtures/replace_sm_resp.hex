@@ -1,0 +1,4 @@
+# replace_sm_resp: replace_sm_resp: header only
+# S5 section 4.5.3.2 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+0000001080000007000000000000001b

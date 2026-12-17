@@ -1,0 +1,4 @@
+# submit_sm_resp: submit_sm_resp: message_id
+# S5 section 4.2.1.2 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+0000001580000004000000000000000f3030303100

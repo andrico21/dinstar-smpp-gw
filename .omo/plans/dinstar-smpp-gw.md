@@ -1283,7 +1283,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(codec): SMPP query, cancel, replace and broadcast PDUs
   Recommended task executor category: quick - mechanical once 7-9 exist.
 
-- [ ] 11. Codec test obligations: golden-vector corpus, totality properties, fuzz workspace and targets
+- [x] 11. Codec test obligations: golden-vector corpus, totality properties, fuzz workspace and targets
   What to do / Must NOT do:
   - `crates/dsgw-smpp-codec/tests/golden.rs` with hex fixtures in `crates/dsgw-smpp-codec/tests/fixtures/*.hex`: at least one per PDU type, taken from the spec examples or computed by hand from the spec tables, each documented with its spec section.
   - A proptest `decode_never_panics` over arbitrary bytes, with lengths focused on boundaries (15, 16, 17, 254, 255, 256, max-1, max, max+1).

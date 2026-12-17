@@ -1,0 +1,5 @@
+# Fuzz workspace toolchain pin (todo 11): cargo-fuzz needs the nightly
+# compiler (sanitizer coverage); the dated nightly is installed per
+# scripts/toolchains.env.
+[toolchain]
+channel = "nightly-2026-12-01"

@@ -6,6 +6,6 @@ docs/refs/
 *.key
 secrets/
 fuzz/target/
-fuzz/corpus/*/
+fuzz/corpus/*/*
 !fuzz/corpus/*/seed-corpus/
 fuzz/artifacts/

@@ -330,3 +330,15 @@ lint_or_item = ""
 reason = "multi-line expect attributes parse as empty on the scanner's single-line pass"
 owner_ruling_date = "2026-12-16"
 ruling = "multi-line expect scanner artifact covered 2026-12-16"
+
+# OR-31: the `#![expect(clippy::mem_forget, ...)]` in the dsgw-observe and
+# dsgw-tls test modules: the temp CA file/dir must outlive the test, so the
+# test forgets the Arc to keep the path alive past the test's scope.
+[[entry]]
+id = "OR-31"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::mem_forget"
+reason = "the temp CA file/dir must outlive the test; the test forgets the Arc to keep the path alive"
+owner_ruling_date = "2026-12-17"
+ruling = "mem_forget on the test-only CA lifetime extension approved 2026-12-17 (todo 11)"

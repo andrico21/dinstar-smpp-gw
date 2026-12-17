@@ -1,0 +1,4 @@
+# bind_transmitter_resp: bind_transmitter_resp: system_id + sc_interface_version TLV
+# S5 section 4.1.1.2 (SMPP v5.0, docs/refs/SMPP_v5.txt)
+# Computed by hand from the S5 field tables (todo 11).
+000000228000000200000000000000054d432d44494e535441520002100000000134
