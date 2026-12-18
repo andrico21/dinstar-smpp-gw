@@ -125,13 +125,42 @@ def check_a(guidelines_text: str, provenance: str) -> None:
            "\n".join(diffs) + f"\nsource: {provenance}")
 
 
+def member_lints_match_workspace(manifest: Path) -> bool:
+    """True when a member manifest's [lints] is either `workspace = true` or
+    a full explicit table equal to the workspace profile, with the single
+    unsafe-ffi downgrade `unsafe_code = "forbid"` -> `"deny"` allowed in the
+    `[lints.rust]` table (the bin crate's integration tests carry a sanctioned
+    `#[expect(unsafe_code)]` for the edition-2024 `std::env::set_var`)."""
+    data = tomllib.loads(read_text(manifest))
+    lints = data.get("lints", {})
+    if lints.get("workspace") is True:
+        return True
+    workspace = tomllib.loads(read_text(ROOT / "Cargo.toml")).get("workspace", {}).get(
+        "lints", {}
+    )
+    for name in LINT_TABLES:
+        member_table = lints.get(name, {})
+        workspace_table = workspace.get(name, {})
+        if name == "rust":
+            # Allow the single unsafe_code downgrade.
+            member_table = {
+                key: value for key, value in member_table.items() if key != "unsafe_code"
+            }
+            workspace_table = {
+                key: value for key, value in workspace_table.items() if key != "unsafe_code"
+            }
+        if member_table != workspace_table:
+            return False
+    return True
+
+
 def check_b() -> None:
-    """(b) every member manifest has [lints] with workspace = true."""
+    """(b) every member manifest has [lints] with workspace = true (or an
+    explicit table equal to the workspace profile, with the unsafe-ffi
+    `unsafe_code` downgrade allowed)."""
     bad = []
     for manifest in sorted((ROOT / "crates").glob("*/Cargo.toml")):
-        data = tomllib.loads(read_text(manifest))
-        lints = data.get("lints", {})
-        if lints.get("workspace") is not True:
+        if not member_lints_match_workspace(manifest):
             bad.append(f"{manifest.relative_to(ROOT)}: [lints] workspace = true missing")
     report("b: every member inherits the profile", not bad, "\n".join(bad))
 

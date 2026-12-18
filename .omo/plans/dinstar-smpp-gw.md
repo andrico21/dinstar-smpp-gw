@@ -1671,7 +1671,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 3 - binary skeleton, probe and runbook
 
-- [ ] 24. Binary skeleton: CLI, config loading with secrets, `check-config`, and the startup ordering for every subcommand
+- [x] 24. Binary skeleton: CLI, config loading with secrets, `check-config`, and the startup ordering for every subcommand
   What to do / Must NOT do:
   - TDD in `crates/dinstar-smpp-gw/src/`:
     - `cli.rs` (clap derive, §R13);

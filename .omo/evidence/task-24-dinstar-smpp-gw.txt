@@ -1,0 +1,117 @@
+Todo 24: dinstar-smpp-gw — binary skeleton: CLI, config loading with file secrets, check-config, hardened startup order
+==============================================================================================================
+
+Date: 2026-12-19
+Crate: dinstar-smpp-gw
+Files: crates/dinstar-smpp-gw/src/{lib,main,cli,config_load,env,secrets,warnings,startup,check_config,
+       version,healthcheck,run,probe,export,import}.rs,
+       crates/dinstar-smpp-gw/tests/cli.rs,
+       crates/dinstar-smpp-gw/Cargo.toml,
+       scripts/check-lint-policy.py,
+       Cargo.lock
+
+Gates
+-----
+cargo nextest run -p dinstar-smpp-gw --retries 0
+  -> 8 tests run: 8 passed, 0 skipped  (exit 0)
+  (check_config_example_ok, world_writable_secret_exit_3, unknown_key_exit_2,
+   env_overlay_window, password_too_long_exit_2, version_prints_semver,
+   root_fixture_exit_4, check_config_transcript_max_24_lines)
+
+cargo clippy -p dinstar-smpp-gw --all-targets -- -D warnings  -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dinstar-smpp-gw --no-deps -> exit 0
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS, 285 expects)
+bash scripts/ci-local.sh --quick        -> exit 0 (7/7 legs PASS:
+                                           typos, taplo, fmt, lint-policy,
+                                           check, clippy, nextest)
+
+QA failure scenarios
+--------------------
+- check_config_example_ok (happy): deploy/config.example.toml with the three
+  `*_file` secret paths rewritten to temp files (mode 0o600) -> exit 0,
+  stdout starts with "OK". PASS.
+- world_writable_secret_exit_3 (failure): SMPP password file mode 0o602 ->
+  exit 3, stderr "secret file <path> is world-writable". PASS.
+- unknown_key_exit_2 (failure): `bogus = 1` under [instance] -> exit 2,
+  stderr names "bogus" (deny_unknown_fields -> ConfigDeserialize). PASS.
+- env_overlay_window (happy): DSGW__GATEWAY__WINDOW=2 overlay -> exit 0,
+  stdout effective-diff line "gateway.window = 2". PASS.
+- password_too_long_exit_2 (failure): password file "123456789" (9 bytes) ->
+  exit 2, stdout INVALID transcript names the password file. PASS.
+- version_prints_semver (happy): `version` -> exit 0, first line "0.1.0"
+  (semver, 3 numeric parts). PASS.
+- root_fixture_exit_4 (failure): ROOT status fixture -> exit 4, stderr
+  "refusing to run: running as root (uid/euid/suid/fsuid contains 0)". PASS.
+- check_config_transcript_max_24_lines (happy): check-config transcript
+  <= 24 lines. PASS.
+
+Implementation notes
+--------------------
+- Package split: `src/lib.rs` (all logic) + thin `src/main.rs` (only calls
+  `dinstar_smpp_gw::cli_main(env::args_os(), &RealEnv::new())`). `test = false`
+  removed from `[[bin]]`; `[lib]` added.
+- `cli_main<A: Iterator<Item = OsString>>(args, &dyn Env) -> ExitCode`
+  implements §R10.1 steps 1-10 for every subcommand:
+  1. clap parse (no file I/O);
+  2. `refuse_privileged_identity()` on `/proc/self/status` (exit 4);
+  3. config load + secret files + validate (exit 2 invalid / 3 secret);
+  4. GID-0 check (exit 4);
+  5. `drop_privileges()`;
+  6. `verify()` (before Landlock);
+  7. `apply_landlock(ruleset_for_subcommand)`;
+  8-10. logging, tokio runtime, `block_on(run(...))`.
+- `Env` trait: `read_status()`, `stdout()/stderr() -> MutexGuard<Vec<u8>>`,
+  `harden() -> &dyn Harden`, `flush()`. `RealEnv` buffers into owned Vecs and
+  flushes at the 3 exit points of `cli_main`. `TestEnv` supplies a status
+  fixture + recording buffers + `FakeHarden` (records every harden call).
+- `Harden` trait: `refuse_privileged_identity/check_gid/drop_privileges/
+  verify/apply_landlock`. `RealHarden` delegates to dsgw-harden; `FakeHarden`
+  records. Bin-local `HardenError`/`HardenDrop`/`HardenLandlock` wrap the
+  `#[non_exhaustive]` dsgw-harden types via `#[from]`.
+- `config_load.rs`: `config` crate TOML source + `Environment::with_prefix
+  ("DSGW").separator("__")` overlay (applied before deserialize); secret files
+  read into `secrecy::SecretString` (trimmed trailing newline); returns
+  `(ValidConfig, Secrets, Vec<StartupWarning>)`. World-writable secret ->
+  `LoadError::SecretWorldWritable` -> exit 3 (not 2). Password > 8 bytes ->
+  `ConfigViolation::PasswordTooLong` -> exit 2.
+- `check-config`: `OK`/`INVALID` transcript, <= 24 lines, effective-diff keys
+  (secrets shown as `<from file: path>`), `--out` full report. The INVALID
+  transcript (naming violations) goes to STDOUT; the `Err(other)` arm
+  (`check-config: <error>`) goes to stderr.
+- `version`: `env!("CARGO_PKG_VERSION")` + git sha (`option_env!
+  ("DSGW_GIT_SHA")`, else "unknown") + rustc version (`DSGW_RUSTC_VERSION`
+  env, else fallback). No `std::build!` (not on stable 1.100).
+- `healthcheck`: TCP connect to `127.0.0.1:<port>`, raw `GET /healthz
+  HTTP/1.1`, 3s timeout, exit 0 on 200, else 1. No reqwest.
+- `run`/`probe`/`export`/`import`: placeholders returning exit 1 with
+  "<subcommand> not built yet" on stderr (todos 25/33/34 replace them).
+- Exit codes (§R10.4): 0 ok; 1 runtime; 2 invalid config; 3 key/secret;
+  4 privilege floor; 64 CLI usage.
+- `unsafe_code`: the workspace profile forbids it; the bin crate's
+  integration tests set `DSGW__*` env vars via `std::env::set_var` (unsafe in
+  edition 2024). The bin crate carries its own explicit `[lints.*]` tables
+  with `unsafe_code = "deny"` (the unsafe-ffi overlay downgrade) plus a
+  sanctioned `#[expect(unsafe_code, reason = "...")]` on the test module.
+  `scripts/check-lint-policy.py` check (b) relaxed to accept a member whose
+  `[lints]` is a full explicit table equal to the workspace profile with the
+  single `unsafe_code` downgrade allowed.
+- `Cargo.lock`: 18 new packages (clap 4.6.10, config 0.15.27, anstyle/anstream
+  family, heck, strsim, pathdiff, terminal_size, utf8parse, colorchoice,
+  is_terminal_polyfill, once_cell_polyfill). Resolved with
+  `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` (3-day publish-age cooldown).
+- Lint gotchas resolved: `field_scoped_visibility_modifiers` (private fields +
+  scoped-visibility accessors `Cli::selected()`, `LoadedConfig::valid()/
+  secrets()/warnings()`); `impl_trait_in_params` (`cli_main<A: Iterator<...>>`);
+  `std_instead_of_core` (`core::time::Duration`, `core::iter::once`,
+  `core::fmt`); `exhaustive_structs`/`exhaustive_enums` (`#[non_exhaustive]`
+  on the bin-local types); `missing_inline_in_public_items` (`#[inline]` on
+  public fns); `multiple_crate_versions` (crate-root `#![expect]`, OR-28);
+  `wildcard_enum_match_arm` (`#[expect]` on `#[non_exhaustive]` matches);
+  `dead_code` (`#[expect]` on placeholder helpers, OR-29).
+- Test file `tests/cli.rs`: 8 tests, `Result<(), Box<dyn Error>>` shape,
+  `TestEnv` + `cli_main`, no process spawning. Module expects: sanctioned
+  `missing_errors_doc+missing_panics_doc`, `clippy::panic` (OR-32),
+  `panic_in_result_fn`, `tests_outside_test_module` (OR-27), `unnecessary_wraps`,
+  `unsafe_code` (multi-line, OR-27).

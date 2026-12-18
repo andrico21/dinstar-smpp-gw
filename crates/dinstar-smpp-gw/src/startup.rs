@@ -1,0 +1,394 @@
+//! The startup ordering (plan §R10.1): `cli_main` implements steps 1-10 for
+//! every subcommand.
+//!
+//! The exact order:
+//! 1. parse argv with clap (no file I/O);
+//! 2. `harden::refuse_privileged_identity()`: read `/proc/self/status`; refuse
+//!    any UID 0 (exit 4). Runs before any operator-named path is opened;
+//! 3. for subcommands that take `--config`: read the config file, the secret
+//!    files, validate (exit 2 on invalid config); then, for `run`/`probe`/
+//!    `import` only, create `instance.data_dir` (mode 0o700) if missing;
+//! 4. GID-0 check (refuse unless `instance.allow_gid_zero`);
+//! 5. `harden::drop_privileges()`;
+//! 6. `harden::verify()` (MUST run before Landlock);
+//! 7. `harden::apply_landlock(ruleset_for_subcommand)`;
+//! 8. init logging (stdout and syslog sinks);
+//! 9. build the tokio runtime;
+//! 10. `block_on(run(...))`.
+//!
+//! Errors before step 8 are written to stderr via [`std::io::Write`], one
+//! line, and the process returns an [`ExitCode`].
+
+use core::iter;
+use std::{
+    ffi::OsString,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use dsgw_harden::{
+    LandlockMode as HardenLandlockMode, LandlockPlan, Subcommand as HardenSubcommand,
+};
+
+use crate::{
+    check_config::run_check_config,
+    cli::{Command, ProbeKind, parse_args},
+    config_load::{EXIT_INVALID_CONFIG, LoadError, LoadedConfig, load_config},
+    env::Env,
+    export::run_export,
+    healthcheck::run_healthcheck,
+    import::run_import,
+    probe::run_probe_smpp,
+    run::run_daemon,
+    version::run_version,
+};
+
+/// The exit code for a privilege floor violation (§R10.4).
+const EXIT_PRIVILEGE: u8 = 4_u8;
+
+/// The exit code for a CLI usage error (§R10.4).
+#[expect(dead_code, reason = "used by later todos (33+)")]
+const EXIT_USAGE: u8 = 64_u8;
+
+/// The main entry point: parses `args`, runs the §R10.1 startup order for the
+/// selected subcommand, and returns the process exit code.
+///
+/// # Panics
+///
+/// Never; every failure path returns an [`ExitCode`].
+#[inline]
+pub fn cli_main<A>(args: A, env: &dyn Env) -> ExitCode
+where
+    A: Iterator<Item = OsString>,
+{
+    // Step 1: parse argv with clap (no file I/O).
+    let cli = parse_args(args);
+
+    // Step 2: refuse a privileged identity, before any operator-named path.
+    let status = match env.read_status() {
+        Ok(status) => status,
+        Err(source) => {
+            let _write = env
+                .stderr()
+                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
+            env.flush();
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+    if let Err(error) = env.harden().refuse_privileged_identity(&status) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        env.flush();
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    let code = match cli.selected() {
+        Command::Version => {
+            run_version(env);
+            ExitCode::SUCCESS
+        }
+        Command::Healthcheck { port } => {
+            // healthcheck skips steps 3-4 (§R10.1).
+            run_healthcheck_subcommand(*port, env)
+        }
+        Command::Run { config } => run_subcommand(config, None, env, HardenSubcommand::Run),
+        Command::CheckConfig { config, out } => {
+            run_check_config_subcommand(config, out.as_deref(), env)
+        }
+        Command::Probe { kind } => match kind {
+            ProbeKind::Smpp {
+                config,
+                probe_config,
+                out: _,
+                wait_inbound: _,
+            } => run_subcommand(config, Some(probe_config), env, HardenSubcommand::Probe),
+            ProbeKind::TelegramTls {
+                config,
+                out: _,
+                attempts: _,
+            } => run_subcommand(config, None, env, HardenSubcommand::Probe),
+        },
+        Command::Export { config, out: _ } => {
+            run_subcommand(config, None, env, HardenSubcommand::Export)
+        }
+        Command::Import {
+            config,
+            input: _,
+            identity_file: _,
+        } => run_subcommand(config, None, env, HardenSubcommand::Import),
+    };
+    env.flush();
+    code
+}
+
+/// Runs a config-taking subcommand through steps 3-10 (§R10.1).
+fn run_subcommand(
+    config_path: &Path,
+    probe_config: Option<&Path>,
+    env: &dyn Env,
+    harden_subcommand: HardenSubcommand,
+) -> ExitCode {
+    // Step 3: read the config file and the secret files, validate.
+    let loaded = match load_config(config_path) {
+        Ok(loaded) => loaded,
+        Err(LoadError::Violations {
+            violations,
+            path: _,
+            count: _,
+        }) => {
+            let _w1 = env.stderr().write_all(
+                format!("invalid config: {} violation(s)\n", violations.len()).as_bytes(),
+            );
+            for violation in &violations {
+                let _w2 = env
+                    .stderr()
+                    .write_all(format!("  {violation}\n").as_bytes());
+            }
+            return ExitCode::from(EXIT_INVALID_CONFIG);
+        }
+        Err(other) => {
+            let _write = env.stderr().write_all(format!("{other}\n").as_bytes());
+            return ExitCode::from(other.exit_code());
+        }
+    };
+
+    // Step 3 (continued): create instance.data_dir for run/probe/import.
+    let needs_data_dir = matches!(
+        harden_subcommand,
+        HardenSubcommand::Run | HardenSubcommand::Probe | HardenSubcommand::Import
+    );
+    if needs_data_dir {
+        let data_dir = &loaded.valid().instance.data_dir;
+        if !data_dir.exists()
+            && let Err(source) = fs::create_dir_all(data_dir)
+        {
+            let _write = env.stderr().write_all(
+                format!("cannot create data_dir {}: {source}\n", data_dir.display()).as_bytes(),
+            );
+            return ExitCode::from(EXIT_INVALID_CONFIG);
+        }
+    }
+
+    // Step 4: GID-0 check.
+    let status = match env.read_status() {
+        Ok(status) => status,
+        Err(source) => {
+            let _write = env
+                .stderr()
+                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+    if let Err(error) = env
+        .harden()
+        .check_gid(&status, loaded.valid().instance.allow_gid_zero)
+    {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Step 5: drop privileges.
+    let drop_report = match env.harden().drop_privileges() {
+        Ok(report) => report,
+        Err(error) => {
+            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+
+    // Step 6: verify (MUST run before Landlock).
+    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Step 7: apply Landlock.
+    let landlock_mode = match loaded.valid().instance.landlock {
+        dsgw_core::LandlockMode::Off | dsgw_core::LandlockMode::BestEffort => {
+            HardenLandlockMode::BestEffort
+        }
+        dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
+        _ => HardenLandlockMode::BestEffort,
+    };
+    let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config);
+    if let Err(error) = env.harden().apply_landlock(&plan, landlock_mode) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Steps 8-10: logging, runtime, run. Placeholder until the real bodies
+    // land (todo 25 for probe, todo 33 for run, todo 34 for export/import).
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Subcommand is #[non_exhaustive]; the wildcard covers future variants"
+    )]
+    match harden_subcommand {
+        HardenSubcommand::Run => run_daemon(env),
+        HardenSubcommand::Probe => run_probe_smpp(env),
+        HardenSubcommand::Export => run_export(env),
+        HardenSubcommand::Import => run_import(env),
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// Runs the `check-config` subcommand through steps 3-7 (§R10.1).
+fn run_check_config_subcommand(
+    config_path: &Path,
+    out_path: Option<&Path>,
+    env: &dyn Env,
+) -> ExitCode {
+    // Step 3: read the config file and the secret files, validate.
+    let loaded = match load_config(config_path) {
+        Ok(loaded) => loaded,
+        Err(LoadError::Violations {
+            violations,
+            path: _,
+            count: _,
+        }) => {
+            return run_check_config_invalid(&violations, out_path, env);
+        }
+        Err(other) => {
+            let _write = env.stderr().write_all(format!("{other}\n").as_bytes());
+            return ExitCode::from(other.exit_code());
+        }
+    };
+
+    // Step 4: GID-0 check.
+    let status = match env.read_status() {
+        Ok(status) => status,
+        Err(source) => {
+            let _write = env
+                .stderr()
+                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+    if let Err(error) = env
+        .harden()
+        .check_gid(&status, loaded.valid().instance.allow_gid_zero)
+    {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Step 5: drop privileges.
+    let drop_report = match env.harden().drop_privileges() {
+        Ok(report) => report,
+        Err(error) => {
+            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+
+    // Step 6: verify.
+    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Step 7: apply Landlock.
+    let landlock_mode = match loaded.valid().instance.landlock {
+        dsgw_core::LandlockMode::Off | dsgw_core::LandlockMode::BestEffort => {
+            HardenLandlockMode::BestEffort
+        }
+        dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
+        _ => HardenLandlockMode::BestEffort,
+    };
+    let plan = LandlockPlan::for_check_config(
+        iter::once(config_path.to_path_buf()),
+        out_path.map(PathBuf::from),
+    );
+    if let Err(error) = env.harden().apply_landlock(&plan, landlock_mode) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Steps 8-10: the check-config output.
+    run_check_config(config_path, out_path, env)
+}
+
+/// Prints the `INVALID` transcript for a check-config violation.
+fn run_check_config_invalid(
+    violations: &[dsgw_core::ConfigViolation],
+    out_path: Option<&Path>,
+    env: &dyn Env,
+) -> ExitCode {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("INVALID".to_owned());
+    lines.push(format!("violations: {}", violations.len()));
+    for violation in violations.iter().take(24_usize) {
+        lines.push(format!("  {violation}"));
+    }
+    if let Some(out) = out_path {
+        lines.push(format!("full report: {}", out.display()));
+    }
+    if lines.len() > 24_usize {
+        lines.truncate(24_usize);
+        lines.push("... (truncated)".to_owned());
+    }
+    let mut stdout = env.stdout();
+    for line in &lines {
+        let _w1 = stdout.write_all(line.as_bytes());
+        let _w2 = stdout.write_all(b"\n");
+    }
+    drop(stdout);
+    ExitCode::from(2_u8)
+}
+
+/// Runs the `healthcheck` subcommand through steps 2-7 (§R10.1).
+fn run_healthcheck_subcommand(port: u16, env: &dyn Env) -> ExitCode {
+    // healthcheck skips steps 3-4 (§R10.1).
+    // Step 5: drop privileges.
+    let drop_report = match env.harden().drop_privileges() {
+        Ok(report) => report,
+        Err(error) => {
+            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
+
+    // Step 6: verify.
+    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Step 7: apply Landlock (empty ruleset for healthcheck).
+    let plan = LandlockPlan::healthcheck();
+    if let Err(error) = env
+        .harden()
+        .apply_landlock(&plan, HardenLandlockMode::BestEffort)
+    {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+
+    // Steps 8-10: the healthcheck.
+    run_healthcheck(port, env)
+}
+
+/// Builds the Landlock plan for `harden_subcommand` (§R10.2).
+fn build_landlock_plan(
+    harden_subcommand: HardenSubcommand,
+    config_path: &Path,
+    loaded: &LoadedConfig,
+    probe_config: Option<&Path>,
+) -> LandlockPlan {
+    let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
+    read_only.push(loaded.valid().gateway.password_file.clone());
+    read_only.push(loaded.valid().crypto.storage_keys_file.clone());
+    if let Some(probe) = probe_config {
+        read_only.push(probe.to_path_buf());
+    }
+
+    LandlockPlan::build(
+        harden_subcommand,
+        read_only,
+        Some(loaded.valid().instance.data_dir.clone()),
+        probe_config.map(PathBuf::from),
+        None,
+        None,
+        None,
+    )
+}
