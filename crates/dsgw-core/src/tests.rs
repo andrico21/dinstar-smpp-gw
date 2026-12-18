@@ -3312,7 +3312,10 @@ async fn fake_smsc_records_pdus() {
     let received = fake.received();
     assert_eq!(received.len(), 1, "one PDU must be recorded");
     assert!(
-        matches!(received[0].command.pdu, Pdu::BindTransmitter(_)),
+        matches!(
+            received[0].command.as_ref().map(|command| &command.pdu),
+            Some(Pdu::BindTransmitter(_))
+        ),
         "must record BindTransmitter: {received:?}"
     );
     drop(fake.done().await);
@@ -3335,17 +3338,26 @@ async fn fake_smsc_script_mismatch() {
         ],
     );
     let mut client = client_stream;
-    // Send an enquire_link where a bind is expected: a mismatch.
-    let enquire = Command::new(
+    // Send a bind with version 0x50 where the script expects 0x34: a mismatch.
+    let bind = BindRequest::new(
+        Bytes::from_static(b"dsgw"),
+        Bytes::from_static(b"pw"),
+        Bytes::from_static(b""),
+        0x50,
+        0,
+        1,
+        Bytes::from_static(b""),
+    );
+    let bind_command = Command::new(
         Header::new(
             0,
-            CommandId::Known(KnownCommand::EnquireLink),
+            CommandId::Known(KnownCommand::BindTransmitter),
             CommandStatus::Known(KnownStatus::EsmeRok),
             1,
         ),
-        Pdu::EnquireLink,
+        Pdu::BindTransmitter(bind),
     );
-    let out = frame_of(&enquire, EncodeOptions::no_tlvs());
+    let out = frame_of(&bind_command, EncodeOptions::no_tlvs());
     client
         .write_all(&out)
         .await

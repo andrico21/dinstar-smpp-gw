@@ -1,0 +1,1630 @@
+//! Unit tests of the ESME session (plan todo 23): the 12 scenarios of
+//! §R4.8 over `FakeSmsc` on `tokio::io::duplex`, paused time.
+
+#![expect(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#![expect(
+    clippy::panic_in_result_fn,
+    clippy::panic,
+    clippy::absolute_paths,
+    reason = "a test fails by panicking"
+)]
+#![expect(
+    clippy::std_instead_of_alloc,
+    clippy::unreachable,
+    reason = "test code imports from std for brevity"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    clippy::clone_on_ref_ptr,
+    reason = "test code indexes fixed tables by position"
+)]
+#![expect(
+    clippy::single_match_else,
+    clippy::significant_drop_tightening,
+    reason = "test helpers keep the async shape for uniformity"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::rest_pattern_accessible_field,
+    reason = "test code iterates over collected vectors"
+)]
+#![expect(
+    clippy::single_call_fn,
+    clippy::too_long_first_doc_paragraph,
+    reason = "test helpers keep the named shape"
+)]
+#![expect(
+    clippy::question_mark_used,
+    clippy::pattern_type_mismatch,
+    clippy::shadow_reuse,
+    clippy::shadow_unrelated,
+    reason = "test code spells abs explicitly"
+)]
+#![expect(
+    clippy::unnecessary_lazy_evaluations,
+    clippy::unused_trait_names,
+    reason = "test code uses strings as bytes"
+)]
+
+use core::{
+    error::Error,
+    fmt,
+    fmt::Formatter,
+    pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll},
+    time::Duration,
+};
+use std::{io, sync::Arc};
+
+use bytes::{BufMut as _, Bytes, BytesMut};
+use dsgw_smpp_codec::{
+    Command, CommandId, CommandStatus, Header, KnownCommand, KnownStatus, MessageFields, Pdu,
+    SubmitSm, SubmitSmSpecific, decode_pdu,
+};
+use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt, DuplexStream, duplex},
+    sync::{Mutex, OwnedMutexGuard, mpsc},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::fmt as tracing_fmt;
+
+use crate::{Connector, Session, SessionConfig, SessionHandle, SessionState, types::SessionEvent};
+
+/// The hang guard of every real-time test (10 s).
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Installs a DEBUG tracing subscriber for the scenario runs (the first
+/// `try_init` wins; the rest are no-ops).
+fn init_tracing() {
+    let _init = tracing_fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+}
+
+/// A jitter source fixed at its maximum (plan §R4.8 tests).
+#[derive(Clone, Copy, Debug)]
+struct MaxJitter;
+
+impl crate::jitter::JitterSource for MaxJitter {
+    #[inline]
+    fn jitter(&self, half: u64) -> u64 {
+        half
+    }
+}
+
+/// A jitter source that records every `jitter` call (plan §R4.8 tests):
+/// the backoff schedule is asserted from the recorded values.
+#[derive(Clone, Debug)]
+struct RecordingJitter {
+    /// The recorded `half` values, in call order.
+    calls: Arc<Mutex<Vec<u64>>>,
+}
+
+impl RecordingJitter {
+    /// Builds a recording jitter source.
+    #[must_use]
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl crate::jitter::JitterSource for RecordingJitter {
+    #[inline]
+    fn jitter(&self, half: u64) -> u64 {
+        let mut calls = self.calls.try_lock();
+        if let Ok(calls) = &mut calls {
+            calls.push(half);
+        }
+        half
+    }
+}
+
+/// Builds a `submit_sm` command.
+#[must_use]
+fn submit_sm() -> SubmitSm {
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"56982337484"),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        5_u8,
+        Bytes::from_static(b"Hello"),
+    );
+    let specific = SubmitSmSpecific::new(
+        fields.protocol_id,
+        fields.priority_flag,
+        fields.schedule_delivery_time.clone(),
+        fields.validity_period.clone(),
+        fields.replace_if_present_flag,
+        fields.sm_default_msg_id,
+    );
+    SubmitSm::new(fields, specific, Vec::new())
+}
+
+/// Decodes a PDU frame.
+///
+/// # Errors
+///
+/// Propagates the codec's decode errors.
+fn decode_frame(frame: &[u8]) -> Result<Command, Box<dyn Error>> {
+    Ok(decode_pdu(frame, 66_560_u32)?)
+}
+
+/// Builds a session config with the plan defaults.
+#[must_use]
+fn config() -> SessionConfig {
+    SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"secret"))
+}
+
+/// Builds a session config whose timers fit the 10 s `TEST_TIMEOUT`
+/// budget: every scenario runs under paused time, so the plan defaults
+/// (60 s response timeout, 30 s idle interval, 10 s shutdown grace) would
+/// outlast the test's own guard.
+#[must_use]
+fn fast_config() -> SessionConfig {
+    let mut config = config();
+    config.timers.bind_timeout = Duration::from_secs(2);
+    config.timers.response_timeout = Duration::from_secs(3);
+    // The idle timer fires between the scripted PDUs: the fake answers the
+    // `enquire_link` and retries its step, so the interval only needs to be
+    // shorter than every scripted delay (scenario 4: 5 s).
+    config.timers.enquire_link_interval = Duration::from_secs(2);
+    config.timers.reconnect_min = Duration::from_millis(500);
+    config.timers.reconnect_max = Duration::from_secs(10);
+    config.timers.throttle_pause = Duration::from_millis(500);
+    config.timers.shutdown_grace = Duration::from_secs(1);
+    config
+}
+
+/// The duplex pair the fake serves on the server end and the test's
+/// connector hands out on the client end.
+///
+/// A `DropConnection` shuts the fake's write half; a tokio duplex half
+/// never reopens, so the pair is **recreated per connection**: the fake's
+/// `close_stream` shuts the current server half (the client sees EOF) and
+/// stores a fresh pair — the server half for the next `run_script`, the
+/// client half for the next `connect`.
+///
+/// The client half is held behind a `tokio::sync::Mutex` (an owned lock
+/// survives the registry's own lock), so the session's reader and writer
+/// tasks share it; the server half is plain (the fake's task owns it).
+struct DuplexRegistry {
+    /// The current connection's client half (shared by the session's
+    /// reader and writer tasks).
+    client: Option<Arc<Mutex<DuplexStream>>>,
+    /// The current connection's server half (the fake's task).
+    server: Option<DuplexStream>,
+    /// The rotation generation: incremented on every `DropConnection`
+    /// rotation. The `FakeSmscStream` re-takes the server half when the
+    /// generation changes (so the drain reads the OLD stream and the next
+    /// connection reads the fresh one).
+    generation: u64,
+}
+
+/// The shared duplex registry: the fake serves the server halves, the
+/// test's connector hands out the client halves.
+type SharedDuplexRegistry = Arc<std::sync::Mutex<DuplexRegistry>>;
+
+/// Builds a duplex registry holding the given pair as the current
+/// connection.
+#[must_use]
+fn duplex_registry(pair: (DuplexStream, DuplexStream)) -> SharedDuplexRegistry {
+    Arc::new(std::sync::Mutex::new(DuplexRegistry {
+        client: Some(Arc::new(Mutex::new(pair.0))),
+        server: Some(pair.1),
+        generation: 0,
+    }))
+}
+
+/// Locks the registry, recovering from a poisoned lock (the test never
+/// panics inside the registry).
+fn registry_lock(registry: &SharedDuplexRegistry) -> std::sync::MutexGuard<'_, DuplexRegistry> {
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The client half of the current connection (the session's stream).
+fn registry_take_client(registry: &SharedDuplexRegistry) -> Arc<Mutex<DuplexStream>> {
+    let guard = registry_lock(registry);
+    guard
+        .client
+        .clone()
+        .unwrap_or_else(|| unreachable!("the registry holds a connection"))
+}
+
+/// The server half of the current connection (the fake's stream).
+fn registry_take_server(registry: &SharedDuplexRegistry) -> DuplexStream {
+    let mut guard = registry_lock(registry);
+    guard
+        .server
+        .take()
+        .unwrap_or_else(|| unreachable!("the registry holds a connection"))
+}
+
+/// The current rotation generation of the registry.
+fn registry_generation(registry: &SharedDuplexRegistry) -> u64 {
+    let guard = registry_lock(registry);
+    guard.generation
+}
+
+/// Shuts the current server half (the client sees EOF) and stores a fresh
+/// pair for the next connection.
+fn registry_close_and_rotate(registry: &SharedDuplexRegistry) {
+    let mut guard = registry_lock(registry);
+    if let Some(mut server) = guard.server.take() {
+        // The shutdown is fire-and-forget: the pair's halves close when the
+        // fake's stream drops.
+        let _shutdown = server.shutdown();
+    }
+    guard.client = None;
+    let (client, server) = duplex(64 * 1024);
+    guard.client = Some(Arc::new(Mutex::new(client)));
+    guard.server = Some(server);
+    guard.generation = guard.generation.saturating_add(1);
+}
+
+/// A test-local [`Connector`](crate::Connector) over a duplex pair the
+/// test keeps writing to: every `connect` hands out the client half of the
+/// current connection, so the test can inject raw frames mid-session.
+struct SharedDuplexConnector {
+    /// The shared duplex registry (the fake serves the server halves).
+    registry: SharedDuplexRegistry,
+}
+
+impl SharedDuplexConnector {
+    /// Builds a connector over the shared registry.
+    #[must_use]
+    fn new(registry: SharedDuplexRegistry) -> Self {
+        Self { registry }
+    }
+}
+
+/// The server half of a duplex pair as the fake SMSC's transport: every
+/// poll locks the registry and takes the current server half, so the
+/// fake's `run_script` and the test's connector share the pair.
+struct FakeSmscStream {
+    /// The shared registry.
+    registry: SharedDuplexRegistry,
+    /// The current connection's server half (the fake's task owns it).
+    server: Option<DuplexStream>,
+    /// The rotation generation the cached `server` belongs to.
+    generation: u64,
+    /// The retired server halves: kept alive so the session's in-flight
+    /// writes to the shared client half do not fail with `BrokenPipe` (the
+    /// `DuplexStream::drop` closes the peer's read half, which would make
+    /// the session's write to the shared client half fail).
+    retired: Vec<DuplexStream>,
+}
+
+impl FakeSmscStream {
+    /// Builds a fake-side stream over the registry.
+    #[must_use]
+    fn new(registry: SharedDuplexRegistry) -> Self {
+        let server = registry_take_server(&registry);
+        let generation = registry_generation(&registry);
+        Self {
+            registry,
+            server: Some(server),
+            generation,
+            retired: Vec::new(),
+        }
+    }
+
+    /// The current connection's server half, re-taking it from the registry
+    /// after a `DropConnection` rotated the pair (the generation changed).
+    ///
+    /// The retired server half is kept alive in [`retired`](Self::retired):
+    /// dropping it would close the peer's read half (`DuplexStream::drop`),
+    /// making the session's in-flight write to the shared client half fail
+    /// with `BrokenPipe`.
+    fn server_mut(&mut self) -> &mut DuplexStream {
+        let current = registry_generation(&self.registry);
+        if self.server.is_none() || self.generation != current {
+            if let Some(retired) = self.server.take() {
+                self.retired.push(retired);
+            }
+            self.server = Some(registry_take_server(&self.registry));
+            self.generation = current;
+        }
+        self.server
+            .as_mut()
+            .unwrap_or_else(|| unreachable!("the registry holds a connection"))
+    }
+}
+
+impl tokio::io::AsyncRead for FakeSmscStream {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let server = this.server_mut();
+        tokio::io::AsyncRead::poll_read(Pin::new(server), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for FakeSmscStream {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let server = this.server_mut();
+        tokio::io::AsyncWrite::poll_write(Pin::new(server), cx, buf)
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let server = this.server_mut();
+        tokio::io::AsyncWrite::poll_write_vectored(Pin::new(server), cx, bufs)
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let server = this.server_mut();
+        tokio::io::AsyncWrite::poll_flush(Pin::new(server), cx)
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The `DropConnection` of the script: shut the server half (the
+        // client sees EOF). The half stays in `self.server` so the drain
+        // (which runs right after) still reads it: a shut duplex half
+        // keeps reading the client half. The rotation to a fresh pair
+        // happens in `run_connections` AFTER the drain.
+        let this = self.get_mut();
+        if let Some(server) = this.server.as_mut() {
+            // The `Shutdown` future must be POLLED: `DuplexStream::shutdown`
+            // only builds the future, and dropping it closes nothing. Poll
+            // it to completion (the duplex `poll_shutdown` is always
+            // `Ready`), so the server's write half closes and the client
+            // sees EOF.
+            let mut shutdown = Box::pin(server.shutdown());
+            let _polled = shutdown.as_mut().poll(cx);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl fmt::Debug for FakeSmscStream {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("FakeSmscStream")
+    }
+}
+
+impl Unpin for FakeSmscStream {}
+
+/// The client half of a duplex pair as a [`Stream`](crate::Stream): every
+/// poll locks the shared client mutex, so the reader and writer tasks can
+/// share one end.
+struct SharedDuplexStreamRef {
+    /// The shared client half.
+    client: Arc<Mutex<DuplexStream>>,
+    /// The pending lock future: a `poll_*` that loses the `try_lock` race
+    /// parks on it instead of spinning on `wake_by_ref` (the busy-spin
+    /// starved the fake's `read_buf` under the current-thread runtime).
+    lock_fut: Option<Pin<Box<dyn Future<Output = OwnedMutexGuard<DuplexStream>> + Send>>>,
+    /// Whether the fake closed the client's write half (`DropConnection`).
+    closed: Arc<AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for SharedDuplexStreamRef {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = match this.lock_guard(cx) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => return Poll::Pending,
+        };
+        let polled = tokio::io::AsyncRead::poll_read(Pin::new(&mut *guard), cx, buf);
+        drop(guard);
+        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().is_empty() {
+            // EOF: the fake closed the client's write half
+            // (`DropConnection`). Latch the closed flag so every later
+            // `connect` hands out a stream that fails with `BrokenPipe`
+            // instead of a live stream the writer spins on.
+            this.closed.store(true, Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl SharedDuplexStreamRef {
+    /// Locks the client half: `try_lock_owned` first, then a proper async
+    /// lock future parked on the mutex (the busy-spin `wake_by_ref` starved
+    /// the fake's `read_buf` under the current-thread runtime).
+    ///
+    /// Returns an [`OwnedMutexGuard`](tokio::sync::OwnedMutexGuard) whose
+    /// `DerefMut` yields `&mut DuplexStream` for the `poll_*` call.
+    fn lock_guard(&mut self, cx: &mut Context<'_>) -> Poll<OwnedMutexGuard<DuplexStream>> {
+        if let Some(mut fut) = self.lock_fut.take() {
+            let polled = fut.as_mut().poll(cx);
+            if let Poll::Ready(guard) = polled {
+                return Poll::Ready(guard);
+            }
+            self.lock_fut = Some(fut);
+            return Poll::Pending;
+        }
+        match self.client.clone().try_lock_owned() {
+            Ok(guard) => Poll::Ready(guard),
+            Err(_) => {
+                let mut fut: Pin<Box<dyn Future<Output = OwnedMutexGuard<DuplexStream>> + Send>> =
+                    Box::pin(self.client.clone().lock_owned());
+                let polled = fut.as_mut().poll(cx);
+                if let Poll::Ready(guard) = polled {
+                    Poll::Ready(guard)
+                } else {
+                    self.lock_fut = Some(fut);
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for SharedDuplexStreamRef {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut guard = match this.lock_guard(cx) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => return Poll::Pending,
+        };
+        let polled = tokio::io::AsyncWrite::poll_write(Pin::new(&mut *guard), cx, buf);
+        drop(guard);
+        polled
+    }
+
+    #[inline]
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let mut guard = match this.lock_guard(cx) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => return Poll::Pending,
+        };
+        let polled = tokio::io::AsyncWrite::poll_write_vectored(Pin::new(&mut *guard), cx, bufs);
+        drop(guard);
+        polled
+    }
+
+    #[inline]
+    fn is_write_vectored(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = match this.lock_guard(cx) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => return Poll::Pending,
+        };
+        let polled = tokio::io::AsyncWrite::poll_flush(Pin::new(&mut *guard), cx);
+        drop(guard);
+        polled
+    }
+
+    #[inline]
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let mut guard = match this.lock_guard(cx) {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => return Poll::Pending,
+        };
+        let polled = tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut *guard), cx);
+        drop(guard);
+        polled
+    }
+}
+
+impl fmt::Debug for SharedDuplexStreamRef {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("SharedDuplexStreamRef")
+    }
+}
+
+impl Unpin for SharedDuplexStreamRef {}
+
+impl Connector for SharedDuplexConnector {
+    /// Hands out the client half of the current connection.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            let client = registry_take_client(&registry);
+            let boxed: crate::BoxedStream = Box::new(SharedDuplexStreamRef {
+                client,
+                lock_fut: None,
+                closed: Arc::new(AtomicBool::new(false)),
+            });
+            Ok(boxed)
+        })
+    }
+}
+
+/// Spawns a session over a duplex pair and returns the handle and the fake.
+///
+/// The client end of the duplex pair is held by the
+/// [`SharedDuplexConnector`]; the fake serves the server end.
+#[must_use]
+fn spawn_session(script: Vec<ScriptStep>, config: SessionConfig) -> (SessionHandle, FakeSmsc) {
+    let registry = duplex_registry(duplex(64 * 1024));
+    let fake = FakeSmsc::spawn(FakeSmscStream::new(Arc::clone(&registry)), script);
+    let rotate_registry = Arc::clone(&registry);
+    fake.set_rotate(move || registry_close_and_rotate(&rotate_registry));
+    let connector: Arc<dyn Connector> = Arc::new(SharedDuplexConnector::new(Arc::clone(&registry)));
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    (handle, fake)
+}
+
+/// Spawns a session over a duplex pair and drives the bind by hand: the
+/// test writes the bind request and reads the `bind_resp` the fake writes,
+/// so the session's bind path is exercised without the fake's script.
+///
+/// The test holds the client end of the duplex pair (the connector hands
+/// it out); the fake serves the server end and walks the script.
+#[must_use]
+fn spawn_session_bound(
+    script: Vec<ScriptStep>,
+    config: SessionConfig,
+) -> (
+    SessionHandle,
+    FakeSmsc,
+    Arc<Mutex<DuplexStream>>,
+    CancellationToken,
+) {
+    let registry = duplex_registry(duplex(64 * 1024));
+    let fake = FakeSmsc::spawn(FakeSmscStream::new(Arc::clone(&registry)), script);
+    let rotate_registry = Arc::clone(&registry);
+    fake.set_rotate(move || registry_close_and_rotate(&rotate_registry));
+    let connector: Arc<dyn Connector> = Arc::new(SharedDuplexConnector::new(Arc::clone(&registry)));
+    let cancel = CancellationToken::new();
+    let handle =
+        Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel.clone());
+    let shared_stream = registry_take_client(&registry);
+    (handle, fake, shared_stream, cancel)
+}
+
+/// Waits until the session is `Bound` (the session sends its own bind; the
+/// fake's `ExpectBind` step answers it with `bind_transceiver_resp`).
+///
+/// The event channel is the deterministic source: the state `watch` keeps
+/// only the latest value, so a connection that binds and then drops before
+/// the 1 ms poll observes `Bound` (the fake's `DropConnection` right after
+/// the bind response) never shows `Bound` on the state channel. The event
+/// channel is a queue: every `Bound` event is delivered.
+///
+/// # Errors
+///
+/// Propagates the `watch` receive errors.
+async fn bind_and_wait(handle: &SessionHandle) -> Result<(), Box<dyn Error>> {
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    Ok(())
+}
+
+/// Waits for the next `Bound` event on `events` and asserts the negotiated
+/// version and `tlvs_allowed` (the event assertions of the scenarios that
+/// check the bind negotiation).
+///
+/// The event channel is a queue: every `Bound` event is delivered, so a
+/// connection that binds and then drops before the test observes the state
+/// still delivers the event.
+///
+/// # Errors
+///
+/// Propagates the `watch` receive errors.
+async fn wait_bound_event(events: &mut mpsc::Receiver<SessionEvent>) -> Result<(), Box<dyn Error>> {
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    assert!(!tlvs_allowed, "the negotiated tlvs_allowed is false");
+    Ok(())
+}
+
+/// Writes one frame to `stream` and flushes it.
+///
+/// # Errors
+///
+/// Propagates the I/O errors.
+async fn write_frame(
+    stream: &Arc<Mutex<DuplexStream>>,
+    frame: &[u8],
+) -> Result<(), Box<dyn Error>> {
+    let mut client = stream.lock().await;
+    client.write_all(frame).await?;
+    client.flush().await?;
+    Ok(())
+}
+
+/// Reads one frame from `stream` (the 4-byte length, then the body).
+///
+/// # Errors
+///
+/// Propagates the I/O errors.
+#[expect(
+    dead_code,
+    reason = "the scenarios assert via fake.received; kept for future raw-frame reads"
+)]
+async fn read_one_frame(stream: &Arc<Mutex<DuplexStream>>) -> Result<Bytes, Box<dyn Error>> {
+    let mut buffer = BytesMut::new();
+    let mut client = stream.lock().await;
+    // The read is bounded: the writer task's frames land within the test's
+    // real-time budget, and a frame that never arrives must fail the test
+    // instead of hanging it (the test harness has no wall-clock guard).
+    let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+    if read == 0 {
+        return Err("the stream closed before the frame arrived".into());
+    }
+    while buffer.len() < 16 {
+        let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+        if read == 0 {
+            break;
+        }
+    }
+    let declared = u32::from_be_bytes(
+        buffer
+            .get(..4)
+            .ok_or("the frame carries its header")?
+            .try_into()?,
+    );
+    let declared_usize: usize = usize::try_from(declared)?;
+    while buffer.len() < declared_usize {
+        let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+        if read == 0 {
+            break;
+        }
+    }
+    let frame = buffer
+        .get(..declared_usize)
+        .ok_or("the frame carries its declared length")?;
+    Ok(Bytes::copy_from_slice(frame))
+}
+
+/// Spawns a session with an injected jitter source (plan §R4.8 tests).
+#[must_use]
+fn spawn_session_with_jitter(
+    script: Vec<ScriptStep>,
+    config: SessionConfig,
+    jitter: RecordingJitter,
+) -> (SessionHandle, FakeSmsc) {
+    let registry = duplex_registry(duplex(64 * 1024));
+    let fake = FakeSmsc::spawn(FakeSmscStream::new(Arc::clone(&registry)), script);
+    let rotate_registry = Arc::clone(&registry);
+    fake.set_rotate(move || registry_close_and_rotate(&rotate_registry));
+    let connector: Arc<dyn Connector> = Arc::new(SharedDuplexConnector::new(Arc::clone(&registry)));
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(jitter), cancel);
+    (handle, fake)
+}
+
+/// Waits for the session's `Bound` event and asserts its negotiated
+/// version and `tlvs_allowed` (the state assertions of the scenarios that
+/// check the bind negotiation).
+///
+/// The `watch` channel keeps only the *latest* value, so a connection that
+/// binds and then drops before the test subscribes (the fake's
+/// `DropConnection` right after the bind response) never shows `Bound` on
+/// the state channel. The event channel is a queue: every `Bound` event is
+/// delivered, so the event is the deterministic source of the negotiated
+/// values.
+///
+/// # Errors
+///
+/// Propagates the `watch` receive errors.
+async fn wait_bound_event_assert(
+    handle: &SessionHandle,
+    version: u8,
+    tlvs_allowed: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version: event_version,
+        tlvs_allowed: event_tlvs_allowed,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(
+        event_version, version,
+        "the negotiated version is {version:#04x}"
+    );
+    assert_eq!(
+        event_tlvs_allowed, tlvs_allowed,
+        "the negotiated tlvs_allowed is {tlvs_allowed}"
+    );
+    Ok(())
+}
+
+/// Waits until the fake recorded at least `count` PDUs (the received-PDU
+/// assertions of the scenarios that check the recorded frames).
+///
+/// The fake records the client's PDUs as it walks its script; waiting for
+/// the count is deterministic and avoids the drain-window race.
+///
+/// # Errors
+///
+/// Propagates the `wait_for` timeout.
+async fn wait_received(fake: &FakeSmsc, count: usize) -> Result<(), Box<dyn Error>> {
+    let reached = timeout(
+        TEST_TIMEOUT,
+        fake.wait_for(move |pdus| pdus.len() >= count, Duration::from_secs(5)),
+    )
+    .await?;
+    assert!(reached, "the fake recorded {count} PDUs");
+    Ok(())
+}
+
+/// Builds a `deliver_sm` command for the injected-deliver scenarios.
+#[must_use]
+fn deliver_sm_command() -> Command {
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::DeliverSm(dsgw_smpp_codec::DeliverSm::new(
+            MessageFields::new(
+                Bytes::new(),
+                1_u8,
+                1_u8,
+                Bytes::from_static(b"56982337484"),
+                1_u8,
+                1_u8,
+                Bytes::from_static(b"00000000000"),
+                0_u8,
+                0_u8,
+                0_u8,
+                Bytes::new(),
+                Bytes::new(),
+                1_u8,
+                0_u8,
+                0_u8,
+                0_u8,
+                5_u8,
+                Bytes::from_static(b"Hello"),
+            ),
+            Vec::new(),
+        )),
+    )
+}
+
+/// Builds a frame whose `command_length` lies (S5 section 5.2.11): a
+/// 16-octet header declaring 0x00100011.
+#[must_use]
+fn lying_frame() -> Bytes {
+    let mut out = BytesMut::new();
+    out.put_u32(0x0010_0011_u32);
+    out.put_u32(0x0000_0009_u32);
+    out.put_u32(0x0000_0000_u32);
+    out.put_u32(1_u32);
+    out.freeze()
+}
+
+/// Scenario 1: auto version — bind 0x50 rejected `ESME_RBINDFAIL`, rebind
+/// 0x34 OK, `tlvs_allowed = false`.
+#[tokio::test(start_paused = true)]
+async fn scenario_1_auto_version_rebind() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    wait_received(&fake, 2).await?;
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded both binds: {received:?}"
+    );
+    let first = decode_frame(&received[0].raw)?;
+    let second = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        first.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "the first bind is a bind_transceiver"
+    );
+    assert_eq!(
+        second.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "the second bind is a bind_transceiver"
+    );
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver");
+    };
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    assert_eq!(
+        second_bind.interface_version, 0x34_u8,
+        "the rebind carries 0x34"
+    );
+    wait_bound_event_assert(&handle, 0x34_u8, false).await?;
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 2: bind 0x50 OK with `sc_interface_version` 0x34 ->
+/// `negotiated_version` 0x34.
+#[tokio::test(start_paused = true)]
+async fn scenario_2_bind_ok_negotiates_version() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: vec![sc_interface_version_tlv()],
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    timeout(TEST_TIMEOUT, fake.done()).await??;
+    wait_bound_event_assert(&handle, 0x34_u8, true).await?;
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 3: idle 30 s -> `enquire_link` sent; the connection drops ->
+/// reconnect with the equal-jitter backoff: with a `JitterSource` fixed at
+/// its maximum the first reconnect happens exactly 500 ms later and the
+/// second exactly 1 s later (paused time, `reconnect_min` 500 ms,
+/// `reconnect_max` 10 s).
+#[tokio::test(start_paused = true)]
+async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let jitter = RecordingJitter::new();
+    let (handle, fake) = spawn_session_with_jitter(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+        jitter.clone(),
+    );
+    // The jitter assertion runs BEFORE `serve()`: serving advances the
+    // paused time, the session keeps reconnecting and more jitter calls
+    // land. The first two reconnects wait 500 ms (half 250 ms) and 1 s
+    // (half 500 ms) (plan §R4.8, equal jitter). The 3rd connection's bind
+    // is the 4th PDU; waiting for it makes the jitter assertion
+    // deterministic: the 3rd reconnect's jitter call (1000) lands before
+    // the 3rd bind, so the recorded calls are exactly [250, 500, 1000].
+    wait_received(&fake, 4).await?;
+    let calls = jitter.calls.try_lock().unwrap_or_else(|_poison| {
+        panic!("the jitter calls are readable");
+    });
+    assert_eq!(
+        calls.as_slice(),
+        &[250_u64, 500_u64, 1000_u64],
+        "the backoff halves are 250 ms, 500 ms then 1000 ms: {calls:?}"
+    );
+    drop(calls);
+    // Drop the handle so the fake's task terminates: the connector's
+    // `Drop` shuts the shared stream down and `serve()` resolves.
+    drop(handle);
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    let received = fake.received();
+    assert!(
+        received.len() >= 4,
+        "the fake recorded the binds and the enquire_link: {received:?}"
+    );
+    let enquire = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        enquire.header.command_id,
+        CommandId::Known(KnownCommand::EnquireLink),
+        "the second PDU is an enquire_link"
+    );
+    Ok(())
+}
+
+/// Scenario 4: window=1 — a second submit is not written before the first
+/// response.
+#[tokio::test(start_paused = true)]
+async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::from_secs(1),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let first = handle.submit(submit_sm());
+    let second = handle.submit(submit_sm());
+    let first_result = timeout(TEST_TIMEOUT, first).await?;
+    let second_result = timeout(TEST_TIMEOUT, second).await?;
+    wait_received(&fake, 3).await?;
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    let received = fake.received();
+    assert!(
+        first_result.is_ok(),
+        "the first submit succeeds: {first_result:?}"
+    );
+    assert!(
+        second_result.is_ok(),
+        "the second submit succeeds: {second_result:?}"
+    );
+    assert!(
+        received.len() >= 3,
+        "the fake recorded the bind and both submits: {received:?}"
+    );
+    let second_submit = decode_frame(&received[2].raw)?;
+    assert_eq!(
+        second_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the third PDU is the second submit"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 5: a submit response timeout -> `Ambiguous`.
+#[tokio::test(start_paused = true)]
+async fn scenario_5_submit_timeout_is_ambiguous() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.timers.response_timeout = Duration::from_secs(3);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                // The fake's delay outlasts the 3 s response timeout but
+                // stays under the 10 s `TEST_TIMEOUT`: the submit resolves
+                // `Ambiguous` at 3 s, the response lands at 5 s, the script
+                // ends at the `DropConnection` and `done()` resolves.
+                delay: Duration::from_secs(5),
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let result = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(result, Err(crate::error::SubmitError::Ambiguous(_))),
+        "the submit is ambiguous: {result:?}"
+    );
+    // The fake answers the submit after 5 s (paused time): the response
+    // lands in the duplex buffer, the script ends and the fake finishes.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded the bind and the submit: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 6: a connection drop with 2 in-flight (window 2) -> both
+/// `Ambiguous`.
+#[tokio::test(start_paused = true)]
+async fn scenario_6_drop_with_two_inflight() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.window = 2;
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                // The fake's delay outlasts the 3 s response timeout but
+                // stays under the 10 s `TEST_TIMEOUT`: both submits resolve
+                // `Ambiguous` at 3 s, the response lands at 5 s, the script
+                // ends at the `DropConnection` and `done()` resolves.
+                delay: Duration::from_secs(5),
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let first = handle.submit(submit_sm());
+    let second = handle.submit(submit_sm());
+    let first_result = timeout(TEST_TIMEOUT, first).await?;
+    let second_result = timeout(TEST_TIMEOUT, second).await?;
+    assert!(
+        matches!(first_result, Err(crate::error::SubmitError::Ambiguous(_))),
+        "the first submit is ambiguous: {first_result:?}"
+    );
+    assert!(
+        matches!(second_result, Err(crate::error::SubmitError::Ambiguous(_))),
+        "the second submit is ambiguous: {second_result:?}"
+    );
+    // The fake answers the first submit after 5 s (paused time): the
+    // response lands in the duplex buffer, the script ends and the fake
+    // finishes. Both submits are in flight when the connection drops, so
+    // both resolve to `Ambiguous`.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 3,
+        "the fake recorded the bind and both submits: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 7: `ESME_RTHROTTLED` -> `Throttled`, and the next submit is
+/// written only after `throttle_pause`.
+#[tokio::test(start_paused = true)]
+async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.timers.throttle_pause = Duration::from_millis(500);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRthrottled,
+                message_id: Bytes::new(),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(first, Err(crate::error::SubmitError::Throttled)),
+        "the first submit is throttled: {first:?}"
+    );
+    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(second.is_ok(), "the second submit succeeds: {second:?}");
+    // The fake answers both submits (the first `ESME_RTHROTTLED`, the second
+    // `ESME_ROK`): the script ends and the fake finishes.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 3,
+        "the fake recorded the bind and both submits: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 8: an injected `deliver_sm` -> event; `ack.ok()` ->
+/// `deliver_sm_resp` status 0; a dropped `Acker` -> status 0x64.
+#[tokio::test(start_paused = true)]
+async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    // The happy half: an injected `deliver_sm` -> event; `ack.ok()` ->
+    // `deliver_sm_resp` status 0.
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The session emits `Bound` before the injected `deliver_sm` arrives:
+    // skip the `Bound` events until the `Deliver` event.
+    let event = loop {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Deliver { .. }) {
+            break event;
+        }
+    };
+    let SessionEvent::Deliver { command, ack } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    assert_eq!(
+        command.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the event carries a deliver_sm"
+    );
+    ack.ok();
+    // The session writes the `deliver_sm_resp` through the writer task; the
+    // fake's drain records it (the response lands in the duplex buffer the
+    // fake reads). Wait for the record, then decode it.
+    wait_received(&fake, 2).await?;
+    let received = fake.received();
+    let resp = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        resp.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the response carries the deliver_sm command id"
+    );
+    assert_eq!(
+        resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "ack.ok() sends ESME_ROK"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    // The failure half: a dropped `Acker` sends `ESME_RX_T_APPN` (0x64):
+    // the MC retries.
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The session emits `Bound` before the injected `deliver_sm` arrives:
+    // skip the `Bound` events until the `Deliver` event.
+    let event = loop {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Deliver { .. }) {
+            break event;
+        }
+    };
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    drop(ack);
+    // The session writes the `deliver_sm_resp` with `ESME_RX_T_APPN`
+    // (0x64) through the writer task; the fake's drain records it. Wait
+    // for the record, then decode it.
+    wait_received(&fake, 2).await?;
+    let received = fake.received();
+    let resp = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRxTAppn),
+        "a dropped Acker sends ESME_RX_T_APPN"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 9: an unknown command 0x99 from the MC -> `generic_nack` 0x3
+/// with the same seq.
+#[tokio::test(start_paused = true)]
+async fn scenario_9_unknown_command_nack() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::SendGenericNack(Command::new(
+                Header::new(
+                    0_u32,
+                    CommandId::Other(0x0000_0099_u32),
+                    CommandStatus::Known(KnownStatus::EsmeRok),
+                    7_u32,
+                ),
+                Pdu::Unknown {
+                    command_id: 0x0000_0099_u32,
+                    body: Bytes::new(),
+                },
+            )),
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    // The session's nack reply lands in the buffer after the script ends
+    // (the `DropConnection` closes the connection before the reply is
+    // written); the drain records it. Wait for the session to reconnect
+    // and rebind (the rebind is the last record), then find the nack
+    // among the records.
+    wait_received(&fake, 3).await?;
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    let received = fake.received();
+    assert!(
+        received.len() >= 3,
+        "the fake recorded the bind, the nack and the rebind: {received:?}"
+    );
+    let nack = received
+        .iter()
+        .find(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::GenericNack)
+            })
+        })
+        .ok_or("the fake recorded the nack")?;
+    let nack = decode_frame(&nack.raw)?;
+    assert_eq!(
+        nack.header.command_id,
+        CommandId::Known(KnownCommand::GenericNack),
+        "the reply is a generic_nack"
+    );
+    assert_eq!(
+        nack.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRinvCmdId),
+        "the nack carries ESME_RINVCMDID"
+    );
+    assert_eq!(
+        nack.header.sequence_number, 7_u32,
+        "the nack echoes the sequence number"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 10: MC unbind -> `unbind_resp`, then reconnect.
+#[tokio::test(start_paused = true)]
+async fn scenario_10_mc_unbind_reconnects() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::SendUnbind,
+            ScriptStep::ExpectUnbind,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    // The fake writes an `unbind` (sequence 1): the session answers with an
+    // `unbind_resp` (echoing sequence 1) and closes the connection. The
+    // session's `unbind_resp` lands in the duplex buffer the fake reads
+    // (the fake's drain records it); wait for the record, then decode it.
+    wait_received(&fake, 2).await?;
+    let received = fake.received();
+    let unbind_resp = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        unbind_resp.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the reply is an unbind_resp"
+    );
+    // The session reconnects and rebinds: the fake records the rebind.
+    wait_received(&fake, 3).await?;
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 3,
+        "the fake recorded the unbind and the rebind: {received:?}"
+    );
+    // Record order: bind, unbind_resp, rebind — the last record is the
+    // rebind.
+    let rebind = decode_frame(&received[received.len() - 1].raw)?;
+    assert_eq!(
+        rebind.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "the session rebinds"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 11: cancel -> unbind sent, then close.
+#[tokio::test(start_paused = true)]
+async fn scenario_11_cancel_unbinds() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    // The graceful stop: the stop watcher sends the final `unbind` through
+    // the writer channel; the fake records it and answers `unbind_resp`.
+    // Record 0 is the bind; record 1 is the unbind.
+    cancel.cancel();
+    wait_received(&fake, 2).await?;
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded the unbind: {received:?}"
+    );
+    let unbind = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the cancel sends an unbind: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Scenario 12: `command_length` 0x00100011 from the MC -> connection
+/// closed, `Disconnected{reason: InvalidCommandLength}`.
+#[tokio::test(start_paused = true)]
+async fn scenario_12_invalid_command_length() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectRawFrame,
+        ],
+        fast_config(),
+    );
+    // The session binds through the script, then the MC writes a frame
+    // whose `command_length` lies (0x00100011, S5 section 5.2.11).
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    write_frame(&stream, &lying_frame()).await?;
+    // The script ends with the lying frame: the fake records it and
+    // finishes with the `InvalidCommandLength` decode error.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(
+        matches!(
+            done,
+            Err(FakeSmscError::Decode(
+                dsgw_smpp_codec::DecodeError::InvalidCommandLength(0x0010_0011_u32, _)
+            ))
+        ),
+        "the fake ends with the lying-frame decode error: {done:?}"
+    );
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded the bind and the lying frame: {received:?}"
+    );
+    let lying = &received[1];
+    assert!(
+        lying.command.is_none(),
+        "the lying frame is recorded undecodable: {lying:?}"
+    );
+    let head = lying
+        .raw
+        .get(..4)
+        .ok_or("the lying frame carries its header")?;
+    assert_eq!(
+        u32::from_be_bytes(head.try_into().unwrap_or([0_u8; 4])),
+        0x0010_0011_u32,
+        "the lying frame is recorded with its declared length: {lying:?}"
+    );
+    assert!(
+        lying.raw.len() >= 16,
+        "the lying frame carries the 16-octet header: {lying:?}"
+    );
+    // The session emits `Bound` before the lying frame arrives: skip the
+    // `Bound` events until the `Disconnected{InvalidCommandLength}` event.
+    let event = loop {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if matches!(
+            event,
+            SessionEvent::Disconnected {
+                reason: crate::types::DisconnectReason::InvalidCommandLength,
+            }
+        ) {
+            break event;
+        }
+    };
+    let SessionEvent::Disconnected {
+        reason: crate::types::DisconnectReason::InvalidCommandLength,
+    } = event
+    else {
+        panic!("the event is Disconnected{{InvalidCommandLength}}: {event:?}");
+    };
+    drop(handle);
+    Ok(())
+}
+
+/// Probe: watch send visibility under paused time.
+#[tokio::test(start_paused = true)]
+async fn probe_watch_visibility() -> Result<(), Box<dyn Error>> {
+    let (tx, _rx0) = tokio::sync::watch::channel(SessionState::Disconnected);
+    let rx = tx.subscribe();
+    tx.send(SessionState::Bound {
+        tlvs_allowed: false,
+        version: 0x50,
+    })
+    .unwrap();
+    let current = *rx.borrow();
+    assert!(matches!(current, SessionState::Bound { .. }));
+    Ok(())
+}

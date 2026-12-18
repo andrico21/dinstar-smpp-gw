@@ -382,6 +382,12 @@ async fn handle(
         "fake Bot API recorded a request"
     );
 
+    let scripted = lock(&state.shared.responses).remove(&method);
+    if let Some(response) = scripted {
+        let (status, response_body) = response.render();
+        return json_response(status, &response_body);
+    }
+
     if method == "getUpdates" {
         let update = {
             let mut queue = lock(&state.shared.updates);
@@ -395,14 +401,8 @@ async fn handle(
         return json_response(StatusCode::OK, &json!({ "ok": true, "result": result }));
     }
 
-    let scripted = lock(&state.shared.responses).get(&method).cloned();
-    let (status, response_body) = if let Some(response) = scripted {
-        response.render()
-    } else {
-        let default = lock(&state.shared.default_response).clone();
-        (StatusCode::OK, default)
-    };
-    json_response(status, &response_body)
+    let default = lock(&state.shared.default_response).clone();
+    json_response(StatusCode::OK, &default)
 }
 
 /// Builds a JSON response tuple: status, content type and serialised body.

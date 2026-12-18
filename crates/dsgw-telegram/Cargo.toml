@@ -13,3 +13,23 @@ version = "0.1.0"
 
 [lints]
 workspace = true
+
+[dependencies]
+dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
+dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "socks"] }
+rustls = { workspace = true }
+serde = { version = "1.0.230", features = ["derive", "std"] }
+serde_json = { version = "1.0.157", features = ["std"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
+dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
+dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
+rustls = { workspace = true }
+serde_json = { version = "1.0.157", features = ["std"] }
+tokio = { workspace = true, features = ["test-util"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec", "rt"] }

@@ -1068,6 +1068,30 @@ impl MessageResponse {
         encode_c_octet(writer, &self.message_id, MESSAGE_ID_MAX, "message_id")?;
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
+
+    /// Encodes the `submit_sm_resp` / `data_sm_resp` body under the
+    /// `command_status` gate, then the optional TLV stream.
+    ///
+    /// A non-`ESME_ROK` response carries no `message_id` on the wire (S5
+    /// section 3.2.1.2), mirroring [`decode`](Self::decode); the frame
+    /// stays decodable because the decoder applies the same gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncodeError::FieldTooLong`] for an oversize `message_id`
+    /// (never a truncation, §R4.6) and propagates the TLV encoder errors.
+    #[inline]
+    pub fn encode_with_status(
+        &self,
+        writer: &mut Writer<'_>,
+        tlvs_allowed: bool,
+        command_status: CommandStatus,
+    ) -> Result<(), EncodeError> {
+        if command_status.raw() == KnownStatus::EsmeRok.raw() {
+            encode_c_octet(writer, &self.message_id, MESSAGE_ID_MAX, "message_id")?;
+        }
+        encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
+    }
 }
 
 impl DeliverSmResponse {

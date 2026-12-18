@@ -1,0 +1,251 @@
+//! The typed Bot API object subset (plan todo 20).
+//!
+//! Unknown fields are ignored and every optional field is
+//! `#[serde(default)]`, so a Bot API that grows fields never breaks the
+//! client.
+
+use serde::{Deserialize, Serialize};
+
+/// One Telegram update (`getUpdates` element).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Update {
+    /// The update identifier (the offset is `update_id + 1`).
+    #[expect(
+        clippy::struct_field_names,
+        reason = "the Bot API wire name is `update_id`"
+    )]
+    pub update_id: i64,
+    /// The new message.
+    pub message: Option<Message>,
+    /// The edited message.
+    pub edited_message: Option<Message>,
+    /// The callback query (an inline-button press).
+    pub callback_query: Option<CallbackQuery>,
+    /// The chat-member change (join/leave/promote).
+    pub chat_member: Option<ChatMemberUpdated>,
+    /// The bot's own chat-member change.
+    pub my_chat_member: Option<ChatMemberUpdated>,
+}
+
+/// A Telegram message.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Message {
+    /// The message identifier.
+    #[expect(
+        clippy::struct_field_names,
+        reason = "the Bot API wire name is `message_id`"
+    )]
+    pub message_id: i64,
+    /// The chat the message belongs to.
+    pub chat: Chat,
+    /// The sender (may be absent for anonymous posts).
+    pub from: Option<User>,
+    /// The message text.
+    pub text: Option<String>,
+    /// The topic (forum message thread) the message belongs to.
+    #[expect(
+        clippy::struct_field_names,
+        reason = "the Bot API wire name is `message_thread_id`"
+    )]
+    pub message_thread_id: Option<i32>,
+    /// The entities (link, bot command, ...) of the text.
+    pub entities: Vec<MessageEntity>,
+}
+
+/// A Telegram chat.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Chat {
+    /// The chat identifier.
+    pub id: i64,
+    /// The chat type (`private`, `group`, `supergroup`, `channel`).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The chat title (supergroups and groups).
+    pub title: Option<String>,
+    /// The chat username.
+    pub username: Option<String>,
+    /// Whether the supergroup has forum topics enabled.
+    pub is_forum: Option<bool>,
+}
+
+/// A Telegram user.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct User {
+    /// The user identifier.
+    pub id: i64,
+    /// The user's first name.
+    pub first_name: String,
+    /// The user's username.
+    pub username: Option<String>,
+    /// Whether the user is a bot.
+    pub is_bot: Option<bool>,
+}
+
+/// A message entity (a link, a bot command, ...).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct MessageEntity {
+    /// The entity type (`bold`, `italic`, `bot_command`, ...).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The UTF-16 offset of the entity start.
+    pub offset: u32,
+    /// The UTF-16 length of the entity.
+    pub length: u32,
+}
+
+/// A callback query (an inline-button press, §R6.7).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct CallbackQuery {
+    /// The callback-query identifier.
+    pub id: String,
+    /// The user who pressed the button.
+    pub from: User,
+    /// The message the button belongs to.
+    pub message: Option<Message>,
+    /// The `callback_data` of the pressed button.
+    pub data: Option<String>,
+}
+
+/// A chat-member change update (§R6.8).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ChatMemberUpdated {
+    /// The chat the change happened in.
+    pub chat: Chat,
+    /// The user whose membership changed.
+    pub from: User,
+    /// The new member state.
+    pub new_chat_member: ChatMember,
+    /// The old member state.
+    pub old_chat_member: ChatMember,
+}
+
+/// A chat member (the union of the Bot API member states).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ChatMember {
+    /// The member state (`creator`, `administrator`, `member`, `left`,
+    /// `kicked`).
+    pub status: String,
+    /// The user.
+    pub user: User,
+    /// Whether the member is an administrator.
+    pub is_anonymous: Option<bool>,
+    /// The custom title of an administrator.
+    pub custom_title: Option<String>,
+}
+
+/// A forum topic (§R6.6).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ForumTopic {
+    /// The topic identifier.
+    pub message_thread_id: i32,
+    /// The topic name.
+    pub name: String,
+    /// The topic icon colour.
+    pub icon_color: Option<u32>,
+}
+
+/// A reaction type (emoji or custom-emoji id).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum ReactionType {
+    /// An emoji reaction (e.g. `\u{1F44D}`).
+    Emoji {
+        /// The emoji.
+        emoji: String,
+    },
+    /// A custom-emoji reaction.
+    CustomEmoji {
+        /// The custom-emoji identifier.
+        id: String,
+    },
+}
+
+/// An inline keyboard (§R6.7 Retry button).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct InlineKeyboardMarkup {
+    /// The rows of buttons.
+    pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>,
+}
+
+/// One inline-button.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct InlineKeyboardButton {
+    /// The button text.
+    pub text: String,
+    /// The `callback_data` (24 chars for the Retry button, §R6.7).
+    pub callback_data: Option<String>,
+    /// The URL (for link buttons).
+    pub url: Option<String>,
+}
+
+/// Reply parameters (a reply to a message).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ReplyParameters {
+    /// The message to reply to.
+    pub message_id: i64,
+    /// The chat of that message (defaults to the target chat).
+    pub chat_id: Option<i64>,
+}
+
+/// Link-preview options (every send disables them, §R6.6).
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct LinkPreviewOptions {
+    /// Whether previews are disabled (always `true` here).
+    pub is_disabled: Option<bool>,
+}
+
+/// The `parameters` object of a 429 error.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ResponseParameters {
+    /// The seconds to wait before retrying.
+    pub retry_after: Option<u64>,
+    /// The chat id the message migrated to.
+    pub migrate_to_chat_id: Option<i64>,
+}
+
+/// One Bot API response envelope.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[non_exhaustive]
+pub struct ApiResponse<T> {
+    /// Whether the call succeeded.
+    pub ok: bool,
+    /// The result (present when `ok`).
+    pub result: Option<T>,
+    /// The error code (present when `!ok`).
+    #[serde(default)]
+    pub error_code: Option<u16>,
+    /// The error description (present when `!ok`).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The error parameters (present on 429 and migrations).
+    #[serde(default)]
+    pub parameters: Option<ResponseParameters>,
+}

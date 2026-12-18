@@ -1,12 +1,13 @@
 //! Error types of the test fakes.
 
+use alloc::sync::Arc;
 use core::fmt;
 use std::io;
 
 use dsgw_smpp_codec::{CommandId, CommandStatus, DecodeError, EncodeError};
 
 /// Errors produced by [`FakeSmsc`](crate::FakeSmsc) and its script.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FakeSmscError {
     /// The script expects one PDU shape and receives another: the test's
@@ -26,10 +27,17 @@ pub enum FakeSmscError {
     Encode(#[from] EncodeError),
     /// The connection failed at the transport level.
     #[error("io: {0}")]
-    Io(#[from] io::Error),
+    Io(Arc<io::Error>),
     /// The fake was asked for a value the script never produced.
     #[error("fake SMSC: {0}")]
     NoValue(String),
+}
+
+impl From<io::Error> for FakeSmscError {
+    #[inline]
+    fn from(error: io::Error) -> Self {
+        Self::Io(Arc::new(error))
+    }
 }
 
 /// Errors produced by [`FakeBotApi`](crate::FakeBotApi).

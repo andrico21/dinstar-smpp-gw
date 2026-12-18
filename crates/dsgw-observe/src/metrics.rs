@@ -200,7 +200,7 @@ pub enum FinalState {
 }
 
 /// A Telegram Bot API method (`dsgw_telegram_requests_total`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum TelegramMethod {
     /// `getMe`.
@@ -235,8 +235,32 @@ pub enum TelegramMethod {
     Other,
 }
 
+impl fmt::Display for TelegramMethod {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::GetMe => "getMe",
+            Self::DeleteWebhook => "deleteWebhook",
+            Self::GetUpdates => "getUpdates",
+            Self::SendMessage => "sendMessage",
+            Self::SetMessageReaction => "setMessageReaction",
+            Self::AnswerCallbackQuery => "answerCallbackQuery",
+            Self::EditMessageReplyMarkup => "editMessageReplyMarkup",
+            Self::CreateForumTopic => "createForumTopic",
+            Self::GetChat => "getChat",
+            Self::GetChatMember => "getChatMember",
+            Self::GetChatMemberCount => "getChatMemberCount",
+            Self::BanChatMember => "banChatMember",
+            Self::UnbanChatMember => "unbanChatMember",
+            Self::SetMyCommands => "setMyCommands",
+            Self::Other => "other",
+        };
+        f.write_str(name)
+    }
+}
+
 /// The outcome of a Telegram Bot API request.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum TelegramResult {
     /// `ok: true`.
@@ -251,6 +275,21 @@ pub enum TelegramResult {
     Decode,
     /// Any other `error_code`.
     ApiError,
+}
+
+impl fmt::Display for TelegramResult {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Ok => "ok",
+            Self::RateLimited => "rate_limited",
+            Self::Conflict => "conflict",
+            Self::Network => "network",
+            Self::Decode => "decode",
+            Self::ApiError => "api_error",
+        };
+        f.write_str(name)
+    }
 }
 
 /// A store operation (`dsgw_store_errors_total`).
@@ -330,13 +369,33 @@ pub struct OutboundSmsLabels {
 }
 
 /// The `method` and `result` labels of `dsgw_telegram_requests_total`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelSet)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct TelegramLabels {
     /// The Bot API method.
     pub method: TelegramMethod,
     /// The request outcome.
     pub result: TelegramResult,
+}
+
+impl EncodeLabelSet for TelegramLabels {
+    #[inline]
+    fn encode(&self, encoder: &mut LabelSetEncoder<'_>) -> Result<(), fmt::Error> {
+        let mut method_encoder = encoder.encode_label();
+        let mut method_key = method_encoder.encode_label_key()?;
+        EncodeLabelKey::encode(&"method", &mut method_key)?;
+        let mut method_value = method_key.encode_label_value()?;
+        write!(method_value, "{}", self.method)?;
+        method_value.finish()?;
+
+        let mut result_encoder = encoder.encode_label();
+        let mut result_key = result_encoder.encode_label_key()?;
+        EncodeLabelKey::encode(&"result", &mut result_key)?;
+        let mut result_value = result_key.encode_label_value()?;
+        write!(result_value, "{}", self.result)?;
+        result_value.finish()?;
+        Ok(())
+    }
 }
 
 /// The `line` label of `dsgw_smpp_session_state`.

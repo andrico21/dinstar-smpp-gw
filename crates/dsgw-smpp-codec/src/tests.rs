@@ -96,6 +96,21 @@ fn command_length_bounds() {
         truncated.is_err(),
         "a frame shorter than its own command_length must be rejected"
     );
+
+    // A frame padded past its own `command_length` (§R4.5: the frame must
+    // carry exactly `command_length` octets) is rejected too.
+    let padded = decode_pdu(
+        &[
+            0x00, 0x00, 0x00, 0x10, 0x80, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00,
+        ],
+        66_560,
+    );
+    assert_eq!(
+        padded,
+        Err(DecodeError::InvalidCommandLength(16_u32, 66_560)),
+        "a frame longer than its own command_length must be rejected"
+    );
 }
 
 /// Pins the C-Octet string boundary table: max-1, max and max+1 (§R4.6).

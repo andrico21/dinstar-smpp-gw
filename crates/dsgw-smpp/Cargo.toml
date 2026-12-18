@@ -11,5 +11,28 @@ categories.workspace = true
 authors.workspace = true
 version = "0.1.0"
 
+[dependencies]
+bytes = { workspace = true }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
+dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
+dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }
+
 [lints]
 workspace = true

@@ -31,6 +31,13 @@
         reason = "public API: unused inside the unit-test harness"
     )
 )]
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the response builders are used by the testkit tests only"
+    )
+)]
 #![expect(clippy::pub_use, reason = "public facade")]
 
 extern crate alloc;

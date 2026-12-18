@@ -1543,7 +1543,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(store): encrypted redb store with blind indexes and single-writer actor
   Recommended task executor category: deep-high - correctness argued from transaction and crypto invariants (AAD binding, CAS, atomic ingest) rather than observable in one test.
 
-- [ ] 20. `dsgw-telegram`: typed Bot API client, rate limiting, error model, PQ fallback, long polling primitives
+- [x] 20. `dsgw-telegram`: typed Bot API client, rate limiting, error model, PQ fallback, long polling primitives
   What to do / Must NOT do:
   - TDD:
     - Types (serde, unknown fields ignored, `#[serde(default)]` for optionals): `Update`, `Message`, `Chat`, `User`, `MessageEntity`, `CallbackQuery`, `ChatMemberUpdated`, `ChatMember`, `ForumTopic`, `ReactionType`, `InlineKeyboardMarkup`/`Button`, `ReplyParameters`, `LinkPreviewOptions`, `ResponseParameters`, `ApiResponse<T>`.
@@ -1637,7 +1637,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): validated configuration, isolation and authorization rules
   Recommended task executor category: unspecified-high - many rules, all table-testable.
 
-- [ ] 23. `dsgw-smpp`: tokio ESME session with negotiation, windowing, timers, reconnect and acknowledgement API
+- [x] 23. `dsgw-smpp`: tokio ESME session with negotiation, windowing, timers, reconnect and acknowledgement API
   What to do / Must NOT do:
   - TDD per §R4.1 and §R4.5-§R4.8:
     - `SmppFrameCodec` (tokio-util `Decoder`/`Encoder` wrapping `dsgw-smpp-codec`, with `max_pdu_len`);

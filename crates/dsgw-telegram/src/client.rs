@@ -1,0 +1,598 @@
+//! The typed Bot API client (plan todo 20).
+
+use alloc::sync::Arc;
+use core::{error::Error as _, fmt, time::Duration};
+use std::{
+    io::{self, ErrorKind},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+use dsgw_observe::{Metrics, TelegramMethod, TelegramResult};
+use dsgw_tls::{KxObserver, is_handshake_reset};
+use reqwest::{Client, Proxy, StatusCode};
+use rustls::{ClientConfig, crypto::aws_lc_rs};
+use serde::de::{DeserializeOwned, Error as DeError};
+use serde_json::Value;
+use tracing::{debug, warn};
+
+use crate::{
+    api::{
+        AnswerCallbackQuery, BanChatMember, CreateForumTopic, DeleteWebhook,
+        EditMessageReplyMarkup, GetChat, GetChatMember, GetChatMemberCount, GetMe, GetUpdates,
+        SendMessage, SetMessageReaction, SetMyCommands, UnbanChatMember,
+    },
+    clock::Clock,
+    error::{ApiError, TelegramError},
+    limiter::RateLimiter,
+    pq::{CountingObserver, PqFallback},
+    types::{ApiResponse, Chat, ChatMember, ForumTopic, Message, Update, User},
+};
+
+/// The default allowed update types (§R6.9).
+const DEFAULT_ALLOWED_UPDATES: [&str; 5] = [
+    "message",
+    "edited_message",
+    "callback_query",
+    "chat_member",
+    "my_chat_member",
+];
+
+/// The endpoint label of the Telegram API (§R9.6).
+pub const TELEGRAM_ENDPOINT: &str = "telegram";
+
+/// The default PQ fallback cooldown (§R12).
+pub const DEFAULT_PQ_COOLDOWN: Duration = Duration::from_secs(3_600_u64);
+
+/// The typed Bot API client.
+///
+/// Two reqwest clients are built (plan todo 20): the `prefer` one and the
+/// `off` one (`use_preconfigured_tls`, §R9.1). The `off` client is used
+/// while the PQ fallback cooldown is active (§R9.6). Every request goes
+/// through the rate limiter, and a 429 waits `retry_after` (via the
+/// injected clock) and retries once per call.
+#[non_exhaustive]
+pub struct BotClient {
+    /// The bot token (never logged: the URL is stripped everywhere).
+    token: String,
+    /// The API base URL (validated §R12).
+    base_url: String,
+    /// The `prefer` client.
+    prefer: Client,
+    /// The `off` client (PQ fallback).
+    off: Client,
+    /// The injected clock.
+    clock: Arc<dyn Clock>,
+    /// The rate limiter.
+    limiter: RateLimiter,
+    /// The PQ fallback state.
+    pq: PqFallback,
+    /// The counting observer (completion counter for §R9.6).
+    observer: Arc<CountingObserver>,
+    /// The metrics registry (optional).
+    metrics: Option<Arc<Metrics>>,
+    /// The last completion count seen (for "no completion since the last
+    /// attempt").
+    last_completion: Mutex<u32>,
+}
+
+impl fmt::Debug for BotClient {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BotClient")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl BotClient {
+    /// Builds the client.
+    ///
+    /// `tls_prefer` and `tls_off` are the two preconfigured rustls client
+    /// configs (§R9.1: the only place a `ClientConfig` is built). The
+    /// optional `proxy_url` (from the secret proxy file, §R12) is applied
+    /// to both clients via `Proxy::all`. `api_base_url` must be https
+    /// unless the host is loopback (§R12).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelegramError::Network`] when a reqwest client cannot be
+    /// built, and [`TelegramError::Decode`] when the base URL is not a
+    /// valid URL.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the client is built once from the §R12 telegram section"
+    )]
+    #[inline]
+    pub fn new(
+        token: String,
+        api_base_url: String,
+        proxy_url: Option<&str>,
+        tls_prefer: &Arc<ClientConfig>,
+        tls_off: &Arc<ClientConfig>,
+        clock: &Arc<dyn Clock>,
+        observer: &Arc<dyn KxObserver>,
+        metrics: Option<&Arc<Metrics>>,
+        pq_cooldown: Duration,
+    ) -> Result<Self, TelegramError> {
+        validate_api_base_url(&api_base_url)?;
+        let counting = Arc::new(CountingObserver::new(Arc::clone(observer)));
+        let prefer =
+            build_client(proxy_url, tls_prefer).map_err(|source| TelegramError::Network {
+                kind: ErrorKind::Other,
+                source,
+            })?;
+        let off = build_client(proxy_url, tls_off).map_err(|source| TelegramError::Network {
+            kind: ErrorKind::Other,
+            source,
+        })?;
+        Ok(Self {
+            token,
+            base_url: api_base_url,
+            prefer,
+            off,
+            clock: Arc::clone(clock),
+            limiter: RateLimiter::new(Arc::clone(clock)),
+            pq: PqFallback::new(TELEGRAM_ENDPOINT, pq_cooldown),
+            observer: Arc::clone(&counting),
+            metrics: metrics.map(Arc::clone),
+            last_completion: Mutex::new(0_u32),
+        })
+    }
+
+    /// The `getMe` call (§R6.9 startup check).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn get_me(&self) -> Result<User, TelegramError> {
+        self.call("getMe", &GetMe).await
+    }
+
+    /// The `deleteWebhook` call (§R6.9: long polling requires no webhook).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn delete_webhook(&self, drop_pending_updates: bool) -> Result<(), TelegramError> {
+        let request = DeleteWebhook {
+            drop_pending_updates,
+        };
+        drop(self.call::<Value, _>("deleteWebhook", &request).await?);
+        Ok(())
+    }
+
+    /// The `getUpdates` long-poll call (§R6.9).
+    ///
+    /// `allowed_updates` defaults to the five types the bridge reads.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request; a 409 becomes
+    /// [`TelegramError::Conflict409`].
+    #[inline]
+    pub async fn get_updates(
+        &self,
+        offset: Option<i64>,
+        timeout: Option<u32>,
+        allowed_updates: Option<Vec<String>>,
+    ) -> Result<Vec<Update>, TelegramError> {
+        let request = GetUpdates {
+            offset,
+            timeout,
+            allowed_updates: Some(allowed_updates.unwrap_or_else(|| {
+                DEFAULT_ALLOWED_UPDATES
+                    .iter()
+                    .map(|kind| (*kind).to_owned())
+                    .collect()
+            })),
+            limit: Some(100_u32),
+        };
+        self.call("getUpdates", &request).await
+    }
+
+    /// The `sendMessage` call (no `parse_mode`, §R6.6).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn send_message(&self, request: &SendMessage) -> Result<Message, TelegramError> {
+        self.call("sendMessage", request).await
+    }
+
+    /// The `setMessageReaction` call (§R6.7).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn set_message_reaction(
+        &self,
+        request: &SetMessageReaction,
+    ) -> Result<bool, TelegramError> {
+        self.call("setMessageReaction", request).await
+    }
+
+    /// The `answerCallbackQuery` call (§R6.7).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn answer_callback_query(
+        &self,
+        request: &AnswerCallbackQuery,
+    ) -> Result<bool, TelegramError> {
+        self.call("answerCallbackQuery", request).await
+    }
+
+    /// The `editMessageReplyMarkup` call (§R6.7).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn edit_message_reply_markup(
+        &self,
+        request: &EditMessageReplyMarkup,
+    ) -> Result<Message, TelegramError> {
+        self.call("editMessageReplyMarkup", request).await
+    }
+
+    /// The `createForumTopic` call (§R6.6).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn create_forum_topic(
+        &self,
+        request: &CreateForumTopic,
+    ) -> Result<ForumTopic, TelegramError> {
+        self.call("createForumTopic", request).await
+    }
+
+    /// The `getChat` call (§R6.8).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn get_chat(&self, request: &GetChat) -> Result<Chat, TelegramError> {
+        self.call("getChat", request).await
+    }
+
+    /// The `getChatMember` call (§R6.8).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn get_chat_member(
+        &self,
+        request: &GetChatMember,
+    ) -> Result<ChatMember, TelegramError> {
+        self.call("getChatMember", request).await
+    }
+
+    /// The `getChatMemberCount` call (§R6.8).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn get_chat_member_count(
+        &self,
+        request: &GetChatMemberCount,
+    ) -> Result<u32, TelegramError> {
+        self.call("getChatMemberCount", request).await
+    }
+
+    /// The `banChatMember` call (§R6.8 kick).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn ban_chat_member(&self, request: &BanChatMember) -> Result<bool, TelegramError> {
+        self.call("banChatMember", request).await
+    }
+
+    /// The `unbanChatMember` call (§R6.8 unban after kick).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn unban_chat_member(
+        &self,
+        request: &UnbanChatMember,
+    ) -> Result<bool, TelegramError> {
+        self.call("unbanChatMember", request).await
+    }
+
+    /// The `setMyCommands` call (§R6.6).
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request.
+    #[inline]
+    pub async fn set_my_commands(&self, request: &SetMyCommands) -> Result<bool, TelegramError> {
+        self.call("setMyCommands", request).await
+    }
+
+    /// One Bot API call: rate-limit wait, POST, 429 retry-once, decode.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`TelegramError`] from the request, the 429 retry and
+    /// the decode.
+    #[expect(
+        clippy::future_not_send,
+        reason = "the request body is serialised before the first await; the future is only awaited on the calling task"
+    )]
+    async fn call<T, R>(&self, method: &str, request: &R) -> Result<T, TelegramError>
+    where
+        T: DeserializeOwned,
+        R: serde::Serialize,
+    {
+        let url = format!("{}/bot{token}/{method}", self.base_url, token = self.token);
+        let body: Value = serde_json::to_value(request)?;
+        let chat_id = chat_id_of(request);
+        let mut attempt = 0_u32;
+        loop {
+            self.wait_rate(chat_id);
+            let response = self
+                .send_request(&url, &body)
+                .await
+                .map_err(|error| self.classify_network(error, method))?;
+            let status = response.status();
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|source| TelegramError::Network {
+                    kind: ErrorKind::Other,
+                    source,
+                })?;
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < 1_u32 {
+                attempt = attempt.saturating_add(1_u32);
+                let retry_after = retry_after_from_bytes(&bytes);
+                self.wait_retry_after(retry_after);
+                continue;
+            }
+            return self.decode(method, status, &bytes);
+        }
+    }
+
+    /// Waits for the rate limiter (per-chat and global buckets).
+    fn wait_rate(&self, chat_id: Option<i64>) {
+        let is_group = chat_id.is_some_and(|id| id < 0_i64);
+        let deadline = self.limiter.wait_until(chat_id.unwrap_or(0_i64), is_group);
+        let now = self.clock.now();
+        if deadline > now {
+            self.clock.sleep(deadline);
+        }
+        self.limiter.record_send(chat_id.unwrap_or(0_i64), is_group);
+    }
+
+    /// Sends one POST (the `off` client while downgraded).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the reqwest send errors.
+    async fn send_request(&self, url: &str, body: &Value) -> reqwest::Result<reqwest::Response> {
+        let client = if self.pq.is_downgraded() {
+            &self.off
+        } else {
+            &self.prefer
+        };
+        client
+            .post(url)
+            .header("connection", "close")
+            .json(body)
+            .send()
+            .await
+    }
+
+    /// Classifies a network error and records the PQ-fallback outcome.
+    fn classify_network(&self, error: reqwest::Error, method: &str) -> TelegramError {
+        let reset = is_handshake_reset(&error);
+        let completed = self.completion_recorded();
+        let downgraded = self.pq.record(completed, reset);
+        if downgraded {
+            warn!(
+                endpoint = self.pq.endpoint(),
+                "post-quantum key exchange downgraded for telegram: handshake reset"
+            );
+            if let Some(metrics) = &self.metrics {
+                metrics.record_pq_fallback(self.pq.endpoint());
+            }
+        }
+        debug!(method = %method, "telegram request failed");
+        TelegramError::Network {
+            kind: io_error_kind(&error),
+            source: error.without_url(),
+        }
+    }
+
+    /// Whether a key-exchange completion was recorded since the last
+    /// check (§R9.6 "no `complete` was recorded for that attempt").
+    fn completion_recorded(&self) -> bool {
+        let count = self.observer.count();
+        let mut last = lock(&self.last_completion);
+        if count > *last {
+            *last = count;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits `retry_after` seconds via the clock.
+    fn wait_retry_after(&self, retry_after: Option<u64>) {
+        let seconds = retry_after.unwrap_or(1_u64);
+        let now = self.clock.now();
+        if let Some(deadline) = now.checked_add(Duration::from_secs(seconds)) {
+            self.clock.sleep(deadline);
+        }
+    }
+
+    /// Decodes one response body into `ApiResponse<T>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TelegramError::Decode`] for an undecodable body and
+    /// [`TelegramError::Api`] for an `ok: false` envelope.
+    fn decode<T>(&self, method: &str, status: StatusCode, bytes: &[u8]) -> Result<T, TelegramError>
+    where
+        T: DeserializeOwned,
+    {
+        let envelope: ApiResponse<T> = serde_json::from_slice(bytes)?;
+        let envelope_value: ApiResponse<Value> = serde_json::from_slice(bytes)?;
+        self.record_metric(method, status, &envelope_value);
+        if envelope.ok {
+            return envelope
+                .result
+                .ok_or_else(|| missing_result(method, status));
+        }
+        let code = envelope.error_code.unwrap_or(status.as_u16());
+        let description = envelope
+            .description
+            .unwrap_or_else(|| String::from("telegram api error"));
+        let retry_after = envelope
+            .parameters
+            .as_ref()
+            .and_then(|params| params.retry_after);
+        let migrate_to_chat_id = envelope
+            .parameters
+            .as_ref()
+            .and_then(|params| params.migrate_to_chat_id);
+        if status == StatusCode::CONFLICT {
+            return Err(TelegramError::Conflict409);
+        }
+        Err(TelegramError::Api {
+            code,
+            description: description.clone(),
+            retry_after,
+            migrate_to_chat_id,
+            kind: ApiError::classify(code, &description),
+        })
+    }
+
+    /// Records the request outcome metric (§R11.4).
+    fn record_metric(&self, method: &str, status: StatusCode, envelope: &ApiResponse<Value>) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        let result = if envelope.ok {
+            TelegramResult::Ok
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            TelegramResult::RateLimited
+        } else if status == StatusCode::CONFLICT {
+            TelegramResult::Conflict
+        } else {
+            TelegramResult::ApiError
+        };
+        metrics.record_telegram_request(telegram_method(method), result);
+    }
+}
+
+/// Builds one reqwest client from a preconfigured rustls config.
+///
+/// # Errors
+///
+/// Propagates the reqwest builder errors (including `Proxy::all`).
+fn build_client(proxy_url: Option<&str>, tls: &Arc<ClientConfig>) -> reqwest::Result<Client> {
+    // reqwest 0.13 with `rustls-no-provider` needs a global default provider
+    // for its internal connector; install the aws-lc-rs one once (idempotent).
+    drop(aws_lc_rs::default_provider().install_default());
+    let mut builder = Client::builder().tls_backend_preconfigured(Arc::clone(tls).as_ref().clone());
+    if let Some(proxy) = proxy_url {
+        builder = builder.proxy(Proxy::all(proxy)?);
+    }
+    builder.build()
+}
+
+/// Validates the `api_base_url` (§R12: https unless loopback).
+///
+/// # Errors
+///
+/// Returns [`TelegramError::Decode`] when the URL is not https and the
+/// host is not loopback.
+fn validate_api_base_url(url: &str) -> Result<(), TelegramError> {
+    if url.starts_with("https://") {
+        return Ok(());
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split(['/', ':']).next().unwrap_or_default();
+        if matches!(authority, "127.0.0.1" | "::1" | "localhost") {
+            return Ok(());
+        }
+    }
+    Err(TelegramError::Decode(
+        <serde_json::Error as DeError>::custom(
+            "api_base_url must be https unless the host is loopback",
+        ),
+    ))
+}
+
+/// Extracts `retry_after` from a 429 body.
+fn retry_after_from_bytes(bytes: &[u8]) -> Option<u64> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    value.get("parameters")?.get("retry_after")?.as_u64()
+}
+
+/// Builds the missing-result error.
+fn missing_result(method: &str, status: StatusCode) -> TelegramError {
+    TelegramError::Decode(<serde_json::Error as DeError>::custom(format_args!(
+        "{method}: ok but no result (status {status})"
+    )))
+}
+
+/// Maps a method name to the metric label.
+fn telegram_method(method: &str) -> TelegramMethod {
+    match method {
+        "getMe" => TelegramMethod::GetMe,
+        "deleteWebhook" => TelegramMethod::DeleteWebhook,
+        "getUpdates" => TelegramMethod::GetUpdates,
+        "sendMessage" => TelegramMethod::SendMessage,
+        "setMessageReaction" => TelegramMethod::SetMessageReaction,
+        "answerCallbackQuery" => TelegramMethod::AnswerCallbackQuery,
+        "editMessageReplyMarkup" => TelegramMethod::EditMessageReplyMarkup,
+        "createForumTopic" => TelegramMethod::CreateForumTopic,
+        "getChat" => TelegramMethod::GetChat,
+        "getChatMember" => TelegramMethod::GetChatMember,
+        "getChatMemberCount" => TelegramMethod::GetChatMemberCount,
+        "banChatMember" => TelegramMethod::BanChatMember,
+        "unbanChatMember" => TelegramMethod::UnbanChatMember,
+        "setMyCommands" => TelegramMethod::SetMyCommands,
+        _ => TelegramMethod::Other,
+    }
+}
+
+/// Locks a mutex, recovering from a poisoned lock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The chat id of a request body, when it carries one (the rate limiter
+/// keys per chat).
+fn chat_id_of(request: &impl serde::Serialize) -> Option<i64> {
+    let value = serde_json::to_value(request).ok()?;
+    value.get("chat_id")?.as_i64()
+}
+
+/// The [`io::ErrorKind`] of a reqwest error, from its source chain.
+fn io_error_kind(error: &reqwest::Error) -> ErrorKind {
+    let mut source = error.source();
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<io::Error>() {
+            return io_error.kind();
+        }
+        source = current.source();
+    }
+    ErrorKind::Other
+}

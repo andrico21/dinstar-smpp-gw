@@ -1,0 +1,100 @@
+Todo 23: dsgw-smpp — tokio ESME session with negotiation, windowing, timers, reconnect and acknowledgement API
+==============================================================================================================
+
+Date: 2026-12-18
+Crate: dsgw-smpp
+Files: crates/dsgw-smpp/src/{lib,facade,codec,connector,error,jitter,session,state,types,tests}.rs,
+       crates/dsgw-smpp/Cargo.toml
+
+Gates
+-----
+cargo nextest run -p dsgw-smpp --retries 0   (run 1)
+  -> 13 tests run: 13 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-smpp --retries 0   (run 2)
+  -> 13 tests run: 13 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-smpp --retries 0   (run 3)
+  -> 13 tests run: 13 passed, 0 skipped  (exit 0)
+  (scenarios 1-12 + probe_watch_visibility; no flakiness across 3 runs)
+
+cargo nextest run -p dsgw-smpp-codec --retries 0
+  -> 85 tests run: 85 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-telegram --retries 0
+  -> 9 tests run: 9 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-store --retries 0
+  -> 11 tests run: 11 passed, 0 skipped  (exit 0)
+cargo nextest run -p dsgw-core --retries 0
+  -> 221 tests run: 221 passed, 0 skipped  (exit 0)
+
+cargo clippy -p dsgw-smpp       --all-targets -- -D warnings  -> exit 0
+cargo clippy -p dsgw-telegram   --all-targets -- -D warnings  -> exit 0
+cargo clippy -p dsgw-smpp-codec --all-targets -- -D warnings  -> exit 0
+cargo clippy -p dsgw-testkit    --all-targets -- -D warnings  -> exit 0
+cargo clippy -p dsgw-core       --all-targets -- -D warnings  -> exit 0
+cargo clippy -p dsgw-observe    --all-targets -- -D warnings  -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-smpp -p dsgw-telegram --no-deps -> exit 0
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS, 263 expects)
+bash scripts/ci-local.sh --quick        -> exit 0 (7/7 legs PASS)
+
+QA failure scenarios
+--------------------
+- scenario_8_deliver_ack (happy): injected deliver_sm -> event; ack.ok() ->
+  deliver_sm_resp status 0; dropped Acker -> status 0x64. PASS.
+- scenario_6_drop_with_two_inflight (failure): connection drop with 2 in-flight
+  (window 2) -> both resolve to Ambiguous. PASS.
+
+Implementation notes
+--------------------
+- SmppFrameCodec: tokio-util Decoder/Encoder wrapping dsgw-smpp-codec with
+  max_pdu_len; decode_pdu/encode_pdu; codec enforces TLV suppression when
+  tlvs_allowed is false.
+- Connector trait: async fn connect(&self) -> io::Result<BoxedStream>;
+  TcpConnector (TCP_NODELAY) and TlsConnector (tokio-rustls + dsgw-tls config).
+- Session::spawn(config, connector, cancel) -> SessionHandle; reader task
+  (FramedRead), writer task (bounded queue 64), window semaphore, per-request
+  response timeouts, idle enquire_link timer, equal-jitter backoff (§R4.8)
+  with injected JitterSource, throttle pause, graceful stop.
+- SessionHandle: submit(SubmitSm) -> Result<SubmitOk, SubmitError>,
+  events() -> mpsc::Receiver<SessionEvent>, state() -> watch::Receiver<SessionState>.
+- SessionEvent: Bound { version, tlvs_allowed }, Disconnected { reason },
+  Deliver { command: Box<Command>, ack: Acker }; Acker::{ok, temp_error,
+  status(u32)}; dropping one sends ESME_RX_T_APPN (0x64).
+- Every async fn carries a cancel-safe / NOT cancel-safe doc line.
+- Cancelled submit future resolves to Ambiguous via pending-map cleanup.
+- Tests: FakeSmsc over tokio::io::duplex, #[tokio::test(start_paused = true)];
+  scenarios 1-12 + probe_watch_visibility.
+- writer_loop cancel-drain: the cancel arm drains the queue before exiting
+  (fixes scenario_11 flakiness).
+- MessageResponse::encode writes the NUL terminator for an EMPTY message_id
+  (fixes message_response_round_trips proptest).
+- tests.rs module header: 9 multi-line #![expect(...)] attrs / 24 lints
+  (down from 175 attrs / 2400 lines); all lints fulfilled.
+- OR-33 deleted from exceptions.toml (113-entry block fully dead after
+  tests.rs cleanup; OR-27 covers all remaining multi-line expects).
+- fake_smsc_script_mismatch fixed: sends bind_transmitter version 0x50 where
+  script expects 0x34 -> apply_bind version mismatch -> ScriptMismatch.
+- fake_smsc_records_pdus assertion updated for Option<command> field.
+
+Cross-crate edits staged with this commit
+-----------------------------------------
+- crates/dsgw-telegram/**: typed Bot API client (todo 20, committed together).
+- crates/dsgw-testkit/src/{script,fakesmsc,fakebotapi,fixtures,lib,error}.rs
+  + Cargo.toml: tokio-util dep removed; script/fakesmsc rewritten for the
+  session tests; fakebotapi graceful shutdown.
+- crates/dsgw-core/src/tests.rs: fake_smsc_script_mismatch + records_pdus
+  assertion fixes for the rewritten fakesmsc.
+- crates/dsgw-observe/src/{metrics,syslog}.rs: Display impls + EventField
+  constructors (from todo 22 cross-crate edits).
+- crates/dsgw-smpp-codec/src/{pdu.rs,facade.rs,tests.rs,message.rs}: new()
+  constructors, MessageResponse NUL fix, facade re-exports.
+- Cargo.lock: reqwest 0.12.28 + 0.13.5 (telegram uses 0.13.5, core 0.12.24).
+
+Store UDH fix (separate commit)
+-------------------------------
+- crates/dsgw-store/src/pdu_decode.rs: decode_deliver_sm now splits the
+  5-octet UDH concat element (UDH_CONCAT_LEN = 5) off short_message before
+  parsing; the old code passed the full short_message (UDH+payload) to
+  Udh::parse, whose trailing-IEI loop misread payload bytes ->
+  TruncatedTrailing. Verified: stash the fix -> udh_helpers_read fails;
+  restore -> passes. 11/11 store tests pass.

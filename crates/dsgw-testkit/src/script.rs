@@ -5,9 +5,9 @@ use core::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    BindResponse, Command, CommandId, CommandStatus, DecodeError, DeliverSm, DeliverSmResponse,
-    EncodeOptions, Header, KnownCommand, KnownStatus, MessageFields, MessageResponse, Pdu,
-    SubmitSm, SubmitSmSpecific, Tlv, decode_pdu, encode_pdu,
+    BindResponse, Command, CommandId, CommandStatus, DecodeError, DeliverSm, EncodeOptions, Header,
+    KnownStatus, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, decode_pdu,
+    encode_pdu_with_length,
 };
 
 use crate::fixtures::FIXTURE_MAX_PDU_LEN;
@@ -80,6 +80,11 @@ pub enum ScriptStep {
     SendGenericNack(Command),
     /// Close the connection without any further step.
     DropConnection,
+    /// Wait for the next frame from the client and record it without
+    /// decoding: a frame whose `command_length` lies (S5 section 5.2.11)
+    /// is recorded with `command: None` and ends the script with the
+    /// decode error.
+    ExpectRawFrame,
 }
 
 impl ScriptStep {
@@ -111,7 +116,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => "",
+            | Self::DropConnection
+            | Self::ExpectRawFrame => "",
         }
     }
 
@@ -138,12 +144,22 @@ impl ScriptStep {
                 status: _,
                 message_id: _,
             }
-            | Self::SendUnbind => true,
+            | Self::ExpectRawFrame => true,
             Self::InjectDeliver(_)
             | Self::InjectAlertNotification(_)
+            | Self::SendUnbind
             | Self::SendGenericNack(_)
             | Self::DropConnection => false,
         }
+    }
+
+    /// Whether the step expects an `enquire_link` itself: the fake answers
+    /// any other `enquire_link` received while it waits for another shape
+    /// with `enquire_link_resp` and retries the step (the session's idle
+    /// timer keeps the connection alive between the scripted PDUs).
+    #[must_use]
+    pub(crate) const fn expects_enquire_link(&self) -> bool {
+        matches!(self, Self::ExpectEnquireLink)
     }
 
     /// The expected `interface_version` of an [`ExpectBind`](Self::ExpectBind)
@@ -174,7 +190,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -205,7 +222,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -236,7 +254,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -267,7 +286,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -295,7 +315,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -327,7 +348,8 @@ impl ScriptStep {
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -360,7 +382,8 @@ impl ScriptStep {
             | Self::InjectDeliver(_)
             | Self::SendUnbind
             | Self::SendGenericNack(_)
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 
@@ -392,7 +415,8 @@ impl ScriptStep {
             | Self::InjectDeliver(_)
             | Self::InjectAlertNotification(_)
             | Self::SendUnbind
-            | Self::DropConnection => None,
+            | Self::DropConnection
+            | Self::ExpectRawFrame => None,
         }
     }
 }
@@ -413,105 +437,6 @@ pub(crate) fn bind_response_command(
         status,
         Pdu::BindTransmitterResp(body),
     )
-}
-
-/// Builds a `submit_sm_resp` command echoing the request's sequence number.
-#[must_use]
-pub(crate) fn submit_response_command(
-    request: &Command,
-    status: KnownStatus,
-    message_id: &[u8],
-    tlvs: &[Tlv],
-) -> Command {
-    let body = MessageResponse::new(Bytes::copy_from_slice(message_id), tlvs.to_vec());
-    command_with_body(
-        request,
-        CommandId::Known(KnownCommand::SubmitSm),
-        status,
-        Pdu::SubmitSmResp(body),
-    )
-}
-
-/// Builds a `deliver_sm_resp` command echoing the request's sequence number.
-#[must_use]
-pub(crate) fn deliver_response_command(request: &Command, status: KnownStatus) -> Command {
-    let body = DeliverSmResponse::new(Vec::new());
-    command_with_body(
-        request,
-        CommandId::Known(KnownCommand::DeliverSm),
-        status,
-        Pdu::DeliverSmResp(body),
-    )
-}
-
-/// Builds a `data_sm_resp` command echoing the request's sequence number.
-#[must_use]
-pub(crate) fn data_sm_response_command(
-    request: &Command,
-    status: KnownStatus,
-    message_id: &[u8],
-) -> Command {
-    let body = MessageResponse::new(Bytes::copy_from_slice(message_id), Vec::new());
-    command_with_body(
-        request,
-        CommandId::Known(KnownCommand::DataSm),
-        status,
-        Pdu::DataSmResp(body),
-    )
-}
-
-/// Builds an `enquire_link_resp` command echoing the request's sequence
-/// number.
-#[must_use]
-pub(crate) fn enquire_link_response_command(request: &Command) -> Command {
-    command_with_body(
-        request,
-        CommandId::Known(KnownCommand::EnquireLink),
-        KnownStatus::EsmeRok,
-        Pdu::EnquireLinkResp,
-    )
-}
-
-/// Builds an `unbind_resp` command echoing the request's sequence number.
-#[must_use]
-pub(crate) fn unbind_response_command(request: &Command) -> Command {
-    command_with_body(
-        request,
-        CommandId::Known(KnownCommand::Unbind),
-        KnownStatus::EsmeRok,
-        Pdu::UnbindResp,
-    )
-}
-
-/// Builds an `unbind` command with the given sequence number.
-#[must_use]
-pub(crate) fn unbind_command(sequence_number: u32) -> Command {
-    let command = Command::new(
-        Header::new(
-            0_u32,
-            CommandId::Known(KnownCommand::Unbind),
-            CommandStatus::Known(KnownStatus::EsmeRok),
-            sequence_number,
-        ),
-        Pdu::Unbind,
-    );
-    with_command_length(command)
-}
-
-/// Builds a `deliver_sm` command with the given sequence number.
-#[must_use]
-#[expect(dead_code, reason = "used by tests")]
-pub(crate) fn deliver_command(sequence_number: u32, pdu: Pdu) -> Command {
-    let command = Command::new(
-        Header::new(
-            0_u32,
-            CommandId::Known(KnownCommand::DeliverSm),
-            CommandStatus::Known(KnownStatus::EsmeRok),
-            sequence_number,
-        ),
-        pdu,
-    );
-    with_command_length(command)
 }
 
 /// Builds a response command for `request`: the same sequence number, the
@@ -542,16 +467,7 @@ fn command_with_body(
 /// probe encode (declared length 0) and patched into the real command.
 fn with_command_length(command: Command) -> Command {
     let mut scratch = BytesMut::new();
-    let probe = Command::new(
-        Header::new(
-            0_u32,
-            command.header.command_id,
-            command.header.command_status,
-            command.header.sequence_number,
-        ),
-        command.pdu.clone(),
-    );
-    let _probe = encode_pdu(&probe, &mut scratch, EncodeOptions::tlvs());
+    let _encode = encode_pdu_with_length(&command, &mut scratch, EncodeOptions::tlvs());
     let frame_len = u32::try_from(scratch.len()).unwrap_or(u32::MAX);
     let mut patched = command;
     patched.header.command_length = frame_len;

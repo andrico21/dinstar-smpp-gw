@@ -189,6 +189,42 @@ impl EncodeOptions {
     }
 }
 
+/// Encodes `command` into `out` with its `command_length` recomputed from
+/// the actual frame length (§R4.5).
+///
+/// [`encode_pdu`] writes the header's `command_length` verbatim and then
+/// verifies it against the written frame, so the header must carry the
+/// frame's real length before the call. This helper computes the length by
+/// a probe encode (declared length 0) and patches it into the real command
+/// before the final encode; a caller that never pre-computes the length
+/// calls this instead.
+///
+/// # Errors
+///
+/// Propagates the same errors as [`encode_pdu`].
+#[inline]
+pub fn encode_pdu_with_length(
+    command: &Command,
+    out: &mut BytesMut,
+    options: EncodeOptions,
+) -> Result<(), EncodeError> {
+    let mut probe_out = BytesMut::new();
+    let probe = Command::new(
+        Header::new(
+            0_u32,
+            command.header.command_id,
+            command.header.command_status,
+            command.header.sequence_number,
+        ),
+        command.pdu.clone(),
+    );
+    let _probe = encode_pdu(&probe, &mut probe_out, options);
+    let frame_len = u32::try_from(probe_out.len()).unwrap_or(u32::MAX);
+    let mut patched = command.clone();
+    patched.header.command_length = frame_len;
+    encode_pdu(&patched, out, options)
+}
+
 /// Decodes one PDU frame: the header, then the body dispatched by
 /// [`CommandId`] (§R4.2, §R4.5).
 ///
@@ -212,6 +248,15 @@ pub fn decode_pdu(frame: &[u8], max_pdu_len: u32) -> Result<Command, DecodeError
                 max_pdu_len,
             ))?;
     let body = reader.bytes(body_len)?;
+    // The frame must carry exactly `command_length` octets (§R4.5): a peer
+    // that lies about the length (a short frame, or one padded past its own
+    // length) is not trusted further.
+    if frame.len() != total {
+        return Err(DecodeError::InvalidCommandLength(
+            header.command_length,
+            max_pdu_len,
+        ));
+    }
     let body_for_reader = body.clone();
     let mut body_reader = Reader::new(&body_for_reader);
     // `CommandId::from_raw` maps a response id onto the known request-form
@@ -435,7 +480,11 @@ pub fn encode_pdu(
         }
         Pdu::SubmitSm(submit) => submit.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::SubmitSmResp(response) | Pdu::DataSmResp(response) => {
-            response.encode(&mut writer, options.tlvs_allowed)?;
+            response.encode_with_status(
+                &mut writer,
+                options.tlvs_allowed,
+                command.header.command_status,
+            )?;
         }
         Pdu::SubmitMulti(submit_multi) => {
             submit_multi.encode(&mut writer, options.tlvs_allowed)?;

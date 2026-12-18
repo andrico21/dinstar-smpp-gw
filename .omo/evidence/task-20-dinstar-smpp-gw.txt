@@ -1,0 +1,70 @@
+Todo 20: dsgw-telegram — typed Bot API client, rate limiting, error model, PQ fallback, long polling primitives
+==============================================================================================================
+
+Date: 2026-12-18
+Crate: dsgw-telegram
+Files: crates/dsgw-telegram/src/{lib,facade,api,client,clock,error,limiter,pq,types,tests}.rs,
+       crates/dsgw-telegram/Cargo.toml
+
+Gates
+-----
+cargo nextest run -p dsgw-telegram --retries 0
+  -> 9 tests run: 9 passed, 0 skipped  (exit 0)
+  (getUpdates parse, sendMessage body has no parse_mode, 429 retry_after
+   waits on the clock, 409 Conflict409 no internal retry, network failure
+   error contains no token, proxy CONNECT line recorded, thread_not_found
+   typed error, rate limiter buckets, PQ fallback)
+
+cargo clippy -p dsgw-telegram --all-targets -- -D warnings  -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-telegram --no-deps -> exit 0
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS)
+bash scripts/ci-local.sh --quick        -> exit 0 (7/7 legs PASS)
+
+rg -n 'parse_mode' crates/dsgw-telegram/src
+  -> only doc comments (/// and //!) and the test assertion that the
+     sendMessage body carries no parse_mode key. No code sends parse_mode.
+
+QA failure scenario
+-------------------
+- FakeBotApi returns {"ok":false,"error_code":400,"description":"Bad Request:
+  message thread not found"} -> ApiError::classify -> ThreadNotFound (typed
+  error the caller can match). PASS (thread_not_found_is_typed).
+
+Implementation notes
+--------------------
+- Types (serde, unknown fields ignored, #[serde(default)] for optionals):
+  Update, Message, Chat, User, MessageEntity, CallbackQuery,
+  ChatMemberUpdated, ChatMember, ForumTopic, ReactionType,
+  InlineKeyboardMarkup/Button, ReplyParameters, LinkPreviewOptions,
+  ResponseParameters, ApiResponse<T>.
+- Methods (only these): getMe, deleteWebhook, getUpdates, sendMessage,
+  setMessageReaction, answerCallbackQuery, editMessageReplyMarkup,
+  createForumTopic, getChat, getChatMember, getChatMemberCount,
+  banChatMember, unbanChatMember, setMyCommands.
+- Every send omits parse_mode (plain text only, D3, §R6.6).
+- BotClient::new(token, api_base_url, proxy_url, tls_prefer, tls_off, clock,
+  observer, metrics, pq_cooldown): two reqwest clients (tls_backend_preconfigured),
+  optional Proxy::all(url) from the secret proxy URL; api_base_url validation
+  (§R12); TelegramError { Api { code, description, retry_after,
+  migrate_to_chat_id, kind }, Conflict409, Network { kind, source }, Decode }.
+- Rate limiter: token buckets per chat (1/s private, 20/min group) and global
+  (30/s), with an injected Clock.
+- 429 -> wait retry_after (via the clock) then retry once per call (bounded).
+- PQ fallback per §R9.6 (via dsgw_tls::is_handshake_reset plus "no kx
+  completion" from the observer; 3 resets + no completion -> downgrade).
+- get_updates(offset, timeout, allowed_updates = ["message","edited_message",
+  "callback_query","chat_member","my_chat_member"]).
+- Every logged reqwest::Error goes through .without_url().
+- Tests against dsgw_testkit::FakeBotApi (real loopback, real time,
+  signal-awaited).
+
+Cross-crate edits staged with this commit
+-----------------------------------------
+- crates/dsgw-testkit/src/fakebotapi.rs: graceful shutdown (Notify +
+  with_graceful_shutdown) so done() resolves; shutdown() method.
+- crates/dsgw-tls/src/policy.rs: client_config sets alpn_protocols =
+  ["http/1.1"] (telegram is HTTP/1.1 JSON; reqwest rustls-tls does not set
+  ALPN on a preconfigured ClientConfig).
+- Cargo.lock: reqwest 0.13.5 added for dsgw-telegram.
