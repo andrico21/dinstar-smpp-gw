@@ -63,14 +63,22 @@ pub fn decode_deliver_sm(
     command: &Command,
 ) -> Result<(DeliverSm, Option<Udh>, String), StoreError> {
     let deliver = deliver_sm_of(command)?;
-    let udh = if esm_class_udhi(deliver.fields.esm_class) {
-        Some(parse(&deliver.fields.short_message)?)
+    let (udh, user_data) = if esm_class_udhi(deliver.fields.esm_class) {
+        // The UDH is a concatenation element: IEI 0x00 (8-bit ref) or
+        // 0x08 (16-bit ref), each a 5-octet header (IEI, length, ref,
+        // total, sequence). Strip it; the remainder is the user data.
+        let (udh_bytes, rest) = deliver.fields.short_message.split_at(UDH_CONCAT_LEN);
+        (Some(parse(udh_bytes)?), rest)
     } else {
-        None
+        (None, deliver.fields.short_message.as_ref())
     };
-    let text = user_data_text(deliver.fields.data_coding, &deliver.fields.short_message)?;
+    let text = user_data_text(deliver.fields.data_coding, user_data)?;
     Ok((deliver, udh, text))
 }
+
+/// The length of a concatenation UDH element: IEI, length, reference,
+/// total, sequence (5 octets for both the 8-bit and 16-bit ref forms).
+const UDH_CONCAT_LEN: usize = 5_usize;
 
 /// Decodes the user-data text of a `deliver_sm` under its `data_coding`
 /// (§R4.13).
