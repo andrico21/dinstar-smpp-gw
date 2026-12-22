@@ -1728,7 +1728,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(probe): SMPP device probe and Telegram PQ handshake probe
   Recommended task executor category: unspecified-high.
 
-- [ ] 26. Owner runbook and probe packaging: `docs/device-runbook.md`, `deploy/probe.example.toml`
+- [x] 26. Owner runbook and probe packaging: `docs/device-runbook.md`, `deploy/probe.example.toml`
   What to do / Must NOT do:
   - Write the runbook per §R14 gates G1-G4, plus G1' (legacy). For each gate:
     - purpose;

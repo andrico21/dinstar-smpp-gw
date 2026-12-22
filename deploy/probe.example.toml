@@ -1,0 +1,36 @@
+# deploy/probe.example.toml - the device probe configuration (plan §R14, todo 25).
+#
+# The probe reads this file with `probe smpp --probe-config <path>`. Every key
+# is optional except `[[test_destinations]]`, which the probe REQUIRES for the
+# send tests: without it the probe refuses to send (exit 2).
+#
+# MUST NOT: put web-UI credentials here (owner constraint, brief section 3);
+# the probe only needs the owner-owned test destination numbers.
+
+# The enabled send tests, at most 4 SMS per line (§R14). Known names:
+#   ucs2-short        - a short UCS-2 message (single segment)
+#   gsm7-short        - a short GSM 7-bit message (single segment)
+#   ucs2-long-udh8    - a long UCS-2 message forcing >= 2 segments (UDH8)
+#   ucs2-long-payload - a long UCS-2 message forcing >= 2 segments (payload TLV)
+# An unknown name is ignored.
+send_tests = ["ucs2-short", "gsm7-short", "ucs2-long-udh8", "ucs2-long-payload"]
+
+# How long the probe waits for MC-initiated PDUs (inbound delivers and
+# enquire_links) after the bind and the three enquire_links. Default 10m.
+inbound_wait = "10m"
+
+# The expected inbound markers: the probe keeps the decoded text of an inbound
+# PDU when it matches `^probe-port-\d{1,2}$` or one of these markers (the
+# redaction rule, §R14). The default is `["probe-port-<n>"]` per line; the
+# owner sends an SMS with that text to each SIM port during the inbound wait.
+expected_inbound_markers = ["probe-port-0", "probe-port-1"]
+
+# The owner-owned test destinations: one per SIM line the probe should send to.
+# `line` is the `[[lines]]` id from the main config; `number` is the E.164
+# destination the probe submits the send tests to (the owner's own number).
+# MUST be last: TOML arrays-of-tables swallow every following bare key until
+# the next table header, so `send_tests`/`inbound_wait`/`expected_inbound_markers`
+# would parse as `TestDestination` fields if this block came first.
+[[test_destinations]]
+line = "personal"
+number = "+79990000001"

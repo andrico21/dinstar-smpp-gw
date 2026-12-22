@@ -1,0 +1,88 @@
+Task 26 - Owner runbook and probe packaging
+Date: 2026-12-22
+Files: docs/device-runbook.md, deploy/probe.example.toml
+
+== 1. Runbook structure (acceptance: headings G1, G2, G3, G4, G1' with Before/Steps/Expected output/Revert) ==
+grep -c '^## ' docs/device-runbook.md  -> 6 headings:
+  ## Building the probe binary without Rust on the gateway host
+  ## G1 - Enable SMPP
+  ## G2 - Transport decision
+  ## G3 - Routing rules
+  ## G4 - Access rule
+  ## G1' - Switch API mode to Old Version (legacy)
+Each gate has **Before.** / **Steps.** / **Expected output.** / **Revert.**
+  (20 subsection markers verified: 5 gates x 4 + build section)
+MUST NOT checks: no web-UI credentials stored anywhere in the runbook;
+no gateway automation (every change is a manual web-UI step with a Revert).
+
+== 2. G1 Revert names the exact radio option recorded in Before (failure QA) ==
+G1 Before instructs: record the current API mode from
+  API: ( ) Disable (o) Old Version ( ) New Version ( ) SMPP
+G1 Revert: "Re-select the API mode noted in Before (Disable, Old Version,
+New Version or SMPP)" -> names the exact radio option recorded in Before. PASS
+
+== 3. typos ==
+typos docs/device-runbook.md deploy/probe.example.toml  -> PASS (no findings)
+
+== 4. taplo (deploy/probe.example.toml) ==
+taplo fmt --check deploy/probe.example.toml  -> PASS
+taplo check deploy/probe.example.toml        -> PASS
+Ordering fix: [[test_destinations]] moved to END of file (TOML arrays-of-
+tables swallow following bare keys; send_tests/inbound_wait/
+expected_inbound_markers would parse as TestDestination fields otherwise).
+Verified: probe parse succeeds with destinations last.
+
+== 5. Build transcript (acceptance: build commands succeed when run by agent) ==
+Host workaround: direct podman CLI fails (newuidmap: write to uid_map
+failed: Operation not permitted; / is private, sudo -n needs TTY).
+Socket service works:
+  export PODMAN_URL="unix:///run/user/1000/podman/podman.sock"
+  podman --url "$PODMAN_URL" build -f deploy/Containerfile.draft \
+    -t dsgw-probe --build-arg DSGW_GIT_SHA="$(git rev-parse HEAD)" .
+  -> exit 0, ~10 min, image localhost/dsgw-probe:latest (39c914d6d37d), 11.6 MB
+  (DSGW_GIT_SHA = 620f7eeb65febbfb9cfec1a3441ee5af0f417f71 = HEAD at build)
+
+Binary extraction:
+  podman --url "$PODMAN_URL" create --name dsgw-probe-extract dsgw-probe
+  podman --url "$PODMAN_URL" cp dsgw-probe-extract:/usr/local/bin/dinstar-smpp-gw ./dinstar-smpp-gw
+  podman --url "$PODMAN_URL" rm dsgw-probe-extract
+  -> all exit 0; binary 8,201,640 bytes
+
+Static assertion (Containerfile.draft gate, re-verified on extracted binary):
+  file ./dinstar-smpp-gw
+    -> ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped
+  readelf -d ./dinstar-smpp-gw | grep -c NEEDED  -> 0   PASS
+
+Version:
+  ./dinstar-smpp-gw version
+    -> 0.1.0 / 620f7eeb65febbfb9cfec1a3441ee5af0f417f71 / rustc 0.1.0
+  ./dinstar-smpp-gw probe smpp --help
+    -> --config (default /etc/dinstar-smpp-gw/config.toml), --probe-config,
+       --out, --wait-inbound (default 10m)   PASS
+
+== 6. Probe run with the example config (parse verification) ==
+./dinstar-smpp-gw probe smpp --config /tmp/probe-test/config.toml \
+  --probe-config deploy/probe.example.toml --out /tmp/probe-report-test.json \
+  --wait-inbound 5s
+  -> "instance lock: io: Permission denied (os error 13)" (exit 2)
+  Config parse OK (no unknown-field error after the ordering fix); the probe
+  proceeds past config load to the store open.
+
+== 7. Finding (NOT fixed in todo 26, recorded for a later todo) ==
+The instance-lock EACCES is a landlock write-rule gap, not a probe bug:
+Store::open (crates/dsgw-store/src/store.rs:459-466) opens instance.lock
+with O_CREAT|O_RDWR inside data_dir. Under landlock (kernel ABI 7) the
+read_write rule is built with AccessFs::from_write(ABI::V1)
+(landlock-0.4.8/src/fs.rs:140), which omits Refer (ABI V2) and Truncate
+(ABI V3+); the O_CREAT open then hits EACCES. strace confirms:
+  landlock_create_ruleset(v7) -> 7x add_rule(PATH_BENEATH) ->
+  landlock_restrict_self = 0 -> open(O_RDWR|O_CREAT, 0666) = -1 EACCES.
+The probe's nextest tests (11/11 PASS) run under TestEnv without landlock,
+so they never hit this. landlock = "off" does not help: it maps to
+HardenLandlockMode::BestEffort (startup.rs:226-227), landlock still applied.
+Device path (real gateway bind) is the only untested part; fix belongs to a
+later todo (landlock access set), not the runbook.
+
+== Result ==
+All todo-26 acceptance criteria PASS. Commit:
+  docs(runbook): owner runbook for device probe and gateway changes
