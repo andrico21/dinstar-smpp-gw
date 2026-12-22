@@ -34,7 +34,12 @@
 )]
 
 use core::error::Error;
-use std::{fs, io::ErrorKind, path::Path};
+use std::{
+    fs,
+    fs::OpenOptions,
+    io::{ErrorKind, Write as _},
+    path::Path,
+};
 
 use crate::{
     landlock_plan::{LandlockMode, LandlockPlan, Subcommand, apply_landlock},
@@ -582,6 +587,41 @@ fn apply_landlock_denies_reads_outside_the_plan() -> Result<(), Box<dyn Error>> 
             ErrorKind::PermissionDenied,
             "reading outside the plan must be denied: {read_error}"
         );
+    }
+    Ok(())
+}
+
+/// A read-write rule must allow `O_RDWR|O_CREAT` opens, not just writes.
+///
+/// The store opens `instance.lock` with `read(true).write(true).create(true)`;
+/// the kernel requires `ReadFile | WriteFile` for that. The write-only access
+/// set (`from_write`) omits `ReadFile`, so the open fails with
+/// `PermissionDenied` and the probe stalls at the lock. This test pins the
+/// fix: a `TempDir` read-write rule, then an `O_RDWR|O_CREAT` open inside it.
+#[test]
+fn apply_landlock_allows_read_write_open_inside_the_plan() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let plan = LandlockPlan {
+        read_only: Vec::new(),
+        read_write: vec![temp.path().to_path_buf()],
+        no_filesystem: false,
+    };
+    let outcome = apply_landlock(&plan, LandlockMode::BestEffort)?;
+    if outcome.enforced {
+        let lock_path = temp.path().join("instance.lock");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&lock_path)
+            .map_err(|error| {
+                format!(
+                    "read-write open inside the plan must succeed: {error} (kind={})",
+                    error.kind()
+                )
+            })?;
+        let _write = file.write_all(b"x");
     }
     Ok(())
 }

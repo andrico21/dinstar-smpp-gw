@@ -332,9 +332,14 @@ impl From<landlock::PathFdError> for LandlockError {
     }
 }
 
-/// The filesystem access rights the ruleset handles: every right of ABI v1,
-/// which covers every rule this module builds (read-only rules use the read
-/// subset, read-write rules the write subset).
+/// The filesystem access rights the ruleset handles: every right of ABI v1.
+///
+/// Read-only rules use the read subset ([`AccessFs::from_read`]); read-write
+/// rules use the full set ([`AccessFs::from_all`]), because a read-write path
+/// is opened `O_RDWR|O_CREAT` (the store's `instance.lock`) and needs
+/// `ReadFile` as well as `WriteFile`. Rights above ABI v1 (`Refer`,
+/// `Truncate`, `IoctlDev`, `ResolveUnix`) are not handled, so the kernel does
+/// not restrict them and `O_TRUNC` always succeeds.
 #[inline]
 fn handled_access() -> BitFlags<AccessFs> {
     AccessFs::from_all(ABI::V1)
@@ -375,7 +380,7 @@ pub fn apply_landlock(
                 continue;
             };
             let access = if rule.read_write {
-                AccessFs::from_write(ABI::V1)
+                AccessFs::from_all(ABI::V1)
             } else {
                 AccessFs::from_read(ABI::V1)
             };
