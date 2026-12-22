@@ -571,8 +571,9 @@ where
                 bump_sequence(shared);
                 continue;
             }
-            if is_response(&command)
-                && !matches!(step, ScriptStep::ExpectUnbind | ScriptStep::SendUnbind)
+            if is_response(&frame.raw)
+                && !(matches!(step, ScriptStep::ExpectUnbind | ScriptStep::SendUnbind)
+                    && is_unbind_resp(&command))
             {
                 // The client's reply to an injected PDU (the session answers
                 // every `deliver_sm` with a `deliver_sm_resp`): the scripted
@@ -581,7 +582,10 @@ where
                 // and `SendUnbind` steps are the exceptions: the session's
                 // `unbind_resp` carries the response bit and must advance
                 // the cursor to the next step (the rebind of the reconnect
-                // scenario).
+                // scenario). A reply that is NOT an `unbind_resp` (the
+                // probe's `deliver_sm_resp` answering an injected deliver)
+                // is skipped here too: only the `unbind_resp` advances the
+                // cursor, so the probe's real `unbind` is not lost.
                 continue;
             }
             if matches!(step, ScriptStep::ExpectUnbind) && is_unbind_resp(&command) {
@@ -1132,8 +1136,16 @@ const fn is_unbind_resp(command: &Command) -> bool {
 ///
 /// The scripted steps answer requests, so a response frame is the client's
 /// reply to an injected PDU and is skipped by the `expects_pdu` steps.
-const fn is_response(command: &Command) -> bool {
-    command.header.command_id.is_response()
+///
+/// `decode_pdu` strips bit 31 from the decoded `command_id` (the response
+/// bit only picks the PDU variant), so the check reads the RAW wire
+/// `command_id` from the frame bytes, not the decoded header.
+fn is_response(raw: &Bytes) -> bool {
+    let Some(wire) = raw.get(4..8) else {
+        return false;
+    };
+    let raw_command_id = u32::from_be_bytes(wire.try_into().unwrap_or([0_u8; 4]));
+    raw_command_id & 0x8000_0000 != 0
 }
 
 /// Reads the declared `command_length` of a raw frame (the first 4 octets,

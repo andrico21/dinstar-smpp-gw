@@ -25,6 +25,8 @@
     reason = "embedded-io 0.4/0.6, getrandom 0.2/0.4, untrusted 0.7/0.9, windows-link 0.2/0.100 and windows-sys 0.52/0.61 are forced by the §R2 crypto set (OR-28)"
 )]
 
+extern crate alloc;
+
 mod check_config;
 mod cli;
 mod config_load;

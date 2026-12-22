@@ -1699,7 +1699,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(cli): command line, config loading with file secrets and hardened startup order
   Recommended task executor category: unspecified-high.
 
-- [ ] 25. Device probe: `probe smpp` and `probe telegram-tls` with structure-preserving redaction
+- [x] 25. Device probe: `probe smpp` and `probe telegram-tls` with structure-preserving redaction
   What to do / Must NOT do:
   - TDD in `crates/dinstar-smpp-gw/src/probe/` per §R14:
     - the probe-config parser (`[[test_destinations]]` required for send tests; max 4 per line);

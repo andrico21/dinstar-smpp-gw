@@ -1,0 +1,486 @@
+//! Probe tests for the dinstar-smpp-gw binary (plan todo 25, §R14).
+//!
+//! Every test drives [`cli_main`] through a [`TestEnv`] with a
+//! `/proc/self/status` fixture and a [`FakeSmsc`] over TCP loopback, so the
+//! probe binds, enquires, records inbound PDUs, runs the send tests and
+//! unbinds against a scriptable fake. The report JSON and the stdout summary
+//! are asserted per §R14.
+//!
+//! The probe builds its own tokio runtime (§R10.1 steps 8-10), so the tests
+//! are synchronous: the fake SMSC is served on a dedicated thread with its
+//! own runtime while `cli_main` runs on the main thread.
+
+#![expect(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#![expect(clippy::panic, reason = "a test fails by panicking")]
+#![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+#![expect(
+    clippy::tests_outside_test_module,
+    reason = "the integration test file is the test module"
+)]
+#![expect(
+    clippy::indexing_slicing,
+    reason = "test code indexes the report JSON by key"
+)]
+#![expect(
+    clippy::absolute_paths,
+    reason = "test code keeps fully-qualified paths for readability"
+)]
+#![expect(
+    clippy::std_instead_of_core,
+    reason = "test code imports from std for brevity"
+)]
+#![expect(
+    clippy::shadow_reuse,
+    reason = "the listener is re-bound from std to tokio in the serve thread"
+)]
+#![expect(
+    clippy::type_complexity,
+    reason = "the probe run returns the full capture tuple"
+)]
+#![expect(
+    clippy::too_long_first_doc_paragraph,
+    reason = "test helper docs carry the full rationale up front"
+)]
+
+use core::{error::Error, iter};
+use std::{
+    ffi::OsString,
+    fs,
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::PermissionsExt as _,
+    path::PathBuf,
+    process::ExitCode,
+    thread,
+};
+
+use bytes::Bytes;
+use dinstar_smpp_gw::{TestEnv, cli_main};
+use dsgw_smpp_codec::{
+    Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus, MessageFields,
+    Pdu,
+};
+use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
+use tempfile::TempDir;
+use tokio::runtime::Runtime;
+
+/// A `/proc/self/status` fixture for a bare-host user (UID 1000, full
+/// bounding set, `no_new_privs` set): the normal `cargo run` case.
+const BARE_HOST: &str = "\
+Name:\tdinstar-smpp-gw
+Uid:\t1000\t1000\t1000\t1000
+Gid:\t1000\t1000\t1000\t1000
+Threads:\t1
+CapInh:\t0000000000000000
+CapPrm:\t0000000000000000
+CapEff:\t0000000000000000
+CapBnd:\t000001ffffffffff
+CapAmb:\t0000000000000000
+NoNewPrivs:\t1
+";
+
+/// The line MSISDN the inbound fixtures address (test (b)).
+const LINE_MSISDN: &str = "+56982337484";
+
+/// The fixture number asserted absent from the report bytes (redaction).
+const FIXTURE_NUMBER: &str = "56982337484";
+
+/// Writes one secret file with `content` and mode 0o600, returns its path.
+fn secret_file(dir: &TempDir, name: &str, content: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, content).unwrap_or_else(|error| panic!("secret {name}: {error}"));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|error| panic!("chmod {name}: {error}"));
+    path
+}
+
+/// The storage-keys file with a valid kid-1 key (exactly 32 bytes).
+fn keys_file(dir: &TempDir) -> PathBuf {
+    secret_file(
+        dir,
+        "storage_keys",
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+    )
+}
+
+/// Builds the canonical config with the gateway and the Bot API pointed at
+/// `host:port`, the line MSISDN set and every secret path rewritten to `dir`.
+///
+/// Returns the config path.
+fn probe_config_file(dir: &TempDir, host: &str, port: u16) -> PathBuf {
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/config.example.toml"
+    );
+    let text = fs::read_to_string(source).unwrap_or_else(|error| panic!("example config: {error}"));
+    let data_dir = dir.path().join("data");
+    let rewritten = text
+        .replace(
+            "/run/secrets/dsgw_smpp_password",
+            &secret_file(dir, "smpp_password", "secret\n")
+                .display()
+                .to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_telegram_bot_token",
+            &secret_file(dir, "telegram_bot_token", "token\n")
+                .display()
+                .to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_storage_keys",
+            &keys_file(dir).display().to_string(),
+        )
+        .replace("host = \"192.0.2.10\"", &format!("host = \"{host}\""))
+        .replace("port = 2775", &format!("port = {port}"))
+        .replace(
+            "data_dir = \"/var/lib/dinstar-smpp-gw\"",
+            &format!("data_dir = \"{}\"", data_dir.display()),
+        )
+        .replace(
+            "# msisdn = \"+79990000001\"",
+            &format!("msisdn = \"{LINE_MSISDN}\""),
+        )
+        .replace(
+            "api_base_url = \"https://api.telegram.org\"",
+            &format!("api_base_url = \"http://{host}:{port}\""),
+        );
+    let config_path = dir.path().join("config.toml");
+    fs::write(&config_path, rewritten).unwrap_or_else(|error| panic!("config write: {error}"));
+    config_path
+}
+
+/// Writes the probe-config TOML `content` to `dir`, returns its path.
+fn probe_toml(dir: &TempDir, name: &str, content: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, content).unwrap_or_else(|error| panic!("probe config: {error}"));
+    path
+}
+
+/// Builds one inbound `deliver_sm` with `dest` and GSM-7 `text`.
+fn deliver_cmd(sequence: u32, dest: &[u8], text: &str) -> Command {
+    let user_data: Vec<u8> = text.bytes().collect();
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        1_u8,
+        1_u8,
+        Bytes::copy_from_slice(dest),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+        Bytes::copy_from_slice(&user_data),
+    );
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence,
+        ),
+        Pdu::DeliverSm(DeliverSm::new(fields, Vec::new())),
+    )
+}
+
+/// The full probe script: bind 0x50 rejected, bind 0x34 accepted, three
+/// `enquire_link`s, two inbound delivers (one to the line MSISDN with the
+/// `probe-port-0` marker, one elsewhere with plain text), unbind, drop.
+fn full_script() -> Vec<ScriptStep> {
+    vec![
+        ScriptStep::ExpectBind {
+            version: 0x50_u8,
+            respond_status: KnownStatus::EsmeRbindFail,
+            system_id: Bytes::new(),
+            tlvs: Vec::new(),
+        },
+        ScriptStep::ExpectBind {
+            version: 0x34_u8,
+            respond_status: KnownStatus::EsmeRok,
+            system_id: Bytes::from_static(b"mc"),
+            tlvs: vec![sc_interface_version_tlv()],
+        },
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::InjectDeliver(deliver_cmd(
+            100_u32,
+            FIXTURE_NUMBER.as_bytes(),
+            "probe-port-0",
+        )),
+        ScriptStep::InjectDeliver(deliver_cmd(101_u32, b"00000000000", "secret text here")),
+        ScriptStep::ExpectUnbind,
+        ScriptStep::DropConnection,
+    ]
+}
+
+/// Binds a loopback listener, returns it (nonblocking) and its address.
+fn bind_loopback() -> Result<(TcpListener, SocketAddr), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
+
+/// Serves `script` over the accepted connection on a dedicated thread with
+/// its own runtime; the handle joins when the script ends.
+fn serve_fake(listener: TcpListener, script: Vec<ScriptStep>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let runtime = Runtime::new().unwrap_or_else(|error| panic!("runtime: {error}"));
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .unwrap_or_else(|error| panic!("from_std: {error}"));
+            let (stream, _peer) = listener
+                .accept()
+                .await
+                .unwrap_or_else(|error| panic!("accept: {error}"));
+            let fake = FakeSmsc::spawn(stream, script);
+            let _outcome = fake.serve().await;
+        });
+    })
+}
+
+/// Runs `cli_main` for `probe smpp` against a [`FakeSmsc`] on TCP loopback.
+///
+/// Returns the temp dir (kept alive so the report survives), the exit code,
+/// the recorded stdout/stderr and the report path.
+fn run_probe_cli(
+    script: Vec<ScriptStep>,
+    probe_config: &str,
+    wait_inbound: &str,
+) -> Result<(TempDir, ExitCode, Vec<u8>, Vec<u8>, PathBuf), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, addr) = bind_loopback()?;
+    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    let probe_config_path = probe_toml(&dir, "probe.toml", probe_config);
+    let report = dir.path().join("report.json");
+    let accept = serve_fake(listener, script);
+
+    let env = TestEnv::new(BARE_HOST);
+    let config_arg = config.display().to_string();
+    let probe_arg = probe_config_path.display().to_string();
+    let report_arg = report.display().to_string();
+    let code = cli_main(
+        iter::once(OsString::from("dinstar-smpp-gw")).chain(
+            [
+                "probe",
+                "smpp",
+                "--config",
+                &config_arg,
+                "--probe-config",
+                &probe_arg,
+                "--out",
+                &report_arg,
+                "--wait-inbound",
+                wait_inbound,
+            ]
+            .into_iter()
+            .map(OsString::from),
+        ),
+        &env,
+    );
+    let out = env.stdout_bytes();
+    let err = env.stderr_bytes();
+    let _join = accept.join();
+    Ok((dir, code, out, err, report))
+}
+
+/// Tests (a), (b), (c), (e) and the redaction rule in one full probe run.
+#[test]
+fn probe_smpp_full_run() -> Result<(), Box<dyn Error>> {
+    let (_dir, code, out, _err, report) = run_probe_cli(full_script(), "", "1s")?;
+    assert_eq!(code, ExitCode::SUCCESS, "the probe must succeed");
+
+    let report_text = fs::read_to_string(&report)?;
+    let report_json: serde_json::Value =
+        serde_json::from_str(&report_text).unwrap_or_else(|error| panic!("report JSON: {error}"));
+
+    // (a) the report shows both bind attempts: 0x50 rejected, 0x34 accepted.
+    let bind = report_json["bind"]
+        .as_array()
+        .unwrap_or_else(|| panic!("bind must be an array"));
+    assert!(
+        bind.len() >= 2,
+        "both bind attempts recorded, got {}",
+        bind.len()
+    );
+    assert_eq!(
+        bind[0]["interface_version_sent"].as_u64(),
+        Some(0x50_u64),
+        "the first attempt is 0x50"
+    );
+    assert_eq!(
+        bind[0]["status"].as_u64(),
+        Some(0x0D_u64),
+        "the 0x50 attempt is rejected (ESME_RBINDFAIL)"
+    );
+    assert_eq!(
+        bind[1]["interface_version_sent"].as_u64(),
+        Some(0x34_u64),
+        "the second attempt is 0x34"
+    );
+    assert_eq!(
+        bind[1]["status"].as_u64(),
+        Some(0x00_u64),
+        "the 0x34 attempt is accepted"
+    );
+    assert_eq!(
+        bind[1]["sc_interface_version"].as_u64(),
+        Some(0x34_u64),
+        "the accepted bind records sc_interface_version"
+    );
+    assert_eq!(
+        bind[1]["tlvs_allowed"].as_bool(),
+        Some(true),
+        "the accepted bind negotiated TLV support"
+    );
+
+    // (b) an inbound destination_addr equals the line MSISDN.
+    assert_eq!(
+        report_json["observations"]["dest_addr_matches_line_msisdn"].as_bool(),
+        Some(true),
+        "the inbound destination matches the line MSISDN"
+    );
+    let inbound = report_json["inbound"]
+        .as_array()
+        .unwrap_or_else(|| panic!("inbound must be an array"));
+    assert!(!inbound.is_empty(), "inbound PDUs are recorded");
+
+    // (c) the probe-port-0 marker is kept, the other text is replaced.
+    assert!(
+        inbound
+            .iter()
+            .any(|record| { record["fields"]["short_message"].as_str() == Some("probe-port-0") }),
+        "the probe-port-0 marker is kept"
+    );
+    assert!(
+        inbound.iter().any(|record| {
+            record["fields"]["short_message"]
+                .as_str()
+                .is_some_and(|text| text.starts_with('<') && text.ends_with(" bytes>"))
+        }),
+        "the other text is replaced by its length"
+    );
+
+    // (e) the stdout summary is at most 24 lines.
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(
+        stdout.lines().count() <= 24_usize,
+        "the summary must be <= 24 lines, got {}",
+        stdout.lines().count()
+    );
+
+    // Redaction: the fixture number is absent from the report file bytes.
+    assert!(
+        !report_text.contains(FIXTURE_NUMBER),
+        "the fixture number must be redacted from the report"
+    );
+    Ok(())
+}
+
+/// Test (d): send tests without test destinations exit 2 with the message.
+#[test]
+fn probe_smpp_send_without_destinations() -> Result<(), Box<dyn Error>> {
+    let script = vec![
+        ScriptStep::ExpectBind {
+            version: 0x50_u8,
+            respond_status: KnownStatus::EsmeRok,
+            system_id: Bytes::from_static(b"mc"),
+            tlvs: vec![sc_interface_version_tlv()],
+        },
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::DropConnection,
+    ];
+    let (_dir, code, _out, err, _report) =
+        run_probe_cli(script, "send_tests = [\"ucs2-short\"]\n", "1s")?;
+    assert_eq!(
+        code,
+        ExitCode::from(2_u8),
+        "send tests without destinations must exit 2"
+    );
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(
+        stderr.contains("send tests configured without"),
+        "stderr must name the refusal: {stderr}"
+    );
+    Ok(())
+}
+
+/// The Telegram TLS probe records every attempt and writes the report.
+#[test]
+fn probe_telegram_tls_attempts() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, addr) = bind_loopback()?;
+    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    let report = dir.path().join("tls-report.json");
+
+    // Accept two connections and drop each: the TLS client sees EOF and the
+    // handshake fails, which the probe records per attempt.
+    let accept = thread::spawn(move || {
+        let runtime = Runtime::new().unwrap_or_else(|error| panic!("runtime: {error}"));
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .unwrap_or_else(|error| panic!("from_std: {error}"));
+            for _ in 0..2_u32 {
+                if let Ok((stream, _peer)) = listener.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+    });
+
+    let env = TestEnv::new(BARE_HOST);
+    let config_arg = config.display().to_string();
+    let report_arg = report.display().to_string();
+    let code = cli_main(
+        iter::once(OsString::from("dinstar-smpp-gw")).chain(
+            [
+                "probe",
+                "telegram-tls",
+                "--config",
+                &config_arg,
+                "--out",
+                &report_arg,
+                "--attempts",
+                "2",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        ),
+        &env,
+    );
+    accept
+        .join()
+        .unwrap_or_else(|error| panic!("accept thread: {error:?}"));
+    assert_eq!(code, ExitCode::SUCCESS, "the TLS probe must succeed");
+
+    let report_text = fs::read_to_string(&report)?;
+    let report_json: serde_json::Value =
+        serde_json::from_str(&report_text).unwrap_or_else(|error| panic!("report JSON: {error}"));
+    assert_eq!(
+        report_json["attempts"].as_u64(),
+        Some(2_u64),
+        "both attempts are recorded"
+    );
+    assert_eq!(
+        report_json["handshakes"]
+            .as_array()
+            .map_or(0_usize, Vec::len),
+        2_usize,
+        "one handshake record per attempt"
+    );
+    Ok(())
+}

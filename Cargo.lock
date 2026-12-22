@@ -541,6 +541,8 @@ dependencies = [
 name = "dinstar-smpp-gw"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "bytes",
  "clap",
  "config",
  "dsgw-core",
@@ -553,11 +555,17 @@ dependencies = [
  "dsgw-telegram",
  "dsgw-testkit",
  "dsgw-tls",
+ "futures-util",
+ "getrandom 0.4.4",
+ "reqwest 0.13.5",
+ "rustls",
  "secrecy",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tracing",

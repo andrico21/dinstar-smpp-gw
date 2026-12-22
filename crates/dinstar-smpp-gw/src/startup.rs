@@ -40,7 +40,7 @@ use crate::{
     export::run_export,
     healthcheck::run_healthcheck,
     import::run_import,
-    probe::run_probe_smpp,
+    probe::run_probe_dispatch,
     run::run_daemon,
     version::run_version,
 };
@@ -92,7 +92,9 @@ where
             // healthcheck skips steps 3-4 (§R10.1).
             run_healthcheck_subcommand(*port, env)
         }
-        Command::Run { config } => run_subcommand(config, None, env, HardenSubcommand::Run),
+        Command::Run { config } => {
+            run_subcommand(config, None, None, None, env, HardenSubcommand::Run)
+        }
         Command::CheckConfig { config, out } => {
             run_check_config_subcommand(config, out.as_deref(), env)
         }
@@ -100,23 +102,37 @@ where
             ProbeKind::Smpp {
                 config,
                 probe_config,
-                out: _,
+                out,
                 wait_inbound: _,
-            } => run_subcommand(config, Some(probe_config), env, HardenSubcommand::Probe),
+            } => run_subcommand(
+                config,
+                Some(probe_config),
+                Some(kind),
+                Some(out),
+                env,
+                HardenSubcommand::Probe,
+            ),
             ProbeKind::TelegramTls {
                 config,
-                out: _,
+                out,
                 attempts: _,
-            } => run_subcommand(config, None, env, HardenSubcommand::Probe),
+            } => run_subcommand(
+                config,
+                None,
+                Some(kind),
+                Some(out),
+                env,
+                HardenSubcommand::Probe,
+            ),
         },
         Command::Export { config, out: _ } => {
-            run_subcommand(config, None, env, HardenSubcommand::Export)
+            run_subcommand(config, None, None, None, env, HardenSubcommand::Export)
         }
         Command::Import {
             config,
             input: _,
             identity_file: _,
-        } => run_subcommand(config, None, env, HardenSubcommand::Import),
+        } => run_subcommand(config, None, None, None, env, HardenSubcommand::Import),
     };
     env.flush();
     code
@@ -126,6 +142,8 @@ where
 fn run_subcommand(
     config_path: &Path,
     probe_config: Option<&Path>,
+    probe_kind: Option<&ProbeKind>,
+    out: Option<&Path>,
     env: &dyn Env,
     harden_subcommand: HardenSubcommand,
 ) -> ExitCode {
@@ -211,7 +229,7 @@ fn run_subcommand(
         dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
         _ => HardenLandlockMode::BestEffort,
     };
-    let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config);
+    let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config, out);
     if let Err(error) = env.harden().apply_landlock(&plan, landlock_mode) {
         let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
         return ExitCode::from(EXIT_PRIVILEGE);
@@ -225,7 +243,9 @@ fn run_subcommand(
     )]
     match harden_subcommand {
         HardenSubcommand::Run => run_daemon(env),
-        HardenSubcommand::Probe => run_probe_smpp(env),
+        HardenSubcommand::Probe => probe_kind.map_or(ExitCode::SUCCESS, |kind| {
+            run_probe_dispatch(kind, &loaded, env)
+        }),
         HardenSubcommand::Export => run_export(env),
         HardenSubcommand::Import => run_import(env),
         _ => ExitCode::SUCCESS,
@@ -374,6 +394,7 @@ fn build_landlock_plan(
     config_path: &Path,
     loaded: &LoadedConfig,
     probe_config: Option<&Path>,
+    out: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
     read_only.push(loaded.valid().gateway.password_file.clone());
@@ -387,7 +408,7 @@ fn build_landlock_plan(
         read_only,
         Some(loaded.valid().instance.data_dir.clone()),
         probe_config.map(PathBuf::from),
-        None,
+        out.map(PathBuf::from),
         None,
         None,
     )

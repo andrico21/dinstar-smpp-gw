@@ -21,7 +21,7 @@ use std::{
 };
 
 use config::{Config as ConfigCrate, Environment, File, FileFormat};
-use dsgw_core::{Config, validate};
+use dsgw_core::{Config, TelegramConfig, validate};
 
 use crate::{secrets::Secrets, warnings::StartupWarning};
 
@@ -104,6 +104,7 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
 
     Ok(LoadedConfig {
         valid,
+        telegram: config.telegram,
         secrets,
         warnings,
     })
@@ -113,8 +114,10 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
 pub(crate) struct LoadedConfig {
     /// The validated configuration.
     valid: dsgw_core::ValidConfig,
+    /// The telegram configuration (the probe reads `api_base_url`, `min_tls`
+    /// and `pq_mode` from it; `ValidConfig` does not carry the section).
+    telegram: TelegramConfig,
     /// The secret material.
-    #[expect(dead_code, reason = "used by later todos (33+)")]
     secrets: Secrets,
     /// The startup warnings.
     warnings: Vec<StartupWarning>,
@@ -128,8 +131,14 @@ impl LoadedConfig {
         &self.valid
     }
 
+    /// The telegram configuration.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn telegram(&self) -> &TelegramConfig {
+        &self.telegram
+    }
+
     /// The secret material.
-    #[expect(dead_code, reason = "used by later todos (33+)")]
     #[must_use]
     #[inline]
     pub(crate) const fn secrets(&self) -> &Secrets {

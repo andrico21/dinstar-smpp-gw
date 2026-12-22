@@ -1,0 +1,117 @@
+Todo 25: dinstar-smpp-gw — device probe: `probe smpp` and `probe telegram-tls`
+==============================================================================================================
+
+Date: 2026-12-22
+Crate: dinstar-smpp-gw
+Files: crates/dinstar-smpp-gw/src/probe.rs,
+       crates/dinstar-smpp-gw/src/probe/{config,report,runner,telegram}.rs,
+       crates/dinstar-smpp-gw/src/{lib,config_load,startup}.rs,
+       crates/dinstar-smpp-gw/tests/probe.rs,
+       crates/dinstar-smpp-gw/Cargo.toml,
+       crates/dsgw-testkit/src/fakesmsc.rs,
+       Cargo.lock
+
+Gates
+-----
+cargo nextest run -p dinstar-smpp-gw --retries 0
+  -> 11 tests run: 11 passed, 0 skipped  (exit 0)
+  (cli: 8 pre-existing; probe: probe_smpp_full_run,
+   probe_smpp_send_without_destinations, probe_telegram_tls_attempts)
+
+cargo nextest run -p dsgw-testkit -p dsgw-smpp --retries 0
+  -> 25 tests run: 25 passed, 0 skipped  (exit 0)
+
+cargo clippy -p dinstar-smpp-gw --all-targets --all-features -- -D warnings
+  -> exit 0
+cargo fmt --all --check                 -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS, 300 expects)
+bash scripts/ci-local.sh --quick        -> exit 0 (7/7 legs PASS:
+                                           typos, taplo, fmt, lint-policy,
+                                           check, clippy, nextest)
+
+Acceptance criteria (§R14, todo 25)
+-----------------------------------
+- nextest passes (a)-(e):
+  (a) probe_smpp_full_run: bind 0x50 rejected (ESME_RBINDFAIL 0x0D), then
+      0x34 accepted (ESME_ROK, sc_interface_version 0x34, tlvs_allowed
+      true); the report records both attempts. PASS.
+  (b) inbound deliver_sm with destination_addr == line msisdn ->
+      observations.dest_addr_matches_line_msisdn = true; the address is
+      redacted but the equality is visible. PASS.
+  (c) the `probe-port-0` marker text is kept; the other text is replaced
+      by its length ("<N bytes>"). PASS.
+  (d) probe_smpp_send_without_destinations: send tests without
+      [[test_destinations]] -> exit 2, stderr "send tests configured
+      without [[test_destinations]]". PASS.
+  (e) the stdout summary is <= 24 lines. PASS.
+- `jq -e '.bind | length >= 1' report.json` -> true (2 bind attempts).
+- `jq -e '.observations' report.json` -> the observations object
+  (tlvs_allowed, dest_addr_matches_line_msisdn, vendor_tlvs_present,
+  dc0_seen, udh_seen, sar_seen, payload_seen, receipt_id_matches_submit_id).
+- Redaction: the fixture number `56982337484` is absent from the report
+  file bytes (the address is replaced by "<len, ton/npi, sha256-8 salted>").
+
+QA failure scenarios
+--------------------
+- probe_smpp_full_run (happy): full probe over FakeSmsc on TCP loopback
+  (bind 0x50 rejected, 0x34 accepted, 3 enquire_links, 2 inbound delivers,
+  unbind) -> exit 0, report JSON with both bind attempts, observations,
+  redacted addresses. PASS.
+- probe_smpp_send_without_destinations (failure): send_tests configured
+  without test destinations -> exit 2 with the refusal message. PASS.
+- probe_telegram_tls_attempts (happy): 2 TLS handshakes to a dropping
+  listener -> exit 0, report records 2 attempts with per-attempt errors.
+  PASS.
+
+Implementation notes
+--------------------
+- `probe smpp` (§R14 steps 1-6): TCP connect, bind_transceiver 0x50 then
+  0x34 (then transmitter/receiver), 3 enquire_links with RTT, inbound wait
+  (answering every MC-initiated PDU), send tests, unbind. The step runner
+  uses `SmppFrameCodec` directly (not the reconnecting session): sequential
+  steps, every PDU recorded.
+- Redaction (§R14, Metis M18): a per-report random salt (getrandom 0.4.4)
+  + SHA-256-8 (aws_lc_rs::digest) replaces address octets and address-like
+  TLV values (callback_num 0x0381, source_subaddress 0x0202,
+  dest_subaddress 0x0203, vendor 0x1400-0x3FFF) with
+  "<len, ton/npi, sha256-8 salted>"; short_message/payload bytes become
+  their length unless the decoded text matches `^probe-port-\d{1,2}$` or is
+  a probe-sent test text (kept).
+- Report JSON (mode 0o600, `create_new`): bind[], enquire_link_rtt_ms[],
+  inbound[] (command, mandatory fields, TLVs, pdu_hex_redacted,
+  dest_addr_matches_line_msisdn), sends[], receipts[], observations (8
+  booleans).
+- `probe telegram-tls` (§R9): N handshakes via tokio-rustls through the
+  optional proxy; the negotiated group is read from the connection
+  (`negotiated_key_exchange_group().name()`), counted by name, and the
+  post-quantum flag is recorded per attempt.
+- The probe takes the instance lock (Store::open) so a concurrent `run`
+  cannot write the store while the probe reads the device.
+- `send_and_await` matches the response by sequence number and the bind
+  response command-id family (the fake SMSC always answers
+  `bind_transmitter_resp`, S5 section 4.1.1.2); `decode_pdu` strips bit 31
+  from the decoded `command_id`, so the response check compares against
+  the REQUEST's `command_id.raw()` (not `| 0x8000_0000`).
+- FakeSmsc `is_response` now reads the RAW wire `command_id` from the frame
+  bytes (octets 4-8), because `decode_pdu` strips bit 31 from the decoded
+  header: the response-skip branch (the client's reply to an injected PDU)
+  was never firing for the probe's `deliver_sm_resp`, which stalled the
+  script at `ExpectUnbind`.
+- `LoadedConfig` carries `telegram: TelegramConfig` + `telegram()`
+  accessor (ValidConfig has NO telegram field); the probe reads
+  `telegram.api_base_url`, `telegram.min_tls`, `telegram.pq_mode`.
+- `startup.rs`: `run_subcommand` takes `probe_kind: Option<&ProbeKind>` +
+  `out: Option<&Path>`; the `--out` parent is read-write for the report
+  (`LandlockPlan::for_probe`); the `HardenSubcommand::Probe` arm dispatches
+  `run_probe_dispatch`.
+- `cli.rs`: `ProbeKind::Smpp { config, probe_config, out, wait_inbound }`,
+  `ProbeKind::TelegramTls { config, out, attempts }`.
+- Cargo.toml deps added: aws-lc-rs, bytes, futures-util (sink/std),
+  getrandom 0.4.4 (std), reqwest 0.13.5 (rustls-no-provider/json/socks),
+  rustls, serde_json, tokio-rustls.
+- Test file `tests/probe.rs`: 3 tests, synchronous (the probe builds its
+  own tokio runtime), FakeSmsc over TCP loopback on a dedicated thread.
+  Module expects: sanctioned `missing_errors_doc+missing_panics_doc`,
+  `clippy::panic` (OR-32), `panic_in_result_fn`, `tests_outside_test_module`
+  (OR-27), `indexing_slicing`, `absolute_paths`, `std_instead_of_core`,
+  `shadow_reuse`, `type_complexity`, `too_long_first_doc_paragraph`.
