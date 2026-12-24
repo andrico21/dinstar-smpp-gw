@@ -1,0 +1,63 @@
+{
+  "bind": [
+    {
+      "command": "bind_transceiver",
+      "interface_version_sent": 80,
+      "status": 0,
+      "sc_interface_version": null,
+      "system_id": "DWG",
+      "tlvs_allowed": false
+    }
+  ],
+  "enquire_link_rtt_ms": [
+    202,
+    199,
+    206
+  ],
+  "inbound": [],
+  "sends": [
+    {
+      "line": "personal",
+      "test": "ucs2-short",
+      "destination": "<12, 1/1, 9bdabc04>",
+      "status": 0,
+      "message_id": "06535863-d450-4fdb-a29f-50ac0179636e",
+      "elapsed_ms": 171
+    },
+    {
+      "line": "personal",
+      "test": "gsm7-short",
+      "destination": "<12, 1/1, 9bdabc04>",
+      "status": 0,
+      "message_id": "839dafa7-b17e-4f10-a377-92a0513173d8",
+      "elapsed_ms": 201
+    },
+    {
+      "line": "personal",
+      "test": "ucs2-long-udh8",
+      "destination": "<12, 1/1, 9bdabc04>",
+      "status": 0,
+      "message_id": "43cd3ba3-f6be-42dd-8868-cf5e1b3a432d",
+      "elapsed_ms": 201
+    },
+    {
+      "line": "personal",
+      "test": "ucs2-long-payload",
+      "destination": "<12, 1/1, 9bdabc04>",
+      "status": 0,
+      "message_id": "29a37aae-d816-415a-af8e-7984588e2e7e",
+      "elapsed_ms": 186
+    }
+  ],
+  "receipts": [],
+  "observations": {
+    "tlvs_allowed": false,
+    "dest_addr_matches_line_msisdn": false,
+    "vendor_tlvs_present": false,
+    "dc0_seen": false,
+    "udh_seen": false,
+    "sar_seen": false,
+    "payload_seen": false,
+    "receipt_id_matches_submit_id": false
+  }
+}

@@ -419,6 +419,58 @@ fn probe_smpp_send_without_destinations() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The probe survives a device that closes the connection before the
+/// `submit_sm_resp` arrives: the send is recorded with the no-response
+/// sentinel (`0xFFFFFFFF`), the unbind is best-effort, the probe exits 0.
+#[test]
+fn probe_smpp_close_before_submit_resp() -> Result<(), Box<dyn Error>> {
+    let script = vec![
+        ScriptStep::ExpectBind {
+            version: 0x50_u8,
+            respond_status: KnownStatus::EsmeRok,
+            system_id: Bytes::from_static(b"mc"),
+            tlvs: vec![sc_interface_version_tlv()],
+        },
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        // The device closes after the enquire links: the probe's
+        // `submit_sm` lands on a closed socket (the fake drains the
+        // in-flight frames and finishes), the send is recorded with the
+        // sentinel and the probe exits 0.
+        ScriptStep::DropConnection,
+    ];
+    let (_dir, code, _out, _err, report) = run_probe_cli(
+        script,
+        "send_tests = [\"ucs2-short\"]\n\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n",
+        "1s",
+    )?;
+    assert_eq!(code, ExitCode::SUCCESS, "the probe must succeed");
+
+    let report_text = fs::read_to_string(&report)?;
+    let report_json: serde_json::Value =
+        serde_json::from_str(&report_text).unwrap_or_else(|error| panic!("report JSON: {error}"));
+    let sends = report_json["sends"]
+        .as_array()
+        .unwrap_or_else(|| panic!("sends must be an array"));
+    assert_eq!(
+        sends.len(),
+        1_usize,
+        "the send is recorded even without a response"
+    );
+    assert_eq!(
+        sends[0]["status"].as_u64(),
+        Some(0xFFFF_FFFF_u64),
+        "the no-response sentinel marks the closed connection"
+    );
+    assert_eq!(
+        sends[0]["message_id"].as_str(),
+        Some(""),
+        "the no-response record carries no message id"
+    );
+    Ok(())
+}
+
 /// The Telegram TLS probe records every attempt and writes the report.
 #[test]
 fn probe_telegram_tls_attempts() -> Result<(), Box<dyn Error>> {

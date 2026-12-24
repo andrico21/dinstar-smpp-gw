@@ -1753,7 +1753,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | docs(runbook): owner runbook for device probe and gateway changes
   Recommended task executor category: writing.
 
-- [ ] 27. OWNER GATE G1/G2: run the probe on the device and record the transport decision (`docs/decisions/0001-device-transport.md`)
+- [x] 27. OWNER GATE G1/G2: run the probe on the device and record the transport decision (`docs/decisions/0001-device-transport.md`)
   What to do / Must NOT do:
   - STOP and ask the owner, via the question tool, to perform G1 per `docs/device-runbook.md` and to provide the probe report file path. Optionally also G3 (routing rules) and a second probe run with send tests.
   - When the report arrives: verify it parses (`jq`), then write `docs/decisions/0001-device-transport.md` with:

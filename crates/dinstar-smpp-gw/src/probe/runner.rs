@@ -52,6 +52,11 @@ const INTERFACE_VERSION_34: u8 = 0x34_u8;
 /// The redaction hash length in hex chars (§R14).
 const REDACTION_HASH_HEX_LEN: usize = 8_usize;
 
+/// The `command_status` sentinel for a send with no response: the
+/// connection closed or the response timed out before the response
+/// arrived (§R14).
+const SEND_NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
+
 /// The probe error (§R14).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -87,6 +92,10 @@ pub(crate) enum ProbeError {
     /// Send tests were configured without test destinations.
     #[error("send tests configured without [[test_destinations]]")]
     SendWithoutDestinations,
+
+    /// The response to a command did not arrive within the timeout.
+    #[error("response timeout: no response within {0:?}")]
+    ResponseTimeout(Duration),
 }
 
 /// Runs the SMPP probe (§R14 steps 1-6).
@@ -625,7 +634,8 @@ fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
 ///
 /// # Errors
 ///
-/// [`ProbeError`] when the transport, codec or send fails.
+/// [`ProbeError::SendWithoutDestinations`] when send tests are configured
+/// without `[[test_destinations]]`.
 async fn send_phase(
     framed: &mut Framed<TcpStream, SmppFrameCodec>,
     valid: &ValidConfig,
@@ -660,7 +670,25 @@ async fn send_phase(
             );
             sequence = sequence.saturating_add(1);
             let start = Instant::now();
-            let response = send_and_await(framed, &command).await?;
+            let response = match send_and_await(framed, &command).await {
+                Ok(response) => response,
+                // The device closed the connection (or the response timed
+                // out): record the send with a no-response sentinel and
+                // continue to the next test (§R14: the probe is a
+                // diagnostic tool, a silent gateway must not abort it).
+                Err(_error) => {
+                    let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    report.sends.push(SendRecord {
+                        line: line.id.to_string(),
+                        test: test.name,
+                        destination: redactor.address(number.as_bytes(), 1_u8, 1_u8),
+                        status: SEND_NO_RESPONSE,
+                        message_id: String::new(),
+                        elapsed_ms: millis,
+                    });
+                    continue;
+                }
+            };
             let elapsed = start.elapsed();
             let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             #[expect(
@@ -744,9 +772,12 @@ fn build_submit(
 
 /// The unbind phase (§R14 step 6).
 ///
+/// The unbind is best-effort: a closed connection is not an error (the
+/// probe is a diagnostic tool; the device may close before the unbind).
+///
 /// # Errors
 ///
-/// [`ProbeError`] when the transport or codec fails.
+/// Never: a closed connection is tolerated.
 async fn unbind_phase(framed: &mut Framed<TcpStream, SmppFrameCodec>) -> Result<(), ProbeError> {
     let command = Command::new(
         Header::new(
@@ -757,9 +788,16 @@ async fn unbind_phase(framed: &mut Framed<TcpStream, SmppFrameCodec>) -> Result<
         ),
         Pdu::Unbind,
     );
-    let _response = send_and_await(framed, &command).await?;
+    let _response = send_and_await(framed, &command).await.ok();
     Ok(())
 }
+
+/// The response timeout for the probe's `send_and_await` (§R14).
+///
+/// The probe is a diagnostic tool: a silent gateway must not hang the
+/// probe forever. 30 seconds is generous for a LAN SMSC and short enough
+/// that the owner's `timeout` wrapper never fires first.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30_u64);
 
 /// Sends `command` and waits for the response with the same sequence.
 ///
@@ -770,14 +808,17 @@ async fn unbind_phase(framed: &mut Framed<TcpStream, SmppFrameCodec>) -> Result<
 ///
 /// # Errors
 ///
-/// [`ProbeError`] when the transport or codec fails.
+/// [`ProbeError`] when the transport, codec or response timeout fails.
 async fn send_and_await(
     framed: &mut Framed<TcpStream, SmppFrameCodec>,
     command: &Command,
 ) -> Result<Command, ProbeError> {
     framed.send(command.clone()).await?;
     loop {
-        let received = framed.next().await.transpose()?;
+        let received = timeout(RESPONSE_TIMEOUT, framed.next())
+            .await
+            .map_err(|_elapsed| ProbeError::ResponseTimeout(RESPONSE_TIMEOUT))?
+            .transpose()?;
         let Some(frame) = received else {
             return Err(ProbeError::ConnectionClosed);
         };
