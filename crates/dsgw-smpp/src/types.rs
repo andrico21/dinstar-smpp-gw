@@ -66,11 +66,24 @@ pub struct SubmitOk {
 /// state (§R4.1). The writer task owns the write half and encodes every
 /// [`Outbound`] it receives.
 #[derive(Clone, Debug)]
-pub(crate) struct Outbound {
+#[non_exhaustive]
+pub struct Outbound {
     /// The PDU to write.
     pub command: Command,
     /// Whether the peer negotiated TLV support (§R4.1).
     pub tlvs_allowed: bool,
+}
+
+impl Outbound {
+    /// Builds an [`Outbound`] from its parts.
+    #[must_use]
+    #[inline]
+    pub const fn new(command: Command, tlvs_allowed: bool) -> Self {
+        Self {
+            command,
+            tlvs_allowed,
+        }
+    }
 }
 
 /// The acknowledgement handle of one inbound PDU (plan §R4.13).
@@ -130,6 +143,14 @@ impl Acker {
             tlvs_allowed,
             acked: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The writer channel the response command is sent through (todo 28:
+    /// the transport adapter forwards the acknowledgement through it).
+    #[must_use]
+    #[inline]
+    pub const fn sender(&self) -> &mpsc::Sender<Outbound> {
+        &self.writer
     }
 
     /// Acknowledges with `ESME_ROK`.

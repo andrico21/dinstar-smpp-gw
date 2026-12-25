@@ -48,6 +48,53 @@ impl Command {
     }
 }
 
+impl Pdu {
+    /// The typed `deliver_sm` body, when this PDU is one (todo 28).
+    #[must_use]
+    #[inline]
+    pub const fn deliver(&self) -> Option<&DeliverSm> {
+        match self {
+            Self::DeliverSm(deliver) => Some(deliver),
+            Self::GenericNack
+            | Self::BindTransmitter(_)
+            | Self::BindReceiver(_)
+            | Self::BindTransceiver(_)
+            | Self::BindTransmitterResp(_)
+            | Self::BindReceiverResp(_)
+            | Self::BindTransceiverResp(_)
+            | Self::Outbind(_)
+            | Self::Unbind
+            | Self::UnbindResp
+            | Self::EnquireLink
+            | Self::EnquireLinkResp
+            | Self::AlertNotification(_)
+            | Self::SubmitSm(_)
+            | Self::SubmitSmResp(_)
+            | Self::SubmitMulti(_)
+            | Self::SubmitMultiResp(_)
+            | Self::DeliverSmResp(_)
+            | Self::DataSm(_)
+            | Self::DataSmResp(_)
+            | Self::QuerySm(_)
+            | Self::QuerySmResp(_)
+            | Self::CancelSm(_)
+            | Self::CancelSmResp(_)
+            | Self::ReplaceSm(_)
+            | Self::ReplaceSmResp(_)
+            | Self::BroadcastSm(_)
+            | Self::BroadcastSmResp(_)
+            | Self::QueryBroadcastSm(_)
+            | Self::QueryBroadcastSmResp(_)
+            | Self::CancelBroadcastSm(_)
+            | Self::CancelBroadcastSmResp(_)
+            | Self::Unknown {
+                command_id: _,
+                body: _,
+            } => None,
+        }
+    }
+}
+
 /// A PDU body.
 ///
 /// The session-management bodies (todo 8) are typed; the message and

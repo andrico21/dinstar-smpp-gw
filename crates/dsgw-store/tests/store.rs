@@ -143,6 +143,8 @@ fn fixture_delivery(received_at: Timestamp) -> Result<DeliverRequest, Box<dyn Er
         backlog_max: 100_u64,
         dedup_ttl_secs: 600_u64,
         received_at,
+        quarantine_reason: None,
+        segments_missing: None,
     })
 }
 

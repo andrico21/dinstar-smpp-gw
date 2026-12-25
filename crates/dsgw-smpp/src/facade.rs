@@ -8,5 +8,5 @@ pub use crate::{
     jitter::{JitterSource, SystemJitter, equal_jitter_wait},
     session::{Session, SessionConfig, SessionHandle, SessionTimers},
     state::{SessionState, session_state_gauge},
-    types::{Acker, DisconnectReason, SessionEvent, SubmitOk},
+    types::{Acker, DisconnectReason, Outbound, SessionEvent, SubmitOk},
 };

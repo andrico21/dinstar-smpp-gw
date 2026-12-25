@@ -1,15 +1,62 @@
-//! Inbound routing (plan §R6.3).
+//! Inbound routing and the durable inbound pipeline (plan §R4.10-§R4.14,
+//! §R5.5-§R5.7, §R6.3, §R6.6, §R7.3).
 //!
-//! `route_inbound` maps an inbound PDU onto its destination: the line is
-//! resolved from the PDU (decision 0001's method), the conversation
-//! `(line, source)` is looked up (existing -> its owner; new ->
-//! `line.owner` becomes owner), and the delivery goes to
-//! `Destination(owner, line)`. An unresolvable line quarantines
-//! (fail closed). Pure: no I/O.
+//! `route_inbound` maps an inbound PDU onto its destination (pure). The
+//! [`InboundPipeline`] consumes [`TransportEvent::Deliver`], classifies each
+//! PDU (§R4.12), decodes the user data (§R4.10), resolves the line
+//! (decision 0001), records the delivery in one store transaction
+//! (§R4.13: dedup, backlog, reassembly, inbox) and acks according to the
+//! outcome. The [`DeliveryWorker`] loads `Stored` rows, renders them
+//! (§R6.6, §R5.7), resolves the destination (§R6.3), calls
+//! [`Messenger::deliver`] (forum: `ensure_topic` first), records the message
+//! ids, maps the Telegram message, deletes the body and sets `Delivered`;
+//! retryable errors back off 2s..10min via the injected clock; a paused
+//! destination holds the row.
+//!
+//! # Must NOTs
+//!
+//! - Never ack before the store commit (§R4.13).
+//! - Never log text or numbers unmasked (§R11.3).
+
+use std::{
+    collections::HashMap,
+    fmt::{self, Write as _},
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use tokio::task::spawn_blocking;
+
+use dsgw_smpp_codec::{
+    Command, CommandId, CommandStatus, DeliverSm, EncodeOptions, Header, KnownCommand, KnownStatus,
+    Pdu, esm_message_type,
+};
+use dsgw_sms::{SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be, sanitize_for_telegram};
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
+    InboundState, KeyRing, ReceiptRecord, ReceiptState, StoreError, StoreHandle, INBOUND_TABLE,
+    open_envelope_for_test,
+};
+use dsgw_telegram::Clock;
+use redb::{ReadableDatabase as _, ReadableTable as _};
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
+use tokio::{sync::mpsc, time::sleep};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use core::str::FromStr as _;
 
 use crate::{
-    config::{LineId, TgUserId, ValidConfig},
-    model::Destination,
+    config::{Dc0Alphabet, InboundLineResolution, LineId, TgUserId, ValidConfig},
+    messenger::{Messenger, TopicId},
+    transport_smpp::session_state_name,
+    model::{
+        DestinationKey,
+        AckHandle, ChatMode, DeliverError, Destination, InboundRender, RawDeliver, TransportEvent,
+    },
+    paused::PausedDestinations,
+    wake::DlrWake,
 };
 
 /// The inbound routing decision (plan §R6.3).
@@ -67,4 +114,1408 @@ pub fn route_inbound(
         destination: destination.clone(),
         owner,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Store port (the pipeline's store seam, injectable for the failure tests).
+// ---------------------------------------------------------------------------
+
+/// The store port of the inbound pipeline (todo 28): the writer command
+/// surface plus the read handles, so a test can inject a failing store.
+pub trait StorePort: Send + Sync + fmt::Debug {
+    /// Sends one store command and awaits the reply.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>>;
+
+    /// The database (for the read-only scans of the delivery worker).
+    fn database(&self) -> &Arc<Mutex<redb::Database>>;
+
+    /// The keys.
+    fn keyring(&self) -> &Arc<KeyRing>;
+}
+
+impl StorePort for StoreHandle {
+    #[inline]
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        Box::pin(Self::send(self, command))
+    }
+
+    #[inline]
+    fn database(&self) -> &Arc<Mutex<redb::Database>> {
+        Self::db(self)
+    }
+
+    #[inline]
+    fn keyring(&self) -> &Arc<KeyRing> {
+        Self::keyring(self)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time source (the injected clock mapped onto jiff timestamps).
+// ---------------------------------------------------------------------------
+
+/// A jiff timestamp source over the injected [`Clock`] (todo 28).
+///
+/// The monotonic clock is anchored to a jiff timestamp once, so paused-time
+/// tests advance the store's `received_at` and the reassembly cutoff
+/// together.
+#[derive(Clone)]
+pub struct TimeSource {
+    /// The injected clock.
+    clock: Arc<dyn Clock>,
+    /// The anchor instant.
+    origin_instant: Instant,
+    /// The anchor timestamp.
+    origin_jiff: Timestamp,
+}
+
+impl fmt::Debug for TimeSource {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TimeSource")
+    }
+}
+
+impl TimeSource {
+    /// Anchors `clock` at "now".
+    #[must_use]
+    #[inline]
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let now = clock.now();
+        Self {
+            clock,
+            origin_instant: now,
+            origin_jiff: Timestamp::now(),
+        }
+    }
+
+    /// The current timestamp.
+    #[must_use]
+    #[inline]
+    pub fn now(&self) -> Timestamp {
+        let elapsed = self.clock.now().saturating_duration_since(self.origin_instant);
+        let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
+        self.origin_jiff
+            .checked_add(SignedDuration::from_secs(secs))
+            .unwrap_or(self.origin_jiff)
+    }
+
+    /// The injected clock.
+    #[must_use]
+    #[inline]
+    pub const fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User-data decoding (§R4.10).
+// ---------------------------------------------------------------------------
+
+/// The decoded user data of an inbound PDU (§R4.10).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Decoded {
+    /// Decodable text.
+    Text(String),
+    /// 8-bit binary: `[binary SMS, N bytes]`.
+    Binary(usize),
+    /// Unsupported `data_coding`: `[unsupported data_coding 0xNN, N bytes]`.
+    Unsupported(u8, usize),
+}
+
+impl Decoded {
+    /// The rendered marker text of a binary or unsupported payload.
+    #[must_use]
+    #[inline]
+    pub fn marker(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Binary(len) => format!("[binary SMS, {len} bytes]"),
+            Self::Unsupported(coding, len) => {
+                format!("[unsupported data_coding {coding:#04x}, {len} bytes]")
+            }
+        }
+    }
+
+    /// Whether the payload decoded to text.
+    #[must_use]
+    #[inline]
+    pub const fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_))
+    }
+}
+
+/// Decodes the user data of an inbound PDU under its `data_coding`
+/// (§R4.10, S5 section 4.7.7 Table 4-46).
+///
+/// `0x00`-`0x0E` match exactly (never mask `0x00`-`0xBF`); `0xC0`-`0xDF` are
+/// GSM 7-bit; `0xE0`-`0xEF` are UCS-2; `0xF0`-`0xFF` split on bit 2 (clear =
+/// GSM 7-bit, set = 8-bit binary); every other value is unsupported.
+#[must_use]
+#[inline]
+pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> Decoded {
+    let len = user_data.len();
+    match data_coding {
+        0x00 => match dc0 {
+            Dc0Alphabet::Gsm7Unpacked | Dc0Alphabet::Gsm7Packed => {
+                Decoded::Text(decode_unpacked(user_data))
+            }
+            Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
+        },
+        0x01 => Decoded::Text(decode_ia5(user_data)),
+        0x02 | 0x04 => Decoded::Binary(len),
+        0x03 => Decoded::Text(decode_latin1(user_data)),
+        0x08 | 0xE0..=0xEF => match decode_utf16be(user_data) {
+            Ok(text) => Decoded::Text(text),
+            Err(_err) => Decoded::Unsupported(data_coding, len),
+        },
+        0x05..=0x07 | 0x09..=0x0E | 0x10..=0xBF | 0x0F => {
+            Decoded::Unsupported(data_coding, len)
+        }
+        0xC0..=0xDF => Decoded::Text(decode_unpacked(user_data)),
+        0xF0..=0xFF => {
+            if data_coding & 0x04 == 0 {
+                Decoded::Text(decode_unpacked(user_data))
+            } else {
+                Decoded::Binary(len)
+            }
+        }
+    }
+}
+
+/// The line id or the empty string (the store's line field is a `String`).
+#[must_use]
+#[inline]
+fn line_id_or_empty(line: Option<&LineId>) -> &str {
+    line.map_or("", LineId::as_str)
+}
+
+// ---------------------------------------------------------------------------
+// Line resolution (decision 0001).
+// ---------------------------------------------------------------------------
+
+/// Resolves the line an inbound PDU arrived on (decision 0001):
+/// `only-line` when exactly one line is configured, `destination-addr`
+/// matches `line.msisdn`, `tlv` matches the configured vendor TLV tag.
+#[must_use]
+#[inline]
+pub fn resolve_line(config: &ValidConfig, pdu: &DeliverSm) -> Option<LineId> {
+    let destination = String::from_utf8_lossy(&pdu.fields.destination_addr).into_owned();
+    match config.gateway.inbound_line_resolution {
+        InboundLineResolution::OnlyLine => {
+            if config.lines.len() == 1 {
+                config.lines.first().map(|line| line.id.clone())
+            } else {
+                None
+            }
+        }
+        InboundLineResolution::DestinationAddr => config
+            .lines
+            .iter()
+            .find(|line| {
+                line.msisdn
+                    .as_deref()
+                    .is_some_and(|msisdn| msisdn == destination)
+            })
+            .map(|line| line.id.clone()),
+        InboundLineResolution::Tlv => {
+            let tag = config.gateway.inbound_line_tlv?;
+            pdu.tlvs
+                .iter()
+                .find(|tlv| tlv.tag_raw() == tag)
+                .and_then(|tlv| {
+                    let value = String::from_utf8_lossy(&tlv.value).into_owned();
+                    value.parse::<LineId>().ok()
+                })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The inbound pipeline.
+// ---------------------------------------------------------------------------
+
+/// The inbound pipeline error (todo 28).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum InboundError {
+    /// A store failure.
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    /// A messenger failure.
+    #[error("messenger: {0}")]
+    Messenger(String),
+}
+
+/// The inbound pipeline (todo 28, plan §R4.10-§R4.14, §R6.3).
+///
+/// Consumes [`TransportEvent::Deliver`], classifies and decodes each PDU,
+/// records it in one store transaction and acks according to the outcome
+/// (§R4.13: never ack before the commit).
+pub struct InboundPipeline {
+    /// The store.
+    store: Arc<dyn StorePort>,
+    /// The validated config.
+    config: Arc<ValidConfig>,
+    /// The messenger (the quarantine notice, §R7.3).
+    messenger: Arc<dyn Messenger>,
+    /// The paused destinations.
+    paused: PausedDestinations,
+    /// The DLR wake.
+    dlr_wake: DlrWake,
+    /// The time source.
+    time: TimeSource,
+}
+
+impl fmt::Debug for InboundPipeline {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InboundPipeline")
+    }
+}
+
+impl InboundPipeline {
+    /// The paused destinations.
+    #[must_use]
+    #[inline]
+    pub const fn paused(&self) -> &PausedDestinations {
+        &self.paused
+    }
+
+    /// Builds a pipeline.
+    #[must_use]
+    #[inline]
+    pub fn new(
+        store: Arc<dyn StorePort>,
+        config: Arc<ValidConfig>,
+        messenger: Arc<dyn Messenger>,
+        paused: PausedDestinations,
+        dlr_wake: DlrWake,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            time: TimeSource::new(clock),
+        }
+    }
+
+    /// Runs the inbound pipeline until `cancel` (todo 28).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the pipeline errors (the store and the messenger).
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pipeline's seams are injected individually (plan §R19)"
+    )]
+    pub async fn run(
+        transport_events: mpsc::Receiver<TransportEvent>,
+        store: Arc<dyn StorePort>,
+        config_view: Arc<ValidConfig>,
+        messenger: Arc<dyn Messenger>,
+        paused: PausedDestinations,
+        dlr_wake: DlrWake,
+        clock: Arc<dyn Clock>,
+        cancel: CancellationToken,
+    ) -> Result<(), InboundError> {
+        let pipeline = Self::new(store, config_view, messenger, paused, dlr_wake, clock);
+        pipeline.run_loop(transport_events, cancel).await
+    }
+
+    /// The pipeline loop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the pipeline errors (the store and the messenger).
+    #[inline]
+    async fn run_loop(
+        &self,
+        mut transport_events: mpsc::Receiver<TransportEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), InboundError> {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break Ok(()),
+                event = transport_events.recv() => {
+                    match event {
+                        Some(TransportEvent::Deliver { raw, ack }) => {
+                            self.handle_deliver(*raw, &ack).await;
+                        }
+                        Some(TransportEvent::StateChanged(state)) => {
+                            let lines: Vec<&str> =
+                                self.config.lines.iter().map(|line| line.id.as_str()).collect();
+                            tracing::debug!(
+                                line = %lines.join(","),
+                                state = session_state_name(state),
+                                "inbound: transport state changed",
+                            );
+                        }
+                        None => break Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handles one inbound PDU (§R4.12, §R4.13).
+    #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the classification is one linear pass over the PDU (plan §R4.12)"
+    )]
+    async fn handle_deliver(&self, raw: RawDeliver, ack: &AckHandle) {
+        let pdu = &raw.pdu;
+        let line = resolve_line(&self.config, pdu);
+        let esm_class = pdu.fields.esm_class;
+        let message_type = esm_message_type(esm_class);
+        let received_at = self.time.now();
+
+        // SME ack (esm_class 0x08 / 0x10): ack only, never delivered (§R4.12).
+        if message_type == 0x08 || message_type == 0x10 {
+            tracing::debug!(
+                line = line_id_or_empty(line.as_ref()),
+                "inbound: SME acknowledgement",
+            );
+            ack.ok();
+            return;
+        }
+
+        // Receipt (esm_class 0x04 MC delivery receipt, 0x20 intermediate).
+        if message_type == 0x04 || message_type == 0x20 {
+            let state = if message_type == 0x20 {
+                ReceiptState::EnRoute
+            } else {
+                receipt_state_from_tlvs(pdu)
+            };
+            let request = DeliverRequest {
+                line: line_id_or_empty(line.as_ref()).to_owned(),
+                source: c_octet(&pdu.fields.source_addr),
+                destination: c_octet(&pdu.fields.destination_addr),
+                data_coding: pdu.fields.data_coding,
+                esm_class,
+                udh_ref: None,
+                udh_total: None,
+                udh_seq: None,
+                user_data: pdu.fields.short_message.to_vec(),
+                text: None,
+                receipt: Some(ReceiptRecord {
+                    schema: dsgw_store::SCHEMA_VERSION,
+                    state,
+                    err: None,
+                    network_error_code: None,
+                    received_at,
+                }),
+                raw_pdu: None,
+                quarantine_reason: None,
+                backlog_max: u64::from(self.config.limits.inbound_backlog_max),
+                dedup_ttl_secs: self.config.limits.dedup_ttl.as_secs(),
+                received_at,
+                segments_missing: None,
+            };
+            match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+                Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored)) => {
+                    self.dlr_wake.notify_one();
+                    ack.ok();
+                }
+                Ok(_) => ack.ok(),
+                Err(_err) => ack.temp_error(),
+            }
+            return;
+        }
+
+        // Unsupported esm_class: quarantine (§R4.12).
+        if message_type != 0x00 {
+            self.quarantine(&raw, line.as_ref(), "unsupported-esm-class", received_at, ack)
+                .await;
+            return;
+        }
+
+        // An unresolvable line: quarantine `unknown-line` (§R6.3, fail
+        // closed, never delivered).
+        if line.is_none() {
+            self.quarantine(&raw, line.as_ref(), "unknown-line", received_at, ack)
+                .await;
+            return;
+        }
+
+        // Mobile-originated: decode (§R4.10, §R5). esm_class 0x40 is the
+        // UDHI bit (a concatenated message), not a message type: the
+        // `esm_message_type` mask (0x3C) never sees it.
+        let (udh_ref, udh_total, udh_seq, user_data) = split_udh(pdu);
+        let decoded = decode_user_data(
+            pdu.fields.data_coding,
+            self.config.gateway.dc0_alphabet,
+            &user_data,
+        );
+        let text = match &decoded {
+            Decoded::Text(text) => Some(text.clone()),
+            Decoded::Binary(_) | Decoded::Unsupported(_, _) => None,
+        };
+
+        // Undecodable: quarantine (§R7.3). The owner notice is posted by the
+        // caller (the pipeline's `quarantine` path).
+        if text.is_none() && udh_ref.is_none() {
+            self.quarantine(&raw, line.as_ref(), "undecodable", received_at, ack)
+                .await;
+            return;
+        }
+
+        let request = DeliverRequest {
+            line: line_id_or_empty(line.as_ref()).to_owned(),
+            source: c_octet(&pdu.fields.source_addr),
+            destination: c_octet(&pdu.fields.destination_addr),
+            data_coding: pdu.fields.data_coding,
+            esm_class,
+            udh_ref,
+            udh_total,
+            udh_seq,
+            user_data: user_data.clone(),
+            text,
+            receipt: None,
+            raw_pdu: None,
+            quarantine_reason: None,
+            backlog_max: u64::from(self.config.limits.inbound_backlog_max),
+            dedup_ttl_secs: self.config.limits.dedup_ttl.as_secs(),
+            received_at,
+            segments_missing: None,
+        };
+
+        match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+            Ok(CommandResult::Deliver(DeliverOutcome::Stored(row_id))) => {
+                tracing::info!(
+                    line = line_id_or_empty(line.as_ref()),
+                    %row_id,
+                    "inbound: stored",
+                );
+                ack.ok();
+            }
+            Ok(CommandResult::Deliver(DeliverOutcome::Duplicate)) => {
+                tracing::debug!(
+                    line = line_id_or_empty(line.as_ref()),
+                    "inbound: duplicate within the dedup TTL",
+                );
+                ack.ok();
+            }
+            Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
+                tracing::error!(
+                    line = line_id_or_empty(line.as_ref()),
+                    "inbound: backlog full",
+                );
+                ack.temp_error();
+            }
+            Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending)) => {
+                ack.ok();
+                self.complete_reassembly(&raw, line.as_ref(), received_at).await;
+            }
+            Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored)) => {
+                self.dlr_wake.notify_one();
+                ack.ok();
+            }
+            Ok(CommandResult::Deliver(
+                DeliverOutcome::ReassemblyComplete(_)
+                | DeliverOutcome::Quarantined(_)
+                | DeliverOutcome::Acknowledged,
+            )) => ack.ok(),
+            Ok(_) => ack.ok(),
+            Err(_err) => ack.temp_error(),
+        }
+    }
+
+    /// Quarantines an undecodable or unsupported PDU (§R7.3).
+    #[inline]
+    async fn quarantine(
+        &self,
+        raw: &RawDeliver,
+        line: Option<&LineId>,
+        reason: &str,
+        received_at: Timestamp,
+        ack: &AckHandle,
+    ) {
+        let frame = encode_deliver_frame(&raw.pdu);
+        let request = DeliverRequest {
+            line: line_id_or_empty(line).to_owned(),
+            source: c_octet(&raw.pdu.fields.source_addr),
+            destination: c_octet(&raw.pdu.fields.destination_addr),
+            data_coding: raw.pdu.fields.data_coding,
+            esm_class: raw.pdu.fields.esm_class,
+            udh_ref: None,
+            udh_total: None,
+            udh_seq: None,
+            user_data: raw.pdu.fields.short_message.to_vec(),
+            text: None,
+            receipt: None,
+            raw_pdu: Some(frame),
+            quarantine_reason: Some(reason.to_owned()),
+            backlog_max: u64::from(self.config.limits.inbound_backlog_max),
+            dedup_ttl_secs: self.config.limits.dedup_ttl.as_secs(),
+            received_at,
+            segments_missing: None,
+        };
+        match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+            Ok(CommandResult::Deliver(DeliverOutcome::Quarantined(row_id))) => {
+                tracing::error!(
+                    line = line_id_or_empty(line),
+                    %row_id,
+                    reason,
+                    "inbound: quarantined",
+                );
+                // The owner notice (§R7.3): "An SMS could not be decoded
+                // (stored for diagnosis, id <uuid>)".
+                if let Some(notice_line) = line {
+                    let _notice = quarantine_notice(
+                        Arc::clone(&self.messenger),
+                        Arc::clone(&self.config),
+                        notice_line,
+                        row_id,
+                    )
+                    .await;
+                }
+                ack.ok();
+            }
+            Ok(_) => ack.ok(),
+            Err(_err) => ack.temp_error(),
+        }
+    }
+
+    /// Completes a reassembly group once every part has arrived (§R5.5).
+    #[inline]
+    async fn complete_reassembly(
+        &self,
+        raw: &RawDeliver,
+        line: Option<&LineId>,
+        received_at: Timestamp,
+    ) {
+        let (Some(udh_ref), Some(total), Some(_seq)) = (
+            udh_ref_of(raw),
+            udh_total_of(raw),
+            udh_seq_of(raw),
+        ) else {
+            return;
+        };
+        if total <= 1 {
+            return;
+        }
+        let Some(reassembly_line) = line else { return };
+        let source = c_octet(&raw.pdu.fields.source_addr);
+        let peek = self
+            .store
+            .send(StoreCommand::ReassemblyPeek {
+                line: reassembly_line.as_str().to_owned(),
+                source: source.clone(),
+                reference: udh_ref,
+                total,
+            })
+            .await;
+        let Ok(CommandResult::ReassemblyGroup(parts)) = peek else {
+            return;
+        };
+        if u16::try_from(parts.len()).unwrap_or(0) != total {
+            return;
+        }
+        self.store_group(reassembly_line, &source, udh_ref, total, received_at)
+            .await;
+    }
+
+    /// Takes a reassembly group, joins and decodes it, stores the message.
+    #[inline]
+    async fn store_group(
+        &self,
+        line: &LineId,
+        source: &str,
+        reference: u16,
+        total: u16,
+        received_at: Timestamp,
+    ) {
+        let taken = self
+            .store
+            .send(StoreCommand::TakeReassemblyGroup {
+                line: line.as_str().to_owned(),
+                source: source.to_owned(),
+                reference,
+                total,
+            })
+            .await;
+        let Ok(CommandResult::ReassemblyGroup(parts)) = taken else {
+            return;
+        };
+        if parts.is_empty() {
+            return;
+        }
+        let Some(first) = parts.first() else {
+            return;
+        };
+        let data_coding = first.data_coding;
+        let joined: Vec<u8> = parts.iter().flat_map(|part| part.user_data.clone()).collect();
+        let decoded = decode_user_data(data_coding, self.config.gateway.dc0_alphabet, &joined);
+        let text = match &decoded {
+            Decoded::Text(text) => Some(text.clone()),
+            Decoded::Binary(_) | Decoded::Unsupported(_, _) => Some(decoded.marker()),
+        };
+        // The group is complete: `parts.len() == total`, so nothing is
+        // missing. The partial path (the timeout ticker) sets the marker.
+        let missing = if parts.len() == usize::from(total) {
+            None
+        } else {
+            let missing_count = total.saturating_sub(u16::try_from(parts.len()).unwrap_or(0));
+            Some((u32::from(missing_count), u32::from(total)))
+        };
+        let request = DeliverRequest {
+            line: line.as_str().to_owned(),
+            source: source.to_owned(),
+            destination: String::new(),
+            data_coding,
+            esm_class: 0x40,
+            udh_ref: Some(reference),
+            udh_total: Some(total),
+            udh_seq: None,
+            user_data: joined,
+            text,
+            receipt: None,
+            raw_pdu: None,
+            quarantine_reason: None,
+            backlog_max: u64::from(self.config.limits.inbound_backlog_max),
+            dedup_ttl_secs: self.config.limits.dedup_ttl.as_secs(),
+            received_at,
+            segments_missing: missing,
+        };
+        let _result = self
+            .store
+            .send(StoreCommand::RecordDeliver { delivery: request })
+            .await;
+    }
+}
+
+/// Reads the UDH reference of a raw PDU (for the reassembly completion).
+#[inline]
+fn udh_ref_of(raw: &RawDeliver) -> Option<u16> {
+    udh_fields(raw).map(|(reference, _, _)| reference)
+}
+
+/// Reads the UDH total of a raw PDU.
+#[inline]
+fn udh_total_of(raw: &RawDeliver) -> Option<u16> {
+    udh_fields(raw).map(|(_, total, _)| total)
+}
+
+/// Reads the UDH sequence of a raw PDU.
+#[inline]
+fn udh_seq_of(raw: &RawDeliver) -> Option<u16> {
+    udh_fields(raw).map(|(_, _, seq)| seq)
+}
+
+/// The `(reference, total, seq)` of a raw PDU's UDH or SAR TLVs.
+#[inline]
+fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
+    let pdu = &raw.pdu;
+    // UDH: esm_class UDHI bit; the concat element is IEI 0x00 (5 octets:
+    // IEI, length, reference, total, sequence) or IEI 0x08 (6 octets: the
+    // reference is 16-bit).
+    if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
+        && pdu.fields.short_message.len() >= 5
+    {
+        let udh_bytes = &pdu.fields.short_message;
+        let (Some(&iei), Some(&r2), Some(&r3), Some(&r4), Some(&r5)) = (
+            udh_bytes.first(),
+            udh_bytes.get(2),
+            udh_bytes.get(3),
+            udh_bytes.get(4),
+            udh_bytes.get(5),
+        ) else {
+            return None;
+        };
+        return match iei {
+            0x00 if udh_bytes.len() >= 5 => {
+                Some((u16::from(r2), u16::from(r3), u16::from(r4)))
+            }
+            0x08 if udh_bytes.len() >= 6 => Some((
+                (u16::from(r2) << 8) | u16::from(r3),
+                u16::from(r4),
+                u16::from(r5),
+            )),
+            _ => None,
+        };
+    }
+    // SAR TLVs.
+    let reference = pdu
+        .tlvs
+        .iter()
+        .find_map(|tlv| tlv.sar_msg_ref_num().ok())?;
+    let total = u16::from(
+        pdu.tlvs
+            .iter()
+            .find_map(|tlv| tlv.sar_total_segments().ok())?,
+    );
+    let seq = u16::from(
+        pdu.tlvs
+            .iter()
+            .find_map(|tlv| tlv.sar_segment_seqnum().ok())?,
+    );
+    Some((reference, total, seq))
+}
+
+/// Splits the UDH (or SAR) from the user data of a `deliver_sm`.
+#[inline]
+fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>) {
+    if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
+        && pdu.fields.short_message.len() >= 5
+    {
+        let udh = &pdu.fields.short_message;
+        let (Some(&iei), Some(&r2), Some(&r3), Some(&r4), Some(&r5)) = (
+            udh.first(),
+            udh.get(2),
+            udh.get(3),
+            udh.get(4),
+            udh.get(5),
+        ) else {
+            return (None, None, None, pdu.fields.short_message.to_vec());
+        };
+        let (reference, total, seq, skip) = match iei {
+            0x00 if udh.len() >= 5 => (u16::from(r2), u16::from(r3), u16::from(r4), 5_usize),
+            0x08 if udh.len() >= 6 => (
+                (u16::from(r2) << 8_u16) | u16::from(r3),
+                u16::from(r4),
+                u16::from(r5),
+                6_usize,
+            ),
+            _ => return (None, None, None, pdu.fields.short_message.to_vec()),
+        };
+        let rest = pdu.fields.short_message.split_at(skip).1.to_vec();
+        return (Some(reference), Some(total), Some(seq), rest);
+    }
+    let reference = pdu.tlvs.iter().find_map(|tlv| tlv.sar_msg_ref_num().ok());
+    let total = pdu
+        .tlvs
+        .iter()
+        .find_map(|tlv| tlv.sar_total_segments().ok())
+        .map(u16::from);
+    let seq = pdu
+        .tlvs
+        .iter()
+        .find_map(|tlv| tlv.sar_segment_seqnum().ok())
+        .map(u16::from);
+    (reference, total, seq, pdu.fields.short_message.to_vec())
+}
+
+/// The receipt state from the `message_state` TLV (§R4.12, Table 4-50).
+fn receipt_state_from_tlvs(pdu: &DeliverSm) -> ReceiptState {
+    let state = pdu
+        .tlvs
+        .iter()
+        .find_map(|tlv| tlv.message_state().ok())
+        .unwrap_or(7_u8);
+    match state {
+        0 | 1 => ReceiptState::EnRoute,
+        2 => ReceiptState::Delivered,
+        3 | 4 | 5 | 8 | 9 => ReceiptState::Failed,
+        6 => ReceiptState::Accepted,
+        _ => ReceiptState::ReportUnknown,
+    }
+}
+
+/// The C-Octet string of an address field (NUL-trimmed).
+fn c_octet(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim_end_matches('\u{00}')
+        .to_owned()
+}
+
+/// Encodes a `deliver_sm` into its wire frame (the quarantine raw PDU).
+fn encode_deliver_frame(pdu: &DeliverSm) -> Vec<u8> {
+    let command = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::DeliverSm(pdu.clone()),
+    );
+    let mut out = bytes::BytesMut::new();
+    let _encoded = dsgw_smpp_codec::encode_pdu(&command, &mut out, EncodeOptions::no_tlvs());
+    out.to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// The delivery worker.
+// ---------------------------------------------------------------------------
+
+/// The delivery worker (todo 28, §R6.6, §R5.7, §R6.3, §R7.3).
+///
+/// Loads `Stored` rows, renders them, resolves the destination, calls
+/// [`Messenger::deliver`] (forum: `ensure_topic` first), records the message
+/// ids, maps the Telegram message, deletes the body and sets `Delivered`.
+/// Retryable errors back off 2s..10min via the clock; a paused destination
+/// holds the row.
+pub struct DeliveryWorker {
+    /// The store.
+    store: Arc<dyn StorePort>,
+    /// The validated config.
+    config: Arc<ValidConfig>,
+    /// The messenger.
+    messenger: Arc<dyn Messenger>,
+    /// The paused destinations.
+    paused: PausedDestinations,
+    /// The time source.
+    time: TimeSource,
+    /// The per-row retry attempts (the backoff schedule).
+    attempts: Arc<Mutex<HashMap<Uuid, u32>>>,
+}
+
+impl fmt::Debug for DeliveryWorker {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeliveryWorker")
+    }
+}
+
+impl DeliveryWorker {
+    /// Builds a worker.
+    #[must_use]
+    #[inline]
+    pub fn new(
+        store: Arc<dyn StorePort>,
+        config: Arc<ValidConfig>,
+        messenger: Arc<dyn Messenger>,
+        paused: PausedDestinations,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            store,
+            config,
+            messenger,
+            paused,
+            time: TimeSource::new(clock),
+            attempts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Runs the delivery worker until `cancel` (todo 28).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the worker errors (the store and the messenger).
+    #[inline]
+    pub async fn run(
+        store: Arc<dyn StorePort>,
+        config: Arc<ValidConfig>,
+        messenger: Arc<dyn Messenger>,
+        paused: PausedDestinations,
+        clock: Arc<dyn Clock>,
+        cancel: CancellationToken,
+    ) -> Result<(), InboundError> {
+        let worker = Self::new(store, config, messenger, paused, clock);
+        worker.run_loop(cancel).await
+    }
+
+    /// The worker loop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the worker errors (the store and the messenger).
+    #[inline]
+    async fn run_loop(&self, cancel: CancellationToken) -> Result<(), InboundError> {
+        // Startup recovery: rows left in `Delivering` go back to `Stored`
+        // (§R7.3, test (k)).
+        let _recovered = self
+            .store
+            .send(StoreCommand::RecoverDelivering)
+            .await
+            .unwrap_or(CommandResult::RecoverDelivering(0));
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break Ok(()),
+                () = sleep(WORKER_TICK) => {
+                    self.drain_once().await;
+                }
+            }
+        }
+    }
+
+    /// One delivery pass.
+    #[inline]
+    async fn drain_once(&self) {
+        let Ok(rows) = self.read_inbound_rows().await else {
+            return;
+        };
+        for (id, record) in rows {
+            self.deliver_row(id, &record).await;
+        }
+    }
+
+    /// Reads every inbound row.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    #[inline]
+    async fn read_inbound_rows(&self) -> Result<Vec<(Uuid, InboundRecord)>, StoreError> {
+        let db = Arc::clone(self.store.database());
+        let keyring = Arc::clone(self.store.keyring());
+        spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = guard.begin_read()?;
+            let table = txn.open_table(INBOUND_TABLE)?;
+            let mut rows = Vec::new();
+            for entry in table.range(..)? {
+                let (key, value) = entry?;
+                let id = Uuid::from_slice(key.value().as_ref())
+                    .map_err(StoreError::Uuid)?;
+                let plaintext: Vec<u8> = open_envelope_for_test(
+                    &keyring,
+                    "inbound",
+                    id.as_bytes(),
+                    value.value(),
+                )?;
+                let record: InboundRecord = postcard::from_bytes(&plaintext)?;
+                rows.push((id, record));
+            }
+            drop(guard);
+            Ok(rows)
+        })
+        .await
+        .map_err(|err| StoreError::Writer(err.to_string()))?
+    }
+
+    /// Delivers one inbound row.
+    #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the delivery path is one linear pass: resolve, render, deliver, record"
+    )]
+    async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
+        let state = record.state;
+        if state == InboundState::Delivered {
+            return;
+        }
+        if state == InboundState::Held {
+            // Held rows resume once the destination is unpaused.
+            if let Ok(line) = record.line.parse::<LineId>() {
+                let held_owner = self.owner_of(&record.line, &record.source).await;
+                if let Some(owner) = held_owner {
+                    let held_key = destination_key(&self.config, owner, &line);
+                    if let Some(key) = held_key {
+                        if !self.paused.is_paused(&key) {
+                            let _mark = self
+                                .store
+                                .send(StoreCommand::MarkInbound {
+                                    id,
+                                    from: vec![InboundState::Held],
+                                    to: InboundState::Stored,
+                                    retry_at: None,
+                                    tg_ids: Vec::new(),
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+        if state != InboundState::Stored {
+            return;
+        }
+        // Retry backoff (§R7.3).
+        if let Some(retry_at) = record.retry_at
+            && retry_at > self.time.now()
+        {
+            return;
+        }
+        let Ok(line) = record.line.parse::<LineId>() else {
+            return;
+        };
+        // Resolve the conversation and the destination (§R6.3).
+        let default_owner = self
+            .config
+            .line(&line)
+            .map_or(0_i64, |line_config| line_config.owner.get());
+        let conversation = self
+            .store
+            .send(StoreCommand::ResolveConversation {
+                line: record.line.clone(),
+                remote: record.source.clone(),
+                owner: default_owner,
+            })
+            .await;
+        let owner = match &conversation {
+            Ok(CommandResult::Conversation(resolved)) => resolved.owner,
+            _ => default_owner,
+        };
+        let history_opt_in = matches!(
+            &conversation,
+            Ok(CommandResult::Conversation(resolved)) if resolved.history_opt_in
+        );
+        let Routing::Deliver {
+            destination,
+            owner: _owner,
+        } = route_inbound(&self.config, &line, TgUserId::from_str(&owner.to_string()).ok())
+        else {
+            return;
+        };
+        // Paused destination: hold the row (§R6.8).
+        if self.paused.is_paused(&destination.key()) {
+            let _mark = self
+                .store
+                .send(StoreCommand::MarkInbound {
+                    id,
+                    from: vec![InboundState::Stored],
+                    to: InboundState::Held,
+                    retry_at: None,
+                    tg_ids: Vec::new(),
+                })
+                .await;
+            return;
+        }
+        // Render (§R6.6, §R5.7).
+        let render = self.render(record, &line);
+        // Forum: ensure the topic first (§R6.6).
+        if destination.mode == ChatMode::Forum {
+            let _topic: Result<TopicId, DeliverError> = self
+                .messenger
+                .ensure_topic(destination.chat_id, render.topic_name.clone())
+                .await;
+        }
+        let _mark = self
+            .store
+            .send(StoreCommand::MarkInbound {
+                id,
+                from: vec![InboundState::Stored],
+                to: InboundState::Delivering,
+                retry_at: None,
+                tg_ids: Vec::new(),
+            })
+            .await;
+        match self
+            .messenger
+            .deliver(destination.clone(), render.clone())
+            .await
+        {
+            Ok(ids) => {
+                let _delivered = self
+                    .store
+                    .send(StoreCommand::MarkInbound {
+                        id,
+                        from: vec![InboundState::Delivering],
+                        to: InboundState::Delivered,
+                        retry_at: None,
+                        tg_ids: vec![i64::from(ids.message_id)],
+                    })
+                    .await;
+                let _map = self
+                    .store
+                    .send(StoreCommand::MapTgMessage {
+                        chat: ids.chat_id,
+                        msg_id: i64::from(ids.message_id),
+                        conversation: conversation_key(&record.line, &record.source),
+                    })
+                    .await;
+                if !history_opt_in {
+                    let _delete = self
+                        .store
+                        .send(StoreCommand::DeleteInboundBody { id })
+                        .await;
+                }
+                let _removed: Option<u32> = self
+                    .attempts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+            }
+            Err(_err) => {
+                // Retryable: exponential backoff 2s..10min via the clock
+                // (§R7.3, test (h)).
+                let attempt = {
+                    let mut attempts =
+                        self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+                    let previous = attempts.get(&id).copied().unwrap_or(0_u32);
+                    let attempt = previous.saturating_add(1_u32);
+                    let _inserted: Option<u32> = attempts.insert(id, attempt);
+                    attempt
+                };
+                let backoff = backoff_duration(attempt);
+                let now = self.time.clock().now();
+                let deadline = now
+                    .checked_add(backoff)
+                    .unwrap_or(now);
+                self.time.clock().sleep(deadline);
+                // The retry time is the sleep target: after the clock sleep
+                // the row is due again (§R7.3).
+                let retry_at = self.time.now();
+                let _stored = self
+                    .store
+                    .send(StoreCommand::MarkInbound {
+                        id,
+                        from: vec![InboundState::Delivering],
+                        to: InboundState::Stored,
+                        retry_at: Some(retry_at),
+                        tg_ids: Vec::new(),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// The conversation owner of `(line, source)`.
+    async fn owner_of(&self, line: &str, source: &str) -> Option<i64> {
+        let conversation = self
+            .store
+            .send(StoreCommand::ResolveConversation {
+                line: line.to_owned(),
+                remote: source.to_owned(),
+                owner: 0_i64,
+            })
+            .await
+            .ok()?;
+        match conversation {
+            CommandResult::Conversation(resolved) => Some(resolved.owner),
+            CommandResult::ReassemblyGroup(_)
+            | CommandResult::ReassemblyGroups(_)
+            | CommandResult::IngestUpdate
+            | CommandResult::Transition(_)
+            | CommandResult::SegmentResult
+            | CommandResult::Deliver(_)
+            | CommandResult::ApplyReceipt(_)
+            | CommandResult::ExpirePendingDlr(_)
+            | CommandResult::MarkInbound(_)
+            | CommandResult::RecoverDelivering(_)
+            | CommandResult::PersistThrottleResume
+            | CommandResult::RecordMessageIds
+            | CommandResult::MapTgMessage
+            | CommandResult::MapTgTopic
+            | CommandResult::AckTgOutbox
+            | CommandResult::CheckAndIncrement(_)
+            | CommandResult::NextUdh8Ref(_)
+            | CommandResult::NextUdh16Ref(_)
+            | CommandResult::RecordHistoryIfOptedIn
+            | CommandResult::Sweep(_)
+            | CommandResult::DeleteInboundBody
+            | CommandResult::Shutdown => None,
+        }
+    }
+
+    /// Renders one inbound row (§R6.6, §R5.7).
+    #[inline]
+    fn render(&self, record: &InboundRecord, line: &LineId) -> InboundRender {
+        let line_config = self.config.line(line);
+        let label = line_config.map_or("", |found| found.label.as_str());
+        let port = line_config.map_or(0_u32, |found| found.port.get());
+        let sender = record.source.clone();
+        let received = format_received(record.created_at, DISPLAY_TIME_ZONE);
+        let sanitized = sanitize_for_telegram(&record.text);
+        let mut header = format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n");
+        if let Some((missing, total)) = record.segments_missing {
+            let _written = header.write_fmt(format_args!(
+                "[segments missing: {missing}/{total}]\n"
+            ));
+        }
+        header.push('\n');
+        let text = format!("{header}{sanitized}");
+        let topic_name: String = sender.chars().take(128).collect();
+        InboundRender {
+            text: SmsText::new(text),
+            topic_name,
+            segments_missing: record.segments_missing,
+        }
+    }
+}
+
+/// The backoff duration of retry attempt `attempt` (§R7.3: 2s..10min).
+#[must_use]
+#[inline]
+pub fn backoff_duration(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1_u32).min(16_u32);
+    let millis = 2_000_u64.checked_shl(shift).unwrap_or(600_000_u64);
+    Duration::from_millis(millis.min(600_000_u64))
+}
+
+/// The conversation key bytes of `(line, remote)`.
+fn conversation_key(line: &str, remote: &str) -> Vec<u8> {
+    let mut key = line.as_bytes().to_vec();
+    key.push(0_u8);
+    key.extend_from_slice(remote.as_bytes());
+    key
+}
+
+/// The destination key of `(owner, line)`, when configured.
+#[inline]
+fn destination_key(
+    config: &ValidConfig,
+    owner: i64,
+    line: &LineId,
+) -> Option<DestinationKey> {
+    let user = TgUserId::from_str(&owner.to_string()).ok()?;
+    config.destination(user, line).map(Destination::key)
+}
+
+/// Formats a timestamp for the `Received:` header (§R6.6).
+#[inline]
+fn format_received(timestamp: Timestamp, display_time_zone: &str) -> String {
+    let zone = TimeZone::get(display_time_zone).unwrap_or(TimeZone::UTC);
+    let zoned = timestamp.to_zoned_datetime(zone);
+    zoned.strftime("%Y-%m-%d %H:%M:%S %Z").to_string()
+}
+
+// ---------------------------------------------------------------------------
+// The reassembly timeout ticker.
+// ---------------------------------------------------------------------------
+
+/// The reassembly timeout tick interval (§R5.5: every 30s).
+const REASSEMBLY_TICK: Duration = Duration::from_secs(30);
+
+/// The delivery worker's drain interval (§R7.3).
+const WORKER_TICK: Duration = Duration::from_millis(20);
+
+/// The default display time zone (§R6.6: `telegram.display_time_zone`,
+/// default UTC).
+const DISPLAY_TIME_ZONE: &str = "UTC";
+
+/// The reassembly timeout ticker (todo 28, §R5.5): every 30s (injected
+/// clock), delivers the partials of timed-out groups with the
+/// `[segments missing: k/n]` marker.
+///
+/// The ticker shares the pipeline's [`TimeSource`], so the cutoff and the
+/// parts' `received_at` live on one epoch (a paused-time test advances the
+/// injected clock and both move together).
+///
+/// # Errors
+///
+/// Propagates the store errors.
+#[inline]
+pub async fn reassembly_timeout_ticker(
+    store: Arc<dyn StorePort>,
+    time: TimeSource,
+    cancel: CancellationToken,
+) -> Result<(), InboundError> {
+    reassembly_timeout_ticker_with(store, time, Duration::from_secs(600), REASSEMBLY_TICK, cancel)
+        .await
+}
+
+/// The reassembly timeout ticker with an explicit timeout and tick interval.
+///
+/// # Errors
+///
+/// Propagates the store errors.
+#[inline]
+pub async fn reassembly_timeout_ticker_with(
+    store: Arc<dyn StorePort>,
+    time: TimeSource,
+    timeout: Duration,
+    tick: Duration,
+    cancel: CancellationToken,
+) -> Result<(), InboundError> {
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break Ok(()),
+            () = sleep(tick) => {
+                let timeout_secs = i64::try_from(timeout.as_secs()).unwrap_or(600_i64);
+                let now = time.now();
+                let cutoff = now
+                    .checked_sub(SignedDuration::from_secs(timeout_secs))
+                    .unwrap_or(now);
+                let result = store
+                    .send(StoreCommand::ReassemblyGroups { older_than: cutoff })
+                    .await;
+                if let Ok(CommandResult::ReassemblyGroups(timed_out)) = result {
+                    for group in timed_out {
+                        deliver_partial(&store, &time, group).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Delivers one timed-out partial group (§R5.5).
+#[inline]
+async fn deliver_partial(
+    store: &Arc<dyn StorePort>,
+    time: &TimeSource,
+    group: dsgw_store::ReassemblyGroup,
+) {
+    let Some(first) = group.parts.first() else {
+        return;
+    };
+    let data_coding = first.data_coding;
+    let joined: Vec<u8> = group.parts.iter().flat_map(|part| part.user_data.clone()).collect();
+    let received = group.oldest;
+    let missing_count = u16::try_from(group.parts.len()).unwrap_or(0);
+    let missing = group.total.saturating_sub(missing_count);
+    // Decode the joined user data (§R5.5): the partial is delivered with the
+    // `[segments missing: k/n]` marker, so the text must be present.
+    let text = decode_user_data(data_coding, Dc0Alphabet::Gsm7Unpacked, &joined).marker();
+    let request = DeliverRequest {
+        line: group.line.clone(),
+        source: group.source.clone(),
+        destination: String::new(),
+        data_coding,
+        esm_class: 0x40,
+        udh_ref: Some(group.reference),
+        udh_total: Some(group.total),
+        udh_seq: None,
+        user_data: joined,
+        text: Some(text),
+        receipt: None,
+        raw_pdu: None,
+        quarantine_reason: None,
+        backlog_max: 10_000_u64,
+        dedup_ttl_secs: 600_u64,
+        received_at: received,
+        segments_missing: Some((u32::from(missing), u32::from(group.total))),
+    };
+    let _result: Result<CommandResult, StoreError> = store
+        .send(StoreCommand::RecordDeliver { delivery: request })
+        .await;
+    // The time source is shared with the pipeline; the partial's
+    // `received_at` is the group's oldest part (§R5.5).
+    let _epoch = time.now();
+}
+
+// ---------------------------------------------------------------------------
+// The quarantine notice.
+// ---------------------------------------------------------------------------
+
+/// The quarantine notice to the line owner (todo 28, §R7.3):
+/// "An SMS could not be decoded (stored for diagnosis, id <uuid>)".
+///
+/// # Errors
+///
+/// Propagates the messenger errors.
+#[inline]
+pub async fn quarantine_notice(
+    messenger: Arc<dyn Messenger>,
+    config: Arc<ValidConfig>,
+    line: &LineId,
+    quarantine_id: Uuid,
+) -> Result<(), InboundError> {
+    let Some(line_config) = config.line(line) else {
+        return Ok(());
+    };
+    let owner = line_config.owner;
+    let Some(destination) = config.destination(owner, line) else {
+        return Ok(());
+    };
+    let text = SmsText::new(format!(
+        "An SMS could not be decoded (stored for diagnosis, id {quarantine_id})"
+    ));
+    messenger.reply(destination.chat_id, 0_i32, text, None);
+    Ok(())
 }

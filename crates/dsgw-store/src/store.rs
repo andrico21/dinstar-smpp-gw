@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     error::StoreError,
     keyring::KeyRing,
-    records::{InboundState, OutboundState, SCHEMA_VERSION},
+    records::{ConversationRecord, InboundState, OutboundState, SCHEMA_VERSION},
     tables::{
         DB_FILE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA, META_TABLE, open_key_check, seal_key_check,
     },
@@ -115,10 +115,33 @@ pub enum Command {
     },
     /// Recover Delivering rows at startup.
     RecoverDelivering,
-    /// Take a reassembly partial (§R8.6).
-    TakeReassemblyPartial {
-        /// The reassembly key.
-        key: Vec<u8>,
+    /// Peek at the parts of one reassembly group (§R5.5), read-only.
+    ReassemblyPeek {
+        /// The SIM line.
+        line: String,
+        /// The originating address.
+        source: String,
+        /// The concatenation reference.
+        reference: u16,
+        /// The declared total.
+        total: u16,
+    },
+    /// Take every part of one reassembly group (§R5.5), removing them.
+    TakeReassemblyGroup {
+        /// The SIM line.
+        line: String,
+        /// The originating address.
+        source: String,
+        /// The concatenation reference.
+        reference: u16,
+        /// The declared total.
+        total: u16,
+    },
+    /// List the reassembly groups whose oldest part is older than
+    /// `older_than` (§R5.5 timeout ticker).
+    ReassemblyGroups {
+        /// The timeout cutoff.
+        older_than: jiff::Timestamp,
     },
     /// Persist a throttle resume (§R7.1).
     PersistThrottleResume {
@@ -192,8 +215,40 @@ pub enum Command {
         /// The sweep policy.
         policy: SweepPolicy,
     },
+    /// Resolve or create one conversation (§R6.3): an existing
+    /// `(line, remote)` keeps its owner; a new one is owned by `owner`.
+    ResolveConversation {
+        /// The SIM line.
+        line: String,
+        /// The correspondent address.
+        remote: String,
+        /// The default owner for a new conversation.
+        owner: i64,
+    },
+    /// Delete one inbound row's body (§R7.3).
+    DeleteInboundBody {
+        /// The inbound row id.
+        id: Uuid,
+    },
     /// Stop the writer actor: the loop exits after replying to this command.
     Shutdown,
+}
+
+/// One reassembly group of the timeout ticker (§R5.5).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReassemblyGroup {
+    /// The SIM line.
+    pub line: String,
+    /// The originating address.
+    pub source: String,
+    /// The concatenation reference.
+    pub reference: u16,
+    /// The declared total.
+    pub total: u16,
+    /// The parts that arrived, in sequence order.
+    pub parts: Vec<crate::records::ReassemblyPart>,
+    /// When the oldest part arrived.
+    pub oldest: jiff::Timestamp,
 }
 
 /// A rate counter scope (§R6.4).
@@ -327,12 +382,18 @@ pub struct DeliverRequest {
     pub receipt: Option<crate::records::ReceiptRecord>,
     /// The raw PDU, when undecodable.
     pub raw_pdu: Option<Vec<u8>>,
+    /// The quarantine reason, when `raw_pdu` is set (§R7.3):
+    /// `undecodable`, `unknown-line` or `unsupported-esm-class`.
+    pub quarantine_reason: Option<String>,
     /// The backlog limit.
     pub backlog_max: u64,
     /// The dedup TTL in seconds.
     pub dedup_ttl_secs: u64,
     /// The receive time.
     pub received_at: jiff::Timestamp,
+    /// The missing-segment count and the declared total of a partial
+    /// reassembly (§R5.5).
+    pub segments_missing: Option<(u32, u32)>,
 }
 
 /// The deliver outcome (§R4.13, §R4.14).
@@ -375,8 +436,10 @@ pub enum CommandResult {
     MarkInbound(TransitionOutcome),
     /// The recover-delivering count.
     RecoverDelivering(u32),
-    /// The take-reassembly-partial result.
-    TakeReassemblyPartial(Option<crate::records::InboundRecord>),
+    /// The reassembly group parts, in sequence order (§R5.5).
+    ReassemblyGroup(Vec<crate::records::ReassemblyPart>),
+    /// The timed-out reassembly groups (§R5.5).
+    ReassemblyGroups(Vec<ReassemblyGroup>),
     /// The throttle resume result.
     PersistThrottleResume,
     /// The record-message-ids result.
@@ -397,6 +460,10 @@ pub enum CommandResult {
     RecordHistoryIfOptedIn,
     /// The sweep report.
     Sweep(SweepReport),
+    /// The resolved conversation (§R6.3).
+    Conversation(ConversationRecord),
+    /// The inbound body deletion ack (§R7.3).
+    DeleteInboundBody,
     /// The shutdown ack.
     Shutdown,
 }

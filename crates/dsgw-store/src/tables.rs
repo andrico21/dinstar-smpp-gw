@@ -39,11 +39,11 @@ pub(crate) const INBOUND_DEDUP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("inbound_dedup");
 
 /// The reassembly table (§R8.6).
-pub(crate) const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("reassembly");
 
 /// The quarantine table (§R8.6).
-pub(crate) const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> =
+pub const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> =
     TableDefinition::new("quarantine");
 
 /// The conversations table (§R8.6).

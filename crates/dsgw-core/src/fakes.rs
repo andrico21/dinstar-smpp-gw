@@ -6,7 +6,10 @@
 //! responses (a submit/deliver stays in flight until the test releases it)
 //! and an in-flight set the test can inspect (todo 29 test (l)).
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    pin::Pin,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use uuid::Uuid;
@@ -399,7 +402,7 @@ impl Messenger for FakeMessenger {
         &self,
         destination: Destination,
         render: InboundRender,
-    ) -> impl Future<Output = Result<DeliveryIds, DeliverError>> {
+    ) -> Pin<Box<dyn Future<Output = Result<DeliveryIds, DeliverError>> + Send + '_>> {
         let messenger = self;
         lock(&self.calls).push(MessengerCall::Deliver {
             destination,
@@ -413,7 +416,7 @@ impl Messenger for FakeMessenger {
                 guard.first().cloned().unwrap_or(DeliverScript::Ok(0))
             }
         };
-        async move {
+        Box::pin(async move {
             match script {
                 DeliverScript::Ok(message_id) => Ok(DeliveryIds {
                     chat_id: 0,
@@ -429,7 +432,7 @@ impl Messenger for FakeMessenger {
                     })
                 }
             }
-        }
+        })
     }
 
     #[inline]
@@ -462,9 +465,9 @@ impl Messenger for FakeMessenger {
         &self,
         chat: i64,
         name: String,
-    ) -> impl Future<Output = Result<TopicId, DeliverError>> {
+    ) -> Pin<Box<dyn Future<Output = Result<TopicId, DeliverError>> + Send + '_>> {
         lock(&self.calls).push(MessengerCall::EnsureTopic { chat, name });
-        async move { Ok(TopicId::new(0)) }
+        Box::pin(async move { Ok(TopicId::new(0)) })
     }
 
     #[inline]

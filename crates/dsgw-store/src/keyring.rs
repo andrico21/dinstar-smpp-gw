@@ -30,10 +30,6 @@ const INFO_BLIND: &[u8] = b"blind-index";
 pub(crate) const BLIND_LEN: usize = 16_usize;
 
 /// The blind-index domain tags (§R8.4).
-#[expect(
-    dead_code,
-    reason = "reserved for the conversations blind index (todo 28+)"
-)]
 pub(crate) const DOMAIN_CONV: &[u8] = b"conv";
 /// The blind-index domain tag for Telegram message maps.
 pub(crate) const DOMAIN_TGMSG: &[u8] = b"tgmsg";

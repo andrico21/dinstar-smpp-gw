@@ -173,6 +173,10 @@ pub struct InboundRecord {
     pub retry_at: Option<Timestamp>,
     /// Whether the body was deleted (history opted in).
     pub body_deleted: bool,
+    /// The missing-segment count and the declared total of a partial
+    /// reassembly (§R5.5): the renderer adds the
+    /// `[segments missing: k/n]` header line.
+    pub segments_missing: Option<(u32, u32)>,
 }
 
 redact_debug!(InboundRecord);
@@ -281,17 +285,29 @@ pub struct TgOutboxRecord {
 
 redact_debug!(TgOutboxRecord);
 
-/// A persisted reassembly part (§R8.6).
+/// A persisted reassembly part (§R5.5, §R8.6).
+///
+/// The part is stored as **raw user-data bytes** and decoded only after all
+/// parts of the group are joined, so a UTF-16 surrogate pair split across
+/// parts decodes correctly (Metis 23).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReassemblyPart {
     /// The record schema version.
     pub schema: u16,
-    /// The part index.
-    pub segment: u16,
-    /// The total segments.
+    /// The SIM line the part arrived on.
+    pub line: String,
+    /// The originating address.
+    pub source: String,
+    /// The concatenation reference (8- or 16-bit).
+    pub reference: u16,
+    /// The declared total number of parts.
     pub total: u16,
-    /// The part text.
-    pub text: String,
+    /// The 1-based sequence number of this part.
+    pub segment: u16,
+    /// The `data_coding` of the part's user data.
+    pub data_coding: u8,
+    /// The raw user-data bytes of the part (UDH already stripped).
+    pub user_data: Vec<u8>,
     /// When the part arrived.
     pub received_at: Timestamp,
 }

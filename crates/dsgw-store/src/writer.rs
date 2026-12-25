@@ -2,7 +2,10 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
-use alloc::sync::Arc;
+use alloc::{
+    collections::BTreeMap,
+    sync::Arc,
+};
 use core::fmt::{self, Debug, Formatter};
 use std::sync::Mutex;
 
@@ -13,15 +16,18 @@ use uuid::Uuid;
 use crate::{
     envelope::{Envelope, open_bytes},
     error::StoreError,
-    keyring::{DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY, DOMAIN_SMPP_MSGID, KeyRing},
+    keyring::{
+        DOMAIN_CONV, DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY, DOMAIN_SMPP_MSGID,
+        KeyRing,
+    },
     records::{
-        DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord, OutboundState,
-        ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
+        ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
+        OutboundState, ReceiptRecord, ReceiptState, ReassemblyPart, SCHEMA_VERSION, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
-        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, SweepPolicy, SweepReport,
-        TransitionOutcome, WriterCommand,
+        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup,
+        SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_TABLE, META_TABLE,
@@ -107,7 +113,19 @@ impl StoreWriter {
                 tg_ids,
             } => self.mark_inbound(txn, id, &from, to, retry_at, tg_ids),
             Command::RecoverDelivering => self.recover_delivering(txn),
-            Command::TakeReassemblyPartial { key } => self.take_reassembly_partial(txn, &key),
+            Command::ReassemblyPeek {
+            line,
+            source,
+            reference,
+            total,
+        } => self.reassembly_peek(txn, &line, &source, reference, total),
+        Command::TakeReassemblyGroup {
+            line,
+            source,
+            reference,
+            total,
+        } => self.take_reassembly_group(txn, &line, &source, reference, total),
+        Command::ReassemblyGroups { older_than } => self.reassembly_groups(txn, older_than),
             Command::PersistThrottleResume {
                 id,
                 accepted_ids,
@@ -148,8 +166,14 @@ impl StoreWriter {
             Command::RecordHistoryIfOptedIn { record, policy } => {
                 self.record_history_if_opted_in(txn, record, &policy)
             }
-            Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
-            Command::Shutdown => Ok(CommandResult::Shutdown),
+        Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
+        Command::ResolveConversation {
+            line,
+            remote,
+            owner,
+        } => self.resolve_conversation(txn, &line, &remote, owner),
+        Command::DeleteInboundBody { id } => self.delete_inbound_body(txn, id),
+        Command::Shutdown => Ok(CommandResult::Shutdown),
         }
     }
 
@@ -351,7 +375,10 @@ impl StoreWriter {
             schema: SCHEMA_VERSION,
             id,
             raw_pdu: raw_pdu.to_vec(),
-            reason: "undecodable".to_owned(),
+            reason: delivery
+                .quarantine_reason
+                .clone()
+                .unwrap_or_else(|| "undecodable".to_owned()),
             created_at: delivery.received_at,
         };
         let sealed = seal(self, "quarantine", id.as_bytes(), &record)?;
@@ -383,21 +410,32 @@ impl StoreWriter {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
 
-        if let (Some(_ref), Some(total), Some(seq)) =
+        if let (Some(reference), Some(total), Some(seq)) =
             (delivery.udh_ref, delivery.udh_total, delivery.udh_seq)
             && total > 1_u16
-            && seq < total
+            && seq >= 1_u16
+            && seq <= total
         {
-            let part = crate::records::ReassemblyPart {
+            // A part of a concatenated message: stored as raw user-data
+            // bytes under the group key (§R5.5, Metis 23). The last part
+            // (`seq == total`) completes the group in the caller's
+            // `TakeReassemblyGroup`.
+            let part = ReassemblyPart {
                 schema: SCHEMA_VERSION,
-                segment: seq,
+                line: delivery.line.clone(),
+                source: delivery.source.clone(),
+                reference,
                 total,
-                text: text.to_owned(),
+                segment: seq,
+                data_coding: delivery.data_coding,
+                user_data: delivery.user_data.clone(),
                 received_at: delivery.received_at,
             };
+            // The row key carries the segment: every part of one group is
+            // its own row (§R5.5). The group is (line, source, ref, total).
             let reassembly_key = self
                 .keyring
-                .blind(DOMAIN_REASSEMBLY, &dedup_key_bytes(delivery));
+                .blind(DOMAIN_REASSEMBLY, &part_key_bytes(&part));
             let sealed = seal(self, "reassembly", &reassembly_key, &part)?;
             drop(reassembly.insert(reassembly_key.as_slice(), sealed.as_slice())?);
             return Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending));
@@ -416,6 +454,7 @@ impl StoreWriter {
             tg_ids: Vec::new(),
             retry_at: None,
             body_deleted: false,
+            segments_missing: delivery.segments_missing,
         };
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
@@ -555,41 +594,170 @@ impl StoreWriter {
         Ok(CommandResult::RecoverDelivering(recovered))
     }
 
-    /// Takes a reassembly partial (§R8.6).
-    fn take_reassembly_partial(
+    /// Reads the parts of one reassembly group, in sequence order (§R5.5).
+    ///
+    /// Every part is its own row keyed by `(line, source, ref, total, seq)`;
+    /// the group is matched by the part fields, not the row key.
+    fn reassembly_parts(
         &self,
         txn: &WriteTransaction,
-        key: &[u8],
+        line: &str,
+        source: &str,
+        reference: u16,
+        total: u16,
+    ) -> Result<Vec<ReassemblyPart>, StoreError> {
+        let reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+        let mut parts: Vec<ReassemblyPart> = reassembly
+            .range(..)?
+            .filter_map(|entry| {
+                let (key, value) = entry.ok()?;
+                let part: ReassemblyPart =
+                    open_record(self, "reassembly", key.value(), value.value()).ok()?;
+                (part.line == line
+                    && part.source == source
+                    && part.reference == reference
+                    && part.total == total)
+                    .then_some(part)
+            })
+            .collect();
+        parts.sort_by_key(|part| part.segment);
+        Ok(parts)
+    }
+
+    /// Peeks at one reassembly group (§R5.5).
+    fn reassembly_peek(
+        &self,
+        txn: &WriteTransaction,
+        line: &str,
+        source: &str,
+        reference: u16,
+        total: u16,
     ) -> Result<CommandResult, StoreError> {
+        let parts = self.reassembly_parts(txn, line, source, reference, total)?;
+        Ok(CommandResult::ReassemblyGroup(parts))
+    }
+
+    /// Takes every part of one reassembly group (§R5.5).
+    fn take_reassembly_group(
+        &self,
+        txn: &WriteTransaction,
+        line: &str,
+        source: &str,
+        reference: u16,
+        total: u16,
+    ) -> Result<CommandResult, StoreError> {
+        let parts = self.reassembly_parts(txn, line, source, reference, total)?;
         let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
-        let Some(part) = read_blind_record::<crate::records::ReassemblyPart>(
-            self,
-            &reassembly,
-            "reassembly",
-            key,
-        )?
-        else {
-            return Ok(CommandResult::TakeReassemblyPartial(None));
-        };
-        drop(reassembly.remove(key)?);
-        let id = Uuid::now_v7();
-        let record = InboundRecord {
+        for part in &parts {
+            let key = self.keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(part));
+            drop(reassembly.remove(key.as_slice())?);
+        }
+        Ok(CommandResult::ReassemblyGroup(parts))
+    }
+
+    /// Lists the reassembly groups whose oldest part is older than
+    /// `older_than` (§R5.5 timeout ticker).
+    fn reassembly_groups(
+        &self,
+        txn: &WriteTransaction,
+        older_than: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+        let mut groups: BTreeMap<GroupKey, (jiff::Timestamp, Vec<ReassemblyPart>)> =
+            BTreeMap::new();
+        for entry in reassembly.range(..)? {
+            let (key, value) = entry?;
+            let part: ReassemblyPart = open_record(self, "reassembly", key.value(), value.value())?;
+            let group = GroupKey {
+                line: part.line.clone(),
+                source: part.source.clone(),
+                reference: part.reference,
+                total: part.total,
+            };
+            match groups.get_mut(&group) {
+                Some((oldest, parts)) => {
+                    if part.received_at < *oldest {
+                        *oldest = part.received_at;
+                    }
+                    parts.push(part);
+                }
+                None => {
+                    drop(groups.insert(group, (part.received_at, vec![part])));
+                }
+            }
+        }
+        let mut timed_out: Vec<ReassemblyGroup> = Vec::new();
+        for (group, (oldest, mut parts)) in groups {
+            if oldest >= older_than {
+                continue;
+            }
+            parts.sort_by_key(|part| part.segment);
+            timed_out.push(ReassemblyGroup {
+                line: group.line,
+                source: group.source,
+                reference: group.reference,
+                total: group.total,
+                parts,
+                oldest,
+            });
+        }
+        Ok(CommandResult::ReassemblyGroups(timed_out))
+    }
+
+    /// Resolves or creates one conversation (§R6.3).
+    ///
+    /// An existing `(line, remote)` keeps its owner; a new conversation is
+    /// owned by `owner` (the line owner).
+    fn resolve_conversation(
+        &self,
+        txn: &WriteTransaction,
+        line: &str,
+        remote: &str,
+        owner: i64,
+    ) -> Result<CommandResult, StoreError> {
+        let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+        let mut key = line.as_bytes().to_vec();
+        key.push(0_u8);
+        key.extend_from_slice(remote.as_bytes());
+        let blind = self.keyring.blind(DOMAIN_CONV, &key);
+        if let Some(existing) =
+            read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?
+        {
+            return Ok(CommandResult::Conversation(existing));
+        }
+        let record = ConversationRecord {
             schema: SCHEMA_VERSION,
-            id,
-            line: String::new(),
-            source: String::new(),
-            destination: String::new(),
-            text: part.text,
-            state: InboundState::Stored,
-            created_at: part.received_at,
-            tg_ids: Vec::new(),
-            retry_at: None,
-            body_deleted: false,
+            line: line.to_owned(),
+            remote: remote.to_owned(),
+            owner,
+            topic_id: None,
+            last_activity: jiff::Timestamp::now(),
+            history_opt_in: false,
         };
+        let sealed = seal(self, "conversations", &blind, &record)?;
+        drop(conversations.insert(blind.as_slice(), sealed.as_slice())?);
+        Ok(CommandResult::Conversation(record))
+    }
+
+    /// Deletes one inbound row's body (§R7.3): the text is cleared and
+    /// `body_deleted` set.
+    fn delete_inbound_body(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+    ) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<InboundRecord>(self, &inbound, "inbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::DeleteInboundBody);
+        };
+        let mut record = existing;
+        record.text.clear();
+        record.body_deleted = true;
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
-        Ok(CommandResult::TakeReassemblyPartial(Some(record)))
+        Ok(CommandResult::DeleteInboundBody)
     }
 
     /// Persists a throttle resume (§R7.1).
@@ -950,7 +1118,7 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let record: crate::records::ConversationRecord =
+                let record: ConversationRecord =
                     open_record(self, "conversations", key.value(), value.value()).ok()?;
                 (record.last_activity.as_second() < conversation_cutoff)
                     .then(|| key.value().to_vec())
@@ -1068,6 +1236,20 @@ fn tg_key_bytes(chat: i64, msg_id: i64) -> Vec<u8> {
     bytes
 }
 
+/// Builds the canonical reassembly-part key bytes (§R5.5): the group key plus
+/// the segment, so every part of one group is its own row.
+fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(part.line.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(part.source.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(&part.reference.to_le_bytes());
+    bytes.extend_from_slice(&part.total.to_le_bytes());
+    bytes.extend_from_slice(&part.segment.to_le_bytes());
+    bytes
+}
+
 /// Builds the canonical dedup key bytes (§R4.14).
 fn dedup_key_bytes(delivery: &DeliverRequest) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -1089,4 +1271,17 @@ fn dedup_key_bytes(delivery: &DeliverRequest) -> Vec<u8> {
 /// Parses 16 raw bytes into a `Uuid`.
 fn uuid_from_slice(bytes: &[u8]) -> Uuid {
     Uuid::from_slice(bytes).unwrap_or_else(|_| unreachable!())
+}
+
+/// The reassembly group key (§R5.5).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct GroupKey {
+    /// The SIM line.
+    line: String,
+    /// The originating address.
+    source: String,
+    /// The concatenation reference.
+    reference: u16,
+    /// The declared total.
+    total: u16,
 }

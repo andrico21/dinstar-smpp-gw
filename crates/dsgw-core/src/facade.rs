@@ -16,7 +16,11 @@ pub use crate::{
         ValidConfig, api_base_url_is_https, dest_prefix_valid, forbidden_keys_in, is_forbidden_key,
         listen_port, validate,
     },
-    inbound::{QuarantineReason, Routing, route_inbound},
+    inbound::{
+        Decoded, DeliveryWorker, InboundError, InboundPipeline, QuarantineReason, Routing,
+        StorePort, TimeSource, backoff_duration, decode_user_data, quarantine_notice,
+        reassembly_timeout_ticker, reassembly_timeout_ticker_with, resolve_line, route_inbound,
+    },
     messenger::{Messenger, Reaction, RetryButton, TopicId},
     model::{
         AckHandle, ChatMode, Conversation, DeliverError, DeliveryIds, Destination, DestinationKey,
@@ -26,6 +30,6 @@ pub use crate::{
     paused::PausedDestinations,
     resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
     transport::{DeviceTransport, Shared, SharedFlag},
-    transport_smpp::{ack_status, session_state_name},
+    transport_smpp::{SmppTransport, ack_status, map_session_state, session_state_name},
     wake::DlrWake,
 };

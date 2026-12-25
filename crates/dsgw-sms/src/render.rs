@@ -156,7 +156,7 @@ pub fn split_for_telegram(text: &str, max_units: usize) -> Vec<String> {
         }
         chunks.push(take(&mut current));
         current_units = 0;
-        current = String::new();
+        current.clear();
     }
     if !current.is_empty() {
         chunks.push(current);

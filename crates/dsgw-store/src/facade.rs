@@ -16,10 +16,10 @@ pub use crate::{
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
-        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, Store, StoreHandle,
-        SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
+        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup, Store,
+        StoreHandle, SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     sweep::default_sweep_policy,
-    tables::{INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE},
+    tables::{INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE, QUARANTINE_TABLE, REASSEMBLY_TABLE},
     writer::StoreWriter,
 };

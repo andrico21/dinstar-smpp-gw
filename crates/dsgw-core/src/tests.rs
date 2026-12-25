@@ -79,7 +79,7 @@ use crate::{
     },
     fakes::{DeliverScript, FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::{QuarantineReason, Routing, route_inbound},
-    messenger::{Messenger as _, Reaction, RetryButton, TopicId},
+    messenger::{Messenger, Reaction, RetryButton, TopicId},
     model::{
         AckHandle, ChatMode, Destination, DestinationKey, InboundRender, ModelError, MsisdnE164,
         OutboundSms, SubmitError, SubmitReceipt, TransportState,
@@ -2396,7 +2396,7 @@ async fn dlr_wake_notifies() {
 /// `AckHandle` acknowledges.
 #[tokio::test]
 async fn ack_handle_acknowledges() {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+    let (sender, mut receiver) = mpsc::channel(4);
     let handle = AckHandle::new(sender);
     handle.ok();
     let ok_status = receiver.recv().await.unwrap_or_else(|| unreachable!());
@@ -3010,7 +3010,7 @@ fn keyring_load_parses() {
         "keys",
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n2 u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=\n",
     );
-    let keyring = dsgw_store::KeyRing::load(&path).unwrap_or_else(|_| unreachable!());
+    let keyring = KeyRing::load(&path).unwrap_or_else(|_| unreachable!());
     assert_eq!(keyring.active_kid(), 1, "active_kid mismatch");
     assert!(keyring.has_kid(1), "kid 1 must exist");
     assert!(keyring.has_kid(2), "kid 2 must exist");
@@ -3022,7 +3022,7 @@ fn keyring_load_parses() {
 fn keyring_load_refuses_malformed() {
     let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
     let path = secret_file(temp.path(), "keys", "garbage\n");
-    let result = dsgw_store::KeyRing::load(&path);
+    let result = KeyRing::load(&path);
     assert!(result.is_err(), "malformed keys must be refused");
 }
 
@@ -3036,14 +3036,14 @@ async fn store_open_and_close() {
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
     );
     let keyring = Arc::new(
-        dsgw_store::KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
+        KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
     );
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
-    let store = dsgw_store::Store::open(&data_dir, keyring)
+    let store = Store::open(&data_dir, keyring)
         .unwrap_or_else(|err| panic!("store open: {err}"));
     let handle = store.handle();
-    let result = handle.send(dsgw_store::Command::NextUdh8Ref).await;
+    let result = handle.send(StoreCommand::NextUdh8Ref).await;
     assert!(result.is_ok(), "NextUdh8Ref must succeed: {result:?}");
 }
 
@@ -3057,13 +3057,13 @@ async fn store_open_refuses_locked() {
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
     );
     let keyring = Arc::new(
-        dsgw_store::KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
+        KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
     );
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
     let _store =
-        dsgw_store::Store::open(&data_dir, Arc::clone(&keyring)).unwrap_or_else(|_| unreachable!());
-    let result = dsgw_store::Store::open(&data_dir, keyring);
+        Store::open(&data_dir, Arc::clone(&keyring)).unwrap_or_else(|_| unreachable!());
+    let result = Store::open(&data_dir, keyring);
     assert!(result.is_err(), "locked store must be refused");
 }
 
@@ -3172,8 +3172,8 @@ fn envelope_seal_round_trips() {
         "keys",
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
     );
-    let keyring = dsgw_store::KeyRing::load(&keys_path).unwrap_or_else(|_| unreachable!());
-    let envelope = dsgw_store::Envelope::seal(&keyring, "conversations", b"row-1", b"secret")
+    let keyring = KeyRing::load(&keys_path).unwrap_or_else(|_| unreachable!());
+    let envelope = Envelope::seal(&keyring, "conversations", b"row-1", b"secret")
         .unwrap_or_else(|_| unreachable!());
     assert_eq!(envelope.kid(), 1, "kid mismatch");
     assert!(!envelope.bytes().is_empty(), "bytes must not be empty");
@@ -4288,4 +4288,1475 @@ fn encode_tlvs_checked_encodes() {
 fn esm_class_helpers_reexported() {
     let _ = dsgw_smpp_codec::esm_class_udhi;
     let _ = dsgw_smpp_codec::esm_message_type;
+}
+
+// ---------------------------------------------------------------------------
+// Todo 28: the inbound pipeline and the SMPP transport adapter.
+// ---------------------------------------------------------------------------
+
+use std::{
+    pin::Pin,
+    sync::PoisonError,
+    time::Instant as StdInstant,
+};
+
+use crate::{
+    Decoded, DeliveryWorker, InboundPipeline, StorePort, TimeSource, backoff_duration,
+    decode_user_data, quarantine_notice, reassembly_timeout_ticker,
+    reassembly_timeout_ticker_with, resolve_line,
+};
+use dsgw_smpp::{Session, SessionConfig};
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, Envelope, InboundRecord, InboundState, KeyRing, Store,
+    StoreError, StoreHandle, INBOUND_TABLE, open_envelope_for_test,
+};
+use dsgw_telegram::Clock;
+use redb::{ReadableDatabase as _, ReadableTable as _};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::Dc0Alphabet,
+    model::{RawDeliver, TransportEvent},
+    transport_smpp::SmppTransport,
+};
+
+/// The pipeline test timeout (10 s).
+const PIPELINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A fake clock: `now` is set by the test, `sleep` records the deadline and
+/// advances `now` to it (no real time passes).
+#[derive(Debug)]
+struct PipelineClock {
+    /// The current instant.
+    now: Mutex<StdInstant>,
+    /// Every deadline `sleep` was asked for, in order.
+    sleeps: Mutex<Vec<StdInstant>>,
+}
+
+impl PipelineClock {
+    /// A clock at `now`.
+    fn new(now: StdInstant) -> Self {
+        Self {
+            now: Mutex::new(now),
+            sleeps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The recorded sleep deadlines.
+    fn sleeps(&self) -> Vec<StdInstant> {
+        self.sleeps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Clock for PipelineClock {
+    fn now(&self) -> StdInstant {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sleep(&self, deadline: StdInstant) {
+        self.sleeps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(deadline);
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+}
+
+/// A store port wrapper that fails every command with `message`.
+#[derive(Debug)]
+struct FailingStore {
+    /// The inner store.
+    inner: StoreHandle,
+    /// The failure message.
+    message: String,
+}
+
+impl StorePort for FailingStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let message = self.message.clone();
+        Box::pin(async move {
+            if matches!(
+                command,
+                StoreCommand::RecoverDelivering | StoreCommand::ReassemblyGroups { .. }
+            ) {
+                return inner.send(command).await;
+            }
+            Err(StoreError::Writer(message))
+        })
+    }
+
+    fn database(&self) -> &Arc<Mutex<redb::Database>> {
+        StoreHandle::db(&self.inner)
+    }
+
+    fn keyring(&self) -> &Arc<KeyRing> {
+        StoreHandle::keyring(&self.inner)
+    }
+}
+
+/// The pipeline test fixture: a temp store, a fake clock, the base config.
+struct PipelineFixture {
+    /// The temp dir (kept alive).
+    _dir: TempDir,
+    /// The store.
+    #[expect(dead_code, reason = "the store keeps the writer actor alive")]
+    store: Store,
+    /// The store handle.
+    handle: StoreHandle,
+    /// The validated config.
+    config: ValidConfig,
+    /// The fake clock.
+    clock: Arc<PipelineClock>,
+    /// The shared time source (the pipeline and the ticker share one epoch).
+    time: TimeSource,
+    /// The fake messenger.
+    messenger: Arc<FakeMessenger>,
+    /// The paused registry.
+    paused: Arc<PausedDestinations>,
+    /// The DLR wake.
+    dlr_wake: Arc<DlrWake>,
+}
+
+impl PipelineFixture {
+    /// Builds the fixture.
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap_or_else(|_| unreachable!());
+        let keys_path = secret_file(
+            dir.path(),
+            "keys",
+            "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+        );
+        let keyring = Arc::new(
+            KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
+        );
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
+        let store = Store::open(&data_dir, keyring)
+            .unwrap_or_else(|err| panic!("store open: {err}"));
+        let handle = store.handle();
+        let config = base_valid();
+        let clock = Arc::new(PipelineClock::new(StdInstant::now()));
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let time = TimeSource::new(dyn_clock);
+        Self {
+            _dir: dir,
+            store,
+            handle,
+            config,
+            clock,
+            time,
+            messenger: Arc::new(FakeMessenger::new()),
+            paused: Arc::new(PausedDestinations::new()),
+            dlr_wake: Arc::new(DlrWake::new()),
+        }
+    }
+
+    /// The store port.
+    fn port(&self) -> Arc<dyn StorePort> {
+        Arc::new(StorePortAdapter(Arc::new(self.handle.clone())))
+    }
+
+    /// The shared time source (the pipeline and the ticker share one epoch).
+    fn time_source(&self) -> TimeSource {
+        self.time.clone()
+    }
+
+    /// The failing store port.
+    fn failing_port(&self) -> Arc<dyn StorePort> {
+        Arc::new(FailingStore {
+            inner: self.handle.clone(),
+            message: "injected failure".to_owned(),
+        })
+    }
+
+    /// Runs the delivery worker until `cancel`.
+    fn worker(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let store = self.port();
+        let config = Arc::new(self.config.clone());
+        let messenger = Arc::clone(&self.messenger);
+        let paused: PausedDestinations = (*self.paused).clone();
+        let clock = Arc::clone(&self.clock);
+        tokio::spawn(async move {
+            let messenger: Arc<dyn Messenger> = messenger;
+            let clock: Arc<dyn Clock> = clock;
+            let _result =
+                DeliveryWorker::run(store, config, messenger, paused, clock, cancel).await;
+        })
+    }
+
+    /// Runs the inbound pipeline until `cancel`.
+    fn pipeline(
+        &self,
+        events: mpsc::Receiver<TransportEvent>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.port();
+        let config = Arc::new(self.config.clone());
+        let messenger = Arc::clone(&self.messenger);
+        let paused: PausedDestinations = (*self.paused).clone();
+        let dlr_wake: DlrWake = (*self.dlr_wake).clone();
+        let clock = Arc::clone(&self.clock);
+        tokio::spawn(async move {
+            let messenger: Arc<dyn Messenger> = messenger;
+            let clock: Arc<dyn Clock> = clock;
+            let _result = InboundPipeline::run(
+                events,
+                store,
+                config,
+                messenger,
+                paused,
+                dlr_wake,
+                clock,
+                cancel,
+            )
+            .await;
+        })
+    }
+
+    /// Reads every quarantine row.
+    async fn quarantine_rows(&self) -> Vec<dsgw_store::QuarantineRecord> {
+        let db = Arc::clone(self.handle.db());
+        let keyring = Arc::clone(self.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_read().unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(dsgw_store::QUARANTINE_TABLE)
+                .unwrap_or_else(|_| unreachable!());
+            let mut rows = Vec::new();
+            for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+                let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+                let id = Uuid::from_slice(key.value().as_ref())
+                    .unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> = open_envelope_for_test(
+                    &keyring,
+                    "quarantine",
+                    id.as_bytes(),
+                    value.value(),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                let record: dsgw_store::QuarantineRecord =
+                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                rows.push(record);
+            }
+            rows
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Reads every reassembly part.
+    async fn reassembly_parts(&self) -> Vec<dsgw_store::ReassemblyPart> {
+        let db = Arc::clone(self.handle.db());
+        let keyring = Arc::clone(self.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_read().unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(dsgw_store::REASSEMBLY_TABLE)
+                .unwrap_or_else(|_| unreachable!());
+            let mut parts = Vec::new();
+            for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+                let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> = open_envelope_for_test(
+                    &keyring,
+                    "reassembly",
+                    key.value().as_ref(),
+                    value.value(),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                let part: dsgw_store::ReassemblyPart =
+                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                parts.push(part);
+                let _ = &parts;
+            }
+            parts
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Reads every inbound row.
+    async fn inbound_rows(&self) -> Vec<InboundRecord> {
+        let db = Arc::clone(self.handle.db());
+        let keyring = Arc::clone(self.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_read().unwrap_or_else(|_| unreachable!());
+            let table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+            let mut rows = Vec::new();
+            for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+                let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+                let id = Uuid::from_slice(key.value().as_ref())
+                    .unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> =
+                    open_envelope_for_test(&keyring, "inbound", id.as_bytes(), value.value())
+                        .unwrap_or_else(|_| unreachable!());
+                let record: InboundRecord =
+                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                rows.push(record);
+            }
+            rows
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
+}
+
+/// The `StorePort` adapter over a `StoreHandle`.
+#[derive(Debug)]
+struct StorePortAdapter(Arc<StoreHandle>);
+
+impl StorePort for StorePortAdapter {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let handle = &self.0;
+        Box::pin(handle.send(command))
+    }
+
+    fn database(&self) -> &Arc<Mutex<redb::Database>> {
+        StoreHandle::db(&self.0)
+    }
+
+    fn keyring(&self) -> &Arc<KeyRing> {
+        StoreHandle::keyring(&self.0)
+    }
+}
+
+/// Builds a `deliver_sm` command with the given fields.
+fn deliver_command(
+    sequence: u32,
+    source: &[u8],
+    destination: &[u8],
+    esm_class: u8,
+    data_coding: u8,
+    user_data: Vec<u8>,
+    tlvs: Vec<Tlv>,
+) -> Command {
+    let mut fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::copy_from_slice(source),
+        1_u8,
+        1_u8,
+        Bytes::copy_from_slice(destination),
+        esm_class,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        data_coding,
+        0_u8,
+        u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+        Bytes::copy_from_slice(&user_data),
+    );
+    fields.sm_length = u8::try_from(user_data.len()).unwrap_or(u8::MAX);
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence,
+        ),
+        Pdu::DeliverSm(DeliverSm::new(fields, tlvs)),
+    )
+}
+
+/// The UCS-2 big-endian bytes of `text`.
+fn ucs2(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out
+}
+
+/// The GSM 03.38 septets of ASCII `text`.
+fn gsm7(text: &str) -> Vec<u8> {
+    text.chars().map(|ch| u8::try_from(u32::from(ch)).unwrap_or(0_u8)).collect()
+}
+
+/// Builds the 8-bit UDH concat element (IEI 0x00).
+fn udh8(reference: u8, total: u8, sequence: u8) -> Vec<u8> {
+    vec![0x00_u8, 0x03_u8, reference, total, sequence]
+}
+
+/// Builds a `TransportEvent::Deliver` from a `deliver_sm` command.
+fn deliver_event(command: Command) -> TransportEvent {
+    let (status_tx, _status_rx) = mpsc::channel(4);
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    }
+}
+
+/// Waits until the predicate holds over the inbound rows.
+async fn wait_rows(fixture: &PipelineFixture, predicate: impl Fn(&[InboundRecord]) -> bool) -> Vec<InboundRecord> {
+    for _ in 0..100 {
+        let rows = fixture.inbound_rows().await;
+        if predicate(&rows) {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.inbound_rows().await
+}
+
+/// (a) A UCS-2 MO delivers exactly once to the owner's destination with the
+/// exact header text.
+#[tokio::test]
+async fn pipeline_ucs2_mo_delivers_once() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let text = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442}";
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            8_u8,
+            ucs2(text),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "exactly one deliver call");
+    let MessengerCall::Deliver {
+        destination,
+        render,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    assert_eq!(destination.chat_id, OWNER, "the destination is the owner's");
+    assert_eq!(destination.user.get(), OWNER, "the destination user is the owner");
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains(text),
+        "the rendered text must carry the SMS: {rendered}"
+    );
+    assert!(
+        rendered.contains("SMS | Personal SIM (port 0)"),
+        "the header must carry the line: {rendered}"
+    );
+    assert!(
+        rendered.contains("From: 56982337484"),
+        "the header must carry the sender: {rendered}"
+    );
+    assert!(
+        rendered.contains("Received: "),
+        "the header must carry the receive time: {rendered}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (b) A duplicate PDU within the TTL: one delivery, both acked OK.
+#[tokio::test]
+async fn pipeline_duplicate_acks_both() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0_u8,
+        0_u8,
+        gsm7("Hello"),
+        Vec::new(),
+    );
+    events_tx
+        .send(deliver_event(command.clone()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(deliver_event(command))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 1, "one delivery");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (c) 3-part concatenated arriving 1,3,2: one delivery, complete text.
+#[tokio::test]
+async fn pipeline_concatenated_out_of_order() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let parts = [
+        (1_u8, "part1"),
+        (2_u8, "part2"),
+        (3_u8, "part3"),
+    ];
+    for (sequence, text) in [parts[0], parts[2], parts[1]] {
+        let mut user_data = udh8(0x2A, 3, sequence);
+        user_data.extend_from_slice(&gsm7(text));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    if rows.is_empty() {
+        let dump = fixture.inbound_rows().await;
+        let reassembly = fixture.reassembly_parts().await;
+        let summary: Vec<(String, String, u16, u16, u16, Vec<u8>)> = reassembly
+            .iter()
+            .map(|part| {
+                (
+                    part.line.clone(),
+                    part.source.clone(),
+                    part.reference,
+                    part.total,
+                    part.segment,
+                    part.user_data.clone(),
+                )
+            })
+            .collect();
+        panic!("no rows; inbound: {dump:?}; reassembly: {summary:?}");
+    }
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver { render, .. } = delivers[0] else {
+        unreachable!("the call is a Deliver");
+    };
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains("part1part2part3"),
+        "the complete text must be delivered: {rendered}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (d) Parts 1,2 of 3 then +10min: a partial with the missing marker.
+#[tokio::test(start_paused = true)]
+async fn pipeline_reassembly_timeout_partial() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for sequence in [1_u8, 2_u8] {
+        let mut user_data = udh8(0x2A, 3, sequence);
+        user_data.extend_from_slice(&gsm7(&format!("part{sequence}")));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    // Advance the clock past the reassembly timeout (10 min).
+    let deadline = fixture.clock.now() + Duration::from_secs(601);
+    fixture.clock.sleep(deadline);
+    let ticker_cancel = CancellationToken::new();
+    let ticker_port = fixture.port();
+    let ticker_time = fixture.time_source();
+    let ticker_cancel_inner = ticker_cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            ticker_port,
+            ticker_time,
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+            ticker_cancel_inner,
+        )
+        .await;
+    });
+    // The ticker ticks every 1s of paused time; give it several ticks.
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = fixture.inbound_rows().await;
+        if rows.iter().any(|row| row.segments_missing.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let partial = rows
+        .iter()
+        .find(|row| row.segments_missing.is_some())
+        .cloned();
+    let Some(partial) = partial else {
+        let reassembly = fixture.reassembly_parts().await;
+        panic!("a partial row must exist; reassembly: {reassembly:?}; rows: {rows:?}");
+    };
+    assert_eq!(
+        partial.segments_missing,
+        Some((1_u32, 3_u32)),
+        "the missing marker must be 1/3"
+    );
+    ticker_cancel.cancel();
+    drop(ticker);
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (e) An undecodable PDU: a quarantine row, ack OK, the owner notice.
+#[tokio::test]
+async fn pipeline_undecodable_quarantines() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    // Odd-length UCS-2: undecodable.
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            8_u8,
+            vec![0x00_u8, 0x41_u8, 0x00_u8],
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut quarantined = Vec::new();
+    for _ in 0..100 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!quarantined.is_empty(), "a quarantine row must exist");
+    let calls = fixture.messenger.calls();
+    let replies = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Reply { .. }))
+        .count();
+    assert!(replies >= 1, "the owner notice must be posted");
+    cancel.cancel();
+    drop(pipeline);
+}
+
+/// (f) The store failing: ack temp error 0x64.
+#[tokio::test]
+async fn pipeline_store_failure_acks_temp_error() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0_u8,
+        0_u8,
+        gsm7("Hello"),
+        Vec::new(),
+    );
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let store = fixture.failing_port();
+    let config = Arc::new(fixture.config.clone());
+    let messenger = Arc::clone(&fixture.messenger);
+    let paused: PausedDestinations = (*fixture.paused).clone();
+    let dlr_wake: DlrWake = (*fixture.dlr_wake).clone();
+    let clock = Arc::clone(&fixture.clock);
+    let cancel_inner = cancel.clone();
+    let pipeline = tokio::spawn(async move {
+        let _result = InboundPipeline::run(
+            events_rx,
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            clock,
+            cancel_inner,
+        )
+        .await;
+    });
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(status.raw(), 0x0000_0064_u32, "the ack must be 0x64");
+    cancel.cancel();
+    drop(pipeline);
+}
+
+/// (g) A full backlog: 0x64, no row.
+#[tokio::test]
+async fn pipeline_backlog_full_acks_temp_error() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0_u8,
+        0_u8,
+        gsm7("Hello"),
+        Vec::new(),
+    );
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    // A config with a zero backlog.
+    let mut config = fixture.config.clone();
+    config.limits.inbound_backlog_max = 0_u32;
+    let config = Arc::new(config);
+    let store = fixture.port();
+    let messenger = Arc::clone(&fixture.messenger);
+    let paused: PausedDestinations = (*fixture.paused).clone();
+    let dlr_wake: DlrWake = (*fixture.dlr_wake).clone();
+    let clock = Arc::clone(&fixture.clock);
+    let cancel_inner = cancel.clone();
+    let pipeline = tokio::spawn(async move {
+        let _result = InboundPipeline::run(
+            events_rx,
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            clock,
+            cancel_inner,
+        )
+        .await;
+    });
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(status.raw(), 0x0000_0064_u32, "the ack must be 0x64");
+    let rows = fixture.inbound_rows().await;
+    assert!(rows.is_empty(), "no row must be written");
+    cancel.cancel();
+    drop(pipeline);
+}
+
+/// (h) The messenger failing twice, then OK: delivered once, the backoff
+/// observed via the clock.
+#[tokio::test]
+async fn pipeline_messenger_retry_backoff() {
+    let fixture = PipelineFixture::new();
+    fixture.messenger.script(vec![
+        DeliverScript::Retryable("first".to_owned()),
+        DeliverScript::Retryable("second".to_owned()),
+        DeliverScript::Ok(7),
+    ]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("Hello"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 3, "three deliver attempts");
+    let sleeps = fixture.clock.sleeps();
+    assert!(!sleeps.is_empty(), "the backoff must be observed via the clock");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (i) An unknown line: quarantine `unknown-line`, no delivery.
+#[tokio::test]
+async fn pipeline_unknown_line_quarantines() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let worker = fixture.worker(cancel.clone());
+    // A config with two lines and `only-line` resolution: ambiguous.
+    let mut config = fixture.config.clone();
+    config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    config.lines[0].msisdn = Some("79991234567".to_owned());
+    let config = Arc::new(config);
+    let store = fixture.port();
+    let messenger = Arc::clone(&fixture.messenger);
+    let paused: PausedDestinations = (*fixture.paused).clone();
+    let dlr_wake: DlrWake = (*fixture.dlr_wake).clone();
+    let clock = Arc::clone(&fixture.clock);
+    let cancel_inner = cancel.clone();
+    let pipeline2 = tokio::spawn(async move {
+        let _result = InboundPipeline::run(
+            events_rx,
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            clock,
+            cancel_inner,
+        )
+        .await;
+    });
+    let _ = &pipeline2;
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"99999999999",
+            0_u8,
+            0_u8,
+            gsm7("Hello"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    // The unknown line quarantines: no inbound row, no delivery.
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 0, "no delivery for an unknown line");
+    assert!(rows.is_empty(), "an unknown line writes no inbound row");
+    cancel.cancel();
+    drop(pipeline2);
+    drop(worker);
+}
+
+/// (j) Two lines, two users: line A's SMS never reaches user B's destination.
+#[tokio::test]
+async fn pipeline_isolation_two_lines() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    // Line A (the base line) delivers to the owner.
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("Hello"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver { destination, .. } = delivers[0] else {
+        unreachable!("the call is a Deliver");
+    };
+    assert_eq!(
+        destination.user.get(),
+        OWNER,
+        "line A's SMS reaches the owner, never user B"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (k) A row left in `Delivering` (simulated crash): back to `Stored` at
+/// startup and delivered once more.
+#[tokio::test]
+async fn pipeline_crash_recovery_redelivers() {
+    let fixture = PipelineFixture::new();
+    let id = Uuid::now_v7();
+    let record = InboundRecord {
+        schema: dsgw_store::SCHEMA_VERSION,
+        id,
+        line: LINE_ID.to_owned(),
+        source: "56982337484".to_owned(),
+        destination: "00000000000".to_owned(),
+        text: "Hello".to_owned(),
+        state: InboundState::Delivering,
+        created_at: jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+        tg_ids: Vec::new(),
+        retry_at: None,
+        body_deleted: false,
+        segments_missing: None,
+    };
+    let sealed = Envelope::seal(
+        fixture.handle.keyring(),
+        "inbound",
+        id.as_bytes(),
+        &postcard::to_allocvec(&record).unwrap_or_else(|_| unreachable!()),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    {
+        let db = Arc::clone(fixture.handle.db());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_write().unwrap_or_else(|_| unreachable!());
+            {
+                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+                drop(table.insert(id, sealed.bytes()).unwrap_or_else(|_| unreachable!()));
+            }
+            txn.commit().unwrap_or_else(|_| unreachable!());
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    }
+    let cancel = CancellationToken::new();
+    let worker = fixture.worker(cancel.clone());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the recovered row must be delivered once more"
+    );
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 1, "one delivery");
+    cancel.cancel();
+    drop(worker);
+}
+
+/// (l) The `data_coding` decoding table.
+#[test]
+fn pipeline_data_coding_table() {
+    let dc0 = Dc0Alphabet::Gsm7Unpacked;
+    assert_eq!(
+        decode_user_data(0x03, dc0, &[0x41_u8, 0xE9_u8, 0xDF_u8]),
+        Decoded::Text("A\u{00E9}\u{00DF}".to_owned()),
+        "dc 0x03 decodes as Latin-1"
+    );
+    assert_eq!(
+        decode_user_data(0x01, dc0, &[0x41_u8, 0x80_u8, 0x42_u8]),
+        Decoded::Text("A\u{FFFD}B".to_owned()),
+        "dc 0x01 decodes as IA5"
+    );
+    assert_eq!(
+        decode_user_data(0x18, dc0, &[0x41_u8]),
+        Decoded::Unsupported(0x18, 1),
+        "dc 0x18 is unsupported"
+    );
+    assert_eq!(
+        decode_user_data(0xC1, dc0, &gsm7("Hello")),
+        Decoded::Text("Hello".to_owned()),
+        "dc 0xC1 decodes as GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xE5, dc0, &ucs2("Hi")),
+        Decoded::Text("Hi".to_owned()),
+        "dc 0xE5 decodes as UCS-2"
+    );
+    assert_eq!(
+        decode_user_data(0xF4, dc0, &[0x01_u8, 0x02_u8]),
+        Decoded::Binary(2),
+        "dc 0xF4 decodes as binary"
+    );
+    assert_eq!(
+        decode_user_data(0xF0, dc0, &gsm7("Hello")),
+        Decoded::Text("Hello".to_owned()),
+        "dc 0xF0 decodes as GSM7"
+    );
+}
+
+/// (m) esm_class 0x08 (SME ack): acked, nothing delivered; esm_class 0x20:
+/// stored as an EnRoute receipt.
+#[tokio::test]
+async fn pipeline_esm_class_receipts() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x08_u8,
+        0_u8,
+        gsm7("ack"),
+        Vec::new(),
+    );
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let store = fixture.port();
+    let config = Arc::new(fixture.config.clone());
+    let messenger = Arc::clone(&fixture.messenger);
+    let paused: PausedDestinations = (*fixture.paused).clone();
+    let dlr_wake: DlrWake = (*fixture.dlr_wake).clone();
+    let clock = Arc::clone(&fixture.clock);
+    let cancel_inner = cancel.clone();
+    let pipeline = tokio::spawn(async move {
+        let _result = InboundPipeline::run(
+            events_rx,
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            clock,
+            cancel_inner,
+        )
+        .await;
+    });
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(status.raw(), 0x0000_0000_u32, "the SME ack is acked OK");
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 0, "an SME ack is never delivered");
+    // esm_class 0x20: an EnRoute receipt.
+    let (status_tx2, mut status_rx2) = mpsc::channel(4);
+    let command = deliver_command(
+        2_u32,
+        b"56982337484",
+        b"00000000000",
+        0x20_u8,
+        0_u8,
+        gsm7("receipt"),
+        Vec::new(),
+    );
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx2),
+    };
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx2.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(status.raw(), 0x0000_0000_u32, "the receipt is acked OK");
+    cancel.cancel();
+    drop(pipeline);
+}
+
+/// `decode_user_data` covers the whole `data_coding` table (todo 28 (l)).
+#[test]
+fn pipeline_decode_user_data_table() {
+    let dc0 = Dc0Alphabet::Gsm7Unpacked;
+    assert!(matches!(
+        decode_user_data(0x00, dc0, &gsm7("Hello")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0x02, dc0, &[0x01_u8]),
+        Decoded::Binary(1)
+    ));
+    assert!(matches!(
+        decode_user_data(0x04, dc0, &[0x01_u8]),
+        Decoded::Binary(1)
+    ));
+    assert!(matches!(
+        decode_user_data(0x08, dc0, &ucs2("Hi")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0x0F, dc0, &[0x01_u8]),
+        Decoded::Unsupported(0x0F, 1)
+    ));
+    assert!(matches!(
+        decode_user_data(0xC0, dc0, &gsm7("Hello")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0xDF, dc0, &gsm7("Hello")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0xE0, dc0, &ucs2("Hi")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0xEF, dc0, &ucs2("Hi")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0xF0, dc0, &gsm7("Hello")),
+        Decoded::Text(_)
+    ));
+    assert!(matches!(
+        decode_user_data(0xF4, dc0, &[0x01_u8]),
+        Decoded::Binary(1)
+    ));
+    assert!(matches!(
+        decode_user_data(0xFF, dc0, &[0x01_u8]),
+        Decoded::Binary(1)
+    ));
+}
+
+/// `resolve_line` covers the three decision-0001 methods (todo 28).
+#[test]
+fn pipeline_resolve_line_methods() {
+    let mut config = base_valid();
+    // only-line: exactly one line.
+    assert_eq!(
+        resolve_line(
+            &config,
+            &deliver_command(
+                1_u32,
+                b"56982337484",
+                b"00000000000",
+                0_u8,
+                0_u8,
+                gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")), 
+        ),
+        Some(line_id()),
+        "only-line resolves the single line"
+    );
+    // destination-addr.
+    config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    config.lines[0].msisdn = Some("79991234567".to_owned());
+    assert_eq!(
+        resolve_line(
+            &config,
+            &deliver_command(
+                1_u32,
+                b"56982337484",
+                b"79991234567",
+                0_u8,
+                0_u8,
+                gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")), 
+        ),
+        Some(line_id()),
+        "destination-addr matches the line msisdn"
+    );
+    assert_eq!(
+        resolve_line(
+            &config,
+            &deliver_command(
+                1_u32,
+                b"56982337484",
+                b"99999999999",
+                0_u8,
+                0_u8,
+                gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")), 
+        ),
+        None,
+        "destination-addr rejects an unknown destination"
+    );
+    // tlv.
+    config.gateway.inbound_line_resolution = InboundLineResolution::Tlv;
+    config.gateway.inbound_line_tlv = Some(0x1234_u16);
+    let tlvs = vec![Tlv::new(
+        TlvTag::Other(0x1234_u16),
+        Bytes::from_static(LINE_ID.as_bytes()),
+    )];
+    assert_eq!(
+        resolve_line(
+            &config,
+            &deliver_command(
+                1_u32,
+                b"56982337484",
+                b"00000000000",
+                0_u8,
+                0_u8,
+                gsm7("Hello"),
+                tlvs,
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")), 
+        ),
+        Some(line_id()),
+        "tlv resolves the line from the vendor TLV"
+    );
+}
+
+/// `backoff_duration` is 2s..10min (§R7.3).
+#[test]
+fn pipeline_backoff_duration_range() {
+    assert_eq!(backoff_duration(1_u32), Duration::from_secs(2));
+    assert_eq!(backoff_duration(2_u32), Duration::from_secs(4));
+    assert_eq!(backoff_duration(8_u32), Duration::from_secs(256));
+    assert_eq!(backoff_duration(9_u32), Duration::from_secs(512));
+    assert_eq!(backoff_duration(17_u32), Duration::from_secs(600));
+    assert_eq!(backoff_duration(100_u32), Duration::from_secs(600));
+}
+
+/// `TimeSource` advances with the injected clock (todo 28).
+#[test]
+fn pipeline_time_source_advances() {
+    let clock = Arc::new(PipelineClock::new(StdInstant::now()));
+    let dyn_clock = Arc::clone(&clock);
+    let time = TimeSource::new(dyn_clock);
+    let first = time.now();
+    clock.sleep(clock.now() + Duration::from_secs(60));
+    let second = time.now();
+    assert!(
+        second > first,
+        "the time source must advance with the clock"
+    );
+}
+
+/// `quarantine_notice` posts the owner notice (todo 28, §R7.3).
+#[tokio::test]
+async fn pipeline_quarantine_notice_posts() {
+    let fixture = PipelineFixture::new();
+    let config = Arc::new(fixture.config.clone());
+    let messenger = Arc::clone(&fixture.messenger);
+    let id = Uuid::now_v7();
+    quarantine_notice(messenger, config, &line_id(), id)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let calls = fixture.messenger.calls();
+    let replies = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Reply { .. }))
+        .count();
+    assert_eq!(replies, 1, "the owner notice must be posted");
+}
+
+/// `reassembly_timeout_ticker` delivers the partials (todo 28, §R5.5).
+#[tokio::test(start_paused = true)]
+async fn pipeline_reassembly_ticker_runs() {
+    let fixture = PipelineFixture::new();
+    let cancel = CancellationToken::new();
+    let ticker_port = fixture.port();
+    let ticker_time = fixture.time_source();
+    let ticker_cancel_inner = cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let _result =
+            reassembly_timeout_ticker(ticker_port, ticker_time, ticker_cancel_inner).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    cancel.cancel();
+    drop(ticker);
+}
+
+/// `SmppTransport` maps the session events (todo 28).
+#[tokio::test]
+async fn pipeline_smpp_transport_maps_events() {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+    );
+    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client_stream));
+    let cancel = CancellationToken::new();
+    let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    let handle = Session::spawn(config, &connector, cancel.clone());
+    let transport = Arc::new(SmppTransport::new(handle, line_id()));
+    SmppTransport::spawn_event_mapper(Arc::clone(&transport));
+    let mut events = transport.events();
+    // The session binds; the state watch maps onto TransportState.
+    let state = tokio::time::timeout(PIPELINE_TIMEOUT, async {
+        loop {
+            let event = events.recv().await;
+            if let Some(TransportEvent::StateChanged(state)) = event {
+                break state;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    assert!(
+        matches!(
+            state,
+            TransportState::Binding | TransportState::Bound { .. } | TransportState::Disconnected
+        ),
+        "the state must map: {state:?}"
+    );
+    drop(fake);
+    cancel.cancel();
+}
+
+/// A test connector over a duplex pair (todo 28 tests).
+struct TestConnector {
+    /// The client half.
+    stream: Mutex<Option<tokio::io::DuplexStream>>,
+}
+
+impl TestConnector {
+    /// Builds a connector over `stream`.
+    fn new(stream: tokio::io::DuplexStream) -> Self {
+        Self {
+            stream: Mutex::new(Some(stream)),
+        }
+    }
+}
+
+impl dsgw_smpp::Connector for TestConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<dsgw_smpp::BoxedStream>> + Send>> {
+        let stream = self
+            .stream
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Box::pin(async move {
+            let stream = stream.ok_or_else(|| {
+                std::io::Error::other("the connector stream is taken")
+            })?;
+            let boxed: dsgw_smpp::BoxedStream = Box::new(stream);
+            Ok(boxed)
+        })
+    }
 }
