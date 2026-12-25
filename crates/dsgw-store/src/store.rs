@@ -126,16 +126,17 @@ pub enum Command {
         /// The declared total.
         total: u16,
     },
-    /// Take every part of one reassembly group (§R5.5), removing them.
-    TakeReassemblyGroup {
-        /// The SIM line.
-        line: String,
-        /// The originating address.
-        source: String,
+    /// Store the joined message of one reassembly group and delete its parts,
+    /// in one transaction (§R5.5).
+    CommitReassembly {
         /// The concatenation reference.
         reference: u16,
         /// The declared total.
         total: u16,
+        /// The number of parts the group must hold to commit.
+        expected_parts: usize,
+        /// The joined delivery to record.
+        delivery: DeliverRequest,
     },
     /// List the reassembly groups whose oldest part is older than
     /// `older_than` (§R5.5 timeout ticker).

@@ -2897,7 +2897,7 @@ fn format_rfc5424_renders_header() {
         "1234",
         std::slice::from_ref(&event_field),
     );
-    let timestamp = jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!());
+    let timestamp = Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!());
     let line = dsgw_observe::format_rfc5424(
         &fields,
         timestamp,
@@ -3114,7 +3114,7 @@ fn decode_receipt_decodes() {
     let command = dsgw_store::decode_frame(&frame).unwrap_or_else(|_| unreachable!());
     let receipt = dsgw_store::decode_receipt(
         &command,
-        jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+        Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
     )
     .unwrap_or_else(|_| unreachable!());
     assert_eq!(
@@ -3653,7 +3653,7 @@ fn fixture_receipt_acceptd_decodes() {
         decode_pdu(&frame, 66_560).unwrap_or_else(|err| panic!("decode receipt frame: {err}"));
     let receipt = dsgw_store::decode_receipt(
         &command,
-        jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+        Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
     )
     .unwrap_or_else(|err| panic!("decode_receipt: {err}"));
     assert_eq!(
@@ -3671,7 +3671,7 @@ fn fixture_receipt_delivrd_decodes() {
         decode_pdu(&frame, 66_560).unwrap_or_else(|err| panic!("decode receipt frame: {err}"));
     let receipt = dsgw_store::decode_receipt(
         &command,
-        jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+        Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
     )
     .unwrap_or_else(|err| panic!("decode_receipt: {err}"));
     assert_eq!(
@@ -4300,6 +4300,8 @@ use std::{
     time::Instant as StdInstant,
 };
 
+use jiff::Timestamp;
+
 use crate::{
     Decoded, DeliveryWorker, InboundPipeline, StorePort, TimeSource, backoff_duration,
     decode_user_data, quarantine_notice, reassembly_timeout_ticker,
@@ -4307,8 +4309,9 @@ use crate::{
 };
 use dsgw_smpp::{Session, SessionConfig};
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, Envelope, InboundRecord, InboundState, KeyRing, Store,
-    StoreError, StoreHandle, INBOUND_TABLE, open_envelope_for_test,
+    Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
+    InboundRecord, InboundState, KeyRing, ReassemblyPart, Store, StoreError, StoreHandle,
+    INBOUND_TABLE, open_envelope_for_test,
 };
 use dsgw_telegram::Clock;
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -4554,7 +4557,7 @@ impl PipelineFixture {
     }
 
     /// Reads every reassembly part.
-    async fn reassembly_parts(&self) -> Vec<dsgw_store::ReassemblyPart> {
+    async fn reassembly_parts(&self) -> Vec<ReassemblyPart> {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
@@ -4573,7 +4576,7 @@ impl PipelineFixture {
                     value.value(),
                 )
                 .unwrap_or_else(|_| unreachable!());
-                let part: dsgw_store::ReassemblyPart =
+                let part: ReassemblyPart =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 parts.push(part);
                 let _ = &parts;
@@ -4958,6 +4961,7 @@ async fn pipeline_reassembly_timeout_partial() {
     let ticker_cancel = CancellationToken::new();
     let ticker_port = fixture.port();
     let ticker_time = fixture.time_source();
+    let ticker_config = Arc::new(fixture.config.clone());
     let ticker_cancel_inner = ticker_cancel.clone();
     let ticker = tokio::spawn(async move {
         let _result = reassembly_timeout_ticker_with(
@@ -4965,6 +4969,7 @@ async fn pipeline_reassembly_timeout_partial() {
             ticker_time,
             Duration::from_secs(600),
             Duration::from_secs(1),
+            ticker_config,
             ticker_cancel_inner,
         )
         .await;
@@ -5469,7 +5474,7 @@ async fn pipeline_crash_recovery_redelivers() {
         destination: "00000000000".to_owned(),
         text: "Hello".to_owned(),
         state: InboundState::Delivering,
-        created_at: jiff::Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+        created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
         tg_ids: Vec::new(),
         retry_at: None,
         body_deleted: false,
@@ -5849,14 +5854,245 @@ async fn pipeline_reassembly_ticker_runs() {
     let cancel = CancellationToken::new();
     let ticker_port = fixture.port();
     let ticker_time = fixture.time_source();
+    let ticker_config = Arc::new(fixture.config.clone());
     let ticker_cancel_inner = cancel.clone();
     let ticker = tokio::spawn(async move {
-        let _result =
-            reassembly_timeout_ticker(ticker_port, ticker_time, ticker_cancel_inner).await;
+        let _result = reassembly_timeout_ticker(
+            ticker_port,
+            ticker_time,
+            ticker_config,
+            ticker_cancel_inner,
+        )
+        .await;
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     cancel.cancel();
     drop(ticker);
+}
+
+/// Builds a `DeliverRequest` for a reassembly group commit.
+fn reassembly_request(
+    line: &str,
+    source: &str,
+    reference: u16,
+    total: u16,
+    received_at: Timestamp,
+    backlog_max: u64,
+    segments_missing: Option<(u32, u32)>,
+) -> DeliverRequest {
+    DeliverRequest {
+        line: line.to_owned(),
+        source: source.to_owned(),
+        destination: String::new(),
+        data_coding: 0_u8,
+        esm_class: 0x40_u8,
+        udh_ref: Some(reference),
+        udh_total: Some(total),
+        udh_seq: None,
+        user_data: gsm7("joined"),
+        text: Some("joined".to_owned()),
+        receipt: None,
+        raw_pdu: None,
+        quarantine_reason: None,
+        backlog_max,
+        dedup_ttl_secs: 600_u64,
+        received_at,
+        segments_missing,
+    }
+}
+
+/// Builds one reassembly part of a group.
+fn reassembly_part(
+    line: &str,
+    source: &str,
+    reference: u16,
+    total: u16,
+    segment: u16,
+    received_at: Timestamp,
+) -> ReassemblyPart {
+    ReassemblyPart {
+        schema: dsgw_store::SCHEMA_VERSION,
+        line: line.to_owned(),
+        source: source.to_owned(),
+        reference,
+        total,
+        segment,
+        data_coding: 0_u8,
+        user_data: gsm7(&format!("part{segment}")),
+        received_at,
+    }
+}
+
+/// A timeout commit: the parts are gone, and 5 more minutes of ticks still
+/// leave exactly one inbound row (§R5.5).
+#[tokio::test(start_paused = true)]
+async fn reassembly_commit_timeout_leaves_one_row() {
+    let fixture = PipelineFixture::new();
+    let line = LINE_ID.to_owned();
+    let source = "56982337484".to_owned();
+    let reference = 0x2A_u16;
+    let total = 3_u16;
+    let received = fixture.time.now();
+    let mut parts = Vec::new();
+    for segment in 1_u16..=total {
+        parts.push(reassembly_part(
+            &line,
+            &source,
+            reference,
+            total,
+            segment,
+            received,
+        ));
+    }
+    let request = reassembly_request(
+        &line,
+        &source,
+        reference,
+        total,
+        received,
+        10_000_u64,
+        Some((1_u32, 3_u32)),
+    );
+    let result = fixture
+        .handle
+        .send(StoreCommand::CommitReassembly {
+            reference,
+            total,
+            expected_parts: 2_usize,
+            delivery: request,
+        })
+        .await;
+    let Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) = result else {
+        panic!("the commit must store the partial: {result:?}");
+    };
+    let rows = fixture.inbound_rows().await;
+    assert_eq!(rows.len(), 1, "exactly one inbound row must exist");
+    assert_eq!(rows[0].segments_missing, Some((1_u32, 3_u32)));
+    let parts = fixture.reassembly_parts().await;
+    assert!(parts.is_empty(), "the parts must be deleted");
+    // 5 more minutes of ticks: the group is gone, so no second row appears.
+    let deadline = fixture.clock.now() + Duration::from_secs(300);
+    fixture.clock.sleep(deadline);
+    let ticker_cancel = CancellationToken::new();
+    let ticker_port = fixture.port();
+    let ticker_time = fixture.time_source();
+    let ticker_config = Arc::new(fixture.config.clone());
+    let ticker_cancel_inner = ticker_cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            ticker_port,
+            ticker_time,
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+            ticker_config,
+            ticker_cancel_inner,
+        )
+        .await;
+    });
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    ticker_cancel.cancel();
+    drop(ticker);
+    let rows = fixture.inbound_rows().await;
+    assert_eq!(rows.len(), 1, "the ticks must not add a row");
+    let parts = fixture.reassembly_parts().await;
+    assert!(parts.is_empty(), "the parts must stay deleted");
+}
+
+/// The backlog is full when the last part arrives: no inbound row, and all
+/// the parts are still stored (§R5.5).
+#[tokio::test(start_paused = true)]
+async fn reassembly_commit_backlog_full_keeps_parts() {
+    let fixture = PipelineFixture::new();
+    let line = LINE_ID.to_owned();
+    let source = "56982337484".to_owned();
+    let reference = 0x2A_u16;
+    let total = 3_u16;
+    let received = fixture.time.now();
+    let mut parts = Vec::new();
+    for segment in 1_u16..=total {
+        parts.push(reassembly_part(
+            &line,
+            &source,
+            reference,
+            total,
+            segment,
+            received,
+        ));
+    }
+    let request = reassembly_request(
+        &line,
+        &source,
+        reference,
+        total,
+        received,
+        0_u64,
+        Some((1_u32, 3_u32)),
+    );
+    let result = fixture
+        .handle
+        .send(StoreCommand::CommitReassembly {
+            reference,
+            total,
+            expected_parts: 2_usize,
+            delivery: request,
+        })
+        .await;
+    let Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) = result else {
+        panic!("the commit must report a full backlog: {result:?}");
+    };
+    let rows = fixture.inbound_rows().await;
+    assert!(rows.is_empty(), "no inbound row must exist");
+    let parts = fixture.reassembly_parts().await;
+    assert_eq!(parts.len(), 2, "both parts must stay stored");
+}
+
+/// `expected_parts` does not match: nothing changes (§R5.5).
+#[tokio::test(start_paused = true)]
+async fn reassembly_commit_expected_parts_mismatch_changes_nothing() {
+    let fixture = PipelineFixture::new();
+    let line = LINE_ID.to_owned();
+    let source = "56982337484".to_owned();
+    let reference = 0x2A_u16;
+    let total = 3_u16;
+    let received = fixture.time.now();
+    let mut parts = Vec::new();
+    for segment in 1_u16..=total {
+        parts.push(reassembly_part(
+            &line,
+            &source,
+            reference,
+            total,
+            segment,
+            received,
+        ));
+    }
+    let request = reassembly_request(
+        &line,
+        &source,
+        reference,
+        total,
+        received,
+        10_000_u64,
+        Some((1_u32, 3_u32)),
+    );
+    let result = fixture
+        .handle
+        .send(StoreCommand::CommitReassembly {
+            reference,
+            total,
+            expected_parts: 3_usize,
+            delivery: request,
+        })
+        .await;
+    let Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending)) = result else {
+        panic!("the commit must stay pending: {result:?}");
+    };
+    let rows = fixture.inbound_rows().await;
+    assert!(rows.is_empty(), "no inbound row must exist");
+    let parts = fixture.reassembly_parts().await;
+    assert_eq!(parts.len(), 2, "both parts must stay stored");
 }
 
 /// `SmppTransport` maps the session events (todo 28).

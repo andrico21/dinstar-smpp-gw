@@ -119,12 +119,12 @@ impl StoreWriter {
             reference,
             total,
         } => self.reassembly_peek(txn, &line, &source, reference, total),
-        Command::TakeReassemblyGroup {
-            line,
-            source,
+        Command::CommitReassembly {
             reference,
             total,
-        } => self.take_reassembly_group(txn, &line, &source, reference, total),
+            expected_parts,
+            delivery,
+        } => self.commit_reassembly(txn, reference, total, expected_parts, &delivery),
         Command::ReassemblyGroups { older_than } => self.reassembly_groups(txn, older_than),
             Command::PersistThrottleResume {
                 id,
@@ -405,8 +405,7 @@ impl StoreWriter {
             return Ok(CommandResult::Deliver(DeliverOutcome::Duplicate));
         }
 
-        let backlog = inbound.len()?;
-        if backlog >= delivery.backlog_max {
+        if self.backlog_full(txn, delivery.backlog_max)? {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
 
@@ -637,22 +636,59 @@ impl StoreWriter {
         Ok(CommandResult::ReassemblyGroup(parts))
     }
 
-    /// Takes every part of one reassembly group (§R5.5).
-    fn take_reassembly_group(
+    /// Whether the inbound backlog is at its limit.
+    fn backlog_full(&self, txn: &WriteTransaction, backlog_max: u64) -> Result<bool, StoreError> {
+        let inbound = txn.open_table(INBOUND_TABLE)?;
+        Ok(inbound.len()? >= backlog_max)
+    }
+
+    /// Stores the joined message of one reassembly group and deletes its
+    /// parts, in one transaction (§R5.5).
+    ///
+    /// The dedup check is not run here: deleting the parts already makes the
+    /// operation happen once.
+    fn commit_reassembly(
         &self,
         txn: &WriteTransaction,
-        line: &str,
-        source: &str,
         reference: u16,
         total: u16,
+        expected_parts: usize,
+        delivery: &DeliverRequest,
     ) -> Result<CommandResult, StoreError> {
-        let parts = self.reassembly_parts(txn, line, source, reference, total)?;
+        let parts =
+            self.reassembly_parts(txn, &delivery.line, &delivery.source, reference, total)?;
+        if parts.len() != expected_parts {
+            return Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending));
+        }
+        if self.backlog_full(txn, delivery.backlog_max)? {
+            return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
+        }
+        let Some(text) = &delivery.text else {
+            return Ok(CommandResult::Deliver(DeliverOutcome::Acknowledged));
+        };
+        let id = Uuid::now_v7();
+        let record = InboundRecord {
+            schema: SCHEMA_VERSION,
+            id,
+            line: delivery.line.clone(),
+            source: delivery.source.clone(),
+            destination: delivery.destination.clone(),
+            text: text.to_owned(),
+            state: InboundState::Stored,
+            created_at: delivery.received_at,
+            tg_ids: Vec::new(),
+            retry_at: None,
+            body_deleted: false,
+            segments_missing: delivery.segments_missing,
+        };
+        let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
+        drop(txn.open_table(INBOUND_TABLE)?.insert(id, sealed.as_slice())?);
         let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
         for part in &parts {
             let key = self.keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(part));
             drop(reassembly.remove(key.as_slice())?);
         }
-        Ok(CommandResult::ReassemblyGroup(parts))
+        Ok(CommandResult::Deliver(DeliverOutcome::Stored(id)))
     }
 
     /// Lists the reassembly groups whose oldest part is older than

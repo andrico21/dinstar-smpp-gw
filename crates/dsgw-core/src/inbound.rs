@@ -729,11 +729,12 @@ impl InboundPipeline {
         if u16::try_from(parts.len()).unwrap_or(0) != total {
             return;
         }
-        self.store_group(reassembly_line, &source, udh_ref, total, received_at)
+        self.store_group(reassembly_line, &source, udh_ref, total, parts.len(), received_at)
             .await;
     }
 
-    /// Takes a reassembly group, joins and decodes it, stores the message.
+    /// Joins and decodes a reassembly group, then stores the joined message
+    /// and deletes the parts in one transaction (§R5.5).
     #[inline]
     async fn store_group(
         &self,
@@ -741,18 +742,19 @@ impl InboundPipeline {
         source: &str,
         reference: u16,
         total: u16,
+        expected_parts: usize,
         received_at: Timestamp,
     ) {
-        let taken = self
+        let peek = self
             .store
-            .send(StoreCommand::TakeReassemblyGroup {
+            .send(StoreCommand::ReassemblyPeek {
                 line: line.as_str().to_owned(),
                 source: source.to_owned(),
                 reference,
                 total,
             })
             .await;
-        let Ok(CommandResult::ReassemblyGroup(parts)) = taken else {
+        let Ok(CommandResult::ReassemblyGroup(parts)) = peek else {
             return;
         };
         if parts.is_empty() {
@@ -795,10 +797,34 @@ impl InboundPipeline {
             received_at,
             segments_missing: missing,
         };
-        let _result = self
+        let result = self
             .store
-            .send(StoreCommand::RecordDeliver { delivery: request })
+            .send(StoreCommand::CommitReassembly {
+                reference,
+                total,
+                expected_parts,
+                delivery: request,
+            })
             .await;
+        match result {
+            Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) => {}
+            Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
+                tracing::error!(
+                    line = line.as_str(),
+                    reference,
+                    "inbound: reassembly backlog full",
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(
+                    line = line.as_str(),
+                    reference,
+                    %err,
+                    "inbound: reassembly commit failed",
+                );
+            }
+        }
     }
 }
 
@@ -1406,10 +1432,18 @@ const DISPLAY_TIME_ZONE: &str = "UTC";
 pub async fn reassembly_timeout_ticker(
     store: Arc<dyn StorePort>,
     time: TimeSource,
+    config: Arc<ValidConfig>,
     cancel: CancellationToken,
 ) -> Result<(), InboundError> {
-    reassembly_timeout_ticker_with(store, time, Duration::from_secs(600), REASSEMBLY_TICK, cancel)
-        .await
+    reassembly_timeout_ticker_with(
+        store,
+        time,
+        Duration::from_secs(600),
+        REASSEMBLY_TICK,
+        config,
+        cancel,
+    )
+    .await
 }
 
 /// The reassembly timeout ticker with an explicit timeout and tick interval.
@@ -1423,6 +1457,7 @@ pub async fn reassembly_timeout_ticker_with(
     time: TimeSource,
     timeout: Duration,
     tick: Duration,
+    config: Arc<ValidConfig>,
     cancel: CancellationToken,
 ) -> Result<(), InboundError> {
     loop {
@@ -1440,7 +1475,7 @@ pub async fn reassembly_timeout_ticker_with(
                     .await;
                 if let Ok(CommandResult::ReassemblyGroups(timed_out)) = result {
                     for group in timed_out {
-                        deliver_partial(&store, &time, group).await;
+                        deliver_partial(&store, &time, &config, group).await;
                     }
                 }
             }
@@ -1453,6 +1488,7 @@ pub async fn reassembly_timeout_ticker_with(
 async fn deliver_partial(
     store: &Arc<dyn StorePort>,
     time: &TimeSource,
+    config: &ValidConfig,
     group: dsgw_store::ReassemblyGroup,
 ) {
     let Some(first) = group.parts.first() else {
@@ -1465,7 +1501,14 @@ async fn deliver_partial(
     let missing = group.total.saturating_sub(missing_count);
     // Decode the joined user data (§R5.5): the partial is delivered with the
     // `[segments missing: k/n]` marker, so the text must be present.
-    let text = decode_user_data(data_coding, Dc0Alphabet::Gsm7Unpacked, &joined).marker();
+    let text = decode_user_data(data_coding, config.gateway.dc0_alphabet, &joined).marker();
+    // A complete group that could not be committed is retried by the ticker:
+    // when `parts.len() == total`, nothing is missing.
+    let segments_missing = if group.parts.len() == usize::from(group.total) {
+        None
+    } else {
+        Some((u32::from(missing), u32::from(group.total)))
+    };
     let request = DeliverRequest {
         line: group.line.clone(),
         source: group.source.clone(),
@@ -1480,14 +1523,38 @@ async fn deliver_partial(
         receipt: None,
         raw_pdu: None,
         quarantine_reason: None,
-        backlog_max: 10_000_u64,
-        dedup_ttl_secs: 600_u64,
+        backlog_max: u64::from(config.limits.inbound_backlog_max),
+        dedup_ttl_secs: config.limits.dedup_ttl.as_secs(),
         received_at: received,
-        segments_missing: Some((u32::from(missing), u32::from(group.total))),
+        segments_missing,
     };
-    let _result: Result<CommandResult, StoreError> = store
-        .send(StoreCommand::RecordDeliver { delivery: request })
+    let result = store
+        .send(StoreCommand::CommitReassembly {
+            reference: group.reference,
+            total: group.total,
+            expected_parts: group.parts.len(),
+            delivery: request,
+        })
         .await;
+    match result {
+        Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) => {}
+        Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
+            tracing::error!(
+                line = group.line.as_str(),
+                reference = group.reference,
+                "inbound: reassembly backlog full",
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(
+                line = group.line.as_str(),
+                reference = group.reference,
+                %err,
+                "inbound: reassembly commit failed",
+            );
+        }
+    }
     // The time source is shared with the pipeline; the partial's
     // `received_at` is the group's oldest part (§R5.5).
     let _epoch = time.now();
