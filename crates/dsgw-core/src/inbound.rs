@@ -529,7 +529,11 @@ impl InboundPipeline {
                         .map(Receipt::state_from_stat)
                         .map(store_receipt_state)
                 })
-                .unwrap_or(ReceiptState::ReportUnknown);
+                .unwrap_or(if message_type == 0x20 {
+                    ReceiptState::EnRoute
+                } else {
+                    ReceiptState::ReportUnknown
+                });
             let request = DeliverRequest {
                 line: line_id_or_empty(line.as_ref()).to_owned(),
                 source: c_octet(&pdu.fields.source_addr),

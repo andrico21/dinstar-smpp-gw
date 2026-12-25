@@ -6573,6 +6573,75 @@ async fn pipeline_receipt_text_form_falls_back() {
     cancel.cancel();
     drop(pipeline);
 }
+/// A receipt with no `message_state` TLV and no `stat:` text defaults to
+/// `EnRoute` for esm_class 0x20 (intermediate) and `ReportUnknown` for
+/// esm_class 0x04 (final).
+#[tokio::test]
+async fn pipeline_intermediate_receipt_defaults() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let command = deliver_command(
+        2_u32,
+        b"56982337484",
+        b"00000000000",
+        0x20_u8,
+        0_u8,
+        &gsm7("receipt"),
+        Vec::new(),
+    );
+    let event = deliver_event(command);
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    // The receipt is stored asynchronously: poll for it in a bounded loop.
+    let mut receipts = Vec::new();
+    for _ in 0..100 {
+        receipts = fixture.pending_receipts().await;
+        if receipts.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    assert_eq!(
+        receipts[0].state,
+        ReceiptState::EnRoute,
+        "a 0x20 receipt without TLV/stat defaults to EnRoute"
+    );
+    // esm_class 0x04 with the same body: ReportUnknown. The source differs
+    // so the two receipts get distinct pending_dlr blind-index keys.
+    let second_command = deliver_command(
+        3_u32,
+        b"56982337485",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        &gsm7("receipt"),
+        Vec::new(),
+    );
+    let second_event = deliver_event(second_command);
+    events_tx.send(second_event).await.unwrap_or_else(|_| unreachable!());
+    let mut second_receipts = Vec::new();
+    for _ in 0..100 {
+        second_receipts = fixture.pending_receipts().await;
+        if second_receipts.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(second_receipts.len(), 2, "both receipts must be stored");
+    let second = second_receipts
+        .iter()
+        .find(|record| record.state == ReceiptState::ReportUnknown)
+        .unwrap_or_else(|| unreachable!("the 0x04 receipt must be stored"));
+    assert_eq!(
+        second.state,
+        ReceiptState::ReportUnknown,
+        "a 0x04 receipt without TLV/stat defaults to ReportUnknown"
+    );
+    cancel.cancel();
+    drop(pipeline);
+}
 
 /// `decode_user_data` covers the whole `data_coding` table (todo 28 (l)).
 #[test]
