@@ -4837,6 +4837,46 @@ async fn wait_rows(fixture: &PipelineFixture, predicate: impl Fn(&[InboundRecord
     fixture.inbound_rows().await
 }
 
+/// The conversation key bytes of `(line, source)`: `line ++ [0x00] ++ source`.
+fn conversation_bytes(line: &str, source: &str) -> Vec<u8> {
+    let mut bytes = line.as_bytes().to_vec();
+    bytes.push(0_u8);
+    bytes.extend_from_slice(source.as_bytes());
+    bytes
+}
+
+/// Reads every unsealed value of `table` (postcard-decoded to `Vec<u8>`).
+async fn tg_map_values(
+    fixture: &PipelineFixture,
+    table: redb::TableDefinition<'static, &[u8], &[u8]>,
+    aad: &str,
+) -> Vec<Vec<u8>> {
+    let db = Arc::clone(fixture.handle.db());
+    let keyring = Arc::clone(fixture.handle.keyring());
+    let owned_aad = aad.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+        let open_table = txn.open_table(table).unwrap_or_else(|_| unreachable!());
+        let mut values = Vec::new();
+        for entry in open_table.range(..).unwrap_or_else(|_| unreachable!()) {
+            let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+            let plaintext: Vec<u8> = open_envelope_for_test(
+                &keyring,
+                &owned_aad,
+                key.value(),
+                value.value(),
+            )
+            .unwrap_or_else(|_| unreachable!());
+            let conversation: Vec<u8> =
+                postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+            values.push(conversation);
+        }
+        values
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!())
+}
+
 /// Reads every inbound row id from the raw table (no decryption).
 async fn raw_inbound_ids(fixture: &PipelineFixture) -> Vec<Uuid> {
     let db = Arc::clone(fixture.handle.db());
@@ -4957,6 +4997,122 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
     // The topic is mapped onto the conversation.
     let mapped = fixture.topic_mapped(-100, 0).await;
     assert!(mapped, "MapTgTopic must map the topic onto the conversation");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// The stored `tg_msg_map` conversation bytes are `line \0 sender` for each
+/// sender (the key is the inbound row's line and source, not the resolved
+/// destination user).
+#[tokio::test]
+async fn pipeline_conversation_key_is_line_and_sender() {
+    let fixture = PipelineFixture::new();
+    fixture.messenger.script(vec![DeliverScript::Ok(1), DeliverScript::Ok(2)]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337499",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "exactly two rows must exist");
+    let mut values = tg_map_values(&fixture, dsgw_store::TG_MSG_MAP_TABLE, "tg_msg_map").await;
+    values.sort();
+    assert_eq!(
+        values,
+        vec![
+            conversation_bytes(LINE_ID, "56982337484"),
+            conversation_bytes(LINE_ID, "56982337499"),
+        ],
+        "the stored conversation bytes must be line \\0 sender"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// The stored `tg_topic_map` conversation bytes are `line \0 sender` for each
+/// sender in forum mode.
+#[tokio::test]
+async fn pipeline_conversation_key_is_line_and_sender_forum() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337499",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "exactly two rows must exist");
+    let mut values = tg_map_values(&fixture, dsgw_store::TG_TOPIC_MAP_TABLE, "tg_topic_map").await;
+    values.sort();
+    assert_eq!(
+        values,
+        vec![
+            conversation_bytes(LINE_ID, "56982337484"),
+            conversation_bytes(LINE_ID, "56982337499"),
+        ],
+        "the stored conversation bytes must be line \\0 sender"
+    );
     cancel.cancel();
     drop(pipeline);
     drop(worker);

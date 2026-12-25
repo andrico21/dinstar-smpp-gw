@@ -1241,7 +1241,7 @@ impl DeliveryWorker {
         let render = self.render(record, &line);
         // Forum: ensure the topic first (§R6.6).
         if destination.mode == ChatMode::Forum
-            && !self.ensure_forum_topic(id, &line, &destination, &render).await
+            && !self.ensure_forum_topic(id, &line, &destination, &render, record).await
         {
             return;
         }
@@ -1255,7 +1255,7 @@ impl DeliveryWorker {
                 tg_ids: Vec::new(),
             })
             .await;
-        self.deliver_and_record(id, &line, &destination, &render, history_opt_in)
+        self.deliver_and_record(id, &line, &destination, &render, history_opt_in, record)
             .await;
     }
 
@@ -1267,6 +1267,7 @@ impl DeliveryWorker {
         line: &LineId,
         destination: &Destination,
         render: &InboundRender,
+        record: &InboundRecord,
     ) -> bool {
         match self
             .messenger
@@ -1279,7 +1280,7 @@ impl DeliveryWorker {
                     .send(StoreCommand::MapTgTopic {
                         chat: destination.chat_id,
                         topic_id: topic.get(),
-                        conversation: conversation_key(&line.to_string(), &destination.user.to_string()),
+                        conversation: conversation_key(&record.line, &record.source),
                     })
                     .await;
                 true
@@ -1306,6 +1307,7 @@ impl DeliveryWorker {
         destination: &Destination,
         render: &InboundRender,
         history_opt_in: bool,
+        record: &InboundRecord,
     ) {
         match self
             .messenger
@@ -1328,7 +1330,7 @@ impl DeliveryWorker {
                     .send(StoreCommand::MapTgMessage {
                         chat: ids.chat_id,
                         msg_id: i64::from(ids.message_id),
-                        conversation: conversation_key(&line.to_string(), &destination.user.to_string()),
+                        conversation: conversation_key(&record.line, &record.source),
                     })
                     .await;
                 if !history_opt_in {

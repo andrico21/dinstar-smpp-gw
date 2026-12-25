@@ -349,6 +349,8 @@ pub struct FakeMessenger {
     scripts: Mutex<Vec<DeliverScript>>,
     /// The deferred deliver senders.
     deferred: Mutex<Vec<oneshot::Sender<Result<DeliveryIds, DeliverError>>>>,
+    /// The next topic id handed out by `ensure_topic`.
+    topics: Mutex<i32>,
 }
 
 impl FakeMessenger {
@@ -360,6 +362,7 @@ impl FakeMessenger {
             calls: Mutex::new(Vec::new()),
             scripts: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
+            topics: Mutex::new(0),
         }
     }
 
@@ -465,7 +468,11 @@ impl Messenger for FakeMessenger {
         name: String,
     ) -> Pin<Box<dyn Future<Output = Result<TopicId, DeliverError>> + Send + '_>> {
         lock(&self.calls).push(MessengerCall::EnsureTopic { chat, name });
-        Box::pin(async move { Ok(TopicId::new(0)) })
+        let mut topics = lock(&self.topics);
+        let taken = *topics;
+        *topics = taken.saturating_add(1);
+        drop(topics);
+        Box::pin(async move { Ok(TopicId::new(taken)) })
     }
 
     #[inline]

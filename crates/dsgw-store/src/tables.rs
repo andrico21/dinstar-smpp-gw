@@ -55,7 +55,7 @@ pub const CONVERSATIONS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("conversations");
 
 /// The Telegram message map table (§R8.6).
-pub(crate) const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("tg_msg_map");
 
 /// The Telegram topic map table (§R8.6).
