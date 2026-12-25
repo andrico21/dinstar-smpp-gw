@@ -11,16 +11,23 @@
 
 use alloc::sync::Arc;
 use core::fmt;
-use core::future::ready;
 use std::sync::{Mutex, PoisonError};
 
+use bytes::Bytes;
 use dsgw_smpp::{SessionEvent, SessionHandle, SessionState};
-use dsgw_smpp_codec::{CommandStatus, Pdu};
+use dsgw_smpp_codec::{
+    CommandStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag,
+};
+use dsgw_sms::{ConcatMode, ConcatRef, plan_segments};
 use tokio::sync::mpsc;
 
 use crate::{
-    config::LineId,
-    model::{AckHandle, OutboundSms, RawDeliver, SubmitError, SubmitReceipt, TransportEvent, TransportState},
+    config::{LineId, ValidConfig},
+    model::{
+        AckHandle, OutboundSms, RawDeliver, SubmitError, SubmitReceipt, TransportEvent,
+        TransportState,
+    },
+    outbound::{destination_address, outbound_concat, outbound_data_coding, outbound_encoding},
     transport::DeviceTransport,
 };
 
@@ -64,6 +71,8 @@ pub struct SmppTransport {
     session: SessionHandle,
     /// The line the session belongs to (the event mapping labels it).
     line: LineId,
+    /// The validated configuration (the submit addressing and encoding).
+    config: Arc<ValidConfig>,
     /// The mapped transport-event receiver (taken once by `events`).
     events_rx: Mutex<Option<mpsc::Receiver<TransportEvent>>>,
 }
@@ -79,10 +88,11 @@ impl SmppTransport {
     /// Wraps a session handle (todo 28).
     #[must_use]
     #[inline]
-    pub const fn new(session: SessionHandle, line: LineId) -> Self {
+    pub const fn new(session: SessionHandle, line: LineId, config: Arc<ValidConfig>) -> Self {
         Self {
             session,
             line,
+            config,
             events_rx: Mutex::new(None),
         }
     }
@@ -225,7 +235,7 @@ impl SmppTransport {
     #[inline]
     pub async fn submit_pdu(
         &self,
-        submit: dsgw_smpp_codec::SubmitSm,
+        submit: SubmitSm,
     ) -> Result<SubmitReceipt, SubmitError> {
         let receipt = self.session.submit(submit).await.map_err(model_error)?;
         Ok(SubmitReceipt {
@@ -235,16 +245,98 @@ impl SmppTransport {
 }
 
 impl DeviceTransport for SmppTransport {
-    /// Not available until todo 29 builds the `submit_sm`: nothing is
-    /// written to the session, so the caller may safely submit again.
+    /// Submits one segment of an outbound SMS as a `submit_sm` (todo 29).
+    ///
+    /// The addressing (§R4.9), the encoding and the concatenation (§R5.4)
+    /// come from the config; the session maps its outcome onto
+    /// [`SubmitError`] 1:1.
     #[inline]
-    fn submit(&self, sms: OutboundSms) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> {
-        tracing::error!(
-            line = self.line.as_str(),
-            outbound_id = %sms.outbound_id,
-            "transport: outbound submit is not implemented (todo 29)",
+    async fn submit(&self, sms: OutboundSms) -> Result<SubmitReceipt, SubmitError> {
+        let gateway = &self.config.gateway;
+        let Some(line) = self.config.line(&sms.line) else {
+            return Err(SubmitError::NotBound);
+        };
+        let (dest_ton, dest_npi, destination_addr) =
+            destination_address(gateway, line, &sms.destination);
+        let encoding = outbound_encoding(gateway);
+        let concat = outbound_concat(gateway);
+        let data_coding = outbound_data_coding(encoding);
+        let reference = match sms.udh_ref {
+            Some(reference) if concat == ConcatMode::Udh16 => {
+                ConcatRef::Sixteen(reference)
+            }
+            Some(reference) => ConcatRef::Eight(u8::try_from(reference).unwrap_or(u8::MAX)),
+            None => ConcatRef::Eight(0_u8),
+        };
+        let max_segments =
+            usize::try_from(self.config.limits.max_segments).unwrap_or(usize::MAX);
+        let segments = plan_segments(
+            sms.text.expose_for_delivery(),
+            encoding,
+            concat,
+            reference,
+            max_segments,
+        )
+        .map_err(|_segment_error| SubmitError::NotBound)?;
+        let segment = segments
+            .get(usize::try_from(sms.segment).unwrap_or(usize::MAX).saturating_sub(1))
+            .ok_or(SubmitError::NotBound)?;
+        let user_data = segment.udh.as_ref().map_or_else(
+            || segment.user_data.clone(),
+            |udh| {
+                let mut user_data = dsgw_sms::encode(udh);
+                user_data.extend_from_slice(&segment.user_data);
+                user_data
+            },
         );
-        ready(Err(SubmitError::NotBound))
+        let esm_class = if matches!(
+            concat,
+            ConcatMode::Udh8 | ConcatMode::Udh16
+        ) {
+            0x40_u8
+        } else {
+            0_u8
+        };
+        let registered_delivery = u8::from(gateway.registered_delivery);
+        let fields = MessageFields::new(
+            Bytes::new(),
+            gateway.source_ton,
+            gateway.source_npi,
+            Bytes::from(gateway.source_addr.clone()),
+            dest_ton,
+            dest_npi,
+            Bytes::from(destination_addr),
+            esm_class,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            registered_delivery,
+            0_u8,
+            data_coding,
+            0_u8,
+            u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+            Bytes::from(user_data),
+        );
+        let specific = SubmitSmSpecific::new(
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            0_u8,
+            0_u8,
+        );
+        let tlvs = match (concat, self.state()) {
+            (ConcatMode::Payload, TransportState::Bound { tlvs_allowed: true }) => {
+                vec![Tlv::new(
+                    TlvTag::Known(KnownTag::MessagePayload),
+                    Bytes::from(segment.user_data.clone()),
+                )]
+            }
+            _ => Vec::new(),
+        };
+        let submit = SubmitSm::new(fields, specific, tlvs);
+        self.submit_pdu(submit).await
     }
 
     #[inline]

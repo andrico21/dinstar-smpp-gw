@@ -27,6 +27,10 @@ pub use crate::{
         InboundRender, Line, ModelError, MsisdnE164, OutboundSms, RawDeliver, SubmitError,
         SubmitReceipt, TelegramUser, TransportEvent, TransportState,
     },
+    outbound::{
+        OutboundError, OutboundPipeline, destination_address, outbound_concat,
+        outbound_data_coding, outbound_encoding,
+    },
     paused::PausedDestinations,
     resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
     transport::{DeviceTransport, Shared, SharedFlag},

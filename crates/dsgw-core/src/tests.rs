@@ -7244,7 +7244,11 @@ async fn pipeline_smpp_transport_maps_events() {
     let cancel = CancellationToken::new();
     let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
     let handle = Session::spawn(config, &connector, cancel.clone());
-    let transport = Arc::new(SmppTransport::new(handle, line_id()));
+    let transport = Arc::new(SmppTransport::new(
+        handle,
+        line_id(),
+        Arc::new(base_valid()),
+    ));
     SmppTransport::spawn_event_mapper(&transport);
     let mut events = transport.events();
     // The session binds; the state watch maps onto TransportState.
@@ -7271,10 +7275,12 @@ async fn pipeline_smpp_transport_maps_events() {
     cancel.cancel();
 }
 
-/// Until todo 29 builds the `submit_sm`, a bound transport refuses to
-/// submit: an empty message must never reach the SMSC.
+/// A bound transport submits one segment as a `submit_sm` (todo 29): the
+/// FakeSmsc receives the PDU, the addressing (§R4.9) and the `data_coding`
+/// (§R5.4) come from the config, and the session maps the outcome onto
+/// [`SubmitReceipt`].
 #[tokio::test]
-async fn pipeline_smpp_transport_refuses_unbuilt_submit() {
+async fn pipeline_smpp_transport_submit_pdu_decodes() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
         server_stream,
@@ -7287,7 +7293,7 @@ async fn pipeline_smpp_transport_refuses_unbuilt_submit() {
             },
             ScriptStep::RespondSubmit {
                 status: KnownStatus::EsmeRok,
-                message_id: Bytes::from_static(b"must-not-happen"),
+                message_id: Bytes::from_static(b"msg-1"),
                 tlvs: Vec::new(),
                 delay: Duration::ZERO,
             },
@@ -7297,7 +7303,16 @@ async fn pipeline_smpp_transport_refuses_unbuilt_submit() {
     let cancel = CancellationToken::new();
     let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
     let handle = Session::spawn(config, &connector, cancel.clone());
-    let transport = SmppTransport::new(handle, line_id());
+    // The line carries the `91` routing prefix and `dest_plus = false`:
+    // the destination address must be `9179991234567` (§R4.9).
+    let mut valid = base_valid();
+    valid.gateway.dest_plus = false;
+    valid.gateway.dest_ton = 0_u8;
+    valid.gateway.dest_npi = 1_u8;
+    valid.lines[0].routing_prefix = "91"
+        .parse::<crate::config::DigitString>()
+        .unwrap_or_else(|_err| unreachable!());
+    let transport = SmppTransport::new(handle, line_id(), Arc::new(valid));
     for _ in 0..100 {
         if matches!(transport.state(), TransportState::Bound { tlvs_allowed: _ }) {
             break;
@@ -7312,17 +7327,49 @@ async fn pipeline_smpp_transport_refuses_unbuilt_submit() {
         .submit(OutboundSms {
             outbound_id: Uuid::from_u128(1),
             line: line_id(),
-            destination: MsisdnE164::parse(DEST_NUMBER).unwrap_or_else(|_| unreachable!()),
+            destination: MsisdnE164::parse("+79991234567").unwrap_or_else(|_| unreachable!()),
             text: SmsText::new("hello"),
             segment: 1,
             segments_total: 1,
             udh_ref: None,
         })
         .await;
-    assert!(
-        matches!(result, Err(SubmitError::NotBound)),
-        "the submit must be refused: {result:?}"
-    );
+    assert!(result.is_ok(), "the submit must succeed: {result:?}");
+    // The FakeSmsc records the received PDU; decode it and assert the
+    // addressing and the `data_coding`.
+    let received = fake
+        .wait_for(
+            |pdus| {
+                pdus.iter().any(|pdu| {
+                    pdu.command
+                        .as_ref()
+                        .is_some_and(|command| matches!(command.pdu, Pdu::SubmitSm(_)))
+                })
+            },
+            PIPELINE_TIMEOUT,
+        )
+        .await;
+    assert!(received, "the submit_sm must reach the FakeSmsc");
+    let submit = fake
+        .received()
+        .into_iter()
+        .find_map(|pdu| {
+            let command = pdu.command?;
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "the match only cares about SubmitSm"
+            )]
+            match command.pdu {
+                Pdu::SubmitSm(submit) => Some(submit),
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| unreachable!("the submit_sm must be recorded"));
+    let destination = String::from_utf8_lossy(&submit.fields.destination_addr);
+    assert_eq!(destination, "9179991234567", "destination mismatch");
+    assert_eq!(submit.fields.dest_addr_ton, 0_u8, "dest_addr_ton mismatch");
+    assert_eq!(submit.fields.dest_addr_npi, 1_u8, "dest_addr_npi mismatch");
+    assert_eq!(submit.fields.data_coding, 0x08_u8, "data_coding mismatch");
     drop(fake);
     cancel.cancel();
 }
