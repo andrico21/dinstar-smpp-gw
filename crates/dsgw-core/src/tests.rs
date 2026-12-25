@@ -4671,11 +4671,14 @@ impl PipelineFixture {
                 let (key, value) = entry.unwrap_or_else(|_| unreachable!());
                 let id = Uuid::from_slice(key.value().as_ref())
                     .unwrap_or_else(|_| unreachable!());
-                let plaintext: Vec<u8> =
+                let Ok(plaintext) =
                     open_envelope_for_test(&keyring, "inbound", id.as_bytes(), value.value())
-                        .unwrap_or_else(|_| unreachable!());
-                let record: InboundRecord =
-                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                else {
+                    continue;
+                };
+                let Ok(record) = postcard::from_bytes::<InboundRecord>(&plaintext) else {
+                    continue;
+                };
                 rows.push(record);
             }
             rows
@@ -4832,6 +4835,18 @@ async fn wait_rows(fixture: &PipelineFixture, predicate: impl Fn(&[InboundRecord
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     fixture.inbound_rows().await
+}
+
+/// Reads every inbound row id from the raw table (no decryption).
+async fn raw_inbound_ids(fixture: &PipelineFixture) -> Vec<Uuid> {
+    let db = Arc::clone(fixture.handle.db());
+    tokio::task::spawn_blocking(move || {
+        let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+        let table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+        table.range(..).unwrap_or_else(|_| unreachable!()).map(|entry| entry.unwrap_or_else(|_| unreachable!()).0.value()).collect()
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!())
 }
 
 /// (a) A UCS-2 MO delivers exactly once to the owner's destination with the
@@ -6072,6 +6087,117 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
         .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
         .count();
     assert_eq!(delivers, 2, "exactly the two good rows deliver");
+    cancel.cancel();
+    drop(worker);
+}
+
+/// An unreadable row is skipped (left in the table, undecryptable) while the
+/// others deliver: a row sealed under the wrong AAD never stops the loop.
+#[tokio::test]
+async fn pipeline_unreadable_row_is_skipped_others_deliver() {
+    let fixture = PipelineFixture::new();
+    let good_delivering = Uuid::now_v7();
+    let bad_row = Uuid::now_v7();
+    let good_stored = Uuid::now_v7();
+    let sealed_rows: [(Uuid, InboundRecord, &'static str); 3] = [
+        (
+            good_delivering,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: good_delivering,
+                line: LINE_ID.to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "Hello".to_owned(),
+                state: InboundState::Delivering,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+            "inbound",
+        ),
+        (
+            bad_row,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: bad_row,
+                line: LINE_ID.to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "Broken".to_owned(),
+                state: InboundState::Stored,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+            "outbound",
+        ),
+        (
+            good_stored,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: good_stored,
+                line: LINE_ID.to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "World".to_owned(),
+                state: InboundState::Stored,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+            "inbound",
+        ),
+    ];
+    {
+        let db = Arc::clone(fixture.handle.db());
+        let sealed: Vec<(Uuid, Vec<u8>)> = sealed_rows
+            .iter()
+            .map(|(id, record, aad)| {
+                let sealed = Envelope::seal(
+                    fixture.handle.keyring(),
+                    aad,
+                    id.as_bytes(),
+                    &postcard::to_allocvec(record).unwrap_or_else(|_| unreachable!()),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                (*id, sealed.bytes().to_vec())
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_write().unwrap_or_else(|_| unreachable!());
+            {
+                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+                for (id, bytes) in &sealed {
+                    drop(table.insert(*id, bytes.as_slice()).unwrap_or_else(|_| unreachable!()));
+                }
+            }
+            txn.commit().unwrap_or_else(|_| unreachable!());
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    }
+    let cancel = CancellationToken::new();
+    let worker = fixture.worker(cancel.clone());
+    let delivered_rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() >= 2
+    })
+    .await;
+    assert_eq!(delivered_rows.len(), 2, "only the two readable rows are visible and deliverable");
+    let state_of = |id: Uuid| delivered_rows.iter().find(|row| row.id == id).map(|row| row.state);
+    assert_eq!(state_of(good_delivering), Some(InboundState::Delivered), "the recovered Delivering row must be delivered");
+    assert_eq!(state_of(good_stored), Some(InboundState::Delivered), "the good Stored row must be delivered");
+    let raw_ids = raw_inbound_ids(&fixture).await;
+    assert!(raw_ids.contains(&bad_row), "the unreadable row must stay in the table, undelivered");
+    let calls = fixture.messenger.calls();
+    let delivers = calls.iter().filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ })).count();
+    assert_eq!(delivers, 2, "exactly the two readable rows deliver");
     cancel.cancel();
     drop(worker);
 }
