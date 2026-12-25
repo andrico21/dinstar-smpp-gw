@@ -235,6 +235,9 @@ pub enum Decoded {
     Binary(usize),
     /// Unsupported `data_coding`: `[unsupported data_coding 0xNN, N bytes]`.
     Unsupported(u8, usize),
+    /// The bytes are not valid text for their `data_coding`; carries the
+    /// readable rest, broken units replaced by U+FFFD.
+    Broken(String),
 }
 
 impl Decoded {
@@ -248,6 +251,7 @@ impl Decoded {
             Self::Unsupported(coding, len) => {
                 format!("[unsupported data_coding {coding:#04x}, {len} bytes]")
             }
+            Self::Broken(rest) => rest.clone(),
         }
     }
 
@@ -274,7 +278,7 @@ fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
             // The fill bits are padding before the first septet; they are
             // zero for a message without a UDH.
             unpack(user_data, 0_u32, septet_count)
-                .map_or(Decoded::Unsupported(0, user_data.len()), |septets| {
+                .map_or(Decoded::Broken(String::new()), |septets| {
                     Decoded::Text(decode_unpacked(&septets))
                 })
         }
@@ -301,7 +305,7 @@ pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> 
         0x03 => Decoded::Text(decode_latin1(user_data)),
         0x08 | 0xE0..=0xEF => match decode_utf16be(user_data) {
             Ok(text) => Decoded::Text(text),
-            Err(_err) => Decoded::Unsupported(data_coding, len),
+            Err(_err) => Decoded::Broken(lossy_utf16(user_data)),
         },
         0x05..=0x07 | 0x09..=0x0E | 0x10..=0xBF | 0x0F => Decoded::Unsupported(data_coding, len),
         0xC0..=0xDF => decode_gsm7(user_data, dc0),
@@ -313,6 +317,18 @@ pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> 
             }
         }
     }
+}
+
+/// Decodes UCS-2 bytes lossily for a broken text: the bytes are taken in
+/// pairs, an odd last octet is ignored, broken units become U+FFFD.
+fn lossy_utf16(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// The line id or the empty string (the store's line field is a `String`).
@@ -618,18 +634,20 @@ impl InboundPipeline {
             self.config.gateway.dc0_alphabet,
             &user_data,
         );
-        let text = match &decoded {
-            Decoded::Text(text) => Some(text.clone()),
-            Decoded::Binary(_) | Decoded::Unsupported(_, _) => None,
-        };
-
-        // Undecodable: quarantine (§R7.3). The owner notice is posted by the
-        // caller (the pipeline's `quarantine` path).
-        if text.is_none() && udh_total.is_none_or(|total| total <= 1_u16) {
+        let single = udh_total.is_none_or(|total| total <= 1_u16);
+        // Broken text: quarantine `undecodable` (§R7.3). Binary and
+        // unsupported payloads are delivered with their marker text; a
+        // concatenated part is decoded after the join.
+        if matches!(decoded, Decoded::Broken(_)) && single {
             self.quarantine(&raw, line.as_ref(), "undecodable", received_at, ack)
                 .await;
             return;
         }
+        let text = match &decoded {
+            Decoded::Text(text) => Some(text.clone()),
+            Decoded::Binary(_) | Decoded::Unsupported(_, _) => single.then(|| decoded.marker()),
+            Decoded::Broken(_) => None,
+        };
 
         let request = DeliverRequest {
             line: line_id_or_empty(line.as_ref()).to_owned(),
@@ -834,7 +852,9 @@ impl InboundPipeline {
         let decoded = decode_user_data(data_coding, self.config.gateway.dc0_alphabet, &joined);
         let text = match &decoded {
             Decoded::Text(text) => Some(text.clone()),
-            Decoded::Binary(_) | Decoded::Unsupported(_, _) => Some(decoded.marker()),
+            Decoded::Binary(_) | Decoded::Unsupported(_, _) | Decoded::Broken(_) => {
+                Some(decoded.marker())
+            }
         };
         // The group is complete: `parts.len() == total`, so nothing is
         // missing. The partial path (the timeout ticker) sets the marker.

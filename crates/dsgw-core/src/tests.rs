@@ -4960,6 +4960,151 @@ async fn pipeline_ucs2_mo_delivers_once() {
     drop(worker);
 }
 
+/// Pins that a binary SMS and an unsupported `data_coding` are delivered to
+/// the owner with their marker text and never quarantined.
+#[tokio::test]
+async fn pipeline_binary_and_unsupported_are_delivered() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for (sequence, data_coding, user_data) in [
+        (1_u32, 0x02_u8, vec![1_u8, 2_u8, 3_u8]),
+        (2_u32, 0xF4_u8, vec![1_u8, 2_u8]),
+        (3_u32, 0x18_u8, vec![0x41_u8]),
+    ] {
+        events_tx
+            .send(deliver_event(deliver_command(
+                sequence,
+                b"56982337484",
+                b"00000000000",
+                0_u8,
+                data_coding,
+                user_data.as_slice(),
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 3
+    })
+    .await;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count(),
+        3,
+        "all three rows must be Delivered"
+    );
+    let mut markers: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        let calls = fixture.messenger.calls();
+        markers = calls
+            .iter()
+            .filter_map(|call| match call {
+                MessengerCall::Deliver {
+                    destination: _,
+                    render,
+                } => Some(render.text.expose_for_delivery()),
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: _,
+                }
+                | MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+                | MessengerCall::EnsureTopic { chat: _, name: _ }
+                | MessengerCall::NotifyPaused { destination: _ } => None,
+            })
+            .filter(|rendered| {
+                rendered.contains("[binary SMS, ") || rendered.contains("[unsupported data_coding ")
+            })
+            .map(str::to_owned)
+            .collect();
+        if markers.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(markers.len(), 3, "exactly three deliver calls");
+    let binary_3 = markers
+        .iter()
+        .filter(|rendered| rendered.ends_with("\n\n[binary SMS, 3 bytes]"))
+        .count();
+    let binary_2 = markers
+        .iter()
+        .filter(|rendered| rendered.ends_with("\n\n[binary SMS, 2 bytes]"))
+        .count();
+    let unsupported = markers
+        .iter()
+        .filter(|rendered| rendered.ends_with("\n\n[unsupported data_coding 0x18, 1 bytes]"))
+        .count();
+    assert_eq!(binary_3, 1, "one 3-byte binary marker");
+    assert_eq!(binary_2, 1, "one 2-byte binary marker");
+    assert_eq!(unsupported, 1, "one unsupported 0x18 marker");
+    let quarantined = fixture.quarantine_rows().await;
+    assert!(
+        quarantined.is_empty(),
+        "nothing is quarantined: {quarantined:?}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// Pins that a broken single UCS-2 (a lone high surrogate) is quarantined
+/// `undecodable`, not delivered.
+#[tokio::test]
+async fn pipeline_unpaired_surrogate_quarantines() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    // A lone high surrogate: broken text.
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            8_u8,
+            &[0xD8_u8, 0x3D_u8, 0x00_u8, 0x41_u8],
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut quarantined = Vec::new();
+    for _ in 0..100 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "exactly one quarantine row must exist"
+    );
+    assert_eq!(
+        quarantined[0].reason, "undecodable",
+        "the reason must be `undecodable`"
+    );
+    let rows = fixture.inbound_rows().await;
+    assert!(rows.is_empty(), "no inbound row: {rows:?}");
+    cancel.cancel();
+    drop(pipeline);
+}
+
 /// (a2) A forum destination: `ensure_topic` runs before the delivery and
 /// the topic is mapped onto the conversation.
 #[tokio::test]
@@ -7071,6 +7216,16 @@ fn pipeline_decode_user_data_table() {
         decode_user_data(0x08, dc0, &ucs2("Hi")),
         Decoded::Text(_)
     ));
+    assert_eq!(
+        decode_user_data(0x08, dc0, &[0x00_u8, 0x41_u8, 0x00_u8]),
+        Decoded::Broken("A".to_owned()),
+        "dc 0x08 with an odd-length UCS-2 keeps the readable rest"
+    );
+    assert_eq!(
+        decode_user_data(0x08, dc0, &[0xD8_u8, 0x3D_u8, 0x00_u8, 0x41_u8]),
+        Decoded::Broken("\u{FFFD}A".to_owned()),
+        "dc 0x08 with a lone high surrogate replaces it with U+FFFD"
+    );
     assert!(matches!(
         decode_user_data(0x0F, dc0, &[0x01_u8]),
         Decoded::Unsupported(0x0F, 1)
