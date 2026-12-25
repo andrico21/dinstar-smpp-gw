@@ -81,8 +81,8 @@ use crate::{
     inbound::{QuarantineReason, Routing, route_inbound},
     messenger::{Messenger, Reaction, RetryButton, TopicId},
     model::{
-        AckHandle, ChatMode, Destination, DestinationKey, InboundRender, ModelError, MsisdnE164,
-        OutboundSms, SubmitError, SubmitReceipt, TransportState,
+        AckHandle, ChatMode, Destination, DestinationKey, InboundRender, Line, ModelError,
+        MsisdnE164, OutboundSms, SubmitError, SubmitReceipt, TelegramUser, TransportState,
     },
     paused::PausedDestinations,
     resolve::{Denial, MessageContext, resolve_target},
@@ -5735,6 +5735,20 @@ async fn pipeline_unknown_line_quarantines() {
         .count();
     assert_eq!(delivers, 0, "no delivery for an unknown line");
     assert!(rows.is_empty(), "an unknown line writes no inbound row");
+    // The quarantine row is committed asynchronously: poll for it in a
+    // bounded loop (like `pipeline_undecodable_quarantines`).
+    let mut quarantined = Vec::new();
+    for _ in 0..100 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(quarantined.len(), 1, "exactly one quarantine row must exist");
+    let record = &quarantined[0];
+    assert_eq!(record.reason, "unknown-line", "the quarantine reason");
+    assert!(!record.raw_pdu.is_empty(), "the raw PDU must be stored");
     cancel.cancel();
     drop(pipeline2);
     drop(worker);
@@ -5743,7 +5757,43 @@ async fn pipeline_unknown_line_quarantines() {
 /// (j) Two lines, two users: line A's SMS never reaches user B's destination.
 #[tokio::test]
 async fn pipeline_isolation_two_lines() {
-    let fixture = PipelineFixture::new();
+    let mut fixture = PipelineFixture::new();
+    // A second line (`work`, owned by the second user) and a second user
+    // with its own destination.
+    let second_id = SECOND.to_string().parse::<TgUserId>().unwrap_or_else(|_| unreachable!());
+    let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
+    fixture.config.lines.push(Line {
+        id: work_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: Some("79997654321".to_owned()),
+        routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
+        owner: second_id,
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+    });
+    fixture.config.users.push(TelegramUser {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![work_line.clone()],
+        may_select_line: false,
+        allowed_destination_prefixes: vec!["+7".to_owned()],
+        per_minute: 5,
+        per_day: 50,
+    });
+    fixture.config.destinations.push(Destination {
+        user: second_id,
+        line: work_line.clone(),
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    // `destination-addr` resolution: each line's MSISDN routes its SMS.
+    fixture.config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    fixture.config.lines[0].msisdn = Some("79991234567".to_owned());
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
@@ -5753,32 +5803,52 @@ async fn pipeline_isolation_two_lines() {
         .send(deliver_event(deliver_command(
             1_u32,
             b"56982337484",
-            b"00000000000",
+            b"79991234567",
             0_u8,
             0_u8,
-            gsm7("Hello"),
+            gsm7("A-line"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    // Line B (`work`) delivers to the second user.
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337484",
+            b"79997654321",
+            0_u8,
+            0_u8,
+            gsm7("B-line"),
             Vec::new(),
         )))
         .await
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 2
     })
     .await;
-    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(rows.len(), 2, "two rows must exist");
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
         .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
         .collect();
-    assert_eq!(delivers.len(), 1, "one delivery");
-    let MessengerCall::Deliver { destination, .. } = delivers[0] else {
-        unreachable!("the call is a Deliver");
-    };
+    assert_eq!(delivers.len(), 2, "two deliveries");
+    let mut pairs: Vec<(i64, &str)> = delivers
+        .iter()
+        .map(|call| {
+            let MessengerCall::Deliver { destination, .. } = call else {
+                unreachable!("the call is a Deliver");
+            };
+            (destination.user.get(), destination.line.as_str())
+        })
+        .collect();
+    pairs.sort();
     assert_eq!(
-        destination.user.get(),
-        OWNER,
-        "line A's SMS reaches the owner, never user B"
+        pairs,
+        vec![(OWNER, "personal"), (SECOND, "work")],
+        "line A reaches the owner on `personal`, line B reaches the second user on `work`"
     );
     cancel.cancel();
     drop(pipeline);
@@ -6077,7 +6147,8 @@ async fn pipeline_esm_class_receipts() {
         .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
         .count();
     assert_eq!(delivers, 0, "an SME ack is never delivered");
-    // esm_class 0x20: an EnRoute receipt.
+    // esm_class 0x20: an EnRoute receipt. The `message_state` TLV (state 0,
+    // EnRoute) is the authoritative state source (§R4.12).
     let (status_tx2, mut status_rx2) = mpsc::channel(4);
     let command = deliver_command(
         2_u32,
@@ -6086,7 +6157,10 @@ async fn pipeline_esm_class_receipts() {
         0x20_u8,
         0_u8,
         gsm7("receipt"),
-        Vec::new(),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::MessageState),
+            Bytes::from_static(b"\x00"),
+        )],
     );
     let pdu = match command.pdu {
         Pdu::DeliverSm(pdu) => pdu,
@@ -6105,6 +6179,21 @@ async fn pipeline_esm_class_receipts() {
         .unwrap_or_else(|_| unreachable!())
         .unwrap_or_else(|| unreachable!("the ack must arrive"));
     assert_eq!(status.raw(), 0x0000_0000_u32, "the receipt is acked OK");
+    // The receipt is stored asynchronously: poll for it in a bounded loop.
+    let mut receipts = Vec::new();
+    for _ in 0..100 {
+        receipts = fixture.pending_receipts().await;
+        if !receipts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    assert_eq!(
+        receipts[0].state,
+        ReceiptState::EnRoute,
+        "the 0x20 intermediate form is stored as EnRoute"
+    );
     cancel.cancel();
     drop(pipeline);
 }
