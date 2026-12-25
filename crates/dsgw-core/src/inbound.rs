@@ -557,7 +557,18 @@ impl InboundPipeline {
         // Mobile-originated: decode (§R4.10, §R5). esm_class 0x40 is the
         // UDHI bit (a concatenated message), not a message type: the
         // `esm_message_type` mask (0x3C) never sees it.
-        let (udh_ref, udh_total, udh_seq, user_data) = split_udh(pdu);
+        let (udh_ref, udh_total, udh_seq, mut user_data) = split_udh(pdu);
+        // A long message may arrive with `sm_length = 0` and the body in a
+        // `message_payload` TLV; no UDH stripping applies to that form.
+        let payload: Option<bytes::Bytes> = pdu
+            .tlvs
+            .iter()
+            .find_map(|tlv| tlv.message_payload().cloned());
+        if let Some(payload) = payload
+            && pdu.fields.short_message.is_empty()
+        {
+            user_data = payload.to_vec();
+        }
         let decoded = decode_user_data(
             pdu.fields.data_coding,
             self.config.gateway.dc0_alphabet,

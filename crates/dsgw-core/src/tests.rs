@@ -4807,6 +4807,55 @@ async fn pipeline_ucs2_mo_delivers_once() {
     drop(worker);
 }
 
+/// A long message arrives with `sm_length = 0` and the body in a
+/// `message_payload` TLV: the payload is stored as the message text.
+#[tokio::test]
+async fn pipeline_message_payload_tlv_is_stored() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            8_u8,
+            Vec::new(),
+            vec![Tlv::new(
+                TlvTag::Known(KnownTag::MessagePayload),
+                Bytes::from(ucs2("long payload")),
+            )],
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "exactly one deliver call");
+    let MessengerCall::Deliver { render, .. } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    assert!(
+        render.text.expose_for_delivery().contains("long payload"),
+        "the payload TLV text must be delivered: {}",
+        render.text.expose_for_delivery()
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
 /// (b) A duplicate PDU within the TTL: one delivery, both acked OK.
 #[tokio::test]
 async fn pipeline_duplicate_acks_both() {
