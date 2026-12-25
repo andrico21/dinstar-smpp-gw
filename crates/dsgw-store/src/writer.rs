@@ -866,7 +866,7 @@ impl StoreWriter {
                 }
             })
             .collect();
-        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
+        rows.sort_by_key(|record| (record.created_at, record.id));
         Ok(CommandResult::OutboundRows(rows))
     }
 
@@ -877,7 +877,7 @@ impl StoreWriter {
             .into_iter()
             .filter(|record| record.state == OutboundState::Submitting)
             .collect();
-        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
+        rows.sort_by_key(|record| (record.created_at, record.id));
         Ok(CommandResult::SubmittingRows(rows))
     }
 
@@ -899,7 +899,7 @@ impl StoreWriter {
                         .is_some_and(|pause_started_at| pause_started_at < older_than)
             })
             .collect();
-        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
+        rows.sort_by_key(|record| (record.created_at, record.id));
         Ok(CommandResult::SubmittingRows(rows))
     }
 

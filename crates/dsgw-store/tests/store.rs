@@ -895,21 +895,7 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
         (future_record, 12_i64, 23_i64),
         (resume_record, 13_i64, 24_i64),
     ] {
-        let ingest = handle
-            .send(StoreCommand::IngestUpdate {
-                offset: 1_i64,
-                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
-                    record,
-                    chat,
-                    tg_message,
-                })),
-                tg_replies: Vec::new(),
-            })
-            .await?;
-        assert!(
-            matches!(ingest, CommandResult::IngestUpdate),
-            "got {ingest:?}"
-        );
+        ingest_outbound(&handle, record, chat, tg_message).await?;
     }
 
     // `ListOutbound`: the due Pending row and the due resume row, in
@@ -981,6 +967,31 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
     assert_eq!(record.next_segment, None);
     assert_eq!(record.accepted_ids, Vec::<String>::new());
     assert_eq!(record.pause_started_at, None);
+    Ok(())
+}
+
+/// Ingests one outbound row through the handle.
+async fn ingest_outbound(
+    handle: &StoreHandle,
+    record: OutboundRecord,
+    chat: i64,
+    tg_message: i64,
+) -> Result<(), Box<dyn Error>> {
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat,
+                tg_message,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate),
+        "got {ingest:?}"
+    );
     Ok(())
 }
 
