@@ -4922,6 +4922,18 @@ async fn pipeline_reassembly_timeout_partial() {
             .await
             .unwrap_or_else(|_| unreachable!());
     }
+    // Wait until the pipeline has stored both parts: the clock is advanced
+    // only after the group exists, so both parts carry the pre-timeout
+    // `received_at` and the ticker times the whole group out.
+    let mut parts = Vec::new();
+    for _ in 0..100 {
+        parts = fixture.reassembly_parts().await;
+        if parts.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(parts.len(), 2, "both parts must be stored before the timeout");
     // Advance the clock past the reassembly timeout (10 min).
     let deadline = fixture.clock.now() + Duration::from_secs(601);
     fixture.clock.sleep(deadline);
@@ -4988,20 +5000,24 @@ async fn pipeline_undecodable_quarantines() {
         )))
         .await
         .unwrap_or_else(|_| unreachable!());
+    // The row is committed before the owner notice is posted: poll for both
+    // in the same bounded loop.
     let mut quarantined = Vec::new();
+    let mut replies = 0_usize;
     for _ in 0..100 {
         quarantined = fixture.quarantine_rows().await;
-        if !quarantined.is_empty() {
+        replies = fixture
+            .messenger
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, MessengerCall::Reply { .. }))
+            .count();
+        if !quarantined.is_empty() && replies >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(!quarantined.is_empty(), "a quarantine row must exist");
-    let calls = fixture.messenger.calls();
-    let replies = calls
-        .iter()
-        .filter(|call| matches!(call, MessengerCall::Reply { .. }))
-        .count();
     assert!(replies >= 1, "the owner notice must be posted");
     cancel.cancel();
     drop(pipeline);
