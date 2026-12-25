@@ -977,7 +977,10 @@ fn encode_deliver_frame(pdu: &DeliverSm) -> Vec<u8> {
         Pdu::DeliverSm(pdu.clone()),
     );
     let mut out = bytes::BytesMut::new();
-    let _encoded = dsgw_smpp_codec::encode_pdu(&command, &mut out, EncodeOptions::no_tlvs());
+    match dsgw_smpp_codec::encode_pdu_with_length(&command, &mut out, EncodeOptions::tlvs()) {
+        Ok(()) => {}
+        Err(err) => tracing::error!(%err, "inbound: quarantine frame encode failed"),
+    }
     out.to_vec()
 }
 

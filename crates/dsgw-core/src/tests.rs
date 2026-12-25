@@ -5189,6 +5189,56 @@ async fn pipeline_undecodable_quarantines() {
     drop(pipeline);
 }
 
+/// The quarantined PDU round-trips with its TLVs intact: the stored
+/// `raw_pdu` must keep the TLVs (they are no longer dropped).
+#[tokio::test]
+async fn pipeline_undecodable_quarantine_keeps_tlvs() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    // Odd-length UCS-2: undecodable, plus one extra TLV.
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            8_u8,
+            vec![0x00_u8, 0x41_u8, 0x00_u8],
+            vec![Tlv::new(
+                TlvTag::Known(KnownTag::ReceiptedMessageId),
+                Bytes::from_static(b"7"),
+            )],
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut quarantined = Vec::new();
+    for _ in 0..100 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(quarantined.len(), 1, "exactly one quarantine row must exist");
+    let command = dsgw_store::decode_frame(&quarantined[0].raw_pdu)
+        .unwrap_or_else(|err| panic!("decode_frame: {err}"));
+    let Pdu::DeliverSm(deliver) = command.pdu else {
+        panic!("must decode to DeliverSm: {command:?}");
+    };
+    assert!(
+        deliver
+            .tlvs
+            .iter()
+            .any(|tlv| tlv.tag == TlvTag::Known(KnownTag::ReceiptedMessageId)),
+        "the stored frame must keep the TLV: {:?}",
+        deliver.tlvs
+    );
+    cancel.cancel();
+    drop(pipeline);
+}
+
 /// (f) The store failing: ack temp error 0x64.
 #[tokio::test]
 async fn pipeline_store_failure_acks_temp_error() {
