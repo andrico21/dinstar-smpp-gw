@@ -588,16 +588,16 @@ impl StoreWriter {
     fn recover_delivering(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
         let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
-        let entries: Vec<(Uuid, InboundRecord)> = inbound
+        let entries: Vec<(Uuid, Result<InboundRecord, StoreError>)> = inbound
             .range(..)
             .map_err(StoreError::from)?
-            .filter_map(|entry| {
-                let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let record: InboundRecord =
-                    open_record(self, "inbound", key.value().as_ref(), value.value()).ok()?;
-                Some((uuid_from_slice(key.value().as_ref()), record))
+            .map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from)?;
+                let id = uuid_from_slice(key.value().as_ref());
+                let result = open_record(self, "inbound", key.value().as_ref(), value.value());
+                Ok((id, result))
             })
-            .collect();
+            .collect::<Result<Vec<_>, StoreError>>()?;
         // Rebuild `inbound_open`: every row that is not `Delivered` gets its
         // id inserted.
         let stale: Vec<Uuid> = inbound_open
@@ -614,7 +614,14 @@ impl StoreWriter {
             drop(inbound_open.remove(*key)?);
         }
         let mut recovered = 0_u32;
-        for (id, mut record) in entries {
+        for (id, opened) in entries {
+            let mut record = match opened {
+                Ok(record) => record,
+                Err(_) => {
+                    tracing::error!(%id, "store: recover_delivering skipped an unreadable row");
+                    continue;
+                }
+            };
             if record.state != InboundState::Delivered {
                 drop(inbound_open.insert(id, ())?);
             }

@@ -1140,8 +1140,12 @@ impl DeliveryWorker {
     /// One delivery pass.
     #[inline]
     async fn drain_once(&self) {
-        let Ok(rows) = self.store.due_inbound(self.time.now()).await else {
-            return;
+        let rows = match self.store.due_inbound(self.time.now()).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::error!(%err, "inbound: due_inbound failed");
+                return;
+            }
         };
         for (id, record) in rows {
             self.deliver_row(id, &record).await;
@@ -1194,6 +1198,7 @@ impl DeliveryWorker {
             return;
         }
         let Ok(line) = record.line.parse::<LineId>() else {
+            tracing::error!(%id, line = %record.line, "inbound: row line unparseable, skipped");
             return;
         };
         // Resolve the conversation and the destination (§R6.3).

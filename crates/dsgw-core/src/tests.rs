@@ -5848,6 +5848,134 @@ async fn pipeline_crash_recovery_redelivers() {
     drop(worker);
 }
 
+/// One unparseable row is skipped (logged, left `Stored`) while the others
+/// deliver: a bad row never stops the loop.
+#[tokio::test]
+async fn pipeline_unparseable_row_is_skipped_others_deliver() {
+    let fixture = PipelineFixture::new();
+    let good_delivering = Uuid::now_v7();
+    let bad_row = Uuid::now_v7();
+    let good_stored = Uuid::now_v7();
+    let rows = [
+        (
+            good_delivering,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: good_delivering,
+                line: LINE_ID.to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "Hello".to_owned(),
+                state: InboundState::Delivering,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+        ),
+        (
+            bad_row,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: bad_row,
+                line: "not a line!".to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "Broken".to_owned(),
+                state: InboundState::Stored,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+        ),
+        (
+            good_stored,
+            InboundRecord {
+                schema: dsgw_store::SCHEMA_VERSION,
+                id: good_stored,
+                line: LINE_ID.to_owned(),
+                source: "56982337484".to_owned(),
+                destination: "00000000000".to_owned(),
+                text: "World".to_owned(),
+                state: InboundState::Stored,
+                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                tg_ids: Vec::new(),
+                retry_at: None,
+                body_deleted: false,
+                segments_missing: None,
+            },
+        ),
+    ];
+    {
+        let db = Arc::clone(fixture.handle.db());
+        let sealed_rows: Vec<(Uuid, Vec<u8>)> = rows
+            .iter()
+            .map(|(id, record)| {
+                let sealed = Envelope::seal(
+                    fixture.handle.keyring(),
+                    "inbound",
+                    id.as_bytes(),
+                    &postcard::to_allocvec(record).unwrap_or_else(|_| unreachable!()),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                (*id, sealed.bytes().to_vec())
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_write().unwrap_or_else(|_| unreachable!());
+            {
+                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+                for (id, bytes) in &sealed_rows {
+                    drop(table.insert(*id, bytes.as_slice()).unwrap_or_else(|_| unreachable!()));
+                }
+            }
+            txn.commit().unwrap_or_else(|_| unreachable!());
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    }
+    let cancel = CancellationToken::new();
+    let worker = fixture.worker(cancel.clone());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() >= 2
+    })
+    .await;
+    assert_eq!(rows.len(), 3, "all three rows must exist");
+    let state_of = |id: Uuid| {
+        rows.iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| unreachable!())
+            .state
+    };
+    assert_eq!(
+        state_of(good_delivering),
+        InboundState::Delivered,
+        "the recovered Delivering row must be delivered"
+    );
+    assert_eq!(
+        state_of(good_stored),
+        InboundState::Delivered,
+        "the good Stored row must be delivered"
+    );
+    assert_eq!(
+        state_of(bad_row),
+        InboundState::Stored,
+        "the unparseable row stays Stored"
+    );
+    let calls = fixture.messenger.calls();
+    let delivers = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count();
+    assert_eq!(delivers, 2, "exactly the two good rows deliver");
+    cancel.cancel();
+    drop(worker);
+}
+
 /// (l) The `data_coding` decoding table.
 #[test]
 fn pipeline_data_coding_table() {
