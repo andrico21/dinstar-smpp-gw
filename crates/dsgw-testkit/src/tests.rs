@@ -19,9 +19,9 @@ use core::{error::Error, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    BindRequest, BindResponse, Command, CommandId, CommandStatus, EncodeOptions, HEADER_LEN,
-    Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
-    decode_pdu, encode_pdu, esm_class_udhi,
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSmResponse, EncodeOptions,
+    HEADER_LEN, Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm, SubmitSmSpecific,
+    Tlv, decode_pdu, encode_pdu, esm_class_udhi,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -326,6 +326,217 @@ async fn fakesmsc_bind_and_enquire_link() -> Result<(), Box<dyn Error>> {
         "the fake recorded exactly two PDUs"
     );
     timeout(TEST_TIMEOUT, fake.done()).await??;
+    Ok(())
+}
+
+/// The `ExpectDeliverResp` step waits for the client's `deliver_sm_resp`
+/// with the scripted status on the open connection (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn fakesmsc_expect_deliver_resp() -> Result<(), Box<dyn Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(decode_fixture(&mo_ucs2())?),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+        ],
+    );
+    let mut client = client_stream;
+
+    // Bind: sequence 1, the fake answers with `ESME_ROK`.
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let bind_resp_frame = read_frame(&mut client).await?;
+    let bind_resp = decode_frame(&bind_resp_frame)?;
+    assert_eq!(
+        bind_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the bind response is ESME_ROK"
+    );
+
+    // The fake injects the fixture `deliver_sm`; the client answers with a
+    // `deliver_sm_resp` carrying `ESME_ROK`.
+    let deliver_frame = read_frame(&mut client).await?;
+    let deliver = decode_frame(&deliver_frame)?;
+    assert_eq!(
+        deliver.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the injected PDU is a deliver_sm"
+    );
+    let deliver_resp = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            deliver.header.sequence_number,
+        ),
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+    );
+    let deliver_resp_frame = frame_of(&deliver_resp)?;
+    client.write_all(&deliver_resp_frame).await?;
+
+    // The script ends cleanly and the fake recorded bind + deliver_sm_resp.
+    timeout(TEST_TIMEOUT, fake.done()).await??;
+    assert_eq!(
+        fake.received_count(),
+        2,
+        "the fake recorded the bind and the deliver_sm_resp"
+    );
+    Ok(())
+}
+
+/// A `deliver_sm_resp` whose status differs from the scripted one ends the
+/// script with [`FakeSmscError::ScriptMismatch`] (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn fakesmsc_expect_deliver_resp_wrong_status() -> Result<(), Box<dyn Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(decode_fixture(&mo_ucs2())?),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+        ],
+    );
+    let mut client = client_stream;
+
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp_frame = read_frame(&mut client).await?;
+
+    // The client answers the injected deliver with `ESME_RTXAPPN`, not the
+    // scripted `ESME_ROK`.
+    let deliver_frame = read_frame(&mut client).await?;
+    let deliver = decode_frame(&deliver_frame)?;
+    let deliver_resp = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRxTAppn),
+            deliver.header.sequence_number,
+        ),
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+    );
+    let deliver_resp_frame = frame_of(&deliver_resp)?;
+    client.write_all(&deliver_resp_frame).await?;
+
+    let outcome = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(
+        matches!(
+            outcome,
+            Err(FakeSmscError::ScriptMismatch {
+                expected: "deliver_sm_resp",
+                received: "deliver_sm_resp",
+            })
+        ),
+        "the wrong status is reported as ScriptMismatch: {outcome:?}"
+    );
+    Ok(())
+}
+
+/// The `IgnoreEnquireLink` step records the `enquire_link` WITHOUT answering
+/// it: the next frame the client reads after the bind response is the
+/// `unbind_resp` (plan §R18.5).
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn fakesmsc_ignore_enquire_link() -> Result<(), Box<dyn Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::IgnoreEnquireLink,
+            ScriptStep::ExpectUnbind,
+        ],
+    );
+    let mut client = client_stream;
+
+    // Bind: sequence 1, the fake answers with `ESME_ROK`.
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp_frame = read_frame(&mut client).await?;
+
+    // Enquire link: sequence 2, the fake records it and does NOT answer.
+    let enquire = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            2_u32,
+        ),
+        Pdu::EnquireLink,
+    );
+    let enquire_frame = frame_of(&enquire)?;
+    client.write_all(&enquire_frame).await?;
+
+    // Unbind: sequence 3, the fake answers with `unbind_resp`: this is the
+    // next frame the client reads (no `enquire_link_resp` came before it).
+    let unbind = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::Unbind),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            3_u32,
+        ),
+        Pdu::Unbind,
+    );
+    let unbind_frame = frame_of(&unbind)?;
+    client.write_all(&unbind_frame).await?;
+    let unbind_resp_frame = read_frame(&mut client).await?;
+    let unbind_resp = decode_frame(&unbind_resp_frame)?;
+    assert_eq!(
+        unbind_resp.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the frame after the ignored enquire_link is the unbind_resp"
+    );
+    assert_eq!(
+        unbind_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the unbind_resp is ESME_ROK"
+    );
+    assert_eq!(
+        unbind_resp.header.sequence_number, 3_u32,
+        "the unbind_resp echoes the unbind sequence number"
+    );
+
+    // The fake recorded bind, enquire_link and unbind, and finished cleanly.
+    timeout(TEST_TIMEOUT, fake.done()).await??;
+    assert_eq!(
+        fake.received_count(),
+        3,
+        "the fake recorded the bind, the enquire_link and the unbind"
+    );
     Ok(())
 }
 

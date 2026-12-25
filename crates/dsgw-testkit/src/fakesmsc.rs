@@ -558,18 +558,34 @@ where
                 });
             };
             if is_enquire_link(&command) && !step.expects_enquire_link() {
+                if matches!(step, ScriptStep::IgnoreEnquireLink) {
+                    // The `IgnoreEnquireLink` step: the `enquire_link` is
+                    // recorded and the cursor advances WITHOUT an answer.
+                    step_index = step_index.saturating_add(1);
+                    continue;
+                }
                 // The session's idle timer keeps the connection alive between
                 // the scripted PDUs: answer the `enquire_link` and retry the
                 // step (the cursor does not advance).
-                let response = response_command(
-                    &command,
-                    CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000),
-                    KnownStatus::EsmeRok,
-                    Pdu::EnquireLinkResp,
-                );
-                write_command(stream, &response).await?;
-                bump_sequence(shared);
+                answer_enquire_link(stream, &command, shared).await?;
                 continue;
+            }
+            if let ScriptStep::ExpectDeliverResp { status } = step
+                && matches!(command.pdu, Pdu::DeliverSmResp(_))
+            {
+                // The `ExpectDeliverResp` step: the client's
+                // `deliver_sm_resp` must carry the scripted status; the
+                // cursor advances on a match and the script ends with a
+                // mismatch otherwise. Other responses are recorded and
+                // skipped like any other client reply.
+                if command.header.command_status == CommandStatus::Known(*status) {
+                    step_index = step_index.saturating_add(1);
+                    continue;
+                }
+                return Err(FakeSmscError::ScriptMismatch {
+                    expected: "deliver_sm_resp",
+                    received: "deliver_sm_resp",
+                });
             }
             if is_response(&frame.raw)
                 && !(matches!(step, ScriptStep::ExpectUnbind | ScriptStep::SendUnbind)
@@ -734,7 +750,9 @@ where
         } => {
             apply_data_sm(step, command, shape, stream, shared).await?;
         }
-        ScriptStep::InjectDeliver(_)
+        ScriptStep::ExpectDeliverResp { status: _ }
+        | ScriptStep::IgnoreEnquireLink
+        | ScriptStep::InjectDeliver(_)
         | ScriptStep::InjectAlertNotification(_)
         | ScriptStep::SendGenericNack(_)
         | ScriptStep::DropConnection
@@ -892,6 +910,32 @@ where
     Ok(())
 }
 
+/// Answers an `enquire_link` received while a step waits for another shape
+/// (the session's idle timer keeps the connection alive between the
+/// scripted PDUs).
+///
+/// # Errors
+///
+/// Propagates the write error.
+async fn answer_enquire_link<S>(
+    stream: &mut S,
+    command: &Command,
+    shared: &Arc<Shared>,
+) -> Result<(), FakeSmscError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = response_command(
+        command,
+        CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000),
+        KnownStatus::EsmeRok,
+        Pdu::EnquireLinkResp,
+    );
+    write_command(stream, &response).await?;
+    bump_sequence(shared);
+    Ok(())
+}
+
 /// Applies the [`ExpectUnbind`](ScriptStep::ExpectUnbind) or
 /// [`SendUnbind`](ScriptStep::SendUnbind) step.
 ///
@@ -1004,6 +1048,8 @@ fn step_pdu(step: &ScriptStep, sequence_number: u32) -> Command {
         }
         | ScriptStep::RespondDeliver { status: _ }
         | ScriptStep::ExpectEnquireLink
+        | ScriptStep::ExpectDeliverResp { status: _ }
+        | ScriptStep::IgnoreEnquireLink
         | ScriptStep::ExpectUnbind
         | ScriptStep::RespondDataSm {
             status: _,
