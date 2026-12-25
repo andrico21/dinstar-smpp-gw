@@ -31,8 +31,8 @@ use dsgw_smpp_codec::{
     Pdu, esm_message_type,
 };
 use dsgw_sms::{
-    SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be, sanitize_for_telegram,
-    unpack,
+    Receipt, SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
+    parse_receipt_text, sanitize_for_telegram, unpack,
 };
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
@@ -516,11 +516,19 @@ impl InboundPipeline {
 
         // Receipt (esm_class 0x04 MC delivery receipt, 0x20 intermediate).
         if message_type == 0x04 || message_type == 0x20 {
-            let state = if message_type == 0x20 {
-                ReceiptState::EnRoute
-            } else {
-                receipt_state_from_tlvs(pdu)
-            };
+            // The receipt text (`id: ... stat: DELIVRD err: ...`) is the
+            // fallback when no `message_state` TLV carries the state.
+            let receipt =
+                parse_receipt_text(&String::from_utf8_lossy(&pdu.fields.short_message));
+            let state = receipt_state_from_tlvs(pdu)
+                .or_else(|| {
+                    receipt
+                        .stat
+                        .as_deref()
+                        .map(Receipt::state_from_stat)
+                        .map(store_receipt_state)
+                })
+                .unwrap_or(ReceiptState::ReportUnknown);
             let request = DeliverRequest {
                 line: line_id_or_empty(line.as_ref()).to_owned(),
                 source: c_octet(&pdu.fields.source_addr),
@@ -538,9 +546,13 @@ impl InboundPipeline {
                     message_id: pdu
                         .tlvs
                         .iter()
-                        .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned)),
-                    err: None,
-                    network_error_code: None,
+                        .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned))
+                        .or_else(|| receipt.id.clone()),
+                    err: receipt.err.as_deref().and_then(|err| err.parse().ok()),
+                    network_error_code: pdu
+                        .tlvs
+                        .iter()
+                        .find_map(|tlv| tlv.network_error_code().ok().map(u32::from)),
                     received_at,
                 }),
                 raw_pdu: None,
@@ -975,18 +987,29 @@ fn concat_fields(udh: &dsgw_sms::Udh) -> (u16, u16, u16) {
     (reference, u16::from(udh.concat.total), u16::from(udh.concat.sequence))
 }
 
-/// The receipt state from the `message_state` TLV (§R4.12, Table 4-50).
-fn receipt_state_from_tlvs(pdu: &DeliverSm) -> ReceiptState {
+/// The receipt state from the `message_state` TLV (§R4.12, Table 4-50),
+/// or `None` when no `message_state` TLV is present.
+fn receipt_state_from_tlvs(pdu: &DeliverSm) -> Option<ReceiptState> {
     let state = pdu
         .tlvs
         .iter()
-        .find_map(|tlv| tlv.message_state().ok())
-        .unwrap_or(7_u8);
-    match state {
+        .find_map(|tlv| tlv.message_state().ok())?;
+    Some(match state {
         0 | 1 => ReceiptState::EnRoute,
         2 => ReceiptState::Delivered,
         3 | 4 | 5 | 8 | 9 => ReceiptState::Failed,
         6 => ReceiptState::Accepted,
+        _ => ReceiptState::ReportUnknown,
+    })
+}
+
+/// Maps the parsed receipt state onto the persisted state (§R4.12).
+fn store_receipt_state(state: dsgw_sms::ReceiptState) -> ReceiptState {
+    match state {
+        dsgw_sms::ReceiptState::Accepted => ReceiptState::Accepted,
+        dsgw_sms::ReceiptState::EnRoute => ReceiptState::EnRoute,
+        dsgw_sms::ReceiptState::Delivered => ReceiptState::Delivered,
+        dsgw_sms::ReceiptState::Failed => ReceiptState::Failed,
         _ => ReceiptState::ReportUnknown,
     }
 }

@@ -20,6 +20,9 @@ pub use crate::{
         StoreHandle, SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     sweep::default_sweep_policy,
-    tables::{INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE, QUARANTINE_TABLE, REASSEMBLY_TABLE},
+    tables::{
+        INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
+        REASSEMBLY_TABLE,
+    },
     writer::StoreWriter,
 };

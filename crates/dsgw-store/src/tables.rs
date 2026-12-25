@@ -28,7 +28,7 @@ pub(crate) const SMPP_MSGID_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("smpp_msgid");
 
 /// The pending DLR table (§R8.6).
-pub(crate) const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("pending_dlr");
 
 /// The inbound table (§R8.6).

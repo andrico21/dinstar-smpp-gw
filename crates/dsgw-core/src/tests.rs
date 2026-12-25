@@ -4310,8 +4310,8 @@ use crate::{
 use dsgw_smpp::{Session, SessionConfig};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
-    InboundRecord, InboundState, KeyRing, ReassemblyPart, Store, StoreError, StoreHandle,
-    INBOUND_TABLE, open_envelope_for_test,
+    InboundRecord, InboundState, KeyRing, ReceiptState, ReassemblyPart, Store, StoreError,
+    StoreHandle, INBOUND_TABLE, open_envelope_for_test,
 };
 use dsgw_telegram::Clock;
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -4573,6 +4573,36 @@ impl PipelineFixture {
                 )
                 .unwrap_or_else(|_| unreachable!());
                 let record: dsgw_store::QuarantineRecord =
+                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                rows.push(record);
+            }
+            rows
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Reads every pending DLR receipt.
+    async fn pending_receipts(&self) -> Vec<dsgw_store::ReceiptRecord> {
+        let db = Arc::clone(self.handle.db());
+        let keyring = Arc::clone(self.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_read().unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(dsgw_store::PENDING_DLR_TABLE)
+                .unwrap_or_else(|_| unreachable!());
+            let mut rows = Vec::new();
+            for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+                let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> = open_envelope_for_test(
+                    &keyring,
+                    "pending_dlr",
+                    key.value().as_ref(),
+                    value.value(),
+                )
+                .unwrap_or_else(|_| unreachable!());
+                let record: dsgw_store::ReceiptRecord =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 rows.push(record);
             }
@@ -5876,6 +5906,59 @@ async fn pipeline_esm_class_receipts() {
         .unwrap_or_else(|_| unreachable!())
         .unwrap_or_else(|| unreachable!("the ack must arrive"));
     assert_eq!(status.raw(), 0x0000_0000_u32, "the receipt is acked OK");
+    cancel.cancel();
+    drop(pipeline);
+}
+
+/// A receipt whose state arrives as text (`id: ... stat: DELIVRD err: ...`
+/// in `short_message`, no `message_state` TLV) is stored with state
+/// `Delivered` and the text-form `id:` as message id.
+#[tokio::test]
+async fn pipeline_receipt_text_form_falls_back() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        gsm7("id: 12345 sub: 1 dlvrd: 1 submit date:2612251000 done date:2612251001 stat: DELIVRD err: 0 text: hi"),
+        Vec::new(),
+    );
+    let pdu = match command.pdu {
+        Pdu::DeliverSm(pdu) => pdu,
+        _ => unreachable!("the command is a deliver_sm"),
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(status.raw(), 0x0000_0000_u32, "the receipt is acked OK");
+    let receipts = fixture.pending_receipts().await;
+    assert_eq!(receipts.len(), 1, "exactly one receipt must be stored");
+    let receipt = &receipts[0];
+    assert_eq!(
+        receipt.state,
+        ReceiptState::Delivered,
+        "the text-form stat must map to Delivered"
+    );
+    assert_eq!(
+        receipt.message_id.as_deref(),
+        Some("12345"),
+        "the text-form id must be the message id"
+    );
     cancel.cancel();
     drop(pipeline);
 }
