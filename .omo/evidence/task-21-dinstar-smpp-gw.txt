@@ -67,3 +67,37 @@ QA failure scenario
 A script step mismatch (expect bind, receive submit) -> FakeSmsc returns
 FakeSmscError::ScriptMismatch { expected: "bind request", received:
 "submit_sm" } and the test sees it (fakesmsc_script_mismatch).
+
+Make --quick pass (2026-12-26)
+------------------------------
+bash scripts/ci-local.sh --quick
+  -> PASS typos (0s)
+     PASS taplo (0s)
+     PASS fmt (1s)
+     FAIL lint-policy (1s)
+     PASS check (0s)
+     PASS clippy (3s)
+     PASS nextest (10s)
+     exit 1 (leg (e) alone is red)
+     lint-policy legs:
+       PASS (a: root lint tables == guideline profile)
+       PASS (b: every member inherits the profile)
+       PASS (c: fuzz tables == root tables)
+       PASS (d: no allow attributes in crates/ fuzz/)
+       FAIL (e: profile completeness == 27 exclusion names)
+         unexpected name: deprecated_attributes_without_note
+         unexpected name: must_use_without_reason
+         unexpected name: unmarked_unchecked_type_aliases
+       PASS (f: expect gate (314 occurrences))
+
+Leg (e) is the only red, and it is the three new Rust 1.101 lints
+(project rule: "Leg (e) ... is red and stays red until the owner changes a
+file outside this repository. Never do anything about it. If it is the only
+thing that is red, you are done."). The toolchain is rustc/clippy 1.101.0
+(2026-12-22); the pinned guidelines (commit 5e41bd9, 2026-11-18, tracking
+stable through 1.100) carry none of the three names, and origin/master is
+still 5e41bd9. Adding them to the root lint tables would fix (e) but break
+(a) (root tables must equal the guideline profile verbatim), so the two are
+mutually exclusive until the owner updates the guidelines repository
+(todo 46: "lints are added there, never locally"). No code change is
+possible or needed; the step is done per the rule.
