@@ -5308,8 +5308,54 @@ async fn pipeline_backlog_full_acks_temp_error() {
     drop(pipeline);
 }
 
-/// (h) The messenger failing twice, then OK: delivered once, the backoff
-/// observed via the clock.
+/// The number of `deliver` calls so far.
+fn deliver_count(fixture: &PipelineFixture) -> usize {
+    fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .count()
+}
+
+/// Waits for `count` `deliver` calls, then lets the worker run some more
+/// passes, so an early or extra attempt is caught too.
+async fn assert_deliver_count(fixture: &PipelineFixture, count: usize, reason: &str) {
+    for _ in 0..100 {
+        if deliver_count(fixture) >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(deliver_count(fixture), count, "{reason}");
+}
+
+/// Moves the fake clock forward.
+fn advance(fixture: &PipelineFixture, secs: u64) {
+    fixture
+        .clock
+        .sleep(fixture.clock.now() + Duration::from_secs(secs));
+}
+
+/// Sends one GSM 7-bit SMS into the pipeline.
+async fn send_sms(events_tx: &mpsc::Sender<TransportEvent>, sequence: u32, text: &str) {
+    events_tx
+        .send(deliver_event(deliver_command(
+            sequence,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7(text),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+}
+
+/// (h) The messenger failing twice, then OK: delivered once, and each retry
+/// waits for its backoff (2s, then 4s).
 #[tokio::test]
 async fn pipeline_messenger_retry_backoff() {
     let fixture = PipelineFixture::new();
@@ -5322,18 +5368,14 @@ async fn pipeline_messenger_retry_backoff() {
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
     let worker = fixture.worker(cancel.clone());
-    events_tx
-        .send(deliver_event(deliver_command(
-            1_u32,
-            b"56982337484",
-            b"00000000000",
-            0_u8,
-            0_u8,
-            gsm7("Hello"),
-            Vec::new(),
-        )))
-        .await
-        .unwrap_or_else(|_| unreachable!());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    assert_deliver_count(&fixture, 1, "no retry before the first backoff").await;
+    advance(&fixture, 2);
+    assert_deliver_count(&fixture, 2, "the first backoff is 2s").await;
+    advance(&fixture, 2);
+    assert_deliver_count(&fixture, 2, "the second backoff is longer than 2s").await;
+    advance(&fixture, 2);
+    assert_deliver_count(&fixture, 3, "the second backoff is 4s").await;
     let rows = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Delivered)
     })
@@ -5344,14 +5386,71 @@ async fn pipeline_messenger_retry_backoff() {
         InboundState::Delivered,
         "the row must be delivered"
     );
-    let calls = fixture.messenger.calls();
-    let delivers = calls
+    assert_eq!(
+        fixture.clock.sleeps().len(),
+        3,
+        "only this test moves the clock: the worker must never sleep on it"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (h2) A row that waits for its retry does not hold up the next one.
+#[tokio::test]
+async fn pipeline_backoff_does_not_block_other_rows() {
+    let fixture = PipelineFixture::new();
+    fixture.messenger.script(vec![
+        DeliverScript::Retryable("first".to_owned()),
+        DeliverScript::Ok(7),
+    ]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "waits").await;
+    assert_deliver_count(&fixture, 1, "the first SMS must fail once").await;
+    send_sms(&events_tx, 2_u32, "goes through").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "both rows must exist");
+    let waiting: Vec<_> = rows
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
-        .count();
-    assert_eq!(delivers, 3, "three deliver attempts");
-    let sleeps = fixture.clock.sleeps();
-    assert!(!sleeps.is_empty(), "the backoff must be observed via the clock");
+        .filter(|row| row.state == InboundState::Stored)
+        .collect();
+    assert_eq!(waiting.len(), 1, "the failed row must wait");
+    assert_eq!(waiting[0].text, "waits");
+    assert!(waiting[0].retry_at.is_some(), "it must carry a retry time");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (h3) A permanent error keeps the SMS and tries again after 10 minutes.
+#[tokio::test]
+async fn pipeline_permanent_error_keeps_the_sms() {
+    let fixture = PipelineFixture::new();
+    fixture.messenger.script(vec![
+        DeliverScript::Permanent("forbidden".to_owned()),
+        DeliverScript::Ok(7),
+    ]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    assert_deliver_count(&fixture, 1, "one attempt").await;
+    advance(&fixture, 599);
+    assert_deliver_count(&fixture, 1, "no attempt before 10 minutes").await;
+    advance(&fixture, 1);
+    assert_deliver_count(&fixture, 2, "one more attempt after 10 minutes").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "the SMS must not be lost");
     cancel.cancel();
     drop(pipeline);
     drop(worker);

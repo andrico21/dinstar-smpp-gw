@@ -10,8 +10,8 @@
 //! (§R6.6, §R5.7), resolves the destination (§R6.3), calls
 //! [`Messenger::deliver`] (forum: `ensure_topic` first), records the message
 //! ids, maps the Telegram message, deletes the body and sets `Delivered`;
-//! retryable errors back off 2s..10min via the injected clock; a paused
-//! destination holds the row.
+//! failed rows carry a retry time (2s..10min) and never block the others; a
+//! paused destination holds the row.
 //!
 //! # Must NOTs
 //!
@@ -991,8 +991,8 @@ fn encode_deliver_frame(pdu: &DeliverSm) -> Vec<u8> {
 /// Loads `Stored` rows, renders them, resolves the destination, calls
 /// [`Messenger::deliver`] (forum: `ensure_topic` first), records the message
 /// ids, maps the Telegram message, deletes the body and sets `Delivered`.
-/// Retryable errors back off 2s..10min via the clock; a paused destination
-/// holds the row.
+/// Failed rows carry a retry time (2s..10min) and never block the others; a
+/// paused destination holds the row.
 pub struct DeliveryWorker {
     /// The store.
     store: Arc<dyn StorePort>,
@@ -1269,26 +1269,30 @@ impl DeliveryWorker {
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id);
             }
-            Err(_err) => {
-                // Retryable: exponential backoff 2s..10min via the clock
-                // (§R7.3, test (h)).
-                let attempt = {
-                    let mut attempts =
-                        self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-                    let previous = attempts.get(&id).copied().unwrap_or(0_u32);
-                    let attempt = previous.saturating_add(1_u32);
-                    let _inserted: Option<u32> = attempts.insert(id, attempt);
-                    attempt
+            Err(err) => {
+                // Never wait here: the row carries its retry time, and the
+                // loop goes on with the other rows (§R7.3, test (h)). The
+                // error detail is not logged: it may carry a request URL.
+                let permanent = matches!(err, DeliverError::Permanent(_));
+                let backoff = if permanent {
+                    // The SMS is kept: a person has to fix the cause (for
+                    // example the bot rights), so it is tried rarely.
+                    MAX_BACKOFF
+                } else {
+                    backoff_duration(self.next_attempt(id))
                 };
-                let backoff = backoff_duration(attempt);
-                let now = self.time.clock().now();
-                let deadline = now
-                    .checked_add(backoff)
+                tracing::error!(
+                    line = line.as_str(),
+                    %id,
+                    permanent,
+                    backoff_secs = backoff.as_secs(),
+                    "inbound: delivery failed, will retry",
+                );
+                let now = self.time.now();
+                let backoff_secs = i64::try_from(backoff.as_secs()).unwrap_or(600_i64);
+                let retry_at = now
+                    .checked_add(SignedDuration::from_secs(backoff_secs))
                     .unwrap_or(now);
-                self.time.clock().sleep(deadline);
-                // The retry time is the sleep target: after the clock sleep
-                // the row is due again (§R7.3).
-                let retry_at = self.time.now();
                 let _stored = self
                     .store
                     .send(StoreCommand::MarkInbound {
@@ -1301,6 +1305,14 @@ impl DeliveryWorker {
                     .await;
             }
         }
+    }
+
+    /// Counts one more failed attempt of `id` and returns its number.
+    fn next_attempt(&self, id: Uuid) -> u32 {
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        let attempt = attempts.get(&id).copied().unwrap_or(0_u32).saturating_add(1_u32);
+        let _previous: Option<u32> = attempts.insert(id, attempt);
+        attempt
     }
 
     /// The conversation owner of `(line, source)`.
@@ -1366,6 +1378,9 @@ impl DeliveryWorker {
         }
     }
 }
+
+/// The longest delivery backoff (§R7.3).
+const MAX_BACKOFF: Duration = Duration::from_secs(600);
 
 /// The backoff duration of retry attempt `attempt` (§R7.3: 2s..10min).
 #[must_use]
