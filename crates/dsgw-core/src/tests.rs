@@ -5901,198 +5901,197 @@ fn reassembly_request(
     }
 }
 
-/// Builds one reassembly part of a group.
-fn reassembly_part(
-    line: &str,
-    source: &str,
-    reference: u16,
-    total: u16,
-    segment: u16,
-    received_at: Timestamp,
-) -> ReassemblyPart {
-    ReassemblyPart {
-        schema: dsgw_store::SCHEMA_VERSION,
-        line: line.to_owned(),
-        source: source.to_owned(),
-        reference,
-        total,
-        segment,
-        data_coding: 0_u8,
-        user_data: gsm7(&format!("part{segment}")),
-        received_at,
+/// The sender of the reassembly tests.
+const REASSEMBLY_SOURCE: &str = "56982337484";
+
+/// The concatenation reference of the reassembly tests.
+const REASSEMBLY_REF: u16 = 0x2A_u16;
+
+/// Stores `segments` of a 3-part group the way the pipeline does.
+async fn store_parts(fixture: &PipelineFixture, segments: &[u16], received_at: Timestamp) {
+    for &segment in segments {
+        let mut request = reassembly_request(
+            LINE_ID,
+            REASSEMBLY_SOURCE,
+            REASSEMBLY_REF,
+            3_u16,
+            received_at,
+            10_000_u64,
+            None,
+        );
+        request.udh_seq = Some(segment);
+        request.user_data = gsm7(&format!("part{segment}"));
+        let result = fixture
+            .handle
+            .send(StoreCommand::RecordDeliver { delivery: request })
+            .await;
+        assert!(
+            matches!(
+                result,
+                Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending))
+            ),
+            "the part must be stored: {result:?}"
+        );
     }
 }
 
-/// A timeout commit: the parts are gone, and 5 more minutes of ticks still
-/// leave exactly one inbound row (§R5.5).
+/// Commits the 3-part group and returns the raw result.
+async fn commit_parts(
+    fixture: &PipelineFixture,
+    expected_parts: usize,
+    backlog_max: u64,
+    received_at: Timestamp,
+) -> Result<CommandResult, StoreError> {
+    let delivery = reassembly_request(
+        LINE_ID,
+        REASSEMBLY_SOURCE,
+        REASSEMBLY_REF,
+        3_u16,
+        received_at,
+        backlog_max,
+        Some((1_u32, 3_u32)),
+    );
+    fixture
+        .handle
+        .send(StoreCommand::CommitReassembly {
+            reference: REASSEMBLY_REF,
+            total: 3_u16,
+            expected_parts,
+            delivery,
+        })
+        .await
+}
+
+/// A timed-out group is delivered once: the parts are gone, and 5 more
+/// minutes of ticks still leave exactly one inbound row (§R5.5).
 #[tokio::test(start_paused = true)]
 async fn reassembly_commit_timeout_leaves_one_row() {
     let fixture = PipelineFixture::new();
-    let line = LINE_ID.to_owned();
-    let source = "56982337484".to_owned();
-    let reference = 0x2A_u16;
-    let total = 3_u16;
-    let received = fixture.time.now();
-    let mut parts = Vec::new();
-    for segment in 1_u16..=total {
-        parts.push(reassembly_part(
-            &line,
-            &source,
-            reference,
-            total,
-            segment,
-            received,
-        ));
-    }
-    let request = reassembly_request(
-        &line,
-        &source,
-        reference,
-        total,
-        received,
-        10_000_u64,
-        Some((1_u32, 3_u32)),
-    );
-    let result = fixture
-        .handle
-        .send(StoreCommand::CommitReassembly {
-            reference,
-            total,
-            expected_parts: 2_usize,
-            delivery: request,
-        })
-        .await;
-    let Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) = result else {
-        panic!("the commit must store the partial: {result:?}");
-    };
-    let rows = fixture.inbound_rows().await;
-    assert_eq!(rows.len(), 1, "exactly one inbound row must exist");
-    assert_eq!(rows[0].segments_missing, Some((1_u32, 3_u32)));
-    let parts = fixture.reassembly_parts().await;
-    assert!(parts.is_empty(), "the parts must be deleted");
-    // 5 more minutes of ticks: the group is gone, so no second row appears.
-    let deadline = fixture.clock.now() + Duration::from_secs(300);
+    store_parts(&fixture, &[1_u16, 2_u16], fixture.time.now()).await;
+    let deadline = fixture.clock.now() + Duration::from_secs(601);
     fixture.clock.sleep(deadline);
-    let ticker_cancel = CancellationToken::new();
-    let ticker_port = fixture.port();
-    let ticker_time = fixture.time_source();
-    let ticker_config = Arc::new(fixture.config.clone());
-    let ticker_cancel_inner = ticker_cancel.clone();
+    let cancel = CancellationToken::new();
+    let port = fixture.port();
+    let time = fixture.time_source();
+    let config = Arc::new(fixture.config.clone());
+    let ticker_cancel = cancel.clone();
     let ticker = tokio::spawn(async move {
         let _result = reassembly_timeout_ticker_with(
-            ticker_port,
-            ticker_time,
+            port,
+            time,
             Duration::from_secs(600),
             Duration::from_secs(1),
-            ticker_config,
-            ticker_cancel_inner,
+            config,
+            ticker_cancel,
         )
         .await;
     });
-    for _ in 0..10 {
+    // The ticker ticks every 1s of paused time; give it several ticks.
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = fixture.inbound_rows().await;
+        if !rows.is_empty() {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    ticker_cancel.cancel();
+    assert_eq!(rows.len(), 1, "the partial must be delivered");
+    assert_eq!(rows[0].segments_missing, Some((1_u32, 3_u32)));
+    assert!(
+        fixture.reassembly_parts().await.is_empty(),
+        "the parts must be deleted"
+    );
+    for _ in 0..30 {
+        let next = fixture.clock.now() + Duration::from_secs(10);
+        fixture.clock.sleep(next);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            fixture.inbound_rows().await.len(),
+            1,
+            "the ticks must not add a row"
+        );
+    }
+    cancel.cancel();
     drop(ticker);
-    let rows = fixture.inbound_rows().await;
-    assert_eq!(rows.len(), 1, "the ticks must not add a row");
-    let parts = fixture.reassembly_parts().await;
-    assert!(parts.is_empty(), "the parts must stay deleted");
 }
 
-/// The backlog is full when the last part arrives: no inbound row, and all
-/// the parts are still stored (§R5.5).
-#[tokio::test(start_paused = true)]
+/// A full backlog: no inbound row, and all the parts are kept (§R5.5).
+#[tokio::test]
 async fn reassembly_commit_backlog_full_keeps_parts() {
     let fixture = PipelineFixture::new();
-    let line = LINE_ID.to_owned();
-    let source = "56982337484".to_owned();
-    let reference = 0x2A_u16;
-    let total = 3_u16;
     let received = fixture.time.now();
-    let mut parts = Vec::new();
-    for segment in 1_u16..=total {
-        parts.push(reassembly_part(
-            &line,
-            &source,
-            reference,
-            total,
-            segment,
-            received,
-        ));
-    }
-    let request = reassembly_request(
-        &line,
-        &source,
-        reference,
-        total,
-        received,
-        0_u64,
-        Some((1_u32, 3_u32)),
+    store_parts(&fixture, &[1_u16, 2_u16], received).await;
+    let result = commit_parts(&fixture, 2_usize, 0_u64, received).await;
+    assert!(
+        matches!(
+            result,
+            Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull))
+        ),
+        "the commit must report a full backlog: {result:?}"
     );
-    let result = fixture
-        .handle
-        .send(StoreCommand::CommitReassembly {
-            reference,
-            total,
-            expected_parts: 2_usize,
-            delivery: request,
-        })
-        .await;
-    let Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) = result else {
-        panic!("the commit must report a full backlog: {result:?}");
-    };
-    let rows = fixture.inbound_rows().await;
-    assert!(rows.is_empty(), "no inbound row must exist");
-    let parts = fixture.reassembly_parts().await;
-    assert_eq!(parts.len(), 2, "both parts must stay stored");
+    assert!(fixture.inbound_rows().await.is_empty(), "no inbound row");
+    assert_eq!(
+        fixture.reassembly_parts().await.len(),
+        2,
+        "both parts must stay stored"
+    );
 }
 
 /// `expected_parts` does not match: nothing changes (§R5.5).
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reassembly_commit_expected_parts_mismatch_changes_nothing() {
     let fixture = PipelineFixture::new();
-    let line = LINE_ID.to_owned();
-    let source = "56982337484".to_owned();
-    let reference = 0x2A_u16;
-    let total = 3_u16;
     let received = fixture.time.now();
-    let mut parts = Vec::new();
-    for segment in 1_u16..=total {
-        parts.push(reassembly_part(
-            &line,
-            &source,
-            reference,
-            total,
-            segment,
-            received,
-        ));
-    }
-    let request = reassembly_request(
-        &line,
-        &source,
-        reference,
-        total,
-        received,
-        10_000_u64,
-        Some((1_u32, 3_u32)),
+    store_parts(&fixture, &[1_u16, 2_u16], received).await;
+    let result = commit_parts(&fixture, 3_usize, 10_000_u64, received).await;
+    assert!(
+        matches!(
+            result,
+            Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending))
+        ),
+        "the commit must stay pending: {result:?}"
     );
-    let result = fixture
-        .handle
-        .send(StoreCommand::CommitReassembly {
-            reference,
-            total,
-            expected_parts: 3_usize,
-            delivery: request,
-        })
-        .await;
-    let Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending)) = result else {
-        panic!("the commit must stay pending: {result:?}");
-    };
-    let rows = fixture.inbound_rows().await;
-    assert!(rows.is_empty(), "no inbound row must exist");
-    let parts = fixture.reassembly_parts().await;
-    assert_eq!(parts.len(), 2, "both parts must stay stored");
+    assert!(fixture.inbound_rows().await.is_empty(), "no inbound row");
+    assert_eq!(
+        fixture.reassembly_parts().await.len(),
+        2,
+        "both parts must stay stored"
+    );
+}
+
+/// A surrogate pair split between two UCS-2 parts: neither part decodes
+/// alone, the joined message must still arrive whole (§R5.5).
+#[tokio::test]
+async fn reassembly_split_surrogate_pair_is_not_lost() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let text = "Hi\u{1F600}!";
+    let bytes = ucs2(text);
+    // "Hi" is 4 octets, then the high surrogate: cut in the middle of the pair.
+    let (head, tail) = bytes.split_at(6);
+    for (sequence, chunk) in [(1_u8, head), (2_u8, tail)] {
+        let mut user_data = udh8(0x2B, 2, sequence);
+        user_data.extend_from_slice(chunk);
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                8_u8,
+                user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(rows[0].text, text, "the joined text must be whole");
+    cancel.cancel();
+    drop(pipeline);
 }
 
 /// `SmppTransport` maps the session events (todo 28).

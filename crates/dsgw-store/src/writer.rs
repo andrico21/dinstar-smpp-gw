@@ -340,8 +340,16 @@ impl StoreWriter {
         if let Some(raw_pdu) = &delivery.raw_pdu {
             return self.record_quarantine(txn, raw_pdu, delivery);
         }
-        let Some(text) = &delivery.text else {
-            return Ok(CommandResult::Deliver(DeliverOutcome::Acknowledged));
+        // A part may be undecodable alone (a surrogate pair split between two
+        // parts): it is stored raw and decoded after the join (§R5.5).
+        let is_part = matches!(
+            (delivery.udh_ref, delivery.udh_total, delivery.udh_seq),
+            (Some(_), Some(total), Some(seq)) if total > 1_u16 && seq >= 1_u16 && seq <= total
+        );
+        let text = match &delivery.text {
+            Some(text) => text.as_str(),
+            None if is_part => "",
+            None => return Ok(CommandResult::Deliver(DeliverOutcome::Acknowledged)),
         };
         self.record_inbound(txn, delivery, text)
     }
@@ -405,7 +413,8 @@ impl StoreWriter {
             return Ok(CommandResult::Deliver(DeliverOutcome::Duplicate));
         }
 
-        if self.backlog_full(txn, delivery.backlog_max)? {
+        let backlog = inbound.len()?;
+        if backlog >= delivery.backlog_max {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
 
@@ -636,12 +645,6 @@ impl StoreWriter {
         Ok(CommandResult::ReassemblyGroup(parts))
     }
 
-    /// Whether the inbound backlog is at its limit.
-    fn backlog_full(&self, txn: &WriteTransaction, backlog_max: u64) -> Result<bool, StoreError> {
-        let inbound = txn.open_table(INBOUND_TABLE)?;
-        Ok(inbound.len()? >= backlog_max)
-    }
-
     /// Stores the joined message of one reassembly group and deletes its
     /// parts, in one transaction (§R5.5).
     ///
@@ -660,7 +663,10 @@ impl StoreWriter {
         if parts.len() != expected_parts {
             return Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending));
         }
-        if self.backlog_full(txn, delivery.backlog_max)? {
+        // redb refuses to open a table twice at the same time in one
+        // transaction: open it once for the check and the insert.
+        let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        if inbound.len()? >= delivery.backlog_max {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
         let Some(text) = &delivery.text else {
@@ -682,7 +688,7 @@ impl StoreWriter {
             segments_missing: delivery.segments_missing,
         };
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
-        drop(txn.open_table(INBOUND_TABLE)?.insert(id, sealed.as_slice())?);
+        drop(inbound.insert(id, sealed.as_slice())?);
         let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
         for part in &parts {
             let key = self.keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(part));

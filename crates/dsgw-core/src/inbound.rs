@@ -571,7 +571,7 @@ impl InboundPipeline {
 
         // Undecodable: quarantine (§R7.3). The owner notice is posted by the
         // caller (the pipeline's `quarantine` path).
-        if text.is_none() && udh_ref.is_none() {
+        if text.is_none() && udh_total.is_none_or(|total| total <= 1_u16) {
             self.quarantine(&raw, line.as_ref(), "undecodable", received_at, ack)
                 .await;
             return;
