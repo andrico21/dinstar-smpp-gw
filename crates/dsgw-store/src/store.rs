@@ -6,6 +6,7 @@
 use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -509,6 +510,8 @@ pub struct StoreHandle {
     db: Arc<Mutex<Database>>,
     /// The keys.
     keyring: Arc<KeyRing>,
+    /// The ids of the unreadable rows already reported (logged once per process, shared by clones).
+    reported_unreadable: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 impl Debug for Store {
@@ -626,6 +629,7 @@ impl Store {
             tx: self.writer_tx.clone(),
             db: Arc::clone(&self.db),
             keyring: Arc::clone(&self.keyring),
+            reported_unreadable: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -695,6 +699,7 @@ impl StoreHandle {
     ) -> Result<Vec<(Uuid, InboundRecord)>, StoreError> {
         let db = Arc::clone(&self.db);
         let keyring = Arc::clone(&self.keyring);
+        let reported = Arc::clone(&self.reported_unreadable);
         tokio::task::spawn_blocking(move || {
             let guard = db.lock().unwrap_or_else(|err| err.into_inner());
             let txn = guard.begin_read()?;
@@ -716,7 +721,10 @@ impl StoreHandle {
                 {
                     Ok(record) => record,
                     Err(err) => {
-                        tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
+                        let mut reported = reported.lock().unwrap_or_else(|err| err.into_inner());
+                        if reported.insert(id) {
+                            tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
+                        }
                         continue;
                     }
                 };
