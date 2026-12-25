@@ -5904,6 +5904,62 @@ async fn pipeline_smpp_transport_maps_events() {
     cancel.cancel();
 }
 
+/// Until todo 29 builds the `submit_sm`, a bound transport refuses to
+/// submit: an empty message must never reach the SMSC.
+#[tokio::test]
+async fn pipeline_smpp_transport_refuses_unbuilt_submit() {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"must-not-happen"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+        ],
+    );
+    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client_stream));
+    let cancel = CancellationToken::new();
+    let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    let handle = Session::spawn(config, &connector, cancel.clone());
+    let transport = SmppTransport::new(handle, line_id());
+    for _ in 0..100 {
+        if matches!(transport.state(), TransportState::Bound { .. }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        matches!(transport.state(), TransportState::Bound { .. }),
+        "the session must be bound, or the test proves nothing"
+    );
+    let result = transport
+        .submit(OutboundSms {
+            outbound_id: Uuid::from_u128(1),
+            line: line_id(),
+            destination: MsisdnE164::parse(DEST_NUMBER).unwrap_or_else(|_| unreachable!()),
+            text: SmsText::new("hello"),
+            segment: 1,
+            segments_total: 1,
+            udh_ref: None,
+        })
+        .await;
+    assert!(
+        matches!(result, Err(SubmitError::NotBound)),
+        "the submit must be refused: {result:?}"
+    );
+    drop(fake);
+    cancel.cancel();
+}
+
 /// A test connector over a duplex pair (todo 28 tests).
 struct TestConnector {
     /// The client half.

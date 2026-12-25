@@ -1828,6 +1828,7 @@ Source: findings F6 (DWG SMS API v1.4).
       - Ambiguous -> Unknown (never resubmitted);
       - all OK -> Submitted, with message ids recorded in `smpp_msgid`, plus the U+1F44D reaction; then `dlr_wake.notify_one()` so receipts that arrived early are applied.
     - Addressing per §R4.9 (routing prefix, TON/NPI, plus).
+    - Build the `submit_sm` (addressing, data_coding, text, concatenation) and send it with `SmppTransport::submit_pdu`. Replace the refusal in `SmppTransport::submit` and its test. Add a test that decodes the PDU FakeSmsc received.
     - Retry: rows moved back to Pending by the callback (todo 31) get a **new** reference.
   - Tests (FakeTransport scripted, paused time):
     - (a) a happy 1-segment send -> one submit, Submitted, reaction;

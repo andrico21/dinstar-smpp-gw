@@ -213,17 +213,38 @@ fn model_error(error: dsgw_smpp::SubmitError) -> SubmitError {
     }
 }
 
+impl SmppTransport {
+    /// Submits one ready `submit_sm` and maps the outcome (todo 28).
+    ///
+    /// The outbound pipeline (todo 29) builds the PDU: the addressing
+    /// (§R4.9) and the segments (§R5.4) need the config.
+    ///
+    /// # Errors
+    ///
+    /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
+    #[inline]
+    pub async fn submit_pdu(
+        &self,
+        submit: dsgw_smpp_codec::SubmitSm,
+    ) -> Result<SubmitReceipt, SubmitError> {
+        let receipt = self.session.submit(submit).await.map_err(model_error)?;
+        Ok(SubmitReceipt {
+            message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
+        })
+    }
+}
+
 impl DeviceTransport for SmppTransport {
+    /// Not available until todo 29 builds the `submit_sm`: nothing is
+    /// written to the session, so the caller may safely submit again.
     #[inline]
     fn submit(&self, sms: OutboundSms) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> {
-        let session = self.session.clone();
-        async move {
-            let submit = submit_sm_of(&sms);
-            let receipt = session.submit(submit).await.map_err(model_error)?;
-            Ok(SubmitReceipt {
-                message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
-            })
-        }
+        tracing::error!(
+            line = self.line.as_str(),
+            outbound_id = %sms.outbound_id,
+            "transport: outbound submit is not implemented (todo 29)",
+        );
+        core::future::ready(Err(SubmitError::NotBound))
     }
 
     #[inline]
@@ -248,35 +269,4 @@ impl DeviceTransport for SmppTransport {
     fn state(&self) -> TransportState {
         map_session_state(*self.session.state().borrow())
     }
-}
-
-/// Builds the `submit_sm` of one [`OutboundSms`] segment (todo 28): the
-/// text is UCS-2 (§R4.7.7 default), the concatenation metadata rides the
-/// `sar_*` TLVs when the message is multipart.
-#[inline]
-const fn submit_sm_of(_sms: &OutboundSms) -> dsgw_smpp_codec::SubmitSm {
-    dsgw_smpp_codec::SubmitSm::new(
-        dsgw_smpp_codec::MessageFields::new(
-            bytes::Bytes::new(),
-            0_u8,
-            0_u8,
-            bytes::Bytes::new(),
-            1_u8,
-            1_u8,
-            bytes::Bytes::new(),
-            0_u8,
-            0_u8,
-            0_u8,
-            bytes::Bytes::new(),
-            bytes::Bytes::new(),
-            0_u8,
-            0_u8,
-            0x08_u8,
-            0_u8,
-            0_u8,
-            bytes::Bytes::new(),
-        ),
-        dsgw_smpp_codec::SubmitSmSpecific::new(0_u8, 0_u8, bytes::Bytes::new(), bytes::Bytes::new(), 0_u8, 0_u8),
-        Vec::new(),
-    )
 }
