@@ -35,7 +35,7 @@ pub const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
 pub const INBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("inbound");
 
 /// The ids of every inbound row that is not yet `Delivered`.
-pub(crate) const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> =
+pub const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> =
     TableDefinition::new("inbound_open");
 
 /// The inbound dedup table (§R8.6).

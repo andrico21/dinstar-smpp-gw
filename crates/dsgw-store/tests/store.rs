@@ -68,8 +68,9 @@ extern crate alloc;
 use dsgw_smpp_codec::decode_pdu;
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
-    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_TABLE, InboundState, IngestAction,
-    KeyRing, META_TABLE, NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState,
+    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
+    InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
+    OUTBOUND_TABLE, OutboundRecord, OutboundState,
     ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy,
     SweepReport, TransitionOutcome, open_envelope_for_test,
 };
@@ -771,6 +772,62 @@ async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
         "the row must be due at retry_at: {late:?}"
     );
     assert_eq!(late.first().map(|(row_id, _)| *row_id), Some(id), "the due row must be the stored one");
+    Ok(())
+}
+
+/// An inbound row that cannot be decrypted or decoded is skipped: the
+/// other due rows are still returned.
+#[tokio::test]
+async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let delivery = fixture_delivery(base)?;
+    let stored = handle.send(StoreCommand::RecordDeliver { delivery }).await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(good_id)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    // A bad row: a valid record sealed under the wrong AAD (table
+    // "outbound"), so `open_bytes` under "inbound" fails.
+    let bad_id = Uuid::now_v7();
+    let bad_record = InboundRecord {
+        schema: SCHEMA_VERSION,
+        id: bad_id,
+        line: "line-a".to_owned(),
+        source: FIXTURE_NUMBER.to_owned(),
+        destination: FIXTURE_NUMBER.to_owned(),
+        text: "BAD".to_owned(),
+        state: InboundState::Stored,
+        created_at: base,
+        tg_ids: Vec::new(),
+        retry_at: None,
+        body_deleted: false,
+        segments_missing: None,
+    };
+    let sealed = Envelope::seal(
+        handle.keyring(),
+        "outbound",
+        bad_id.as_bytes(),
+        &postcard::to_allocvec(&bad_record)?,
+    )?;
+    {
+        let db = Arc::clone(handle.db());
+        tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db.lock().unwrap_or_else(|error| error.into_inner()).begin_write()?;
+            {
+                let mut inbound = txn.open_table(INBOUND_TABLE)?;
+                drop(inbound.insert(bad_id, sealed.bytes())?);
+                let mut open = txn.open_table(INBOUND_OPEN_TABLE)?;
+                drop(open.insert(bad_id, ())?);
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await??;
+    }
+    let due = handle.due_inbound(base).await?;
+    assert_eq!(due.len(), 1_usize, "only the readable row must be due: {due:?}");
+    assert_eq!(due.first().map(|(row_id, _)| *row_id), Some(good_id), "the due row must be the good one");
     Ok(())
 }
 

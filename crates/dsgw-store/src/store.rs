@@ -683,7 +683,8 @@ impl StoreHandle {
     /// `Stored` ones whose `retry_at` is empty or not later than `now`.
     ///
     /// The ids come from `inbound_open`, so delivered rows are never read or
-    /// decrypted. An id without a row is skipped.
+    /// decrypted. An id without a row, or whose row cannot be decrypted or
+    /// decoded, is skipped (logged with `tracing::error!`).
     ///
     /// # Errors
     ///
@@ -708,9 +709,17 @@ impl StoreHandle {
                 let Some(guard) = table.get(id)? else {
                     continue;
                 };
-                let plaintext: Vec<u8> =
-                    open_bytes(&keyring, "inbound", id.as_bytes(), guard.value())?;
-                let record: InboundRecord = postcard::from_bytes(&plaintext)?;
+                let record = match open_bytes(&keyring, "inbound", id.as_bytes(), guard.value())
+                    .and_then(|plaintext| {
+                        postcard::from_bytes::<InboundRecord>(&plaintext).map_err(StoreError::from)
+                    })
+                {
+                    Ok(record) => record,
+                    Err(err) => {
+                        tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
+                        continue;
+                    }
+                };
                 let due = record.state == InboundState::Held
                     || (record.state == InboundState::Stored
                         && record
