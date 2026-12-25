@@ -1,26 +1,69 @@
-# task 21: gate evidence
+Todo 21: dsgw-testkit — scriptable FakeSmsc and FakeBotApi
+===========================================================
 
-cargo nextest run -E 'test(outbound_listing_and_pending_backoff) | test(pipeline_smpp_transport_submit_pdu_decodes)'
+Date: 2026-12-17
+Crate: dsgw-testkit
+Files: crates/dsgw-testkit/src/{lib,facade,error,script,fakesmsc,fakebotapi,fixtures,tests}.rs,
+       crates/dsgw-testkit/Cargo.toml
 
-bash scripts/ci-local.sh --quick
-  -> 2 tests run: 2 passed, 550 skipped  (exit 0)
-     PASS dsgw-core tests::pipeline_smpp_transport_submit_pdu_decodes
-     PASS dsgw-store::store outbound_listing_and_pending_backoff
-  -> PASS typos (0s)
-     PASS taplo (0s)
-     PASS fmt (1s)
-     FAIL lint-policy (1s)
-     PASS check (0s)
-     PASS clippy (2s)
-     PASS nextest (7s)
-     exit 1 (expected: leg (e) alone fails)
-     lint-policy legs:
-       PASS (a: root lint tables == guideline profile)
-       PASS (b: every member inherits the profile)
-       PASS (c: fuzz tables == root tables)
-       PASS (d: no allow attributes in crates/ fuzz/)
-       FAIL (e: profile completeness == 27 exclusion names)
-         unexpected name: deprecated_attributes_without_note
-         unexpected name: must_use_without_reason
-         unexpected name: unmarked_unchecked_type_aliases
-       PASS (f: expect gate (314 occurrences))
+Gates
+-----
+cargo nextest run -p dsgw-testkit --no-fail-fast
+  -> 12 tests run: 12 passed, 0 skipped  (exit 0)
+  (fakesmsc bind+enquire_link over duplex with a raw codec client,
+   fakesmsc script mismatch QA failure, fakebotapi queued update + request
+   log, fakebotapi scripted 429, 7 fixture round-trip tests, request/response
+   builder tests)
+
+cargo clippy -p dsgw-testkit --all-targets -- -D warnings   -> exit 0
+RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-testkit --no-deps -> exit 0
+cargo fmt --all --check                 -> exit 0
+cargo +nightly-2026-12-01 fmt --all --check -> exit 0
+python3 scripts/check-lint-policy.py    -> exit 0 (a-f PASS)
+
+Resolved dependency versions (Cargo.lock, all == §R2 minimums)
+--------------------------------------------------------------
+axum 0.8.9 (tokio, http1), bytes 1.12.2 (std), dsgw-smpp-codec 0.1.0 (path),
+futures-util 0.3.34 (sink, std), serde 1.0.230 (derive, std),
+serde_json 1.0.157 (std), thiserror 2.0.21 (std), tokio 1.54.2 (io-util, rt,
+net, time, sync, macros), tokio-util 0.7.20 (codec, rt), tracing 0.1.45
+(std, attributes); dev: rcgen 0.14.12 (aws_lc_rs, pem), tempfile 3.27.0.
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow used for resolution.
+
+Implementation notes
+--------------------
+- FakeSmsc: serves one connection over any AsyncRead+AsyncWrite via
+  tokio-util Framed + a PduCodec (Decoder/Encoder over the codec's
+  decode_pdu/encode_pdu); a script of ScriptStep variants (ExpectBind,
+  RespondSubmit, RespondDeliver, ExpectEnquireLink, ExpectUnbind,
+  RespondDataSm, InjectDeliver, InjectAlertNotification, SendUnbind,
+  SendGenericNack, DropConnection); records every received PDU; wait_for.
+- FakeBotApi: axum on 127.0.0.1:0, route /bot<token>/<method>, scripted
+  updates queue + scripted error responses (Fixed/RetryAfter/Conflict/
+  BadRequest/Forbidden/ServerError), request log, wait_for.
+- Fixtures: mo_ucs2, mo_gsm7, mo_concatenated (UDH 0x00), receipt_acceptd,
+  receipt_delivrd, alert_notification, sc_interface_version_tlv.
+- Codec framing: the codec frames by command_length (the first 4 octets ARE
+  the total frame length); the test client's read_frame reads 4 octets then
+  command_length - 4 more. The fakebotapi test client parses the HTTP
+  response by locating the \r\n\r\n terminator.
+- Codec constructors: 12 new() constructors added to dsgw-smpp-codec for the
+  non_exhaustive PDU types the testkit builds (Header, Command, Tlv,
+  MessageFields, SubmitSm, DeliverSm, DataSm, MessageResponse,
+  DeliverSmResponse, BindResponse, AlertNotification, SubmitSmSpecific) plus
+  15 more (BindRequest, Outbind, BroadcastSm, CancelSm, QuerySm, ReplaceSm,
+  QueryBroadcastSm, CancelBroadcastSm, SubmitMulti, DestAddress,
+  UnsuccessSme, SubmitMultiResponse, BroadcastSmResponse, QuerySmResponse,
+  QueryBroadcastSmResponse) — staged with this commit.
+
+Cross-crate edits staged with this commit
+-----------------------------------------
+- crates/dsgw-smpp-codec/src/pdu/{message,session,ancillary}.rs: new()
+  constructors + too_many_arguments expects + duplicate impl merges.
+- docs/exceptions.toml: OR-32 (clippy::panic on test modules).
+
+QA failure scenario
+-------------------
+A script step mismatch (expect bind, receive submit) -> FakeSmsc returns
+FakeSmscError::ScriptMismatch { expected: "bind request", received:
+"submit_sm" } and the test sees it (fakesmsc_script_mismatch).
