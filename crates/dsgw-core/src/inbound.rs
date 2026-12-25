@@ -1062,6 +1062,8 @@ pub struct DeliveryWorker {
     time: TimeSource,
     /// The per-row retry attempts (the backoff schedule).
     attempts: Arc<Mutex<HashMap<Uuid, u32>>>,
+    /// The last `due_inbound` failure that was logged (at most once per minute).
+    last_store_error_log: Mutex<Option<Timestamp>>,
 }
 
 impl fmt::Debug for DeliveryWorker {
@@ -1089,6 +1091,7 @@ impl DeliveryWorker {
             paused,
             time: TimeSource::new(clock),
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            last_store_error_log: Mutex::new(None),
         }
     }
 
@@ -1137,11 +1140,27 @@ impl DeliveryWorker {
 
     /// One delivery pass.
     #[inline]
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "the elapsed time between two timestamps cannot overflow"
+    )]
     async fn drain_once(&self) {
         let rows = match self.store.due_inbound(self.time.now()).await {
             Ok(rows) => rows,
             Err(err) => {
-                tracing::error!(%err, "inbound: due_inbound failed");
+                let now = self.time.now();
+                let mut last = self
+                    .last_store_error_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let due = last.is_none_or(|previous| now - previous >= SignedDuration::from_secs(60));
+                if due {
+                    *last = Some(now);
+                }
+                drop(last);
+                if due {
+                    tracing::error!(%err, "inbound: due_inbound failed");
+                }
                 return;
             }
         };
