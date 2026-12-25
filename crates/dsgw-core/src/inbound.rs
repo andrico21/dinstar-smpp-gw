@@ -26,8 +26,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::task::spawn_blocking;
-
 use dsgw_smpp_codec::{
     Command, CommandId, CommandStatus, DeliverSm, EncodeOptions, Header, KnownCommand, KnownStatus,
     Pdu, esm_message_type,
@@ -35,11 +33,10 @@ use dsgw_smpp_codec::{
 use dsgw_sms::{SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be, sanitize_for_telegram};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
-    InboundState, KeyRing, ReceiptRecord, ReceiptState, StoreError, StoreHandle, INBOUND_TABLE,
-    open_envelope_for_test,
+    InboundState, ReceiptRecord, ReceiptState, StoreError, StoreHandle,
 };
+
 use dsgw_telegram::Clock;
-use redb::{ReadableDatabase as _, ReadableTable as _};
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
@@ -133,11 +130,15 @@ pub trait StorePort: Send + Sync + fmt::Debug {
         command: StoreCommand,
     ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>>;
 
-    /// The database (for the read-only scans of the delivery worker).
-    fn database(&self) -> &Arc<Mutex<redb::Database>>;
-
-    /// The keys.
-    fn keyring(&self) -> &Arc<KeyRing>;
+    /// The inbound rows that are due for delivery (§R7.3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>;
 }
 
 impl StorePort for StoreHandle {
@@ -150,13 +151,11 @@ impl StorePort for StoreHandle {
     }
 
     #[inline]
-    fn database(&self) -> &Arc<Mutex<redb::Database>> {
-        Self::db(self)
-    }
-
-    #[inline]
-    fn keyring(&self) -> &Arc<KeyRing> {
-        Self::keyring(self)
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+        Box::pin(Self::due_inbound(self, now))
     }
 }
 
@@ -1082,46 +1081,12 @@ impl DeliveryWorker {
     /// One delivery pass.
     #[inline]
     async fn drain_once(&self) {
-        let Ok(rows) = self.read_inbound_rows().await else {
+        let Ok(rows) = self.store.due_inbound(self.time.now()).await else {
             return;
         };
         for (id, record) in rows {
             self.deliver_row(id, &record).await;
         }
-    }
-
-    /// Reads every inbound row.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the store errors.
-    #[inline]
-    async fn read_inbound_rows(&self) -> Result<Vec<(Uuid, InboundRecord)>, StoreError> {
-        let db = Arc::clone(self.store.database());
-        let keyring = Arc::clone(self.store.keyring());
-        spawn_blocking(move || {
-            let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
-            let txn = guard.begin_read()?;
-            let table = txn.open_table(INBOUND_TABLE)?;
-            let mut rows = Vec::new();
-            for entry in table.range(..)? {
-                let (key, value) = entry?;
-                let id = Uuid::from_slice(key.value().as_ref())
-                    .map_err(StoreError::Uuid)?;
-                let plaintext: Vec<u8> = open_envelope_for_test(
-                    &keyring,
-                    "inbound",
-                    id.as_bytes(),
-                    value.value(),
-                )?;
-                let record: InboundRecord = postcard::from_bytes(&plaintext)?;
-                rows.push((id, record));
-            }
-            drop(guard);
-            Ok(rows)
-        })
-        .await
-        .map_err(|err| StoreError::Writer(err.to_string()))?
     }
 
     /// Delivers one inbound row.

@@ -4396,12 +4396,12 @@ impl StorePort for FailingStore {
         })
     }
 
-    fn database(&self) -> &Arc<Mutex<redb::Database>> {
-        StoreHandle::db(&self.inner)
-    }
-
-    fn keyring(&self) -> &Arc<KeyRing> {
-        StoreHandle::keyring(&self.inner)
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
     }
 }
 
@@ -4627,12 +4627,12 @@ impl StorePort for StorePortAdapter {
         Box::pin(handle.send(command))
     }
 
-    fn database(&self) -> &Arc<Mutex<redb::Database>> {
-        StoreHandle::db(&self.0)
-    }
-
-    fn keyring(&self) -> &Arc<KeyRing> {
-        StoreHandle::keyring(&self.0)
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+        let handle = &self.0;
+        Box::pin(handle.due_inbound(now))
     }
 }
 

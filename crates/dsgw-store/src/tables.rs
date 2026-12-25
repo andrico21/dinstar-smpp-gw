@@ -34,6 +34,10 @@ pub(crate) const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
 /// The inbound table (§R8.6).
 pub const INBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("inbound");
 
+/// The ids of every inbound row that is not yet `Delivered`.
+pub(crate) const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> =
+    TableDefinition::new("inbound_open");
+
 /// The inbound dedup table (§R8.6).
 pub(crate) const INBOUND_DEDUP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("inbound_dedup");
@@ -100,6 +104,7 @@ pub(crate) fn open_all_tables(txn: &WriteTransaction) -> Result<(), StoreError> 
     drop(txn.open_table(SMPP_MSGID_TABLE)?);
     drop(txn.open_table(PENDING_DLR_TABLE)?);
     drop(txn.open_table(INBOUND_TABLE)?);
+    drop(txn.open_table(INBOUND_OPEN_TABLE)?);
     drop(txn.open_table(INBOUND_DEDUP_TABLE)?);
     drop(txn.open_table(REASSEMBLY_TABLE)?);
     drop(txn.open_table(QUARANTINE_TABLE)?);

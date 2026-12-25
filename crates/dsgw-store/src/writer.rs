@@ -30,10 +30,11 @@ use crate::{
         SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     tables::{
-        CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_TABLE, META_TABLE,
-        META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE,
-        PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
-        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
+        CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE,
+        INBOUND_TABLE, META_TABLE, META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF,
+        OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
+        RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
+        TG_TOPIC_MAP_TABLE,
     },
 };
 
@@ -402,6 +403,7 @@ impl StoreWriter {
         text: &str,
     ) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
         let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
         let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
 
@@ -413,7 +415,7 @@ impl StoreWriter {
             return Ok(CommandResult::Deliver(DeliverOutcome::Duplicate));
         }
 
-        let backlog = inbound.len()?;
+        let backlog = inbound_open.len()?;
         if backlog >= delivery.backlog_max {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
@@ -466,6 +468,7 @@ impl StoreWriter {
         };
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
+        drop(inbound_open.insert(id, ())?);
 
         let entry = DedupEntry {
             schema: SCHEMA_VERSION,
@@ -560,6 +563,7 @@ impl StoreWriter {
         tg_ids: Vec<i64>,
     ) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
         let Some(existing) =
             read_record::<InboundRecord>(self, &inbound, "inbound", id.as_bytes())?
         else {
@@ -574,12 +578,16 @@ impl StoreWriter {
         record.tg_ids = tg_ids;
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
+        if to == InboundState::Delivered {
+            drop(inbound_open.remove(id)?);
+        }
         Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned))
     }
 
     /// Recovers Delivering rows at startup (§R7.3).
     fn recover_delivering(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
         let entries: Vec<(Uuid, InboundRecord)> = inbound
             .range(..)
             .map_err(StoreError::from)?
@@ -590,8 +598,26 @@ impl StoreWriter {
                 Some((uuid_from_slice(key.value().as_ref()), record))
             })
             .collect();
+        // Rebuild `inbound_open`: every row that is not `Delivered` gets its
+        // id inserted.
+        let stale: Vec<Uuid> = inbound_open
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                entry
+                    .map_err(StoreError::from)
+                    .ok()
+                    .map(|(key, _)| key.value())
+            })
+            .collect();
+        for key in &stale {
+            drop(inbound_open.remove(*key)?);
+        }
         let mut recovered = 0_u32;
         for (id, mut record) in entries {
+            if record.state != InboundState::Delivered {
+                drop(inbound_open.insert(id, ())?);
+            }
             if record.state == InboundState::Delivering {
                 record.state = InboundState::Stored;
                 let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
@@ -666,7 +692,8 @@ impl StoreWriter {
         // redb refuses to open a table twice at the same time in one
         // transaction: open it once for the check and the insert.
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
-        if inbound.len()? >= delivery.backlog_max {
+        let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
+        if inbound_open.len()? >= delivery.backlog_max {
             return Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull));
         }
         let Some(text) = &delivery.text else {
@@ -689,6 +716,7 @@ impl StoreWriter {
         };
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
+        drop(inbound_open.insert(id, ())?);
         let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
         for part in &parts {
             let key = self.keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(part));
@@ -1100,6 +1128,7 @@ impl StoreWriter {
         drop(history);
 
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
+        let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
 
@@ -1127,6 +1156,7 @@ impl StoreWriter {
             .collect();
         for key in &inbound_keys {
             drop(inbound.remove(*key)?);
+            drop(inbound_open.remove(*key)?);
         }
         report.inbound_deleted =
             u64::try_from(inbound_keys.len()).unwrap_or_else(|_| unreachable!());

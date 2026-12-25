@@ -11,16 +11,18 @@ use std::{
     sync::Mutex,
 };
 
-use redb::{Database, ReadableTable as _};
+use redb::{Database, ReadableDatabase as _, ReadableTable as _};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
+    envelope::open_bytes,
     error::StoreError,
     keyring::KeyRing,
-    records::{ConversationRecord, InboundState, OutboundState, SCHEMA_VERSION},
+    records::{ConversationRecord, InboundRecord, InboundState, OutboundState, SCHEMA_VERSION},
     tables::{
-        DB_FILE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA, META_TABLE, open_key_check, seal_key_check,
+        DB_FILE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA,
+        META_TABLE, open_key_check, seal_key_check,
     },
 };
 
@@ -675,6 +677,54 @@ impl StoreHandle {
     #[must_use]
     pub const fn keyring(&self) -> &Arc<KeyRing> {
         &self.keyring
+    }
+
+    /// The inbound rows that are due for delivery: the `Held` ones, plus the
+    /// `Stored` ones whose `retry_at` is empty or not later than `now`.
+    ///
+    /// The ids come from `inbound_open`, so delivered rows are never read or
+    /// decrypted. An id without a row is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    pub async fn due_inbound(
+        &self,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<(Uuid, InboundRecord)>, StoreError> {
+        let db = Arc::clone(&self.db);
+        let keyring = Arc::clone(&self.keyring);
+        tokio::task::spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+            let txn = guard.begin_read()?;
+            let open = txn.open_table(INBOUND_OPEN_TABLE)?;
+            let ids: Vec<Uuid> = open
+                .range(..)?
+                .map(|entry| Ok(entry?.0.value()))
+                .collect::<Result<_, redb::Error>>()?;
+            let table = txn.open_table(INBOUND_TABLE)?;
+            let mut rows = Vec::new();
+            for id in ids {
+                let Some(guard) = table.get(id)? else {
+                    continue;
+                };
+                let plaintext: Vec<u8> =
+                    open_bytes(&keyring, "inbound", id.as_bytes(), guard.value())?;
+                let record: InboundRecord = postcard::from_bytes(&plaintext)?;
+                let due = record.state == InboundState::Held
+                    || (record.state == InboundState::Stored
+                        && record
+                            .retry_at
+                            .is_none_or(|retry_at| retry_at <= now));
+                if due {
+                    rows.push((id, record));
+                }
+            }
+            drop(guard);
+            Ok(rows)
+        })
+        .await
+        .map_err(|err| StoreError::writer(format!("spawn_blocking: {err}")))?
     }
 }
 

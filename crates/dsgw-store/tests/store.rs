@@ -68,10 +68,10 @@ extern crate alloc;
 use dsgw_smpp_codec::decode_pdu;
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
-    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_TABLE, IngestAction, KeyRing,
-    META_TABLE, NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState, ReceiptRecord,
-    ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
-    TransitionOutcome, open_envelope_for_test,
+    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_TABLE, InboundState, IngestAction,
+    KeyRing, META_TABLE, NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState,
+    ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy,
+    SweepReport, TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -633,6 +633,143 @@ async fn dropped_handle_mid_write_leaves_no_partial_row() -> Result<(), Box<dyn 
         rows == 0_u64 || rows == 1_u64,
         "the row must be whole or absent, got {rows}"
     );
+    Ok(())
+}
+
+/// (k) After a row is marked `Delivered`, `due_inbound` no longer returns it.
+#[tokio::test]
+async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let delivery = fixture_delivery(base)?;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(id)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    let due = handle.due_inbound(base).await?;
+    assert_eq!(
+        due.len(),
+        1_usize,
+        "the stored row must be due: {due:?}"
+    );
+    assert_eq!(due[0].0, id, "the due row must be the stored one");
+    for (from, to) in [
+        (InboundState::Stored, InboundState::Delivering),
+        (InboundState::Delivering, InboundState::Delivered),
+    ] {
+        let result = handle
+            .send(StoreCommand::MarkInbound {
+                id,
+                from: vec![from],
+                to,
+                retry_at: None,
+                tg_ids: Vec::new(),
+            })
+            .await?;
+        assert!(
+            matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+            "transition {from:?} -> {to:?} must apply: {result:?}"
+        );
+    }
+    let due = handle.due_inbound(base).await?;
+    assert!(due.is_empty(), "a delivered row must not be due: {due:?}");
+    Ok(())
+}
+
+/// (l) With `backlog_max = 1`: a delivered row frees the backlog slot.
+#[tokio::test]
+async fn backlog_counts_only_open_rows() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.backlog_max = 1_u64;
+    let first = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(first_id)) = first else {
+        panic!("expected Stored, got {first:?}");
+    };
+    for (from, to) in [
+        (InboundState::Stored, InboundState::Delivering),
+        (InboundState::Delivering, InboundState::Delivered),
+    ] {
+        let result = handle
+            .send(StoreCommand::MarkInbound {
+                id: first_id,
+                from: vec![from],
+                to,
+                retry_at: None,
+                tg_ids: Vec::new(),
+            })
+            .await?;
+        assert!(
+            matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+            "transition {from:?} -> {to:?} must apply: {result:?}"
+        );
+    }
+    // A different message: the dedup key covers the user data.
+    delivery.user_data = b"SECOND".to_vec();
+    delivery.text = Some("SECOND".to_owned());
+    let second = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(second, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "the delivered row must free the backlog slot: {second:?}"
+    );
+    Ok(())
+}
+
+/// (m) A `Stored` row with a future `retry_at` is due only once `now`
+/// reaches it.
+#[tokio::test]
+async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let delivery = fixture_delivery(base)?;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(id)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    let retry_at = base + jiff::SignedDuration::from_secs(600_i64);
+    let result = handle
+        .send(StoreCommand::MarkInbound {
+            id,
+            from: vec![InboundState::Stored],
+            to: InboundState::Stored,
+            retry_at: Some(retry_at),
+            tg_ids: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+        "the retry mark must apply: {result:?}"
+    );
+    let early = handle.due_inbound(base).await?;
+    assert!(
+        early.is_empty(),
+        "a future retry_at must hold the row back: {early:?}"
+    );
+    let late = handle.due_inbound(retry_at).await?;
+    assert_eq!(
+        late.len(),
+        1_usize,
+        "the row must be due at retry_at: {late:?}"
+    );
+    assert_eq!(late[0].0, id, "the due row must be the stored one");
     Ok(())
 }
 
