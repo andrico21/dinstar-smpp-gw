@@ -6237,6 +6237,16 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
         InboundState::Stored,
         "the unparseable row stays Stored"
     );
+    let bad = delivered_rows
+        .iter()
+        .find(|row| row.id == bad_row)
+        .unwrap_or_else(|| unreachable!());
+    let retry_at = bad.retry_at.unwrap_or_else(|| unreachable!());
+    assert!(
+        retry_at > bad.created_at,
+        "the unparseable row backs off by MAX_BACKOFF (retry_at {retry_at:?} > created_at {:?})",
+        bad.created_at
+    );
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()

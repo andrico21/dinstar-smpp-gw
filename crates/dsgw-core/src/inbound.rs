@@ -1152,6 +1152,10 @@ impl DeliveryWorker {
 
     /// Delivers one inbound row.
     #[inline]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the row state machine is one straight-line sequence per state"
+    )]
     async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
         let state = record.state;
         if state == InboundState::Delivered {
@@ -1193,6 +1197,19 @@ impl DeliveryWorker {
         }
         let Ok(line) = record.line.parse::<LineId>() else {
             tracing::error!(%id, line = %record.line, "inbound: row line unparseable, skipped");
+            let now = self.time.now();
+            let backoff_secs = i64::try_from(MAX_BACKOFF.as_secs()).unwrap_or(600_i64);
+            let retry_at = now.checked_add(SignedDuration::from_secs(backoff_secs)).unwrap_or(now);
+            let _mark = self
+                .store
+                .send(StoreCommand::MarkInbound {
+                    id,
+                    from: vec![InboundState::Stored],
+                    to: InboundState::Stored,
+                    retry_at: Some(retry_at),
+                    tg_ids: Vec::new(),
+                })
+                .await;
             return;
         };
         // Resolve the conversation and the destination (§R6.3).
