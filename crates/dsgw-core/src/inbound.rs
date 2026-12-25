@@ -535,6 +535,10 @@ impl InboundPipeline {
                 receipt: Some(ReceiptRecord {
                     schema: dsgw_store::SCHEMA_VERSION,
                     state,
+                    message_id: pdu
+                        .tlvs
+                        .iter()
+                        .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned)),
                     err: None,
                     network_error_code: None,
                     received_at,

@@ -131,6 +131,10 @@ pub fn decode_receipt(
     Ok(crate::records::ReceiptRecord {
         schema: SCHEMA_VERSION,
         state,
+        message_id: deliver
+            .tlvs
+            .iter()
+            .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned)),
         err: receipt_error_code(&deliver.tlvs),
         network_error_code: receipt_network_error_code(&deliver.tlvs),
         received_at,

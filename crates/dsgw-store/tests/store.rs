@@ -533,6 +533,7 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
     let receipt = ReceiptRecord {
         schema: SCHEMA_VERSION,
         state: ReceiptState::Delivered,
+        message_id: None,
         err: None,
         network_error_code: None,
         received_at: old,

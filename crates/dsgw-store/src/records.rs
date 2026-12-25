@@ -182,12 +182,14 @@ pub struct InboundRecord {
 redact_debug!(InboundRecord);
 
 /// A persisted delivery receipt (§R4.12, §R8.6).
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReceiptRecord {
     /// The record schema version.
     pub schema: u16,
     /// The receipt state.
     pub state: ReceiptState,
+    /// The `receipted_message_id` TLV or the text-form `id:` value.
+    pub message_id: Option<String>,
     /// The SMPP error code, when failed.
     pub err: Option<u32>,
     /// The network error code TLV, when present.
