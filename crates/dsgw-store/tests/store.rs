@@ -831,6 +831,125 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The outbound listing and backoff commands (§R7.1): `ListOutbound`
+/// returns only the due rows in created order.
+///
+/// `ListSubmitting` returns the Submitting rows,
+/// `ListThrottleResumeOlderThan` applies the `pause_started_at` cutoff
+/// and `PendingBackoff` resets the row.
+#[tokio::test]
+async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let past = Timestamp::from_second(1_699_999_900_i64)?;
+    let future = Timestamp::from_second(1_700_000_100_i64)?;
+    let pause_started_at = Timestamp::from_second(1_699_999_990_i64)?;
+
+    // A due Pending row (not_before in the past).
+    let past_id = Uuid::now_v7();
+    let mut past_record = fixture_outbound(past_id, OutboundState::Pending);
+    past_record.not_before = Some(past);
+    // A not-yet-due Pending row (not_before in the future).
+    let future_id = Uuid::now_v7();
+    let mut future_record = fixture_outbound(future_id, OutboundState::Pending);
+    future_record.not_before = Some(future);
+    // A Submitting row carrying throttle-resume state, created last.
+    let resume_id = Uuid::now_v7();
+    let mut resume_record = fixture_outbound(resume_id, OutboundState::Submitting);
+    resume_record.created_at = base;
+    resume_record.concat_ref = Some(7_u16);
+    resume_record.accepted_ids = vec!["msg-1".to_owned()];
+    resume_record.next_segment = Some(2_u16);
+    resume_record.pause_started_at = Some(pause_started_at);
+    resume_record.not_before = None;
+
+    for (record, chat, tg_message) in [
+        (past_record, 11_i64, 22_i64),
+        (future_record, 12_i64, 23_i64),
+        (resume_record, 13_i64, 24_i64),
+    ] {
+        let ingest = handle
+            .send(StoreCommand::IngestUpdate {
+                offset: 1_i64,
+                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                    record,
+                    chat,
+                    tg_message,
+                })),
+                tg_replies: Vec::new(),
+            })
+            .await?;
+        assert!(matches!(ingest, CommandResult::IngestUpdate), "got {ingest:?}");
+    }
+
+    // `ListOutbound`: the due Pending row and the due resume row, in
+    // created order; the future Pending row is not due.
+    let listed = handle.send(StoreCommand::ListOutbound { now: base }).await?;
+    let CommandResult::OutboundRows(rows) = listed else {
+        panic!("expected OutboundRows, got {listed:?}");
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|record| record.id).collect();
+    assert_eq!(
+        ids,
+        vec![past_id, resume_id],
+        "only the due rows, in created order: {ids:?}"
+    );
+
+    // `ListSubmitting`: the Submitting row only.
+    let submitting = handle.send(StoreCommand::ListSubmitting).await?;
+    let CommandResult::SubmittingRows(rows) = submitting else {
+        panic!("expected SubmittingRows, got {submitting:?}");
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|record| record.id).collect();
+    assert_eq!(ids, vec![resume_id], "only the Submitting row: {ids:?}");
+
+    // `ListThrottleResumeOlderThan`: the resume row after the cutoff,
+    // none before it.
+    let after = Timestamp::from_second(1_700_000_000_i64)?;
+    let before = Timestamp::from_second(1_699_999_980_i64)?;
+    let matched = handle
+        .send(StoreCommand::ListThrottleResumeOlderThan { older_than: after })
+        .await?;
+    let CommandResult::SubmittingRows(rows) = matched else {
+        panic!("expected SubmittingRows, got {matched:?}");
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|record| record.id).collect();
+    assert_eq!(
+        ids,
+        vec![resume_id],
+        "the resume row must match a cutoff after pause_started_at: {ids:?}"
+    );
+    let unmatched = handle
+        .send(StoreCommand::ListThrottleResumeOlderThan { older_than: before })
+        .await?;
+    let CommandResult::SubmittingRows(rows) = unmatched else {
+        panic!("expected SubmittingRows, got {unmatched:?}");
+    };
+    assert!(rows.is_empty(), "no row may match a cutoff before pause_started_at: {rows:?}");
+
+    // `PendingBackoff`: the row flips to Pending, `not_before` is set
+    // and the throttle-resume fields are cleared.
+    let backoff_at = Timestamp::from_second(1_700_000_200_i64)?;
+    let ack = handle
+        .send(StoreCommand::PendingBackoff {
+            id: resume_id,
+            not_before: backoff_at,
+        })
+        .await?;
+    assert!(matches!(ack, CommandResult::PendingBackoff), "got {ack:?}");
+    let record = read_outbound(&handle, resume_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {resume_id} must exist"));
+    assert_eq!(record.state, OutboundState::Pending);
+    assert_eq!(record.not_before, Some(backoff_at));
+    assert_eq!(record.concat_ref, None);
+    assert_eq!(record.next_segment, None);
+    assert_eq!(record.accepted_ids, Vec::<String>::new());
+    assert_eq!(record.pause_started_at, None);
+    Ok(())
+}
+
 /// Reads one outbound row through the handle's database.
 async fn read_outbound(
     handle: &StoreHandle,

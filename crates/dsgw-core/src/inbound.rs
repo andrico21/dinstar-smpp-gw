@@ -1488,6 +1488,9 @@ impl DeliveryWorker {
             | CommandResult::RecordHistoryIfOptedIn
             | CommandResult::Sweep(_)
             | CommandResult::DeleteInboundBody
+            | CommandResult::OutboundRows(_)
+            | CommandResult::SubmittingRows(_)
+            | CommandResult::PendingBackoff
             | CommandResult::Shutdown => None,
         }
     }

@@ -174,6 +174,12 @@ impl StoreWriter {
             owner,
         } => self.resolve_conversation(txn, &line, &remote, owner),
         Command::DeleteInboundBody { id } => self.delete_inbound_body(txn, id),
+        Command::ListOutbound { now } => self.list_outbound(txn, now),
+        Command::ListSubmitting => self.list_submitting(txn),
+        Command::ListThrottleResumeOlderThan { older_than } => {
+            self.list_throttle_resume_older_than(txn, older_than)
+        }
+        Command::PendingBackoff { id, not_before } => self.pending_backoff(txn, id, not_before),
         Command::Shutdown => Ok(CommandResult::Shutdown),
         }
     }
@@ -832,6 +838,121 @@ impl StoreWriter {
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
         Ok(CommandResult::DeleteInboundBody)
+    }
+
+    /// Lists the due outbound rows for the outbound pipeline (§R7.1):
+    /// Pending rows whose `not_before` is None or <= `now`, plus
+    /// Submitting rows carrying throttle-resume state whose `not_before`
+    /// is None or <= `now`, sorted by `(created_at, id)`.
+    fn list_outbound(
+        &self,
+        txn: &WriteTransaction,
+        now: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut rows: Vec<OutboundRecord> = self
+            .outbound_records(txn)?
+            .into_iter()
+            .filter(|record| {
+                let due = record.not_before.is_none_or(|not_before| not_before <= now);
+                match record.state {
+                    OutboundState::Pending => due,
+                    OutboundState::Submitting => due && record.next_segment.is_some(),
+                    OutboundState::Submitted
+                    | OutboundState::Accepted
+                    | OutboundState::EnRoute
+                    | OutboundState::ReportUnknown
+                    | OutboundState::Delivered
+                    | OutboundState::Failed
+                    | OutboundState::Rejected
+                    | OutboundState::Unknown
+                    | OutboundState::Expired
+                    | OutboundState::NoReport => false,
+                }
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            (left.created_at, left.id).cmp(&(right.created_at, right.id))
+        });
+        Ok(CommandResult::OutboundRows(rows))
+    }
+
+    /// Lists every Submitting outbound row, sorted by `(created_at, id)`.
+    fn list_submitting(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let mut rows: Vec<OutboundRecord> = self
+            .outbound_records(txn)?
+            .into_iter()
+            .filter(|record| record.state == OutboundState::Submitting)
+            .collect();
+        rows.sort_by(|left, right| {
+            (left.created_at, left.id).cmp(&(right.created_at, right.id))
+        });
+        Ok(CommandResult::SubmittingRows(rows))
+    }
+
+    /// Lists the Submitting rows carrying throttle-resume state whose
+    /// `pause_started_at` is older than `older_than` (§R7.1 watchdog).
+    fn list_throttle_resume_older_than(
+        &self,
+        txn: &WriteTransaction,
+        older_than: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut rows: Vec<OutboundRecord> = self
+            .outbound_records(txn)?
+            .into_iter()
+            .filter(|record| {
+                record.state == OutboundState::Submitting
+                    && record.next_segment.is_some()
+                    && record
+                        .pause_started_at
+                        .is_some_and(|pause_started_at| pause_started_at < older_than)
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            (left.created_at, left.id).cmp(&(right.created_at, right.id))
+        });
+        Ok(CommandResult::SubmittingRows(rows))
+    }
+
+    /// Moves one outbound row back to Pending with a backoff (§R7.1):
+    /// sets `not_before` and clears the throttle-resume fields.
+    fn pending_backoff(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        not_before: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::PendingBackoff);
+        };
+        let mut record = existing;
+        record.state = OutboundState::Pending;
+        record.not_before = Some(not_before);
+        record.concat_ref = None;
+        record.next_segment = None;
+        record.accepted_ids = Vec::new();
+        record.pause_started_at = None;
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::PendingBackoff)
+    }
+
+    /// Reads every outbound row, skipping rows that fail to decode
+    /// (mirroring `due_inbound`).
+    fn outbound_records(&self, txn: &WriteTransaction) -> Result<Vec<OutboundRecord>, StoreError> {
+        let outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut records = Vec::new();
+        for entry in outbound.range(..)? {
+            let (key, value) = entry?;
+            if let Ok(record) =
+                open_record::<OutboundRecord>(self, "outbound", key.value().as_ref(), value.value())
+            {
+                records.push(record);
+            }
+        }
+        Ok(records)
     }
 
     /// Persists a throttle resume (§R7.1).

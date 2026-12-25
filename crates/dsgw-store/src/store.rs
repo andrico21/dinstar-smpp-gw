@@ -20,7 +20,10 @@ use crate::{
     envelope::open_bytes,
     error::StoreError,
     keyring::KeyRing,
-    records::{ConversationRecord, InboundRecord, InboundState, OutboundState, SCHEMA_VERSION},
+    records::{
+        ConversationRecord, InboundRecord, InboundState, OutboundRecord, OutboundState,
+        SCHEMA_VERSION,
+    },
     tables::{
         DB_FILE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA,
         META_TABLE, open_key_check, seal_key_check,
@@ -234,6 +237,32 @@ pub enum Command {
         /// The inbound row id.
         id: Uuid,
     },
+    /// List the due outbound rows for the outbound pipeline (§R7.1):
+    /// Pending rows whose `not_before` is None or <= `now`, plus
+    /// Submitting rows carrying throttle-resume state (`next_segment`
+    /// is `Some`) whose `not_before` is None or <= `now`, sorted by
+    /// `(created_at, id)`.
+    ListOutbound {
+        /// The resume time.
+        now: jiff::Timestamp,
+    },
+    /// List every Submitting outbound row, sorted by `(created_at, id)`.
+    ListSubmitting,
+    /// List the Submitting rows carrying throttle-resume state whose
+    /// `pause_started_at` is older than `older_than` (the throttle
+    /// watchdog, §R7.1).
+    ListThrottleResumeOlderThan {
+        /// The watchdog cutoff.
+        older_than: jiff::Timestamp,
+    },
+    /// Move one outbound row back to Pending with a backoff (§R7.1):
+    /// sets `not_before` and clears the throttle-resume fields.
+    PendingBackoff {
+        /// The outbound row id.
+        id: Uuid,
+        /// The resume time.
+        not_before: jiff::Timestamp,
+    },
     /// Stop the writer actor: the loop exits after replying to this command.
     Shutdown,
 }
@@ -352,7 +381,7 @@ pub enum IngestAction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NewOutboundRequest {
     /// The outbound row to insert.
-    pub record: crate::records::OutboundRecord,
+    pub record: OutboundRecord,
     /// The Telegram chat id.
     pub chat: i64,
     /// The Telegram message id.
@@ -468,6 +497,12 @@ pub enum CommandResult {
     Conversation(ConversationRecord),
     /// The inbound body deletion ack (§R7.3).
     DeleteInboundBody,
+    /// The due outbound rows, sorted by `(created_at, id)` (§R7.1).
+    OutboundRows(Vec<OutboundRecord>),
+    /// The Submitting outbound rows, sorted by `(created_at, id)` (§R7.1).
+    SubmittingRows(Vec<OutboundRecord>),
+    /// The pending-backoff ack (§R7.1).
+    PendingBackoff,
     /// The shutdown ack.
     Shutdown,
 }
