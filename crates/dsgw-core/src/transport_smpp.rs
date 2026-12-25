@@ -233,10 +233,7 @@ impl SmppTransport {
     ///
     /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
     #[inline]
-    pub async fn submit_pdu(
-        &self,
-        submit: SubmitSm,
-    ) -> Result<SubmitReceipt, SubmitError> {
+    pub async fn submit_pdu(&self, submit: SubmitSm) -> Result<SubmitReceipt, SubmitError> {
         let receipt = self.session.submit(submit).await.map_err(model_error)?;
         Ok(SubmitReceipt {
             message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
@@ -262,14 +259,11 @@ impl DeviceTransport for SmppTransport {
         let concat = outbound_concat(gateway);
         let data_coding = outbound_data_coding(encoding);
         let reference = match sms.udh_ref {
-            Some(reference) if concat == ConcatMode::Udh16 => {
-                ConcatRef::Sixteen(reference)
-            }
+            Some(reference) if concat == ConcatMode::Udh16 => ConcatRef::Sixteen(reference),
             Some(reference) => ConcatRef::Eight(u8::try_from(reference).unwrap_or(u8::MAX)),
             None => ConcatRef::Eight(0_u8),
         };
-        let max_segments =
-            usize::try_from(self.config.limits.max_segments).unwrap_or(usize::MAX);
+        let max_segments = usize::try_from(self.config.limits.max_segments).unwrap_or(usize::MAX);
         let segments = plan_segments(
             sms.text.expose_for_delivery(),
             encoding,
@@ -279,7 +273,11 @@ impl DeviceTransport for SmppTransport {
         )
         .map_err(|_segment_error| SubmitError::NotBound)?;
         let segment = segments
-            .get(usize::try_from(sms.segment).unwrap_or(usize::MAX).saturating_sub(1))
+            .get(
+                usize::try_from(sms.segment)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(1),
+            )
             .ok_or(SubmitError::NotBound)?;
         let user_data = segment.udh.as_ref().map_or_else(
             || segment.user_data.clone(),
@@ -289,10 +287,7 @@ impl DeviceTransport for SmppTransport {
                 user_data
             },
         );
-        let esm_class = if matches!(
-            concat,
-            ConcatMode::Udh8 | ConcatMode::Udh16
-        ) {
+        let esm_class = if matches!(concat, ConcatMode::Udh8 | ConcatMode::Udh16) {
             0x40_u8
         } else {
             0_u8
@@ -318,14 +313,7 @@ impl DeviceTransport for SmppTransport {
             u8::try_from(user_data.len()).unwrap_or(u8::MAX),
             Bytes::from(user_data),
         );
-        let specific = SubmitSmSpecific::new(
-            0_u8,
-            0_u8,
-            Bytes::new(),
-            Bytes::new(),
-            0_u8,
-            0_u8,
-        );
+        let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
         let tlvs = match (concat, self.state()) {
             (ConcatMode::Payload, TransportState::Bound { tlvs_allowed: true }) => {
                 vec![Tlv::new(

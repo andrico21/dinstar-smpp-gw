@@ -3035,13 +3035,11 @@ async fn store_open_and_close() {
         "keys",
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
     );
-    let keyring = Arc::new(
-        KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
-    );
+    let keyring =
+        Arc::new(KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")));
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
-    let store = Store::open(&data_dir, keyring)
-        .unwrap_or_else(|err| panic!("store open: {err}"));
+    let store = Store::open(&data_dir, keyring).unwrap_or_else(|err| panic!("store open: {err}"));
     let handle = store.handle();
     let result = handle.send(StoreCommand::NextUdh8Ref).await;
     assert!(result.is_ok(), "NextUdh8Ref must succeed: {result:?}");
@@ -3056,13 +3054,11 @@ async fn store_open_refuses_locked() {
         "keys",
         "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
     );
-    let keyring = Arc::new(
-        KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
-    );
+    let keyring =
+        Arc::new(KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")));
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
-    let _store =
-        Store::open(&data_dir, Arc::clone(&keyring)).unwrap_or_else(|_| unreachable!());
+    let _store = Store::open(&data_dir, Arc::clone(&keyring)).unwrap_or_else(|_| unreachable!());
     let result = Store::open(&data_dir, keyring);
     assert!(result.is_err(), "locked store must be refused");
 }
@@ -4294,33 +4290,27 @@ fn esm_class_helpers_reexported() {
 // Todo 28: the inbound pipeline and the SMPP transport adapter.
 // ---------------------------------------------------------------------------
 
-use std::{
-    pin::Pin,
-    sync::PoisonError,
-    time::Instant as StdInstant,
-};
+use std::{pin::Pin, sync::PoisonError, time::Instant as StdInstant};
 
-use jiff::Timestamp;
-
-use crate::{
-    Decoded, DeliveryWorker, InboundPipeline, StorePort, TimeSource, backoff_duration,
-    decode_user_data, inbound::format_received, quarantine_notice, reassembly_timeout_ticker,
-    reassembly_timeout_ticker_with, resolve_line,
-};
 use dsgw_smpp::{Session, SessionConfig};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
-    InboundRecord, InboundState, KeyRing, ReceiptState, ReassemblyPart, Store, StoreError,
-    StoreHandle, INBOUND_TABLE, open_envelope_for_test,
+    INBOUND_TABLE, InboundRecord, InboundState, KeyRing, ReassemblyPart, ReceiptState, Store,
+    StoreError, StoreHandle, open_envelope_for_test,
 };
 use dsgw_telegram::Clock;
+use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    Decoded, DeliveryWorker, InboundPipeline, StorePort, TimeSource, backoff_duration,
     config::Dc0Alphabet,
+    decode_user_data,
+    inbound::format_received,
     model::{RawDeliver, TransportEvent},
+    quarantine_notice, reassembly_timeout_ticker, reassembly_timeout_ticker_with, resolve_line,
     transport_smpp::SmppTransport,
 };
 
@@ -4414,10 +4404,7 @@ impl StorePort for FailingStore {
         Box::pin(async move {
             if matches!(
                 command,
-                StoreCommand::RecoverDelivering
-                | StoreCommand::ReassemblyGroups {
-                    older_than: _,
-                }
+                StoreCommand::RecoverDelivering | StoreCommand::ReassemblyGroups { older_than: _ }
             ) {
                 return inner.send(command).await;
             }
@@ -4428,7 +4415,8 @@ impl StorePort for FailingStore {
     fn due_inbound(
         &self,
         now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
         let inner = &self.inner;
         Box::pin(async move { inner.due_inbound(now).await })
     }
@@ -4466,13 +4454,12 @@ impl PipelineFixture {
             "keys",
             "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
         );
-        let keyring = Arc::new(
-            KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")),
-        );
+        let keyring =
+            Arc::new(KeyRing::load(&keys_path).unwrap_or_else(|err| panic!("keyring: {err}")));
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
-        let store = Store::open(&data_dir, keyring)
-            .unwrap_or_else(|err| panic!("store open: {err}"));
+        let store =
+            Store::open(&data_dir, keyring).unwrap_or_else(|err| panic!("store open: {err}"));
         let handle = store.handle();
         let config = base_valid();
         let clock = Arc::new(PipelineClock::new(StdInstant::now()));
@@ -4556,14 +4543,7 @@ impl PipelineFixture {
             )]
             let clock: Arc<dyn Clock> = clock;
             let _result = InboundPipeline::run(
-                events,
-                store,
-                config,
-                messenger,
-                paused,
-                dlr_wake,
-                clock,
-                cancel,
+                events, store, config, messenger, paused, dlr_wake, clock, cancel,
             )
             .await;
         })
@@ -4574,22 +4554,21 @@ impl PipelineFixture {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
             let table = txn
                 .open_table(dsgw_store::QUARANTINE_TABLE)
                 .unwrap_or_else(|_| unreachable!());
             let mut rows = Vec::new();
             for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
                 let (key, value) = entry.unwrap_or_else(|_| unreachable!());
-                let id = Uuid::from_slice(key.value().as_ref())
-                    .unwrap_or_else(|_| unreachable!());
-                let plaintext: Vec<u8> = open_envelope_for_test(
-                    &keyring,
-                    "quarantine",
-                    id.as_bytes(),
-                    value.value(),
-                )
-                .unwrap_or_else(|_| unreachable!());
+                let id = Uuid::from_slice(key.value().as_ref()).unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> =
+                    open_envelope_for_test(&keyring, "quarantine", id.as_bytes(), value.value())
+                        .unwrap_or_else(|_| unreachable!());
                 let record: dsgw_store::QuarantineRecord =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 rows.push(record);
@@ -4605,20 +4584,20 @@ impl PipelineFixture {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
             let table = txn
                 .open_table(dsgw_store::PENDING_DLR_TABLE)
                 .unwrap_or_else(|_| unreachable!());
             let mut rows = Vec::new();
             for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
                 let (key, value) = entry.unwrap_or_else(|_| unreachable!());
-                let plaintext: Vec<u8> = open_envelope_for_test(
-                    &keyring,
-                    "pending_dlr",
-                    key.value(),
-                    value.value(),
-                )
-                .unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> =
+                    open_envelope_for_test(&keyring, "pending_dlr", key.value(), value.value())
+                        .unwrap_or_else(|_| unreachable!());
                 let record: dsgw_store::ReceiptRecord =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 rows.push(record);
@@ -4634,20 +4613,20 @@ impl PipelineFixture {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
             let table = txn
                 .open_table(dsgw_store::REASSEMBLY_TABLE)
                 .unwrap_or_else(|_| unreachable!());
             let mut parts = Vec::new();
             for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
                 let (key, value) = entry.unwrap_or_else(|_| unreachable!());
-                let plaintext: Vec<u8> = open_envelope_for_test(
-                    &keyring,
-                    "reassembly",
-                    key.value(),
-                    value.value(),
-                )
-                .unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> =
+                    open_envelope_for_test(&keyring, "reassembly", key.value(), value.value())
+                        .unwrap_or_else(|_| unreachable!());
                 let part: ReassemblyPart =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 parts.push(part);
@@ -4664,13 +4643,18 @@ impl PipelineFixture {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
-            let table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(INBOUND_TABLE)
+                .unwrap_or_else(|_| unreachable!());
             let mut rows = Vec::new();
             for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
                 let (key, value) = entry.unwrap_or_else(|_| unreachable!());
-                let id = Uuid::from_slice(key.value().as_ref())
-                    .unwrap_or_else(|_| unreachable!());
+                let id = Uuid::from_slice(key.value().as_ref()).unwrap_or_else(|_| unreachable!());
                 let Ok(plaintext) =
                     open_envelope_for_test(&keyring, "inbound", id.as_bytes(), value.value())
                 else {
@@ -4692,7 +4676,11 @@ impl PipelineFixture {
         let db = Arc::clone(self.handle.db());
         let keyring = Arc::clone(self.handle.keyring());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
             let table = txn
                 .open_table(dsgw_store::TG_TOPIC_MAP_TABLE)
                 .unwrap_or_else(|_| unreachable!());
@@ -4725,7 +4713,8 @@ impl StorePort for StorePortAdapter {
     fn due_inbound(
         &self,
         now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
         let handle = &self.0;
         Box::pin(handle.due_inbound(now))
     }
@@ -4784,7 +4773,9 @@ fn ucs2(text: &str) -> Vec<u8> {
 
 /// The GSM 03.38 septets of ASCII `text`.
 fn gsm7(text: &str) -> Vec<u8> {
-    text.chars().map(|ch| u8::try_from(u32::from(ch)).unwrap_or(0_u8)).collect()
+    text.chars()
+        .map(|ch| u8::try_from(u32::from(ch)).unwrap_or(0_u8))
+        .collect()
 }
 
 /// Builds the 8-bit UDH concat element (IEI 0x00) behind the UDHL octet.
@@ -4826,7 +4817,10 @@ fn deliver_event(command: Command) -> TransportEvent {
 }
 
 /// Waits until the predicate holds over the inbound rows.
-async fn wait_rows(fixture: &PipelineFixture, predicate: impl Fn(&[InboundRecord]) -> bool) -> Vec<InboundRecord> {
+async fn wait_rows(
+    fixture: &PipelineFixture,
+    predicate: impl Fn(&[InboundRecord]) -> bool,
+) -> Vec<InboundRecord> {
     for _ in 0..100 {
         let rows = fixture.inbound_rows().await;
         if predicate(&rows) {
@@ -4855,18 +4849,18 @@ async fn tg_map_values(
     let keyring = Arc::clone(fixture.handle.keyring());
     let owned_aad = aad.to_owned();
     tokio::task::spawn_blocking(move || {
-        let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
+        let txn = db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_read()
+            .unwrap_or_else(|_| unreachable!());
         let open_table = txn.open_table(table).unwrap_or_else(|_| unreachable!());
         let mut values = Vec::new();
         for entry in open_table.range(..).unwrap_or_else(|_| unreachable!()) {
             let (key, value) = entry.unwrap_or_else(|_| unreachable!());
-            let plaintext: Vec<u8> = open_envelope_for_test(
-                &keyring,
-                &owned_aad,
-                key.value(),
-                value.value(),
-            )
-            .unwrap_or_else(|_| unreachable!());
+            let plaintext: Vec<u8> =
+                open_envelope_for_test(&keyring, &owned_aad, key.value(), value.value())
+                    .unwrap_or_else(|_| unreachable!());
             let conversation: Vec<u8> =
                 postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
             values.push(conversation);
@@ -4881,9 +4875,19 @@ async fn tg_map_values(
 async fn raw_inbound_ids(fixture: &PipelineFixture) -> Vec<Uuid> {
     let db = Arc::clone(fixture.handle.db());
     tokio::task::spawn_blocking(move || {
-        let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_read().unwrap_or_else(|_| unreachable!());
-        let table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
-        table.range(..).unwrap_or_else(|_| unreachable!()).map(|entry| entry.unwrap_or_else(|_| unreachable!()).0.value()).collect()
+        let txn = db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_read()
+            .unwrap_or_else(|_| unreachable!());
+        let table = txn
+            .open_table(INBOUND_TABLE)
+            .unwrap_or_else(|_| unreachable!());
+        table
+            .range(..)
+            .unwrap_or_else(|_| unreachable!())
+            .map(|entry| entry.unwrap_or_else(|_| unreachable!()).0.value())
+            .collect()
     })
     .await
     .unwrap_or_else(|_| unreachable!())
@@ -4919,7 +4923,15 @@ async fn pipeline_ucs2_mo_delivers_once() {
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "exactly one deliver call");
     let MessengerCall::Deliver {
@@ -4930,7 +4942,11 @@ async fn pipeline_ucs2_mo_delivers_once() {
         unreachable!("the call is a Deliver");
     };
     assert_eq!(destination.chat_id, OWNER, "the destination is the owner's");
-    assert_eq!(destination.user.get(), OWNER, "the destination user is the owner");
+    assert_eq!(
+        destination.user.get(),
+        OWNER,
+        "the destination user is the owner"
+    );
     let rendered = render.text.expose_for_delivery();
     assert!(
         rendered.contains(text),
@@ -4984,7 +5000,15 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
         .unwrap_or_else(|| unreachable!("ensure_topic must be called"));
     let deliver = calls
         .iter()
-        .position(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .position(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .unwrap_or_else(|| unreachable!("deliver must be called"));
     assert!(
         ensure < deliver,
@@ -4996,7 +5020,10 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
     assert_eq!(*chat, -100, "ensure_topic must use the forum chat");
     // The topic is mapped onto the conversation.
     let mapped = fixture.topic_mapped(-100, 0).await;
-    assert!(mapped, "MapTgTopic must map the topic onto the conversation");
+    assert!(
+        mapped,
+        "MapTgTopic must map the topic onto the conversation"
+    );
     cancel.cancel();
     drop(pipeline);
     drop(worker);
@@ -5008,7 +5035,9 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
 #[tokio::test]
 async fn pipeline_conversation_key_is_line_and_sender() {
     let fixture = PipelineFixture::new();
-    fixture.messenger.script(vec![DeliverScript::Ok(1), DeliverScript::Ok(2)]);
+    fixture
+        .messenger
+        .script(vec![DeliverScript::Ok(1), DeliverScript::Ok(2)]);
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
@@ -5150,7 +5179,15 @@ async fn pipeline_message_payload_tlv_is_stored() {
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "exactly one deliver call");
     let MessengerCall::Deliver {
@@ -5200,14 +5237,25 @@ async fn pipeline_message_payload_concatenated_with_udh() {
             .unwrap_or_else(|_| unreachable!());
     }
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
     })
     .await;
     assert_eq!(rows.len(), 1, "one row must exist");
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "one delivery");
     let MessengerCall::Deliver {
@@ -5259,7 +5307,11 @@ async fn pipeline_receipt_text_in_message_payload() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    assert_eq!(
+        receipts.len(),
+        1,
+        "exactly one pending receipt must be stored"
+    );
     let receipt = &receipts[0];
     assert_eq!(
         receipt.state,
@@ -5301,14 +5353,25 @@ async fn pipeline_duplicate_acks_both() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
     })
     .await;
     assert_eq!(rows.len(), 1, "one row must exist");
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count();
     assert_eq!(delivers, 1, "one delivery");
     cancel.cancel();
@@ -5324,11 +5387,7 @@ async fn pipeline_concatenated_out_of_order() {
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
     let worker = fixture.worker(cancel.clone());
-    let parts = [
-        (1_u8, "part1"),
-        (2_u8, "part2"),
-        (3_u8, "part3"),
-    ];
+    let parts = [(1_u8, "part1"), (2_u8, "part2"), (3_u8, "part3")];
     for (sequence, text) in [parts[0], parts[2], parts[1]] {
         let mut user_data = udh8(0x2A, 3, sequence);
         user_data.extend_from_slice(&gsm7(text));
@@ -5346,7 +5405,10 @@ async fn pipeline_concatenated_out_of_order() {
             .unwrap_or_else(|_| unreachable!());
     }
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
     })
     .await;
     if rows.is_empty() {
@@ -5371,7 +5433,15 @@ async fn pipeline_concatenated_out_of_order() {
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "one delivery");
     let MessengerCall::Deliver {
@@ -5426,7 +5496,11 @@ async fn pipeline_reassembly_timeout_partial() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(parts.len(), 2, "both parts must be stored before the timeout");
+    assert_eq!(
+        parts.len(),
+        2,
+        "both parts must be stored before the timeout"
+    );
     // Advance the clock past the reassembly timeout (10 min).
     let deadline = fixture.clock.now() + Duration::from_secs(601);
     fixture.clock.sleep(deadline);
@@ -5500,14 +5574,25 @@ async fn pipeline_concatenated_udh16() {
             .unwrap_or_else(|_| unreachable!());
     }
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
     })
     .await;
     assert_eq!(rows.len(), 1, "one row must exist");
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "one delivery");
     let MessengerCall::Deliver {
@@ -5542,15 +5627,7 @@ async fn pipeline_concatenated_foreign_first_iei() {
         // element (IEI 0x04, length 1, data 0x00) followed by the 8-bit
         // concat element (IEI 0x00, length 3, reference, total, sequence).
         let mut user_data = vec![
-            0x08_u8,
-            0x04_u8,
-            0x01_u8,
-            0x00_u8,
-            0x00_u8,
-            0x03_u8,
-            0x2A_u8,
-            0x02_u8,
-            sequence,
+            0x08_u8, 0x04_u8, 0x01_u8, 0x00_u8, 0x00_u8, 0x03_u8, 0x2A_u8, 0x02_u8, sequence,
         ];
         user_data.extend_from_slice(&gsm7(text));
         events_tx
@@ -5567,14 +5644,25 @@ async fn pipeline_concatenated_foreign_first_iei() {
             .unwrap_or_else(|_| unreachable!());
     }
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
     })
     .await;
     assert_eq!(rows.len(), 1, "one row must exist");
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 1, "one delivery");
     let MessengerCall::Deliver {
@@ -5621,7 +5709,10 @@ async fn pipeline_udh_without_concat_is_stripped() {
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
     assert_eq!(rows.len(), 1, "one row must exist");
-    assert_eq!(rows[0].text, "Hello", "the header must not leak into the text");
+    assert_eq!(
+        rows[0].text, "Hello",
+        "the header must not leak into the text"
+    );
     cancel.cancel();
     drop(pipeline);
 }
@@ -5656,7 +5747,17 @@ async fn pipeline_undecodable_quarantines() {
             .messenger
             .calls()
             .iter()
-            .filter(|call| matches!(call, MessengerCall::Reply { chat: _, message_id: _, text: _, retry: _ }))
+            .filter(|call| {
+                matches!(
+                    call,
+                    MessengerCall::Reply {
+                        chat: _,
+                        message_id: _,
+                        text: _,
+                        retry: _
+                    }
+                )
+            })
             .count();
         if !quarantined.is_empty() && replies >= 1 {
             break;
@@ -5701,7 +5802,11 @@ async fn pipeline_undecodable_quarantine_keeps_tlvs() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(quarantined.len(), 1, "exactly one quarantine row must exist");
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "exactly one quarantine row must exist"
+    );
     let command = dsgw_store::decode_frame(&quarantined[0].raw_pdu)
         .unwrap_or_else(|err| panic!("decode_frame: {err}"));
     let Pdu::DeliverSm(deliver) = command.pdu else {
@@ -5765,7 +5870,10 @@ async fn pipeline_store_failure_acks_temp_error() {
         )
         .await;
     });
-    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -5824,7 +5932,10 @@ async fn pipeline_backlog_full_acks_temp_error() {
         )
         .await;
     });
-    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -5842,7 +5953,15 @@ fn deliver_count(fixture: &PipelineFixture) -> usize {
         .messenger
         .calls()
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count()
 }
 
@@ -5862,9 +5981,7 @@ async fn assert_deliver_count(fixture: &PipelineFixture, count: usize, reason: &
 /// Moves the fake clock forward.
 fn advance(fixture: &PipelineFixture, secs: u64) {
     let now = fixture.clock.now();
-    let deadline = now
-        .checked_add(Duration::from_secs(secs))
-        .unwrap_or(now);
+    let deadline = now.checked_add(Duration::from_secs(secs)).unwrap_or(now);
     fixture.clock.sleep(deadline);
 }
 
@@ -6035,7 +6152,15 @@ async fn pipeline_unknown_line_quarantines() {
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count();
     assert_eq!(delivers, 0, "no delivery for an unknown line");
     assert!(rows.is_empty(), "an unknown line writes no inbound row");
@@ -6049,7 +6174,11 @@ async fn pipeline_unknown_line_quarantines() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(quarantined.len(), 1, "exactly one quarantine row must exist");
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "exactly one quarantine row must exist"
+    );
     let record = &quarantined[0];
     assert_eq!(record.reason, "unknown-line", "the quarantine reason");
     assert!(!record.raw_pdu.is_empty(), "the raw PDU must be stored");
@@ -6064,7 +6193,10 @@ async fn pipeline_isolation_two_lines() {
     let mut fixture = PipelineFixture::new();
     // A second line (`work`, owned by the second user) and a second user
     // with its own destination.
-    let second_id = SECOND.to_string().parse::<TgUserId>().unwrap_or_else(|_| unreachable!());
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
     let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
     fixture.config.lines.push(Line {
         id: work_line.clone(),
@@ -6129,14 +6261,25 @@ async fn pipeline_isolation_two_lines() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 2
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
     })
     .await;
     assert_eq!(rows.len(), 2, "two rows must exist");
     let calls = fixture.messenger.calls();
     let delivers: Vec<_> = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .collect();
     assert_eq!(delivers.len(), 2, "two deliveries");
     let mut pairs: Vec<(i64, &str)> = delivers
@@ -6193,10 +6336,20 @@ async fn pipeline_crash_recovery_redelivers() {
     {
         let db = Arc::clone(fixture.handle.db());
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_write().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_write()
+                .unwrap_or_else(|_| unreachable!());
             {
-                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
-                drop(table.insert(id, sealed.bytes()).unwrap_or_else(|_| unreachable!()));
+                let mut table = txn
+                    .open_table(INBOUND_TABLE)
+                    .unwrap_or_else(|_| unreachable!());
+                drop(
+                    table
+                        .insert(id, sealed.bytes())
+                        .unwrap_or_else(|_| unreachable!()),
+                );
             }
             txn.commit().unwrap_or_else(|_| unreachable!());
         })
@@ -6218,7 +6371,15 @@ async fn pipeline_crash_recovery_redelivers() {
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count();
     assert_eq!(delivers, 1, "one delivery");
     cancel.cancel();
@@ -6244,7 +6405,8 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "Hello".to_owned(),
                 state: InboundState::Delivering,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6261,7 +6423,8 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "Broken".to_owned(),
                 state: InboundState::Stored,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6278,7 +6441,8 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "World".to_owned(),
                 state: InboundState::Stored,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6302,11 +6466,21 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
             })
             .collect();
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_write().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_write()
+                .unwrap_or_else(|_| unreachable!());
             {
-                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+                let mut table = txn
+                    .open_table(INBOUND_TABLE)
+                    .unwrap_or_else(|_| unreachable!());
                 for (id, bytes) in &sealed {
-                    drop(table.insert(*id, bytes.as_slice()).unwrap_or_else(|_| unreachable!()));
+                    drop(
+                        table
+                            .insert(*id, bytes.as_slice())
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
                 }
             }
             txn.commit().unwrap_or_else(|_| unreachable!());
@@ -6317,12 +6491,16 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
     let cancel = CancellationToken::new();
     let worker = fixture.worker(cancel.clone());
     let delivered_rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() >= 2
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            >= 2
     })
     .await;
     assert_eq!(delivered_rows.len(), 3, "all three rows must exist");
     let state_of = |id: Uuid| {
-        delivered_rows.iter()
+        delivered_rows
+            .iter()
             .find(|row| row.id == id)
             .unwrap_or_else(|| unreachable!())
             .state
@@ -6355,7 +6533,15 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count();
     assert_eq!(delivers, 2, "exactly the two good rows deliver");
     cancel.cancel();
@@ -6381,7 +6567,8 @@ async fn pipeline_unreadable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "Hello".to_owned(),
                 state: InboundState::Delivering,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6399,7 +6586,8 @@ async fn pipeline_unreadable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "Broken".to_owned(),
                 state: InboundState::Stored,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6417,7 +6605,8 @@ async fn pipeline_unreadable_row_is_skipped_others_deliver() {
                 destination: "00000000000".to_owned(),
                 text: "World".to_owned(),
                 state: InboundState::Stored,
-                created_at: Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!()),
+                created_at: Timestamp::from_second(1_700_000_000)
+                    .unwrap_or_else(|_| unreachable!()),
                 tg_ids: Vec::new(),
                 retry_at: None,
                 body_deleted: false,
@@ -6442,11 +6631,21 @@ async fn pipeline_unreadable_row_is_skipped_others_deliver() {
             })
             .collect();
         tokio::task::spawn_blocking(move || {
-            let txn = db.lock().unwrap_or_else(PoisonError::into_inner).begin_write().unwrap_or_else(|_| unreachable!());
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_write()
+                .unwrap_or_else(|_| unreachable!());
             {
-                let mut table = txn.open_table(INBOUND_TABLE).unwrap_or_else(|_| unreachable!());
+                let mut table = txn
+                    .open_table(INBOUND_TABLE)
+                    .unwrap_or_else(|_| unreachable!());
                 for (id, bytes) in &sealed {
-                    drop(table.insert(*id, bytes.as_slice()).unwrap_or_else(|_| unreachable!()));
+                    drop(
+                        table
+                            .insert(*id, bytes.as_slice())
+                            .unwrap_or_else(|_| unreachable!()),
+                    );
                 }
             }
             txn.commit().unwrap_or_else(|_| unreachable!());
@@ -6457,17 +6656,51 @@ async fn pipeline_unreadable_row_is_skipped_others_deliver() {
     let cancel = CancellationToken::new();
     let worker = fixture.worker(cancel.clone());
     let delivered_rows = wait_rows(&fixture, |rows| {
-        rows.iter().filter(|row| row.state == InboundState::Delivered).count() >= 2
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            >= 2
     })
     .await;
-    assert_eq!(delivered_rows.len(), 2, "only the two readable rows are visible and deliverable");
-    let state_of = |id: Uuid| delivered_rows.iter().find(|row| row.id == id).map(|row| row.state);
-    assert_eq!(state_of(good_delivering), Some(InboundState::Delivered), "the recovered Delivering row must be delivered");
-    assert_eq!(state_of(good_stored), Some(InboundState::Delivered), "the good Stored row must be delivered");
+    assert_eq!(
+        delivered_rows.len(),
+        2,
+        "only the two readable rows are visible and deliverable"
+    );
+    let state_of = |id: Uuid| {
+        delivered_rows
+            .iter()
+            .find(|row| row.id == id)
+            .map(|row| row.state)
+    };
+    assert_eq!(
+        state_of(good_delivering),
+        Some(InboundState::Delivered),
+        "the recovered Delivering row must be delivered"
+    );
+    assert_eq!(
+        state_of(good_stored),
+        Some(InboundState::Delivered),
+        "the good Stored row must be delivered"
+    );
     let raw_ids = raw_inbound_ids(&fixture).await;
-    assert!(raw_ids.contains(&bad_row), "the unreadable row must stay in the table, undelivered");
+    assert!(
+        raw_ids.contains(&bad_row),
+        "the unreadable row must stay in the table, undelivered"
+    );
     let calls = fixture.messenger.calls();
-    let delivers = calls.iter().filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ })).count();
+    let delivers = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .count();
     assert_eq!(delivers, 2, "exactly the two readable rows deliver");
     cancel.cancel();
     drop(worker);
@@ -6561,7 +6794,10 @@ async fn pipeline_esm_class_receipts() {
         )
         .await;
     });
-    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -6570,7 +6806,15 @@ async fn pipeline_esm_class_receipts() {
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
         .count();
     assert_eq!(delivers, 0, "an SME ack is never delivered");
     // esm_class 0x20: an EnRoute receipt. The `message_state` TLV (state 0,
@@ -6598,7 +6842,10 @@ async fn pipeline_esm_class_receipts() {
         }),
         ack: AckHandle::new(receipt_tx),
     };
-    events_tx.send(receipt_event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(receipt_event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let receipt_status = tokio::time::timeout(PIPELINE_TIMEOUT, receipt_rx.recv())
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -6617,7 +6864,11 @@ async fn pipeline_esm_class_receipts() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    assert_eq!(
+        receipts.len(),
+        1,
+        "exactly one pending receipt must be stored"
+    );
     assert_eq!(
         receipts[0].state,
         ReceiptState::EnRoute,
@@ -6642,7 +6893,9 @@ async fn pipeline_receipt_text_form_falls_back() {
         b"00000000000",
         0x04_u8,
         0_u8,
-        &gsm7("id: 12345 sub: 1 dlvrd: 1 submit date:2612251000 done date:2612251001 stat: DELIVRD err: 0 text: hi"),
+        &gsm7(
+            "id: 12345 sub: 1 dlvrd: 1 submit date:2612251000 done date:2612251001 stat: DELIVRD err: 0 text: hi",
+        ),
         Vec::new(),
     );
     let Pdu::DeliverSm(pdu) = command.pdu else {
@@ -6656,7 +6909,10 @@ async fn pipeline_receipt_text_form_falls_back() {
         ack: AckHandle::new(status_tx),
     };
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
-    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
         .await
         .unwrap_or_else(|_| unreachable!())
@@ -6697,7 +6953,10 @@ async fn pipeline_intermediate_receipt_defaults() {
     );
     let event = deliver_event(command);
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
-    events_tx.send(event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     // The receipt is stored asynchronously: poll for it in a bounded loop.
     let mut receipts = Vec::new();
     for _ in 0..100 {
@@ -6707,7 +6966,11 @@ async fn pipeline_intermediate_receipt_defaults() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    assert_eq!(
+        receipts.len(),
+        1,
+        "exactly one pending receipt must be stored"
+    );
     assert_eq!(
         receipts[0].state,
         ReceiptState::EnRoute,
@@ -6725,7 +6988,10 @@ async fn pipeline_intermediate_receipt_defaults() {
         Vec::new(),
     );
     let second_event = deliver_event(second_command);
-    events_tx.send(second_event).await.unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(second_event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
     let mut second_receipts = Vec::new();
     for _ in 0..100 {
         second_receipts = fixture.pending_receipts().await;
@@ -6820,7 +7086,16 @@ fn gsm7_packed_decodes() {
 /// Packed GSM 7-bit round-trips for every septet-boundary length (todo 28).
 #[test]
 fn gsm7_packed_round_trips_lengths() {
-    for text in ["A", "Hello", "12345", "123456", "1234567", "12345678", "123456789", "1234567890123456"] {
+    for text in [
+        "A",
+        "Hello",
+        "12345",
+        "123456",
+        "1234567",
+        "12345678",
+        "123456789",
+        "1234567890123456",
+    ] {
         let packed = dsgw_sms::pack(&gsm7(text), 0);
         let septets = dsgw_sms::septet_len(text).unwrap_or(text.len());
         let decoded_count = (packed.len() * 8).div_euclid(7);
@@ -6922,7 +7197,7 @@ fn pipeline_resolve_line_methods() {
             )
             .pdu
             .deliver()
-            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")), 
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")),
         ),
         Some(line_id()),
         "tlv resolves the line from the vendor TLV"
@@ -6968,7 +7243,17 @@ async fn pipeline_quarantine_notice_posts() {
     let calls = fixture.messenger.calls();
     let replies = calls
         .iter()
-        .filter(|call| matches!(call, MessengerCall::Reply { chat: _, message_id: _, text: _, retry: _ }))
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _
+                }
+            )
+        })
         .count();
     assert_eq!(replies, 1, "the owner notice must be posted");
 }
@@ -6983,13 +7268,9 @@ async fn pipeline_reassembly_ticker_runs() {
     let ticker_config = Arc::new(fixture.config.clone());
     let ticker_cancel_inner = cancel.clone();
     let ticker = tokio::spawn(async move {
-        let _result = reassembly_timeout_ticker(
-            ticker_port,
-            ticker_time,
-            ticker_config,
-            ticker_cancel_inner,
-        )
-        .await;
+        let _result =
+            reassembly_timeout_ticker(ticker_port, ticker_time, ticker_config, ticker_cancel_inner)
+                .await;
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     cancel.cancel();
@@ -7266,8 +7547,8 @@ async fn pipeline_smpp_transport_maps_events() {
         matches!(
             state,
             TransportState::Binding
-            | TransportState::Bound { tlvs_allowed: _ }
-            | TransportState::Disconnected
+                | TransportState::Bound { tlvs_allowed: _ }
+                | TransportState::Disconnected
         ),
         "the state must map: {state:?}"
     );

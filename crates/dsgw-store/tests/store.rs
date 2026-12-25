@@ -70,9 +70,9 @@ use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
-    OUTBOUND_TABLE, OutboundRecord, OutboundState,
-    ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy,
-    SweepReport, TransitionOutcome, open_envelope_for_test,
+    OUTBOUND_TABLE, OutboundRecord, OutboundState, ReceiptRecord, ReceiptState, SCHEMA_VERSION,
+    Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TransitionOutcome,
+    open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -654,12 +654,12 @@ async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
         panic!("expected Stored, got {stored:?}");
     };
     let due = handle.due_inbound(base).await?;
+    assert_eq!(due.len(), 1_usize, "the stored row must be due: {due:?}");
     assert_eq!(
-        due.len(),
-        1_usize,
-        "the stored row must be due: {due:?}"
+        due.first().map(|(row_id, _)| *row_id),
+        Some(id),
+        "the due row must be the stored one"
     );
-    assert_eq!(due.first().map(|(row_id, _)| *row_id), Some(id), "the due row must be the stored one");
     for (from, to) in [
         (InboundState::Stored, InboundState::Delivering),
         (InboundState::Delivering, InboundState::Delivered),
@@ -674,7 +674,10 @@ async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
             })
             .await?;
         assert!(
-            matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+            matches!(
+                result,
+                CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+            ),
             "transition {from:?} -> {to:?} must apply: {result:?}"
         );
     }
@@ -713,7 +716,10 @@ async fn backlog_counts_only_open_rows() -> Result<(), Box<dyn Error>> {
             })
             .await?;
         assert!(
-            matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+            matches!(
+                result,
+                CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+            ),
             "transition {from:?} -> {to:?} must apply: {result:?}"
         );
     }
@@ -757,7 +763,10 @@ async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
         })
         .await?;
     assert!(
-        matches!(result, CommandResult::MarkInbound(TransitionOutcome::Transitioned)),
+        matches!(
+            result,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
         "the retry mark must apply: {result:?}"
     );
     let early = handle.due_inbound(base).await?;
@@ -771,7 +780,11 @@ async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
         1_usize,
         "the row must be due at retry_at: {late:?}"
     );
-    assert_eq!(late.first().map(|(row_id, _)| *row_id), Some(id), "the due row must be the stored one");
+    assert_eq!(
+        late.first().map(|(row_id, _)| *row_id),
+        Some(id),
+        "the due row must be the stored one"
+    );
     Ok(())
 }
 
@@ -783,7 +796,9 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
     let handle = store.handle();
     let base = Timestamp::from_second(1_700_000_000_i64)?;
     let delivery = fixture_delivery(base)?;
-    let stored = handle.send(StoreCommand::RecordDeliver { delivery }).await?;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
     let CommandResult::Deliver(DeliverOutcome::Stored(good_id)) = stored else {
         panic!("expected Stored, got {stored:?}");
     };
@@ -813,7 +828,10 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
     {
         let db = Arc::clone(handle.db());
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let txn = db.lock().unwrap_or_else(|error| error.into_inner()).begin_write()?;
+            let txn = db
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .begin_write()?;
             {
                 let mut inbound = txn.open_table(INBOUND_TABLE)?;
                 drop(inbound.insert(bad_id, sealed.bytes())?);
@@ -826,8 +844,16 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
         .await??;
     }
     let due = handle.due_inbound(base).await?;
-    assert_eq!(due.len(), 1_usize, "only the readable row must be due: {due:?}");
-    assert_eq!(due.first().map(|(row_id, _)| *row_id), Some(good_id), "the due row must be the good one");
+    assert_eq!(
+        due.len(),
+        1_usize,
+        "only the readable row must be due: {due:?}"
+    );
+    assert_eq!(
+        due.first().map(|(row_id, _)| *row_id),
+        Some(good_id),
+        "the due row must be the good one"
+    );
     Ok(())
 }
 
@@ -880,12 +906,17 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
                 tg_replies: Vec::new(),
             })
             .await?;
-        assert!(matches!(ingest, CommandResult::IngestUpdate), "got {ingest:?}");
+        assert!(
+            matches!(ingest, CommandResult::IngestUpdate),
+            "got {ingest:?}"
+        );
     }
 
     // `ListOutbound`: the due Pending row and the due resume row, in
     // created order; the future Pending row is not due.
-    let listed = handle.send(StoreCommand::ListOutbound { now: base }).await?;
+    let listed = handle
+        .send(StoreCommand::ListOutbound { now: base })
+        .await?;
     let CommandResult::OutboundRows(rows) = listed else {
         panic!("expected OutboundRows, got {listed:?}");
     };
@@ -926,7 +957,10 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
     let CommandResult::SubmittingRows(rows) = unmatched else {
         panic!("expected SubmittingRows, got {unmatched:?}");
     };
-    assert!(rows.is_empty(), "no row may match a cutoff before pause_started_at: {rows:?}");
+    assert!(
+        rows.is_empty(),
+        "no row may match a cutoff before pause_started_at: {rows:?}"
+    );
 
     // `PendingBackoff`: the row flips to Pending, `not_before` is set
     // and the throttle-resume fields are cleared.

@@ -35,28 +35,24 @@ pub const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
 pub const INBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("inbound");
 
 /// The ids of every inbound row that is not yet `Delivered`.
-pub const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> =
-    TableDefinition::new("inbound_open");
+pub const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> = TableDefinition::new("inbound_open");
 
 /// The inbound dedup table (§R8.6).
 pub(crate) const INBOUND_DEDUP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("inbound_dedup");
 
 /// The reassembly table (§R8.6).
-pub const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("reassembly");
+pub const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("reassembly");
 
 /// The quarantine table (§R8.6).
-pub const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> =
-    TableDefinition::new("quarantine");
+pub const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("quarantine");
 
 /// The conversations table (§R8.6).
 pub const CONVERSATIONS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("conversations");
 
 /// The Telegram message map table (§R8.6).
-pub const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("tg_msg_map");
+pub const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("tg_msg_map");
 
 /// The Telegram topic map table (§R8.6).
 pub const TG_TOPIC_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =

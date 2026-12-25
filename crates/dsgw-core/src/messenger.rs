@@ -106,8 +106,6 @@ pub trait Messenger: Send + Sync {
         render: InboundRender,
     ) -> Pin<Box<dyn Future<Output = Result<DeliveryIds, DeliverError>> + Send + '_>>;
 
-
-
     /// Sets a status reaction on the user's message (plan §R6.7).
     fn react(&self, chat: i64, message_id: i32, reaction: Reaction);
 

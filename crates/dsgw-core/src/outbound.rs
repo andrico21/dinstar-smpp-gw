@@ -144,13 +144,17 @@ fn test_line_id() -> crate::config::LineId {
 fn test_line(prefix: &str) -> Line {
     Line {
         id: test_line_id(),
-        port: "0".parse::<crate::config::PortIndex>().unwrap_or_else(|_err| unreachable!()),
+        port: "0"
+            .parse::<crate::config::PortIndex>()
+            .unwrap_or_else(|_err| unreachable!()),
         label: "Personal SIM".to_owned(),
         msisdn: None,
         routing_prefix: prefix
             .parse::<crate::config::DigitString>()
             .unwrap_or_else(|_err| unreachable!()),
-        owner: "111111111".parse::<crate::config::TgUserId>().unwrap_or_else(|_err| unreachable!()),
+        owner: "111111111"
+            .parse::<crate::config::TgUserId>()
+            .unwrap_or_else(|_err| unreachable!()),
         send_enabled: true,
         daily_send_cap: 200_u32,
         national_prefix_8_to_plus7: false,
@@ -180,13 +184,27 @@ fn test_gateway() -> GatewayConfig {
         interface_version: crate::config::InterfaceVersion::Auto,
         bind: crate::config::BindMode::Transceiver,
         window: 1_u32,
-        bind_timeout: "15s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        response_timeout: "60s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        enquire_link_interval: "30s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        reconnect_min: "2s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        reconnect_max: "120s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        throttle_pause: "10s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
-        shutdown_grace: "10s".parse::<crate::config::DurationStr>().unwrap_or_else(|_err| unreachable!()),
+        bind_timeout: "15s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        response_timeout: "60s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        enquire_link_interval: "30s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        reconnect_min: "2s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        reconnect_max: "120s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        throttle_pause: "10s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
+        shutdown_grace: "10s"
+            .parse::<crate::config::DurationStr>()
+            .unwrap_or_else(|_err| unreachable!()),
         max_pdu_len: 66_560_u32,
         dest_ton: 0_u8,
         dest_npi: 1_u8,
@@ -214,15 +232,16 @@ fn test_gateway() -> GatewayConfig {
     reason = "test helpers reach an always-failing fallback; the macro is the panic"
 )]
 mod tests {
+    use dsgw_sms::{ConcatMode, Encoding};
+
     use super::{
-        destination_address, outbound_concat, outbound_data_coding, outbound_encoding, test_gateway,
-        test_line,
+        destination_address, outbound_concat, outbound_data_coding, outbound_encoding,
+        test_gateway, test_line,
     };
     use crate::{
         config::{Dc0Alphabet, LongMessageMode},
         model::MsisdnE164,
     };
-    use dsgw_sms::{ConcatMode, Encoding};
 
     /// `destination_address` builds the plus and prefix forms (§R4.9).
     #[test]
@@ -240,8 +259,7 @@ mod tests {
 
         // `dest_plus = true`: the leading `+` is kept, the prefix is not.
         gateway.dest_plus = true;
-        let (plus_ton, plus_npi, plus_value) =
-            destination_address(&gateway, &line, &msisdn);
+        let (plus_ton, plus_npi, plus_value) = destination_address(&gateway, &line, &msisdn);
         assert_eq!(plus_ton, 0_u8, "dest_ton mismatch");
         assert_eq!(plus_npi, 1_u8, "dest_npi mismatch");
         assert_eq!(plus_value, "+79991234567", "value mismatch");
@@ -277,7 +295,11 @@ mod tests {
         gateway.long_message = LongMessageMode::Udh8;
         assert_eq!(outbound_concat(&gateway), ConcatMode::Udh8, "udh8 mismatch");
         gateway.long_message = LongMessageMode::Udh16;
-        assert_eq!(outbound_concat(&gateway), ConcatMode::Udh16, "udh16 mismatch");
+        assert_eq!(
+            outbound_concat(&gateway),
+            ConcatMode::Udh16,
+            "udh16 mismatch"
+        );
         gateway.long_message = LongMessageMode::Sar;
         assert_eq!(outbound_concat(&gateway), ConcatMode::Sar, "sar mismatch");
         gateway.long_message = LongMessageMode::Payload;
@@ -291,7 +313,11 @@ mod tests {
     /// `outbound_data_coding` maps the encoding (§R5.4).
     #[test]
     fn outbound_data_coding_maps_encodings() {
-        assert_eq!(outbound_data_coding(Encoding::Ucs2), 0x08_u8, "ucs2 mismatch");
+        assert_eq!(
+            outbound_data_coding(Encoding::Ucs2),
+            0x08_u8,
+            "ucs2 mismatch"
+        );
         assert_eq!(
             outbound_data_coding(Encoding::Gsm7Unpacked),
             0x00_u8,

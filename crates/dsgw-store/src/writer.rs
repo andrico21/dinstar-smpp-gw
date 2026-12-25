@@ -2,10 +2,7 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
-use alloc::{
-    collections::BTreeMap,
-    sync::Arc,
-};
+use alloc::{collections::BTreeMap, sync::Arc};
 use core::fmt::{self, Debug, Formatter};
 use std::sync::Mutex;
 
@@ -22,7 +19,7 @@ use crate::{
     },
     records::{
         ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
-        OutboundState, ReceiptRecord, ReceiptState, ReassemblyPart, SCHEMA_VERSION, TgOutboxRecord,
+        OutboundState, ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -30,11 +27,10 @@ use crate::{
         SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     tables::{
-        CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE,
-        INBOUND_TABLE, META_TABLE, META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF,
-        OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
-        RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
-        TG_TOPIC_MAP_TABLE,
+        CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
+        META_TABLE, META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE,
+        OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
+        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
     },
 };
 
@@ -115,18 +111,18 @@ impl StoreWriter {
             } => self.mark_inbound(txn, id, &from, to, retry_at, tg_ids),
             Command::RecoverDelivering => self.recover_delivering(txn),
             Command::ReassemblyPeek {
-            line,
-            source,
-            reference,
-            total,
-        } => self.reassembly_peek(txn, &line, &source, reference, total),
-        Command::CommitReassembly {
-            reference,
-            total,
-            expected_parts,
-            delivery,
-        } => self.commit_reassembly(txn, reference, total, expected_parts, &delivery),
-        Command::ReassemblyGroups { older_than } => self.reassembly_groups(txn, older_than),
+                line,
+                source,
+                reference,
+                total,
+            } => self.reassembly_peek(txn, &line, &source, reference, total),
+            Command::CommitReassembly {
+                reference,
+                total,
+                expected_parts,
+                delivery,
+            } => self.commit_reassembly(txn, reference, total, expected_parts, &delivery),
+            Command::ReassemblyGroups { older_than } => self.reassembly_groups(txn, older_than),
             Command::PersistThrottleResume {
                 id,
                 accepted_ids,
@@ -167,20 +163,20 @@ impl StoreWriter {
             Command::RecordHistoryIfOptedIn { record, policy } => {
                 self.record_history_if_opted_in(txn, record, &policy)
             }
-        Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
-        Command::ResolveConversation {
-            line,
-            remote,
-            owner,
-        } => self.resolve_conversation(txn, &line, &remote, owner),
-        Command::DeleteInboundBody { id } => self.delete_inbound_body(txn, id),
-        Command::ListOutbound { now } => self.list_outbound(txn, now),
-        Command::ListSubmitting => self.list_submitting(txn),
-        Command::ListThrottleResumeOlderThan { older_than } => {
-            self.list_throttle_resume_older_than(txn, older_than)
-        }
-        Command::PendingBackoff { id, not_before } => self.pending_backoff(txn, id, not_before),
-        Command::Shutdown => Ok(CommandResult::Shutdown),
+            Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
+            Command::ResolveConversation {
+                line,
+                remote,
+                owner,
+            } => self.resolve_conversation(txn, &line, &remote, owner),
+            Command::DeleteInboundBody { id } => self.delete_inbound_body(txn, id),
+            Command::ListOutbound { now } => self.list_outbound(txn, now),
+            Command::ListSubmitting => self.list_submitting(txn),
+            Command::ListThrottleResumeOlderThan { older_than } => {
+                self.list_throttle_resume_older_than(txn, older_than)
+            }
+            Command::PendingBackoff { id, not_before } => self.pending_backoff(txn, id, not_before),
+            Command::Shutdown => Ok(CommandResult::Shutdown),
         }
     }
 
@@ -870,9 +866,7 @@ impl StoreWriter {
                 }
             })
             .collect();
-        rows.sort_by(|left, right| {
-            (left.created_at, left.id).cmp(&(right.created_at, right.id))
-        });
+        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
         Ok(CommandResult::OutboundRows(rows))
     }
 
@@ -883,9 +877,7 @@ impl StoreWriter {
             .into_iter()
             .filter(|record| record.state == OutboundState::Submitting)
             .collect();
-        rows.sort_by(|left, right| {
-            (left.created_at, left.id).cmp(&(right.created_at, right.id))
-        });
+        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
         Ok(CommandResult::SubmittingRows(rows))
     }
 
@@ -907,9 +899,7 @@ impl StoreWriter {
                         .is_some_and(|pause_started_at| pause_started_at < older_than)
             })
             .collect();
-        rows.sort_by(|left, right| {
-            (left.created_at, left.id).cmp(&(right.created_at, right.id))
-        });
+        rows.sort_by(|left, right| (left.created_at, left.id).cmp(&(right.created_at, right.id)));
         Ok(CommandResult::SubmittingRows(rows))
     }
 

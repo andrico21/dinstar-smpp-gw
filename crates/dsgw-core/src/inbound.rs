@@ -22,8 +22,9 @@ use alloc::sync::Arc;
 use core::{
     fmt::{self, Write as _},
     pin::Pin,
+    str::FromStr as _,
+    time::Duration,
 };
-use core::time::Duration;
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
@@ -42,24 +43,21 @@ use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
     InboundState, ReceiptRecord, ReceiptState, StoreError, StoreHandle,
 };
-
 use dsgw_telegram::Clock;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use core::str::FromStr as _;
-
 use crate::{
     config::{Dc0Alphabet, InboundLineResolution, LineId, TgUserId, ValidConfig},
     messenger::Messenger,
-    transport_smpp::session_state_name,
     model::{
-        DestinationKey,
-        AckHandle, ChatMode, DeliverError, Destination, InboundRender, RawDeliver, TransportEvent,
+        AckHandle, ChatMode, DeliverError, Destination, DestinationKey, InboundRender, RawDeliver,
+        TransportEvent,
     },
     paused::PausedDestinations,
+    transport_smpp::session_state_name,
     wake::DlrWake,
 };
 
@@ -205,7 +203,10 @@ impl TimeSource {
     #[must_use]
     #[inline]
     pub fn now(&self) -> Timestamp {
-        let elapsed = self.clock.now().saturating_duration_since(self.origin_instant);
+        let elapsed = self
+            .clock
+            .now()
+            .saturating_duration_since(self.origin_instant);
         let secs = i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX);
         self.origin_jiff
             .checked_add(SignedDuration::from_secs(secs))
@@ -268,10 +269,10 @@ fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
             let septet_count = bits.div_euclid(7);
             // The fill bits are padding before the first septet; they are
             // zero for a message without a UDH.
-            unpack(user_data, 0_u32, septet_count).map_or(
-                Decoded::Unsupported(0, user_data.len()),
-                |septets| Decoded::Text(decode_unpacked(&septets)),
-            )
+            unpack(user_data, 0_u32, septet_count)
+                .map_or(Decoded::Unsupported(0, user_data.len()), |septets| {
+                    Decoded::Text(decode_unpacked(&septets))
+                })
         }
         Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
     }
@@ -299,9 +300,7 @@ pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> 
             Ok(text) => Decoded::Text(text),
             Err(_err) => Decoded::Unsupported(data_coding, len),
         },
-        0x05..=0x07 | 0x09..=0x0E | 0x10..=0xBF | 0x0F => {
-            Decoded::Unsupported(data_coding, len)
-        }
+        0x05..=0x07 | 0x09..=0x0E | 0x10..=0xBF | 0x0F => Decoded::Unsupported(data_coding, len),
         0xC0..=0xDF => decode_gsm7(user_data, dc0),
         0xF0..=0xFF => {
             if data_coding & 0x04 == 0 {
@@ -568,7 +567,11 @@ impl InboundPipeline {
                 received_at,
                 segments_missing: None,
             };
-            match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+            match self
+                .store
+                .send(StoreCommand::RecordDeliver { delivery: request })
+                .await
+            {
                 Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored)) => {
                     self.dlr_wake.notify_one();
                     ack.ok();
@@ -581,8 +584,14 @@ impl InboundPipeline {
 
         // Unsupported esm_class: quarantine (§R4.12).
         if message_type != 0x00 {
-            self.quarantine(&raw, line.as_ref(), "unsupported-esm-class", received_at, ack)
-                .await;
+            self.quarantine(
+                &raw,
+                line.as_ref(),
+                "unsupported-esm-class",
+                received_at,
+                ack,
+            )
+            .await;
             return;
         }
 
@@ -639,7 +648,11 @@ impl InboundPipeline {
             segments_missing: None,
         };
 
-        match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+        match self
+            .store
+            .send(StoreCommand::RecordDeliver { delivery: request })
+            .await
+        {
             Ok(CommandResult::Deliver(DeliverOutcome::Stored(row_id))) => {
                 tracing::info!(
                     line = line_id_or_empty(line.as_ref()),
@@ -664,7 +677,8 @@ impl InboundPipeline {
             }
             Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending)) => {
                 ack.ok();
-                self.complete_reassembly(&raw, line.as_ref(), received_at).await;
+                self.complete_reassembly(&raw, line.as_ref(), received_at)
+                    .await;
             }
             Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored)) => {
                 self.dlr_wake.notify_one();
@@ -705,7 +719,11 @@ impl InboundPipeline {
             received_at,
             segments_missing: None,
         };
-        match self.store.send(StoreCommand::RecordDeliver { delivery: request }).await {
+        match self
+            .store
+            .send(StoreCommand::RecordDeliver { delivery: request })
+            .await
+        {
             Ok(CommandResult::Deliver(DeliverOutcome::Quarantined(row_id))) => {
                 tracing::error!(
                     line = line_id_or_empty(line),
@@ -739,11 +757,9 @@ impl InboundPipeline {
         line: Option<&LineId>,
         received_at: Timestamp,
     ) {
-        let (Some(udh_ref), Some(total), Some(_seq)) = (
-            udh_ref_of(raw),
-            udh_total_of(raw),
-            udh_seq_of(raw),
-        ) else {
+        let (Some(udh_ref), Some(total), Some(_seq)) =
+            (udh_ref_of(raw), udh_total_of(raw), udh_seq_of(raw))
+        else {
             return;
         };
         if total <= 1 {
@@ -766,8 +782,15 @@ impl InboundPipeline {
         if u16::try_from(parts.len()).unwrap_or(0) != total {
             return;
         }
-        self.store_group(reassembly_line, &source, udh_ref, total, parts.len(), received_at)
-            .await;
+        self.store_group(
+            reassembly_line,
+            &source,
+            udh_ref,
+            total,
+            parts.len(),
+            received_at,
+        )
+        .await;
     }
 
     /// Joins and decodes a reassembly group, then stores the joined message
@@ -801,7 +824,10 @@ impl InboundPipeline {
             return;
         };
         let data_coding = first.data_coding;
-        let joined: Vec<u8> = parts.iter().flat_map(|part| part.user_data.clone()).collect();
+        let joined: Vec<u8> = parts
+            .iter()
+            .flat_map(|part| part.user_data.clone())
+            .collect();
         let decoded = decode_user_data(data_coding, self.config.gateway.dc0_alphabet, &joined);
         let text = match &decoded {
             Decoded::Text(text) => Some(text.clone()),
@@ -892,10 +918,7 @@ fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
         return Some(concat);
     }
     // SAR TLVs.
-    let reference = pdu
-        .tlvs
-        .iter()
-        .find_map(|tlv| tlv.sar_msg_ref_num().ok())?;
+    let reference = pdu.tlvs.iter().find_map(|tlv| tlv.sar_msg_ref_num().ok())?;
     let total = u16::from(
         pdu.tlvs
             .iter()
@@ -992,16 +1015,17 @@ fn concat_fields(udh: &dsgw_sms::Udh) -> ConcatFields {
         dsgw_sms::ConcatRef::Sixteen(reference) => reference,
         _ => 0_u16,
     };
-    (reference, u16::from(udh.concat.total), u16::from(udh.concat.sequence))
+    (
+        reference,
+        u16::from(udh.concat.total),
+        u16::from(udh.concat.sequence),
+    )
 }
 
 /// The receipt state from the `message_state` TLV (§R4.12, Table 4-50),
 /// or `None` when no `message_state` TLV is present.
 fn receipt_state_from_tlvs(pdu: &DeliverSm) -> Option<ReceiptState> {
-    let state = pdu
-        .tlvs
-        .iter()
-        .find_map(|tlv| tlv.message_state().ok())?;
+    let state = pdu.tlvs.iter().find_map(|tlv| tlv.message_state().ok())?;
     Some(match state {
         0 | 1 => ReceiptState::EnRoute,
         2 => ReceiptState::Delivered,
@@ -1163,7 +1187,8 @@ impl DeliveryWorker {
                     .last_store_error_log
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let due = last.is_none_or(|previous| now - previous >= SignedDuration::from_secs(60));
+                let due =
+                    last.is_none_or(|previous| now - previous >= SignedDuration::from_secs(60));
                 if due {
                     *last = Some(now);
                 }
@@ -1228,7 +1253,9 @@ impl DeliveryWorker {
             tracing::error!(%id, line = %record.line, "inbound: row line unparseable, skipped");
             let now = self.time.now();
             let backoff_secs = i64::try_from(MAX_BACKOFF.as_secs()).unwrap_or(600_i64);
-            let retry_at = now.checked_add(SignedDuration::from_secs(backoff_secs)).unwrap_or(now);
+            let retry_at = now
+                .checked_add(SignedDuration::from_secs(backoff_secs))
+                .unwrap_or(now);
             let _mark = self
                 .store
                 .send(StoreCommand::MarkInbound {
@@ -1265,7 +1292,11 @@ impl DeliveryWorker {
         let Routing::Deliver {
             destination,
             owner: _owner,
-        } = route_inbound(&self.config, &line, TgUserId::from_str(&owner.to_string()).ok())
+        } = route_inbound(
+            &self.config,
+            &line,
+            TgUserId::from_str(&owner.to_string()).ok(),
+        )
         else {
             return;
         };
@@ -1287,7 +1318,9 @@ impl DeliveryWorker {
         let render = self.render(record, &line);
         // Forum: ensure the topic first (§R6.6).
         if destination.mode == ChatMode::Forum
-            && !self.ensure_forum_topic(id, &line, &destination, &render, record).await
+            && !self
+                .ensure_forum_topic(id, &line, &destination, &render, record)
+                .await
         {
             return;
         }
@@ -1412,7 +1445,11 @@ impl DeliveryWorker {
     /// Counts one more failed attempt of `id` and returns its number.
     fn next_attempt(&self, id: Uuid) -> u32 {
         let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
-        let attempt = attempts.get(&id).copied().unwrap_or(0_u32).saturating_add(1_u32);
+        let attempt = attempts
+            .get(&id)
+            .copied()
+            .unwrap_or(0_u32)
+            .saturating_add(1_u32);
         let _previous: Option<u32> = attempts.insert(id, attempt);
         attempt
     }
@@ -1504,11 +1541,11 @@ impl DeliveryWorker {
         let sender = record.source.clone();
         let received = format_received(record.created_at, &self.config.display_time_zone);
         let sanitized = sanitize_for_telegram(&record.text);
-        let mut header = format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n");
+        let mut header =
+            format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n");
         if let Some((missing, total)) = record.segments_missing {
-            let _written = header.write_fmt(format_args!(
-                "[segments missing: {missing}/{total}]\n"
-            ));
+            let _written =
+                header.write_fmt(format_args!("[segments missing: {missing}/{total}]\n"));
         }
         header.push('\n');
         let text = format!("{header}{sanitized}");
@@ -1543,11 +1580,7 @@ fn conversation_key(line: &str, remote: &str) -> Vec<u8> {
 
 /// The destination key of `(owner, line)`, when configured.
 #[inline]
-fn destination_key(
-    config: &ValidConfig,
-    owner: i64,
-    line: &LineId,
-) -> Option<DestinationKey> {
+fn destination_key(config: &ValidConfig, owner: i64, line: &LineId) -> Option<DestinationKey> {
     let user = TgUserId::from_str(&owner.to_string()).ok()?;
     config.destination(user, line).map(Destination::key)
 }
@@ -1648,7 +1681,11 @@ async fn deliver_partial(
         return;
     };
     let data_coding = first.data_coding;
-    let joined: Vec<u8> = group.parts.iter().flat_map(|part| part.user_data.clone()).collect();
+    let joined: Vec<u8> = group
+        .parts
+        .iter()
+        .flat_map(|part| part.user_data.clone())
+        .collect();
     let received = group.oldest;
     let missing_count = u16::try_from(group.parts.len()).unwrap_or(0);
     let missing = group.total.saturating_sub(missing_count);
