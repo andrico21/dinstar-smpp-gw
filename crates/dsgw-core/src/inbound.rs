@@ -519,8 +519,8 @@ impl InboundPipeline {
         if message_type == 0x04 || message_type == 0x20 {
             // The receipt text (`id: ... stat: DELIVRD err: ...`) is the
             // fallback when no `message_state` TLV carries the state.
-            let receipt =
-                parse_receipt_text(&String::from_utf8_lossy(&pdu.fields.short_message));
+            let body = body_of(pdu);
+            let receipt = parse_receipt_text(&String::from_utf8_lossy(body));
             let state = receipt_state_from_tlvs(pdu)
                 .or_else(|| {
                     receipt
@@ -543,7 +543,7 @@ impl InboundPipeline {
                 udh_ref: None,
                 udh_total: None,
                 udh_seq: None,
-                user_data: pdu.fields.short_message.to_vec(),
+                user_data: body.to_vec(),
                 text: None,
                 receipt: Some(ReceiptRecord {
                     schema: dsgw_store::SCHEMA_VERSION,
@@ -596,18 +596,10 @@ impl InboundPipeline {
         // Mobile-originated: decode (§R4.10, §R5). esm_class 0x40 is the
         // UDHI bit (a concatenated message), not a message type: the
         // `esm_message_type` mask (0x3C) never sees it.
-        let (udh_ref, udh_total, udh_seq, mut user_data) = split_udh(pdu);
         // A long message may arrive with `sm_length = 0` and the body in a
-        // `message_payload` TLV; no UDH stripping applies to that form.
-        let payload_tlv: Option<bytes::Bytes> = pdu
-            .tlvs
-            .iter()
-            .find_map(|tlv| tlv.message_payload().cloned());
-        if let Some(payload) = payload_tlv
-            && pdu.fields.short_message.is_empty()
-        {
-            user_data = payload.to_vec();
-        }
+        // `message_payload` TLV; `split_udh` reads that form and strips a
+        // UDH from it exactly as from `short_message`.
+        let (udh_ref, udh_total, udh_seq, user_data) = split_udh(pdu);
         let decoded = decode_user_data(
             pdu.fields.data_coding,
             self.config.gateway.dc0_alphabet,
@@ -894,7 +886,7 @@ fn udh_seq_of(raw: &RawDeliver) -> Option<u16> {
 fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
     let pdu = &raw.pdu;
     if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
-        && let Some((_, Some(concat))) = parse_udh(&pdu.fields.short_message)
+        && let Some((_, Some(concat))) = parse_udh(body_of(pdu))
     {
         return Some(concat);
     }
@@ -916,13 +908,26 @@ fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
     Some((reference, total, seq))
 }
 
+/// The message body of a `deliver_sm`: `short_message`, or the
+/// `message_payload` TLV value when `short_message` is empty.
+#[inline]
+fn body_of(pdu: &DeliverSm) -> &[u8] {
+    if !pdu.fields.short_message.is_empty() {
+        return &pdu.fields.short_message;
+    }
+    pdu.tlvs
+        .iter()
+        .find_map(|tlv| tlv.message_payload())
+        .map_or(&[], |payload| payload.as_ref())
+}
+
 /// Splits the UDH (or SAR) from the user data of a `deliver_sm`.
 #[inline]
 fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>) {
-    let short_message = &pdu.fields.short_message;
-    let mut user_data = short_message.to_vec();
+    let body = body_of(pdu);
+    let mut user_data = body.to_vec();
     if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
-        && let Some((stripped, concat)) = parse_udh(short_message)
+        && let Some((stripped, concat)) = parse_udh(body)
     {
         // The header is never text: strip it with or without a
         // concatenation element.

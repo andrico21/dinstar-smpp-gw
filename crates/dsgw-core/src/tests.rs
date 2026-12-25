@@ -5170,6 +5170,111 @@ async fn pipeline_message_payload_tlv_is_stored() {
     drop(worker);
 }
 
+/// A concatenated message carried entirely in `message_payload` TLVs
+/// (empty `short_message`, esm_class 0x40): the UDH is parsed and stripped
+/// from the payload and the parts reassemble into one delivery.
+#[tokio::test]
+async fn pipeline_message_payload_concatenated_with_udh() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for (sequence, text) in [(1_u8, "part1"), (2_u8, "part2")] {
+        let mut payload = udh8(0x2A, 2, sequence);
+        payload.extend_from_slice(&gsm7(text));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                &[],
+                vec![Tlv::new(
+                    TlvTag::Known(KnownTag::MessagePayload),
+                    Bytes::from(payload),
+                )],
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { destination: _, render: _ }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver {
+        render,
+        destination: _,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains("part1part2"),
+        "the reassembled text must be delivered: {rendered}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// A receipt whose text arrives in a `message_payload` TLV (empty
+/// `short_message`, esm_class 0x04) is stored with state `Delivered` and
+/// the text-form `id:` as message id.
+#[tokio::test]
+async fn pipeline_receipt_text_in_message_payload() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x04_u8,
+            0_u8,
+            &[],
+            vec![Tlv::new(
+                TlvTag::Known(KnownTag::MessagePayload),
+                Bytes::from(gsm7("id: 777 sub: 1 dlvrd: 1 submit date:2612251000 done date:2612251001 stat: DELIVRD err: 0 text: hi")),
+            )],
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut receipts = Vec::new();
+    for _ in 0..100 {
+        receipts = fixture.pending_receipts().await;
+        if receipts.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(receipts.len(), 1, "exactly one pending receipt must be stored");
+    let receipt = &receipts[0];
+    assert_eq!(
+        receipt.state,
+        ReceiptState::Delivered,
+        "the text-form stat must map to Delivered"
+    );
+    assert_eq!(
+        receipt.message_id.as_deref(),
+        Some("777"),
+        "the text-form id must be the message id"
+    );
+    cancel.cancel();
+    drop(pipeline);
+}
+
 /// (b) A duplicate PDU within the TTL: one delivery, both acked OK.
 #[tokio::test]
 async fn pipeline_duplicate_acks_both() {
