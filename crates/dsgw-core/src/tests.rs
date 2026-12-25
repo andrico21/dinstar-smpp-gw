@@ -4304,7 +4304,7 @@ use jiff::Timestamp;
 
 use crate::{
     Decoded, DeliveryWorker, InboundPipeline, StorePort, TimeSource, backoff_duration,
-    decode_user_data, quarantine_notice, reassembly_timeout_ticker,
+    decode_user_data, inbound::format_received, quarantine_notice, reassembly_timeout_ticker,
     reassembly_timeout_ticker_with, resolve_line,
 };
 use dsgw_smpp::{Session, SessionConfig};
@@ -4326,6 +4326,32 @@ use crate::{
 
 /// The pipeline test timeout (10 s).
 const PIPELINE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `format_received` renders the timestamp in the given zone (§R6.6):
+/// UTC renders `2023-11-14 22:13:20 UTC`, `Europe/Moscow` shifts the
+/// `Received:` line by +3h to `2023-11-15 01:13:20`.
+#[test]
+fn format_received_shifts_by_display_time_zone() {
+    let timestamp = Timestamp::from_second(1_700_000_000).unwrap_or_else(|_| unreachable!());
+    let utc = format_received(timestamp, "UTC");
+    assert!(
+        utc.ends_with(" UTC"),
+        "the UTC rendering must end with ` UTC`: {utc:?}"
+    );
+    assert!(
+        utc.contains("2023-11-14 22:13:20"),
+        "the UTC rendering must show 2023-11-14 22:13:20: {utc:?}"
+    );
+    let moscow = format_received(timestamp, "Europe/Moscow");
+    assert!(
+        moscow.contains("2023-11-15 01:13:20"),
+        "the Moscow rendering must show 2023-11-15 01:13:20 (+3h): {moscow:?}"
+    );
+    assert_ne!(
+        utc, moscow,
+        "a non-UTC zone must shift the `Received:` line"
+    );
+}
 
 /// A fake clock: `now` is set by the test, `sleep` records the deadline and
 /// advances `now` to it (no real time passes).

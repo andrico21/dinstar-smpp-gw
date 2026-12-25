@@ -1379,6 +1379,9 @@ pub struct ValidConfig {
     pub limits: LimitsConfig,
     /// The retention settings.
     pub retention: RetentionConfig,
+    /// The display time zone, copied from `telegram.display_time_zone`
+    /// (§R6.6).
+    pub display_time_zone: String,
 }
 
 impl ValidConfig {
@@ -1527,6 +1530,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                 .collect(),
             limits: config.limits.clone(),
             retention: config.retention.clone(),
+            display_time_zone: config.telegram.display_time_zone.clone(),
         })
     } else {
         Err(violations)

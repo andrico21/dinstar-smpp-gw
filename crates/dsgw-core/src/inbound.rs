@@ -1357,7 +1357,7 @@ impl DeliveryWorker {
         let label = line_config.map_or("", |found| found.label.as_str());
         let port = line_config.map_or(0_u32, |found| found.port.get());
         let sender = record.source.clone();
-        let received = format_received(record.created_at, DISPLAY_TIME_ZONE);
+        let received = format_received(record.created_at, &self.config.display_time_zone);
         let sanitized = sanitize_for_telegram(&record.text);
         let mut header = format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n");
         if let Some((missing, total)) = record.segments_missing {
@@ -1409,7 +1409,7 @@ fn destination_key(
 
 /// Formats a timestamp for the `Received:` header (§R6.6).
 #[inline]
-fn format_received(timestamp: Timestamp, display_time_zone: &str) -> String {
+pub(crate) fn format_received(timestamp: Timestamp, display_time_zone: &str) -> String {
     let zone = TimeZone::get(display_time_zone).unwrap_or(TimeZone::UTC);
     let zoned = timestamp.to_zoned_datetime(zone);
     zoned.strftime("%Y-%m-%d %H:%M:%S %Z").to_string()
@@ -1424,10 +1424,6 @@ const REASSEMBLY_TICK: Duration = Duration::from_secs(30);
 
 /// The delivery worker's drain interval (§R7.3).
 const WORKER_TICK: Duration = Duration::from_millis(20);
-
-/// The default display time zone (§R6.6: `telegram.display_time_zone`,
-/// default UTC).
-const DISPLAY_TIME_ZONE: &str = "UTC";
 
 /// The reassembly timeout ticker (todo 28, §R5.5): every 30s (injected
 /// clock), delivers the partials of timed-out groups with the
