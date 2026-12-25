@@ -615,12 +615,9 @@ impl StoreWriter {
         }
         let mut recovered = 0_u32;
         for (id, opened) in entries {
-            let mut record = match opened {
-                Ok(record) => record,
-                Err(_) => {
-                    tracing::error!(%id, "store: recover_delivering skipped an unreadable row");
-                    continue;
-                }
+            let Ok(mut record) = opened else {
+                tracing::error!(%id, "store: recover_delivering skipped an unreadable row");
+                continue;
             };
             if record.state != InboundState::Delivered {
                 drop(inbound_open.insert(id, ())?);

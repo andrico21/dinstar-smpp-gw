@@ -70,7 +70,7 @@ impl ProbeConfig {
         self.test_destinations
             .iter()
             .find(|dest| dest.line == line)
-            .map_or_else(|| None, |dest| Some(dest.number.as_str()))
+            .map(|dest| dest.number.as_str())
     }
 
     /// The enabled send tests for `line` (at most [`MAX_SEND_TESTS`]).

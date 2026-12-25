@@ -18,12 +18,16 @@
 //! - Never ack before the store commit (§R4.13).
 //! - Never log text or numbers unmasked (§R11.3).
 
-use std::{
-    collections::HashMap,
+use alloc::sync::Arc;
+use core::{
     fmt::{self, Write as _},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant},
+};
+use core::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, PoisonError},
+    time::Instant,
 };
 
 use dsgw_smpp_codec::{
@@ -120,6 +124,14 @@ pub fn route_inbound(
 // Store port (the pipeline's store seam, injectable for the failure tests).
 // ---------------------------------------------------------------------------
 
+/// The boxed future of [`StorePort::send`].
+type SendFuture<'future> =
+    Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + 'future>>;
+
+/// The boxed future of [`StorePort::due_inbound`].
+type DueInboundFuture<'future> =
+    Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + 'future>>;
+
 /// The store port of the inbound pipeline (todo 28): the writer command
 /// surface plus the read handles, so a test can inject a failing store.
 pub trait StorePort: Send + Sync + fmt::Debug {
@@ -128,36 +140,24 @@ pub trait StorePort: Send + Sync + fmt::Debug {
     /// # Errors
     ///
     /// Propagates the store errors.
-    fn send(
-        &self,
-        command: StoreCommand,
-    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>>;
+    fn send(&self, command: StoreCommand) -> SendFuture<'_>;
 
     /// The inbound rows that are due for delivery (§R7.3).
     ///
     /// # Errors
     ///
     /// Propagates the store errors.
-    fn due_inbound(
-        &self,
-        now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>;
+    fn due_inbound(&self, now: Timestamp) -> DueInboundFuture<'_>;
 }
 
 impl StorePort for StoreHandle {
     #[inline]
-    fn send(
-        &self,
-        command: StoreCommand,
-    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+    fn send(&self, command: StoreCommand) -> SendFuture<'_> {
         Box::pin(Self::send(self, command))
     }
 
     #[inline]
-    fn due_inbound(
-        &self,
-        now: Timestamp,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>> {
+    fn due_inbound(&self, now: Timestamp) -> DueInboundFuture<'_> {
         Box::pin(Self::due_inbound(self, now))
     }
 }
@@ -264,12 +264,13 @@ fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
     match dc0 {
         Dc0Alphabet::Gsm7Unpacked => Decoded::Text(decode_unpacked(user_data)),
         Dc0Alphabet::Gsm7Packed => {
-            let septet_count = user_data.len() * 8 / 7;
-            let fill_bits = u32::try_from((user_data.len() * 8) % 7).unwrap_or(0);
-            match unpack(user_data, fill_bits, septet_count) {
-                Some(septets) => Decoded::Text(decode_unpacked(&septets)),
-                None => Decoded::Unsupported(0, user_data.len()),
-            }
+            let bits = user_data.len().saturating_mul(8);
+            let septet_count = bits.div_euclid(7);
+            let fill_bits = u32::try_from(bits.rem_euclid(7)).unwrap_or(0_u32);
+            unpack(user_data, fill_bits, septet_count).map_or(
+                Decoded::Unsupported(0, user_data.len()),
+                |septets| Decoded::Text(decode_unpacked(&septets)),
+            )
         }
         Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
     }
@@ -594,11 +595,11 @@ impl InboundPipeline {
         let (udh_ref, udh_total, udh_seq, mut user_data) = split_udh(pdu);
         // A long message may arrive with `sm_length = 0` and the body in a
         // `message_payload` TLV; no UDH stripping applies to that form.
-        let payload: Option<bytes::Bytes> = pdu
+        let payload_tlv: Option<bytes::Bytes> = pdu
             .tlvs
             .iter()
             .find_map(|tlv| tlv.message_payload().cloned());
-        if let Some(payload) = payload
+        if let Some(payload) = payload_tlv
             && pdu.fields.short_message.is_empty()
         {
             user_data = payload.to_vec();
@@ -672,11 +673,6 @@ impl InboundPipeline {
                 self.dlr_wake.notify_one();
                 ack.ok();
             }
-            Ok(CommandResult::Deliver(
-                DeliverOutcome::ReassemblyComplete(_)
-                | DeliverOutcome::Quarantined(_)
-                | DeliverOutcome::Acknowledged,
-            )) => ack.ok(),
             Ok(_) => ack.ok(),
             Err(_err) => ack.temp_error(),
         }
@@ -851,7 +847,6 @@ impl InboundPipeline {
             })
             .await;
         match result {
-            Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) => {}
             Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
                 tracing::error!(
                     line = line.as_str(),
@@ -946,6 +941,9 @@ fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>
     (reference, total, seq, user_data)
 }
 
+/// The `(reference, total, seq)` of a parsed concatenation element.
+type ConcatFields = (u16, u16, u16);
+
 /// Splits a `short_message` with the UDHI bit into the user data and the
 /// `(reference, total, seq)` of its concatenation element, if it has one.
 ///
@@ -953,7 +951,7 @@ fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>
 /// itself): the header is `UDHL + 1` octets and the user data follows it
 /// (TS 23.040 section 9.2.3.24). `None` when the header is truncated.
 #[inline]
-fn parse_udh(short_message: &[u8]) -> Option<(Vec<u8>, Option<(u16, u16, u16)>)> {
+fn parse_udh(short_message: &[u8]) -> Option<(Vec<u8>, Option<ConcatFields>)> {
     let udhl = *short_message.first()?;
     let header_len = usize::from(udhl).checked_add(1_usize)?;
     let (header, user_data) = short_message.split_at_checked(header_len)?;
@@ -978,7 +976,7 @@ fn find_concat(elements: &[u8]) -> Option<(u16, u16, u16)> {
 /// The `(reference, total, seq)` of a parsed concatenation element.
 #[must_use]
 #[inline]
-fn concat_fields(udh: &dsgw_sms::Udh) -> (u16, u16, u16) {
+fn concat_fields(udh: &dsgw_sms::Udh) -> ConcatFields {
     let reference = match udh.concat.reference {
         dsgw_sms::ConcatRef::Eight(reference) => u16::from(reference),
         dsgw_sms::ConcatRef::Sixteen(reference) => reference,
@@ -1004,13 +1002,13 @@ fn receipt_state_from_tlvs(pdu: &DeliverSm) -> Option<ReceiptState> {
 }
 
 /// Maps the parsed receipt state onto the persisted state (§R4.12).
-fn store_receipt_state(state: dsgw_sms::ReceiptState) -> ReceiptState {
+const fn store_receipt_state(state: dsgw_sms::ReceiptState) -> ReceiptState {
     match state {
         dsgw_sms::ReceiptState::Accepted => ReceiptState::Accepted,
         dsgw_sms::ReceiptState::EnRoute => ReceiptState::EnRoute,
         dsgw_sms::ReceiptState::Delivered => ReceiptState::Delivered,
         dsgw_sms::ReceiptState::Failed => ReceiptState::Failed,
-        _ => ReceiptState::ReportUnknown,
+        dsgw_sms::ReceiptState::ReportUnknown | _ => ReceiptState::ReportUnknown,
     }
 }
 
@@ -1154,10 +1152,6 @@ impl DeliveryWorker {
 
     /// Delivers one inbound row.
     #[inline]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the delivery path is one linear pass: resolve, render, deliver, record"
-    )]
     async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
         let state = record.state;
         if state == InboundState::Delivered {
@@ -1246,34 +1240,10 @@ impl DeliveryWorker {
         // Render (§R6.6, §R5.7).
         let render = self.render(record, &line);
         // Forum: ensure the topic first (§R6.6).
-        if destination.mode == ChatMode::Forum {
-            match self
-                .messenger
-                .ensure_topic(destination.chat_id, render.topic_name.clone())
-                .await
-            {
-                Ok(topic) => {
-                    let _map = self
-                        .store
-                        .send(StoreCommand::MapTgTopic {
-                            chat: destination.chat_id,
-                            topic_id: topic.get(),
-                            conversation: conversation_key(&record.line, &record.source),
-                        })
-                        .await;
-                }
-                Err(err) => {
-                    tracing::error!(
-                        line = line.as_str(),
-                        %id,
-                        %err,
-                        "inbound: ensure_topic failed, will retry",
-                    );
-                    let permanent = matches!(err, DeliverError::Permanent(_));
-                    self.mark_stored_with_backoff(id, &line, permanent).await;
-                    return;
-                }
-            }
+        if destination.mode == ChatMode::Forum
+            && !self.ensure_forum_topic(id, &line, &destination, &render).await
+        {
+            return;
         }
         let _mark = self
             .store
@@ -1285,6 +1255,58 @@ impl DeliveryWorker {
                 tg_ids: Vec::new(),
             })
             .await;
+        self.deliver_and_record(id, &line, &destination, &render, history_opt_in)
+            .await;
+    }
+
+    /// Ensures the forum topic of `destination` (§R6.6). Returns `false`
+    /// when the topic could not be created (the row is retried).
+    async fn ensure_forum_topic(
+        &self,
+        id: Uuid,
+        line: &LineId,
+        destination: &Destination,
+        render: &InboundRender,
+    ) -> bool {
+        match self
+            .messenger
+            .ensure_topic(destination.chat_id, render.topic_name.clone())
+            .await
+        {
+            Ok(topic) => {
+                let _map = self
+                    .store
+                    .send(StoreCommand::MapTgTopic {
+                        chat: destination.chat_id,
+                        topic_id: topic.get(),
+                        conversation: conversation_key(&line.to_string(), &destination.user.to_string()),
+                    })
+                    .await;
+                true
+            }
+            Err(err) => {
+                tracing::error!(
+                    line = line.as_str(),
+                    %id,
+                    %err,
+                    "inbound: ensure_topic failed, will retry",
+                );
+                let permanent = matches!(err, DeliverError::Permanent(_));
+                self.mark_stored_with_backoff(id, line, permanent).await;
+                false
+            }
+        }
+    }
+
+    /// Delivers the rendered row and records the outcome (§R6.6).
+    async fn deliver_and_record(
+        &self,
+        id: Uuid,
+        line: &LineId,
+        destination: &Destination,
+        render: &InboundRender,
+        history_opt_in: bool,
+    ) {
         match self
             .messenger
             .deliver(destination.clone(), render.clone())
@@ -1306,7 +1328,7 @@ impl DeliveryWorker {
                     .send(StoreCommand::MapTgMessage {
                         chat: ids.chat_id,
                         msg_id: i64::from(ids.message_id),
-                        conversation: conversation_key(&record.line, &record.source),
+                        conversation: conversation_key(&line.to_string(), &destination.user.to_string()),
                     })
                     .await;
                 if !history_opt_in {
@@ -1326,7 +1348,7 @@ impl DeliveryWorker {
                 // loop goes on with the other rows (§R7.3, test (h)). The
                 // error detail is not logged: it may carry a request URL.
                 let permanent = matches!(err, DeliverError::Permanent(_));
-                self.mark_stored_with_backoff(id, &line, permanent).await;
+                self.mark_stored_with_backoff(id, line, permanent).await;
             }
         }
     }
@@ -1609,7 +1631,6 @@ async fn deliver_partial(
         })
         .await;
     match result {
-        Ok(CommandResult::Deliver(DeliverOutcome::Stored(_))) => {}
         Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
             tracing::error!(
                 line = group.line.as_str(),

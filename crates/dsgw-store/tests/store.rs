@@ -658,7 +658,7 @@ async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
         1_usize,
         "the stored row must be due: {due:?}"
     );
-    assert_eq!(due[0].0, id, "the due row must be the stored one");
+    assert_eq!(due.first().map(|(row_id, _)| *row_id), Some(id), "the due row must be the stored one");
     for (from, to) in [
         (InboundState::Stored, InboundState::Delivering),
         (InboundState::Delivering, InboundState::Delivered),
@@ -770,7 +770,7 @@ async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
         1_usize,
         "the row must be due at retry_at: {late:?}"
     );
-    assert_eq!(late[0].0, id, "the due row must be the stored one");
+    assert_eq!(late.first().map(|(row_id, _)| *row_id), Some(id), "the due row must be the stored one");
     Ok(())
 }
 

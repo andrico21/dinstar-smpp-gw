@@ -1777,7 +1777,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 4 - bridge pipelines (parallel; each owns its module file)
 
-- [ ] 28. Inbound pipeline and SMPP transport adapter (`dsgw-core/src/inbound.rs`, `transport_smpp.rs`)
+- [x] 28. Inbound pipeline and SMPP transport adapter (`dsgw-core/src/inbound.rs`, `transport_smpp.rs`)
   What to do / Must NOT do:
   - TDD:
     - `transport_smpp.rs`: `SmppTransport` implementing `DeviceTransport` over `dsgw_smpp::SessionHandle` (maps `SessionEvent::Deliver` to `TransportEvent::Deliver`, `SubmitError` 1:1, state watch);

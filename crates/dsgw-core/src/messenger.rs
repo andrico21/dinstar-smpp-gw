@@ -8,7 +8,7 @@
 //! (Cloud API), email (lettre) and a REST ingress would be further
 //! implementations.
 
-use std::pin::Pin;
+use core::pin::Pin;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dsgw_sms::SmsText;

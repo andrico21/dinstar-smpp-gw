@@ -9,10 +9,10 @@
 //!
 //! Module body filled by todo 28.
 
-use std::{
-    fmt,
-    sync::{Arc, Mutex, PoisonError},
-};
+use alloc::sync::Arc;
+use core::fmt;
+use core::future::ready;
+use std::sync::{Mutex, PoisonError};
 
 use dsgw_smpp::{SessionEvent, SessionHandle, SessionState};
 use dsgw_smpp_codec::{CommandStatus, Pdu};
@@ -108,7 +108,7 @@ impl SmppTransport {
     /// The mapped receiver is stored in the transport's slot and taken by
     /// [`DeviceTransport::events`].
     #[inline]
-    pub fn spawn_event_mapper(this: Arc<Self>) {
+    pub fn spawn_event_mapper(this: &Arc<Self>) {
         let session = this.session.clone();
         let line = this.line.clone();
         let slot = &this.events_rx;
@@ -119,52 +119,50 @@ impl SmppTransport {
         };
         let state_rx = session.state();
         let _mapper = tokio::spawn(async move {
+            #[expect(
+                clippy::shadow_same,
+                reason = "the mut bindings are the async-move copies of the outer ones"
+            )]
             let mut session_events = session_events;
+            #[expect(
+                clippy::shadow_same,
+                reason = "the mut bindings are the async-move copies of the outer ones"
+            )]
             let mut state_rx = state_rx;
             loop {
                 tokio::select! {
                     received = session_events.recv() => {
                         let Some(event) = received else { break };
-                        match event {
-                            SessionEvent::Deliver { command, ack } => {
-                                let raw = match command.pdu {
-                                    Pdu::DeliverSm(pdu) => RawDeliver {
-                                        pdu,
-                                        line: line.clone(),
-                                    },
-                                    _ => continue,
-                                };
-                                // The core `AckHandle` acknowledges with a
-                                // `CommandStatus`; the session `Acker` writes
-                                // the response PDU. Forward one to the other.
-                                let (status_tx, mut status_rx) =
-                                    mpsc::channel::<CommandStatus>(4);
-                                let forwarder = ack.clone();
-                                let _forwarder = tokio::spawn(async move {
-                                    while let Some(status) = status_rx.recv().await {
-                                        match status.raw() {
-                                            0x0000_0000_u32 => forwarder.ok(),
-                                            0x0000_0064_u32 => forwarder.temp_error(),
-                                            other => forwarder.status(other),
-                                        }
+                        if let SessionEvent::Deliver { command, ack } = event {
+                            let Pdu::DeliverSm(pdu) = command.pdu else {
+                                continue;
+                            };
+                            let raw = RawDeliver {
+                                pdu,
+                                line: line.clone(),
+                            };
+                            // The core `AckHandle` acknowledges with a
+                            // `CommandStatus`; the session `Acker` writes
+                            // the response PDU. Forward one to the other.
+                            let (status_tx, mut status_rx) =
+                                mpsc::channel::<CommandStatus>(4);
+                            let forwarder = ack.clone();
+                            let _forwarder = tokio::spawn(async move {
+                                while let Some(status) = status_rx.recv().await {
+                                    match status.raw() {
+                                        0x0000_0000_u32 => forwarder.ok(),
+                                        0x0000_0064_u32 => forwarder.temp_error(),
+                                        other => forwarder.status(other),
                                     }
-                                });
-                                let mapped = TransportEvent::Deliver {
-                                    raw: Box::new(raw),
-                                    ack: AckHandle::new(status_tx),
-                                };
-                                if events_tx.send(mapped).await.is_err() {
-                                    break;
                                 }
+                            });
+                            let mapped = TransportEvent::Deliver {
+                                raw: Box::new(raw),
+                                ack: AckHandle::new(status_tx),
+                            };
+                            if events_tx.send(mapped).await.is_err() {
+                                break;
                             }
-                            SessionEvent::Bound {
-                                version: _,
-                                tlvs_allowed: _,
-                            }
-                            | SessionEvent::Disconnected {
-                                reason: _,
-                            } => {}
-                            _ => {}
                         }
                     }
                     result = state_rx.changed() => {
@@ -189,7 +187,6 @@ impl SmppTransport {
 #[inline]
 pub const fn map_session_state(state: SessionState) -> TransportState {
     match state {
-        SessionState::Disconnected => TransportState::Disconnected,
         SessionState::Connecting => TransportState::Connecting,
         SessionState::Binding => TransportState::Binding,
         SessionState::Bound {
@@ -197,7 +194,7 @@ pub const fn map_session_state(state: SessionState) -> TransportState {
             version: _,
         } => TransportState::Bound { tlvs_allowed },
         SessionState::Unbinding => TransportState::Unbinding,
-        _ => TransportState::Disconnected,
+        SessionState::Disconnected | _ => TransportState::Disconnected,
     }
 }
 
@@ -208,11 +205,14 @@ fn model_error(error: dsgw_smpp::SubmitError) -> SubmitError {
         dsgw_smpp::SubmitError::Rejected(status) => SubmitError::Rejected(status),
         dsgw_smpp::SubmitError::Throttled => SubmitError::Throttled,
         dsgw_smpp::SubmitError::Ambiguous(detail) => SubmitError::Ambiguous(detail),
-        dsgw_smpp::SubmitError::NotBound => SubmitError::NotBound,
-        _ => SubmitError::NotBound,
+        dsgw_smpp::SubmitError::NotBound | _ => SubmitError::NotBound,
     }
 }
 
+#[expect(
+    clippy::multiple_inherent_impl,
+    reason = "the submit_pdu helper is a separate inherent impl for readability"
+)]
 impl SmppTransport {
     /// Submits one ready `submit_sm` and maps the outcome (todo 28).
     ///
@@ -244,7 +244,7 @@ impl DeviceTransport for SmppTransport {
             outbound_id = %sms.outbound_id,
             "transport: outbound submit is not implemented (todo 29)",
         );
-        core::future::ready(Err(SubmitError::NotBound))
+        ready(Err(SubmitError::NotBound))
     }
 
     #[inline]

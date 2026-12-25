@@ -6,10 +6,8 @@
 //! responses (a submit/deliver stays in flight until the test releases it)
 //! and an in-flight set the test can inspect (todo 29 test (l)).
 
-use std::{
-    pin::Pin,
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use core::pin::Pin;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use uuid::Uuid;

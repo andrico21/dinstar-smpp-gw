@@ -419,7 +419,7 @@ impl tokio::io::AsyncWrite for FakeSmscStream {
             // sees EOF.
             let mut shutdown = Box::pin(server.shutdown());
             let _polled = shutdown.as_mut().poll(cx);
-            let _ = &mut shutdown;
+            drop(shutdown);
         }
         Poll::Ready(Ok(()))
     }
