@@ -111,6 +111,22 @@ impl SmppTransport {
         &self.line
     }
 
+    /// Submits one ready `submit_sm` and maps the outcome (todo 28).
+    ///
+    /// The outbound pipeline (todo 29) builds the PDU: the addressing
+    /// (§R4.9) and the segments (§R5.4) need the config.
+    ///
+    /// # Errors
+    ///
+    /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
+    #[inline]
+    pub async fn submit_pdu(&self, submit: SubmitSm) -> Result<SubmitReceipt, SubmitError> {
+        let receipt = self.session.submit(submit).await.map_err(model_error)?;
+        Ok(SubmitReceipt {
+            message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
+        })
+    }
+
     /// Spawns the event-mapping task (todo 28): maps
     /// [`SessionEvent::Deliver`] onto [`TransportEvent::Deliver`] and the
     /// session state watch onto [`TransportState`].
@@ -129,19 +145,11 @@ impl SmppTransport {
         };
         let state_rx = session.state();
         let _mapper = tokio::spawn(async move {
-            #[expect(
-                clippy::shadow_same,
-                reason = "the mut bindings are the async-move copies of the outer ones"
-            )]
-            let mut session_events = session_events;
-            #[expect(
-                clippy::shadow_same,
-                reason = "the mut bindings are the async-move copies of the outer ones"
-            )]
-            let mut state_rx = state_rx;
+            let mut inbound_events = session_events;
+            let mut state_watch = state_rx;
             loop {
                 tokio::select! {
-                    received = session_events.recv() => {
+                    received = inbound_events.recv() => {
                         let Some(event) = received else { break };
                         if let SessionEvent::Deliver { command, ack } = event {
                             let Pdu::DeliverSm(pdu) = command.pdu else {
@@ -175,11 +183,11 @@ impl SmppTransport {
                             }
                         }
                     }
-                    result = state_rx.changed() => {
+                    result = state_watch.changed() => {
                         if result.is_err() {
                             break;
                         }
-                        let state = *state_rx.borrow_and_update();
+                        let state = *state_watch.borrow_and_update();
                         let mapped = TransportEvent::StateChanged(map_session_state(state));
                         if events_tx.send(mapped).await.is_err() {
                             break;
@@ -216,28 +224,6 @@ fn model_error(error: dsgw_smpp::SubmitError) -> SubmitError {
         dsgw_smpp::SubmitError::Throttled => SubmitError::Throttled,
         dsgw_smpp::SubmitError::Ambiguous(detail) => SubmitError::Ambiguous(detail),
         dsgw_smpp::SubmitError::NotBound | _ => SubmitError::NotBound,
-    }
-}
-
-#[expect(
-    clippy::multiple_inherent_impl,
-    reason = "the submit_pdu helper is a separate inherent impl for readability"
-)]
-impl SmppTransport {
-    /// Submits one ready `submit_sm` and maps the outcome (todo 28).
-    ///
-    /// The outbound pipeline (todo 29) builds the PDU: the addressing
-    /// (§R4.9) and the segments (§R5.4) need the config.
-    ///
-    /// # Errors
-    ///
-    /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
-    #[inline]
-    pub async fn submit_pdu(&self, submit: SubmitSm) -> Result<SubmitReceipt, SubmitError> {
-        let receipt = self.session.submit(submit).await.map_err(model_error)?;
-        Ok(SubmitReceipt {
-            message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
-        })
     }
 }
 

@@ -1250,7 +1250,7 @@ impl DeliveryWorker {
             return;
         }
         let Ok(line) = record.line.parse::<LineId>() else {
-            tracing::error!(%id, line = %record.line, "inbound: row line unparseable, skipped");
+            tracing::error!(%id, line = %record.line, "inbound: row line unparsable, skipped");
             let now = self.time.now();
             let backoff_secs = i64::try_from(MAX_BACKOFF.as_secs()).unwrap_or(600_i64);
             let retry_at = now

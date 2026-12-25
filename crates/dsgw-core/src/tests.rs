@@ -4503,19 +4503,11 @@ impl PipelineFixture {
         let messenger = Arc::clone(&self.messenger);
         let paused: PausedDestinations = (*self.paused).clone();
         let clock = Arc::clone(&self.clock);
+        let dyn_messenger: Arc<dyn Messenger> = messenger;
+        let dyn_clock: Arc<dyn Clock> = clock;
         tokio::spawn(async move {
-            #[expect(
-                clippy::shadow_same,
-                reason = "the typed bindings are the async-move copies of the outer ones"
-            )]
-            let messenger: Arc<dyn Messenger> = messenger;
-            #[expect(
-                clippy::shadow_same,
-                reason = "the typed bindings are the async-move copies of the outer ones"
-            )]
-            let clock: Arc<dyn Clock> = clock;
             let _result =
-                DeliveryWorker::run(store, config, messenger, paused, clock, cancel).await;
+                DeliveryWorker::run(store, config, dyn_messenger, paused, dyn_clock, cancel).await;
         })
     }
 
@@ -4531,19 +4523,18 @@ impl PipelineFixture {
         let paused: PausedDestinations = (*self.paused).clone();
         let dlr_wake: DlrWake = (*self.dlr_wake).clone();
         let clock = Arc::clone(&self.clock);
+        let dyn_messenger: Arc<dyn Messenger> = messenger;
+        let dyn_clock: Arc<dyn Clock> = clock;
         tokio::spawn(async move {
-            #[expect(
-                clippy::shadow_same,
-                reason = "the typed bindings are the async-move copies of the outer ones"
-            )]
-            let messenger: Arc<dyn Messenger> = messenger;
-            #[expect(
-                clippy::shadow_same,
-                reason = "the typed bindings are the async-move copies of the outer ones"
-            )]
-            let clock: Arc<dyn Clock> = clock;
             let _result = InboundPipeline::run(
-                events, store, config, messenger, paused, dlr_wake, clock, cancel,
+                events,
+                store,
+                config,
+                dyn_messenger,
+                paused,
+                dlr_wake,
+                dyn_clock,
+                cancel,
             )
             .await;
         })
@@ -6386,10 +6377,10 @@ async fn pipeline_crash_recovery_redelivers() {
     drop(worker);
 }
 
-/// One unparseable row is skipped (logged, left `Stored`) while the others
+/// One unparsable row is skipped (logged, left `Stored`) while the others
 /// deliver: a bad row never stops the loop.
 #[tokio::test]
-async fn pipeline_unparseable_row_is_skipped_others_deliver() {
+async fn pipeline_unparsable_row_is_skipped_others_deliver() {
     let fixture = PipelineFixture::new();
     let good_delivering = Uuid::now_v7();
     let bad_row = Uuid::now_v7();
@@ -6518,7 +6509,7 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
     assert_eq!(
         state_of(bad_row),
         InboundState::Stored,
-        "the unparseable row stays Stored"
+        "the unparsable row stays Stored"
     );
     let bad = delivered_rows
         .iter()
@@ -6527,7 +6518,7 @@ async fn pipeline_unparseable_row_is_skipped_others_deliver() {
     let retry_at = bad.retry_at.unwrap_or_else(|| unreachable!());
     assert!(
         retry_at > bad.created_at,
-        "the unparseable row backs off by MAX_BACKOFF (retry_at {retry_at:?} > created_at {:?})",
+        "the unparsable row backs off by MAX_BACKOFF (retry_at {retry_at:?} > created_at {:?})",
         bad.created_at
     );
     let calls = fixture.messenger.calls();
