@@ -49,7 +49,7 @@ use core::str::FromStr as _;
 
 use crate::{
     config::{Dc0Alphabet, InboundLineResolution, LineId, TgUserId, ValidConfig},
-    messenger::{Messenger, TopicId},
+    messenger::Messenger,
     transport_smpp::session_state_name,
     model::{
         DestinationKey,
@@ -1242,10 +1242,33 @@ impl DeliveryWorker {
         let render = self.render(record, &line);
         // Forum: ensure the topic first (§R6.6).
         if destination.mode == ChatMode::Forum {
-            let _topic: Result<TopicId, DeliverError> = self
+            match self
                 .messenger
                 .ensure_topic(destination.chat_id, render.topic_name.clone())
-                .await;
+                .await
+            {
+                Ok(topic) => {
+                    let _map = self
+                        .store
+                        .send(StoreCommand::MapTgTopic {
+                            chat: destination.chat_id,
+                            topic_id: topic.get(),
+                            conversation: conversation_key(&record.line, &record.source),
+                        })
+                        .await;
+                }
+                Err(err) => {
+                    tracing::error!(
+                        line = line.as_str(),
+                        %id,
+                        %err,
+                        "inbound: ensure_topic failed, will retry",
+                    );
+                    let permanent = matches!(err, DeliverError::Permanent(_));
+                    self.mark_stored_with_backoff(id, &line, permanent).await;
+                    return;
+                }
+            }
         }
         let _mark = self
             .store
@@ -1298,35 +1321,7 @@ impl DeliveryWorker {
                 // loop goes on with the other rows (§R7.3, test (h)). The
                 // error detail is not logged: it may carry a request URL.
                 let permanent = matches!(err, DeliverError::Permanent(_));
-                let backoff = if permanent {
-                    // The SMS is kept: a person has to fix the cause (for
-                    // example the bot rights), so it is tried rarely.
-                    MAX_BACKOFF
-                } else {
-                    backoff_duration(self.next_attempt(id))
-                };
-                tracing::error!(
-                    line = line.as_str(),
-                    %id,
-                    permanent,
-                    backoff_secs = backoff.as_secs(),
-                    "inbound: delivery failed, will retry",
-                );
-                let now = self.time.now();
-                let backoff_secs = i64::try_from(backoff.as_secs()).unwrap_or(600_i64);
-                let retry_at = now
-                    .checked_add(SignedDuration::from_secs(backoff_secs))
-                    .unwrap_or(now);
-                let _stored = self
-                    .store
-                    .send(StoreCommand::MarkInbound {
-                        id,
-                        from: vec![InboundState::Delivering],
-                        to: InboundState::Stored,
-                        retry_at: Some(retry_at),
-                        tg_ids: Vec::new(),
-                    })
-                    .await;
+                self.mark_stored_with_backoff(id, &line, permanent).await;
             }
         }
     }
@@ -1337,6 +1332,43 @@ impl DeliveryWorker {
         let attempt = attempts.get(&id).copied().unwrap_or(0_u32).saturating_add(1_u32);
         let _previous: Option<u32> = attempts.insert(id, attempt);
         attempt
+    }
+
+    /// Marks the row `id` back to `Stored` carrying its retry backoff
+    /// (§R7.3). Used by both the `ensure_topic` and the `deliver` error
+    /// arms. Never waits here: the row carries its retry time, and the
+    /// loop goes on with the other rows. The error detail is not logged:
+    /// it may carry a request URL.
+    async fn mark_stored_with_backoff(&self, id: Uuid, line: &LineId, permanent: bool) {
+        let backoff = if permanent {
+            // The SMS is kept: a person has to fix the cause (for example
+            // the bot rights), so it is tried rarely.
+            MAX_BACKOFF
+        } else {
+            backoff_duration(self.next_attempt(id))
+        };
+        tracing::error!(
+            line = line.as_str(),
+            %id,
+            permanent,
+            backoff_secs = backoff.as_secs(),
+            "inbound: delivery failed, will retry",
+        );
+        let now = self.time.now();
+        let backoff_secs = i64::try_from(backoff.as_secs()).unwrap_or(600_i64);
+        let retry_at = now
+            .checked_add(SignedDuration::from_secs(backoff_secs))
+            .unwrap_or(now);
+        let _stored = self
+            .store
+            .send(StoreCommand::MarkInbound {
+                id,
+                from: vec![InboundState::Stored, InboundState::Delivering],
+                to: InboundState::Stored,
+                retry_at: Some(retry_at),
+                tg_ids: Vec::new(),
+            })
+            .await;
     }
 
     /// The conversation owner of `(line, source)`.

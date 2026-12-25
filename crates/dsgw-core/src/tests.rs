@@ -4668,6 +4668,28 @@ impl PipelineFixture {
         .await
         .unwrap_or_else(|_| unreachable!())
     }
+
+    /// Whether a `MapTgTopic` mapped a topic onto the conversation.
+    async fn topic_mapped(&self, chat: i64, topic_id: i32) -> bool {
+        let db = Arc::clone(self.handle.db());
+        let keyring = Arc::clone(self.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = db.begin_read().unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(dsgw_store::TG_TOPIC_MAP_TABLE)
+                .unwrap_or_else(|_| unreachable!());
+            let mut key = chat.to_le_bytes().to_vec();
+            key.extend_from_slice(&topic_id.to_le_bytes());
+            let blind = keyring.blind(b"tgtopic", &key);
+            table
+                .get(&blind[..])
+                .unwrap_or_else(|_| unreachable!())
+                .is_some()
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
 }
 
 /// The `StorePort` adapter over a `StoreHandle`.
@@ -4858,6 +4880,55 @@ async fn pipeline_ucs2_mo_delivers_once() {
         rendered.contains("Received: "),
         "the header must carry the receive time: {rendered}"
     );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (a2) A forum destination: `ensure_topic` runs before the delivery and
+/// the topic is mapped onto the conversation.
+#[tokio::test]
+async fn pipeline_forum_ensures_topic_before_delivery() {
+    let mut fixture = PipelineFixture::new();
+    // The owner's destination becomes a forum chat.
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must still deliver"
+    );
+    // `ensure_topic` runs before the delivery, on the forum chat.
+    let calls = fixture.messenger.calls();
+    let ensure = calls
+        .iter()
+        .position(|call| matches!(call, MessengerCall::EnsureTopic { .. }))
+        .unwrap_or_else(|| unreachable!("ensure_topic must be called"));
+    let deliver = calls
+        .iter()
+        .position(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .unwrap_or_else(|| unreachable!("deliver must be called"));
+    assert!(
+        ensure < deliver,
+        "ensure_topic must run before deliver: {calls:?}"
+    );
+    let MessengerCall::EnsureTopic { chat, .. } = &calls[ensure] else {
+        unreachable!("the call is an EnsureTopic");
+    };
+    assert_eq!(*chat, -100, "ensure_topic must use the forum chat");
+    // The topic is mapped onto the conversation.
+    let mapped = fixture.topic_mapped(-100, 0).await;
+    assert!(mapped, "MapTgTopic must map the topic onto the conversation");
     cancel.cancel();
     drop(pipeline);
     drop(worker);

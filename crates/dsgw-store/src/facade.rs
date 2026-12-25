@@ -21,8 +21,8 @@ pub use crate::{
     },
     sweep::default_sweep_policy,
     tables::{
-        INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
-        REASSEMBLY_TABLE,
+        CONVERSATIONS_TABLE, INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE,
+        QUARANTINE_TABLE, REASSEMBLY_TABLE, TG_TOPIC_MAP_TABLE,
     },
     writer::StoreWriter,
 };
