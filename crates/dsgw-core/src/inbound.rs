@@ -824,33 +824,10 @@ fn udh_seq_of(raw: &RawDeliver) -> Option<u16> {
 #[inline]
 fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
     let pdu = &raw.pdu;
-    // UDH: esm_class UDHI bit; the concat element is IEI 0x00 (5 octets:
-    // IEI, length, reference, total, sequence) or IEI 0x08 (6 octets: the
-    // reference is 16-bit).
     if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
-        && pdu.fields.short_message.len() >= 5
+        && let Some((_, Some(concat))) = parse_udh(&pdu.fields.short_message)
     {
-        let udh_bytes = &pdu.fields.short_message;
-        let (Some(&iei), Some(&r2), Some(&r3), Some(&r4), Some(&r5)) = (
-            udh_bytes.first(),
-            udh_bytes.get(2),
-            udh_bytes.get(3),
-            udh_bytes.get(4),
-            udh_bytes.get(5),
-        ) else {
-            return None;
-        };
-        return match iei {
-            0x00 if udh_bytes.len() >= 5 => {
-                Some((u16::from(r2), u16::from(r3), u16::from(r4)))
-            }
-            0x08 if udh_bytes.len() >= 6 => Some((
-                (u16::from(r2) << 8) | u16::from(r3),
-                u16::from(r4),
-                u16::from(r5),
-            )),
-            _ => None,
-        };
+        return Some(concat);
     }
     // SAR TLVs.
     let reference = pdu
@@ -873,31 +850,17 @@ fn udh_fields(raw: &RawDeliver) -> Option<(u16, u16, u16)> {
 /// Splits the UDH (or SAR) from the user data of a `deliver_sm`.
 #[inline]
 fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>) {
+    let short_message = &pdu.fields.short_message;
+    let mut user_data = short_message.to_vec();
     if dsgw_smpp_codec::esm_class_udhi(pdu.fields.esm_class)
-        && pdu.fields.short_message.len() >= 5
+        && let Some((stripped, concat)) = parse_udh(short_message)
     {
-        let udh = &pdu.fields.short_message;
-        let (Some(&iei), Some(&r2), Some(&r3), Some(&r4), Some(&r5)) = (
-            udh.first(),
-            udh.get(2),
-            udh.get(3),
-            udh.get(4),
-            udh.get(5),
-        ) else {
-            return (None, None, None, pdu.fields.short_message.to_vec());
-        };
-        let (reference, total, seq, skip) = match iei {
-            0x00 if udh.len() >= 5 => (u16::from(r2), u16::from(r3), u16::from(r4), 5_usize),
-            0x08 if udh.len() >= 6 => (
-                (u16::from(r2) << 8_u16) | u16::from(r3),
-                u16::from(r4),
-                u16::from(r5),
-                6_usize,
-            ),
-            _ => return (None, None, None, pdu.fields.short_message.to_vec()),
-        };
-        let rest = pdu.fields.short_message.split_at(skip).1.to_vec();
-        return (Some(reference), Some(total), Some(seq), rest);
+        // The header is never text: strip it with or without a
+        // concatenation element.
+        user_data = stripped;
+        if let Some((reference, total, seq)) = concat {
+            return (Some(reference), Some(total), Some(seq), user_data);
+        }
     }
     let reference = pdu.tlvs.iter().find_map(|tlv| tlv.sar_msg_ref_num().ok());
     let total = pdu
@@ -910,7 +873,48 @@ fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>
         .iter()
         .find_map(|tlv| tlv.sar_segment_seqnum().ok())
         .map(u16::from);
-    (reference, total, seq, pdu.fields.short_message.to_vec())
+    (reference, total, seq, user_data)
+}
+
+/// Splits a `short_message` with the UDHI bit into the user data and the
+/// `(reference, total, seq)` of its concatenation element, if it has one.
+///
+/// The first octet is the UDHL (the header length in octets, excluding
+/// itself): the header is `UDHL + 1` octets and the user data follows it
+/// (TS 23.040 section 9.2.3.24). `None` when the header is truncated.
+#[inline]
+fn parse_udh(short_message: &[u8]) -> Option<(Vec<u8>, Option<(u16, u16, u16)>)> {
+    let udhl = *short_message.first()?;
+    let header_len = usize::from(udhl).checked_add(1_usize)?;
+    let (header, user_data) = short_message.split_at_checked(header_len)?;
+    let (_, elements) = header.split_at_checked(1_usize)?;
+    Some((user_data.to_vec(), find_concat(elements)))
+}
+
+/// Finds the first concatenation element (IEI `0x00` or `0x08`) in the
+/// `IEI, length, data` elements of a UDH; [`dsgw_sms::parse`] parses it.
+#[inline]
+fn find_concat(elements: &[u8]) -> Option<(u16, u16, u16)> {
+    let mut cursor = elements;
+    while let [iei, data_len, rest @ ..] = cursor {
+        if matches!(*iei, dsgw_sms::IEI_CONCAT_8BIT | dsgw_sms::IEI_CONCAT_16BIT) {
+            return dsgw_sms::parse(cursor).ok().map(|udh| concat_fields(&udh));
+        }
+        cursor = rest.split_at_checked(usize::from(*data_len))?.1;
+    }
+    None
+}
+
+/// The `(reference, total, seq)` of a parsed concatenation element.
+#[must_use]
+#[inline]
+fn concat_fields(udh: &dsgw_sms::Udh) -> (u16, u16, u16) {
+    let reference = match udh.concat.reference {
+        dsgw_sms::ConcatRef::Eight(reference) => u16::from(reference),
+        dsgw_sms::ConcatRef::Sixteen(reference) => reference,
+        _ => 0_u16,
+    };
+    (reference, u16::from(udh.concat.total), u16::from(udh.concat.sequence))
 }
 
 /// The receipt state from the `message_state` TLV (§R4.12, Table 4-50).

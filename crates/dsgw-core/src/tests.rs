@@ -4689,9 +4689,27 @@ fn gsm7(text: &str) -> Vec<u8> {
     text.chars().map(|ch| u8::try_from(u32::from(ch)).unwrap_or(0_u8)).collect()
 }
 
-/// Builds the 8-bit UDH concat element (IEI 0x00).
+/// Builds the 8-bit UDH concat element (IEI 0x00) behind the UDHL octet.
 fn udh8(reference: u8, total: u8, sequence: u8) -> Vec<u8> {
-    vec![0x00_u8, 0x03_u8, reference, total, sequence]
+    // UDHL 0x05: the header is 6 octets (UDHL + 1), the concat element is
+    // IEI 0x00, length 3, reference, total, sequence.
+    vec![0x05_u8, 0x00_u8, 0x03_u8, reference, total, sequence]
+}
+
+/// Builds the 16-bit UDH concat element (IEI 0x08) behind the UDHL octet.
+fn udh16(reference: u16, total: u8, sequence: u8) -> Vec<u8> {
+    // UDHL 0x06: the header is 7 octets (UDHL + 1), the concat element is
+    // IEI 0x08, length 4, reference (big-endian), total, sequence.
+    let reference = reference.to_be_bytes();
+    vec![
+        0x06_u8,
+        0x08_u8,
+        0x04_u8,
+        reference[0],
+        reference[1],
+        total,
+        sequence,
+    ]
 }
 
 /// Builds a `TransportEvent::Deliver` from a `deliver_sm` command.
@@ -4857,7 +4875,7 @@ async fn pipeline_concatenated_out_of_order() {
             .unwrap_or_else(|_| unreachable!());
     }
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().any(|row| row.state == InboundState::Delivered)
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
     })
     .await;
     if rows.is_empty() {
@@ -4978,6 +4996,149 @@ async fn pipeline_reassembly_timeout_partial() {
     cancel.cancel();
     drop(pipeline);
     drop(worker);
+}
+
+/// (d2) A 16-bit UDH (IEI 0x08) reassembles like the 8-bit form.
+#[tokio::test]
+async fn pipeline_concatenated_udh16() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for (sequence, text) in [(1_u8, "part1"), (2_u8, "part2")] {
+        let mut user_data = udh16(0x0102, 2, sequence);
+        user_data.extend_from_slice(&gsm7(text));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver { render, .. } = delivers[0] else {
+        unreachable!("the call is a Deliver");
+    };
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains("part1part2"),
+        "the complete text must be delivered: {rendered}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (d3) A foreign information element before the concat element: the
+/// concat element is found and the user data is the octets after the
+/// whole header.
+#[tokio::test]
+async fn pipeline_concatenated_foreign_first_iei() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for (sequence, text) in [(1_u8, "part1"), (2_u8, "part2")] {
+        // UDHL 0x08: the header is 9 octets (UDHL + 1): a user-defined
+        // element (IEI 0x04, length 1, data 0x00) followed by the 8-bit
+        // concat element (IEI 0x00, length 3, reference, total, sequence).
+        let mut user_data = vec![
+            0x08_u8,
+            0x04_u8,
+            0x01_u8,
+            0x00_u8,
+            0x00_u8,
+            0x03_u8,
+            0x2A_u8,
+            0x02_u8,
+            sequence,
+        ];
+        user_data.extend_from_slice(&gsm7(text));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::Deliver { .. }))
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver { render, .. } = delivers[0] else {
+        unreachable!("the call is a Deliver");
+    };
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains("part1part2"),
+        "the complete text must be delivered: {rendered}"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// (d4) A UDH without a concatenation element (application ports, IEI
+/// 0x05): the header is stripped, the text arrives clean.
+#[tokio::test]
+async fn pipeline_udh_without_concat_is_stripped() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    // UDHL 0x06, IEI 0x05, length 4, destination and source port.
+    let mut user_data = vec![
+        0x06_u8, 0x05_u8, 0x04_u8, 0x0B_u8, 0x84_u8, 0x23_u8, 0xF0_u8,
+    ];
+    user_data.extend_from_slice(&gsm7("Hello"));
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            user_data,
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(rows[0].text, "Hello", "the header must not leak into the text");
+    cancel.cancel();
+    drop(pipeline);
 }
 
 /// (e) An undecodable PDU: a quarantine row, ack OK, the owner notice.
@@ -5271,7 +5432,7 @@ async fn pipeline_isolation_two_lines() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, |rows| {
-        rows.iter().any(|row| row.state == InboundState::Delivered)
+        rows.iter().filter(|row| row.state == InboundState::Delivered).count() == 1
     })
     .await;
     assert_eq!(rows.len(), 1, "one row must exist");
