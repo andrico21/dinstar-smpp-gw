@@ -1286,13 +1286,13 @@ impl DeliveryWorker {
                 true
             }
             Err(err) => {
+                let permanent = matches!(err, DeliverError::Permanent(_));
                 tracing::error!(
                     line = line.as_str(),
                     %id,
-                    %err,
+                    permanent,
                     "inbound: ensure_topic failed, will retry",
                 );
-                let permanent = matches!(err, DeliverError::Permanent(_));
                 self.mark_stored_with_backoff(id, line, permanent).await;
                 false
             }
