@@ -5908,6 +5908,22 @@ fn pipeline_decode_user_data_table() {
     ));
 }
 
+/// `decode_user_data` unpacks packed GSM 7-bit user data (todo 28 tail).
+#[test]
+fn gsm7_packed_decodes() {
+    let packed = dsgw_sms::pack(&gsm7("Hello"), 0);
+    assert_eq!(
+        decode_user_data(0x00, Dc0Alphabet::Gsm7Packed, &packed),
+        Decoded::Text("Hello".to_owned()),
+        "packed GSM7 must decode to the original text"
+    );
+    assert_ne!(
+        decode_user_data(0x00, Dc0Alphabet::Gsm7Unpacked, &packed),
+        Decoded::Text("Hello".to_owned()),
+        "the same bytes must not decode as unpacked"
+    );
+}
+
 /// `resolve_line` covers the three decision-0001 methods (todo 28).
 #[test]
 fn pipeline_resolve_line_methods() {

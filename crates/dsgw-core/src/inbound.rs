@@ -30,7 +30,10 @@ use dsgw_smpp_codec::{
     Command, CommandId, CommandStatus, DeliverSm, EncodeOptions, Header, KnownCommand, KnownStatus,
     Pdu, esm_message_type,
 };
-use dsgw_sms::{SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be, sanitize_for_telegram};
+use dsgw_sms::{
+    SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be, sanitize_for_telegram,
+    unpack,
+};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
     InboundState, ReceiptRecord, ReceiptState, StoreError, StoreHandle,
@@ -255,6 +258,23 @@ impl Decoded {
     }
 }
 
+/// Decodes GSM 7-bit user data under the DC0 alphabet hint: unpacked bytes
+/// are decoded directly; packed bytes are unpacked into septets first.
+fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
+    match dc0 {
+        Dc0Alphabet::Gsm7Unpacked => Decoded::Text(decode_unpacked(user_data)),
+        Dc0Alphabet::Gsm7Packed => {
+            let septet_count = user_data.len() * 8 / 7;
+            let fill_bits = u32::try_from((user_data.len() * 8) % 7).unwrap_or(0);
+            match unpack(user_data, fill_bits, septet_count) {
+                Some(septets) => Decoded::Text(decode_unpacked(&septets)),
+                None => Decoded::Unsupported(0, user_data.len()),
+            }
+        }
+        Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
+    }
+}
+
 /// Decodes the user data of an inbound PDU under its `data_coding`
 /// (§R4.10, S5 section 4.7.7 Table 4-46).
 ///
@@ -267,9 +287,7 @@ pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> 
     let len = user_data.len();
     match data_coding {
         0x00 => match dc0 {
-            Dc0Alphabet::Gsm7Unpacked | Dc0Alphabet::Gsm7Packed => {
-                Decoded::Text(decode_unpacked(user_data))
-            }
+            Dc0Alphabet::Gsm7Unpacked | Dc0Alphabet::Gsm7Packed => decode_gsm7(user_data, dc0),
             Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
         },
         0x01 => Decoded::Text(decode_ia5(user_data)),
@@ -282,10 +300,10 @@ pub fn decode_user_data(data_coding: u8, dc0: Dc0Alphabet, user_data: &[u8]) -> 
         0x05..=0x07 | 0x09..=0x0E | 0x10..=0xBF | 0x0F => {
             Decoded::Unsupported(data_coding, len)
         }
-        0xC0..=0xDF => Decoded::Text(decode_unpacked(user_data)),
+        0xC0..=0xDF => decode_gsm7(user_data, dc0),
         0xF0..=0xFF => {
             if data_coding & 0x04 == 0 {
-                Decoded::Text(decode_unpacked(user_data))
+                decode_gsm7(user_data, dc0)
             } else {
                 Decoded::Binary(len)
             }
