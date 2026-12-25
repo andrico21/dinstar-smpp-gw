@@ -6817,6 +6817,24 @@ fn gsm7_packed_decodes() {
         "the same bytes must not decode as unpacked"
     );
 }
+/// Packed GSM 7-bit round-trips for every septet-boundary length (todo 28).
+#[test]
+fn gsm7_packed_round_trips_lengths() {
+    for text in ["A", "Hello", "12345", "123456", "1234567", "12345678", "123456789", "1234567890123456"] {
+        let packed = dsgw_sms::pack(&gsm7(text), 0);
+        let septets = dsgw_sms::septet_len(text).unwrap_or(text.len());
+        let decoded_count = (packed.len() * 8).div_euclid(7);
+        let mut expected = text.to_owned();
+        if decoded_count * 7 > septets * 7 {
+            expected.push('@');
+        }
+        assert_eq!(
+            decode_user_data(0x00, Dc0Alphabet::Gsm7Packed, &packed),
+            Decoded::Text(expected),
+            "packed GSM7 must decode to the original text for {text:?}"
+        );
+    }
+}
 
 /// `resolve_line` covers the three decision-0001 methods (todo 28).
 #[test]

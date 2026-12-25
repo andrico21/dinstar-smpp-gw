@@ -266,8 +266,9 @@ fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
         Dc0Alphabet::Gsm7Packed => {
             let bits = user_data.len().saturating_mul(8);
             let septet_count = bits.div_euclid(7);
-            let fill_bits = u32::try_from(bits.rem_euclid(7)).unwrap_or(0_u32);
-            unpack(user_data, fill_bits, septet_count).map_or(
+            // The fill bits are padding before the first septet; they are
+            // zero for a message without a UDH.
+            unpack(user_data, 0_u32, septet_count).map_or(
                 Decoded::Unsupported(0, user_data.len()),
                 |septets| Decoded::Text(decode_unpacked(&septets)),
             )
