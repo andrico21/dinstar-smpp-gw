@@ -261,9 +261,13 @@ impl Decoded {
 
 /// Decodes GSM 7-bit user data under the DC0 alphabet hint: unpacked bytes
 /// are decoded directly; packed bytes are unpacked into septets first.
+///
+/// The `latin1` setting is handled by the caller for `data_coding` `0x00` only.
 fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
     match dc0 {
-        Dc0Alphabet::Gsm7Unpacked => Decoded::Text(decode_unpacked(user_data)),
+        Dc0Alphabet::Gsm7Unpacked | Dc0Alphabet::Latin1 => {
+            Decoded::Text(decode_unpacked(user_data))
+        }
         Dc0Alphabet::Gsm7Packed => {
             let bits = user_data.len().saturating_mul(8);
             let septet_count = bits.div_euclid(7);
@@ -274,7 +278,6 @@ fn decode_gsm7(user_data: &[u8], dc0: Dc0Alphabet) -> Decoded {
                     Decoded::Text(decode_unpacked(&septets))
                 })
         }
-        Dc0Alphabet::Latin1 => Decoded::Text(decode_latin1(user_data)),
     }
 }
 

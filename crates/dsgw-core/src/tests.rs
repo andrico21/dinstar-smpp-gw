@@ -6738,6 +6738,52 @@ fn pipeline_data_coding_table() {
     );
 }
 
+/// Pins that the GSM classes (dc 0xC0-0xDF and 0xF0-0xFF with bit 2 clear)
+/// ignore the `dc0_alphabet = latin1` setting and decode as unpacked GSM 7-bit.
+#[test]
+fn pipeline_gsm_classes_ignore_latin1() {
+    assert_eq!(
+        decode_user_data(0xC1, Dc0Alphabet::Latin1, &[0x00_u8, 0x41_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xC1 with latin1 setting decodes as unpacked GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xC1, Dc0Alphabet::Gsm7Unpacked, &[0x00_u8, 0x41_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xC1 with gsm7 unpacked decodes as GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xC1, Dc0Alphabet::Gsm7Packed, &[0x80_u8, 0x20_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xC1 with gsm7 packed decodes as GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xF0, Dc0Alphabet::Latin1, &[0x00_u8, 0x41_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xF0 with latin1 setting decodes as unpacked GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xF0, Dc0Alphabet::Gsm7Unpacked, &[0x00_u8, 0x41_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xF0 with gsm7 unpacked decodes as GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0xF0, Dc0Alphabet::Gsm7Packed, &[0x80_u8, 0x20_u8]),
+        Decoded::Text("@A".to_owned()),
+        "dc 0xF0 with gsm7 packed decodes as GSM7"
+    );
+    assert_eq!(
+        decode_user_data(0x00, Dc0Alphabet::Latin1, &[0x24_u8]),
+        Decoded::Text("$".to_owned()),
+        "dc 0x00 with latin1 setting decodes as Latin-1"
+    );
+    assert_eq!(
+        decode_user_data(0x00, Dc0Alphabet::Gsm7Unpacked, &[0x24_u8]),
+        Decoded::Text("\u{A4}".to_owned()),
+        "dc 0x00 with gsm7 unpacked decodes as GSM7"
+    );
+}
+
 /// (m) esm_class 0x08 (SME ack): acked, nothing delivered; esm_class 0x20:
 /// stored as an EnRoute receipt.
 #[tokio::test]
