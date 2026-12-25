@@ -5685,6 +5685,272 @@ async fn pipeline_reassembly_timeout_partial() {
     drop(worker);
 }
 
+/// Pins the §R6.6 direct-mode header: `SMS | <label> (port <n>)`,
+/// `From: <sender>`, `Received: <time>`, an empty line and the text.
+#[tokio::test]
+async fn pipeline_direct_text_is_exact() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    let time = format_received(rows[0].created_at, &fixture.config.display_time_zone);
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    assert_eq!(delivers.len(), 1, "exactly one deliver call");
+    let MessengerCall::Deliver {
+        destination: _,
+        render,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    let expected =
+        format!("SMS | Personal SIM (port 0)\nFrom: 56982337484\nReceived: {time}\n\nHello");
+    assert_eq!(
+        render.text.expose_for_delivery(),
+        expected,
+        "the direct-mode text must be exact"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// Pins the §R6.6 forum-mode header: only `Received: <time>`, an empty line
+/// and the text (the topic already names the sender), and the `EnsureTopic`
+/// call carries the sender as the topic name.
+#[tokio::test]
+async fn pipeline_forum_text_is_exact() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    let time = format_received(rows[0].created_at, &fixture.config.display_time_zone);
+    let calls = fixture.messenger.calls();
+    let ensure = calls
+        .iter()
+        .position(|call| matches!(call, MessengerCall::EnsureTopic { chat: _, name: _ }))
+        .unwrap_or_else(|| unreachable!("ensure_topic must be called"));
+    let MessengerCall::EnsureTopic { chat, name } = &calls[ensure] else {
+        unreachable!("the call is an EnsureTopic");
+    };
+    assert_eq!(*chat, -100, "ensure_topic must use the forum chat");
+    assert_eq!(name, "56982337484", "the topic is the sender");
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    assert_eq!(delivers.len(), 1, "exactly one deliver call");
+    let MessengerCall::Deliver {
+        destination: _,
+        render,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    let expected = format!("Received: {time}\n\nHello");
+    assert_eq!(
+        render.text.expose_for_delivery(),
+        expected,
+        "the forum-mode text must be exact"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+type RowSummary<'row> = (&'row str, &'row str, InboundState, Option<(u32, u32)>);
+
+/// Pins the §R6.6 forum-mode header of a partial: `Received: <time>`, the
+/// `[segments missing: k/n]` line, an empty line and the joined text.
+#[tokio::test(start_paused = true)]
+async fn pipeline_forum_partial_text_is_exact() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for sequence in [1_u8, 2_u8] {
+        let mut user_data = udh8(0x2A, 3, sequence);
+        user_data.extend_from_slice(&gsm7(&format!("part{sequence}")));
+        events_tx
+            .send(deliver_event(deliver_command(
+                u32::from(sequence),
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                &user_data,
+                Vec::new(),
+            )))
+            .await
+            .unwrap_or_else(|_| unreachable!());
+    }
+    let mut parts = Vec::new();
+    for _ in 0..100 {
+        parts = fixture.reassembly_parts().await;
+        if parts.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        parts.len(),
+        2,
+        "both parts must be stored before the timeout"
+    );
+    let deadline = fixture.clock.now() + Duration::from_secs(601);
+    fixture.clock.sleep(deadline);
+    let ticker_cancel = CancellationToken::new();
+    let ticker_port = fixture.port();
+    let ticker_time = fixture.time_source();
+    let ticker_config = Arc::new(fixture.config.clone());
+    let ticker_cancel_inner = ticker_cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            ticker_port,
+            ticker_time,
+            Duration::from_secs(600),
+            Duration::from_secs(1),
+            ticker_config,
+            ticker_cancel_inner,
+        )
+        .await;
+    });
+    let mut rows = Vec::new();
+    for _ in 0..50 {
+        rows = fixture.inbound_rows().await;
+        if rows.iter().any(|row| row.segments_missing.is_some()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let partial_row = rows
+        .iter()
+        .find(|row| row.segments_missing.is_some())
+        .cloned();
+    let Some(partial) = partial_row else {
+        let reassembly = fixture.reassembly_parts().await;
+        panic!("a partial row must exist; reassembly: {reassembly:?}; rows: {rows:?}");
+    };
+    assert_eq!(
+        partial.segments_missing,
+        Some((1_u32, 3_u32)),
+        "the missing marker must be 1/3"
+    );
+    let mut delivered = fixture.messenger.calls();
+    for _ in 0..100 {
+        if delivered.iter().any(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        }) {
+            break;
+        }
+        // The writer thread and the store's `spawn_blocking` reads run in
+        // real time while the test clock is paused: a purely virtual wait
+        // can complete before the worker's real store round-trips finish.
+        // Give them real time, and advance the virtual clock so the worker
+        // keeps ticking.
+        let _grace = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(20));
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        delivered = fixture.messenger.calls();
+    }
+    let time = format_received(partial.created_at, &fixture.config.display_time_zone);
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    let dump = fixture.inbound_rows().await;
+    let summary: Vec<RowSummary<'_>> = dump
+        .iter()
+        .map(|row| {
+            (
+                row.line.as_str(),
+                row.source.as_str(),
+                row.state,
+                row.segments_missing,
+            )
+        })
+        .collect();
+    assert_eq!(
+        delivers.len(),
+        1,
+        "exactly one deliver call; rows: {summary:?}; calls: {calls:?}"
+    );
+    let MessengerCall::Deliver {
+        destination: _,
+        render,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    let expected = format!("Received: {time}\n[segments missing: 1/3]\n\npart1part2");
+    assert_eq!(
+        render.text.expose_for_delivery(),
+        expected,
+        "the forum partial text must be exact"
+    );
+    ticker_cancel.cancel();
+    drop(ticker);
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
 /// (d2) A 16-bit UDH (IEI 0x08) reassembles like the 8-bit form.
 #[tokio::test]
 async fn pipeline_concatenated_udh16() {

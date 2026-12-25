@@ -1338,7 +1338,7 @@ impl DeliveryWorker {
             return;
         }
         // Render (§R6.6, §R5.7).
-        let render = self.render(record, &line);
+        let render = self.render(record, &line, destination.mode);
         // Forum: ensure the topic first (§R6.6).
         if destination.mode == ChatMode::Forum
             && !self
@@ -1557,15 +1557,19 @@ impl DeliveryWorker {
 
     /// Renders one inbound row (§R6.6, §R5.7).
     #[inline]
-    fn render(&self, record: &InboundRecord, line: &LineId) -> InboundRender {
+    fn render(&self, record: &InboundRecord, line: &LineId, mode: ChatMode) -> InboundRender {
         let line_config = self.config.line(line);
         let label = line_config.map_or("", |found| found.label.as_str());
         let port = line_config.map_or(0_u32, |found| found.port.get());
         let sender = record.source.clone();
         let received = format_received(record.created_at, &self.config.display_time_zone);
         let sanitized = sanitize_for_telegram(&record.text);
-        let mut header =
-            format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n");
+        let mut header = match mode {
+            ChatMode::Direct => {
+                format!("SMS | {label} (port {port})\nFrom: {sender}\nReceived: {received}\n")
+            }
+            ChatMode::Forum => format!("Received: {received}\n"),
+        };
         if let Some((missing, total)) = record.segments_missing {
             let _written =
                 header.write_fmt(format_args!("[segments missing: {missing}/{total}]\n"));
