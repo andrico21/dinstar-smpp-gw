@@ -1361,6 +1361,22 @@ impl DeliveryWorker {
             .await
         {
             Ok(ids) => {
+                // The mapping is stored BEFORE the row is Delivered: a crash
+                // in between would lose the mapping, so a reply could never
+                // find its number. If the map fails, log it (id only) and
+                // still mark the row Delivered, or the SMS would be
+                // delivered twice.
+                let map_result = self
+                    .store
+                    .send(StoreCommand::MapTgMessage {
+                        chat: ids.chat_id,
+                        msg_id: i64::from(ids.message_id),
+                        conversation: conversation_key(&record.line, &record.source),
+                    })
+                    .await;
+                if map_result.is_err() {
+                    tracing::error!(%id, "inbound: tg message map failed");
+                }
                 let _delivered = self
                     .store
                     .send(StoreCommand::MarkInbound {
@@ -1369,14 +1385,6 @@ impl DeliveryWorker {
                         to: InboundState::Delivered,
                         retry_at: None,
                         tg_ids: vec![i64::from(ids.message_id)],
-                    })
-                    .await;
-                let _map = self
-                    .store
-                    .send(StoreCommand::MapTgMessage {
-                        chat: ids.chat_id,
-                        msg_id: i64::from(ids.message_id),
-                        conversation: conversation_key(&record.line, &record.source),
                     })
                     .await;
                 if !history_opt_in {
