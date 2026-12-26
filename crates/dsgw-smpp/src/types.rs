@@ -65,7 +65,7 @@ pub struct SubmitOk {
 }
 
 /// One outbound PDU plus the TLV encoding rule of the current negotiation
-/// state (§R4.1). The writer task owns the write half and encodes every
+/// state (§R4.1). The connection loop owns the stream and encodes every
 /// [`Outbound`] it receives.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -74,6 +74,8 @@ pub(crate) struct Outbound {
     pub command: Command,
     /// Whether the peer negotiated TLV support (§R4.1).
     pub tlvs_allowed: bool,
+    /// The number of the connection the PDU belongs to.
+    pub connection: u64,
 }
 
 /// The acknowledgement handle of one inbound PDU (plan §R4.13).
@@ -108,18 +110,22 @@ struct AckerState {
     command_id: CommandId,
     /// Whether the peer negotiated TLV support (§R4.1).
     tlvs_allowed: bool,
+    /// The number of the connection the PDU belongs to.
+    connection: u64,
     /// Whether a response was already sent (the drop is then a no-op).
     acked: AtomicBool,
 }
 
 impl Acker {
-    /// Builds an [`Acker`] over `writer` for the PDU `command`.
+    /// Builds an [`Acker`] over `writer` for the PDU `command` of the
+    /// connection `connection`.
     #[must_use]
     #[inline]
     pub(crate) fn new(
         writer: mpsc::Sender<Outbound>,
         command: &Command,
         tlvs_allowed: bool,
+        connection: u64,
     ) -> Self {
         Self {
             state: Arc::new(AckerState {
@@ -127,6 +133,7 @@ impl Acker {
                 sequence: command.header.sequence_number,
                 command_id: command.header.command_id,
                 tlvs_allowed,
+                connection,
                 acked: AtomicBool::new(false),
             }),
         }
@@ -170,6 +177,7 @@ impl AckerState {
         let send = self.writer.try_send(Outbound {
             command,
             tlvs_allowed: self.tlvs_allowed,
+            connection: self.connection,
         });
         if send.is_err() {
             tracing::warn!("smpp: a response could not be queued, the MC will send the PDU again");

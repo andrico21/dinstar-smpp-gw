@@ -2,26 +2,22 @@
 //!
 //! # Overview
 //!
-//! The session is one reader task and one writer task per connection, plus
+//! The session is one task per session that owns the stream, plus
 //! the window semaphore, per-request response timeouts, the idle
 //! `enquire_link` timer, the equal-jitter reconnect backoff, the throttle
 //! pause and the graceful stop.
 //!
-//! # Writer task
+//! # Connection task
 //!
-//! The writer task owns the write half and the bounded queue (capacity 64)
+//! The connection task owns the stream and the bounded queue (capacity 64)
 //! shared by requests and responses. It connects, writes every
-//! [`Outbound`] it receives, and exits when the session cancels its token.
-//!
-//! # Reader task
-//!
-//! The reader task decodes every PDU, dispatches responses by sequence
-//! number to the oneshot of the pending request, answers inline PDUs
-//! (`enquire_link` -> `enquire_link_resp`, `unbind` -> `unbind_resp` then
-//! close) and emits `deliver_sm`/`data_sm` as [`SessionEvent::Deliver`].
-//! The task that owns the bound connection runs the graceful stop itself:
-//! it drains the in-flight submits, writes the final `unbind` and waits for
-//! the `unbind_resp`.
+//! [`Outbound`] it receives, decodes every PDU, dispatches responses by
+//! sequence number to the oneshot of the pending request, answers inline
+//! PDUs (`enquire_link` -> `enquire_link_resp`, `unbind` -> `unbind_resp`
+//! then close) and emits `deliver_sm`/`data_sm` as
+//! [`SessionEvent::Deliver`]. The task that owns the bound connection runs
+//! the graceful stop itself: it drains the in-flight submits, writes the
+//! final `unbind` and waits for the `unbind_resp`.
 //!
 //! # Policies
 //!
@@ -250,6 +246,8 @@ struct SessionShared {
     /// The interface version of the next bind attempt (§R4.1): `auto`
     /// starts at 0x50 and falls back to 0x34 after a failed bind.
     auto_version: AtomicU32,
+    /// The window semaphore: the maximum outstanding requests (§R4.8).
+    window: Arc<Semaphore>,
     /// The number of the current connection, 0 before the first one.
     connection: AtomicU64,
 }
@@ -516,47 +514,31 @@ impl Session {
             metrics: config.metrics.clone(),
             line: config.line.clone(),
             auto_version: AtomicU32::new(u32::from(config.interface_version)),
+            window: Arc::new(Semaphore::new(
+                usize::try_from(config.window).unwrap_or(1_usize),
+            )),
             connection: AtomicU64::new(0),
         });
-        let window = Arc::new(Semaphore::new(
-            usize::try_from(config.window).unwrap_or(1_usize),
-        ));
         let handle = SessionHandle {
             shared: Arc::clone(&shared),
             submit_tx,
         };
 
-        // The writer task: owns the write half and the bounded queue. It
-        // exits when the session's cancel token fires (the graceful stop
-        // runs on the bound connection itself and writes the final `unbind`
-        // there).
-        let writer_shared = Arc::clone(&shared);
-        let writer_connector = Arc::clone(connector);
-        let reader_connector = Arc::clone(connector);
-        let writer_config = config.clone();
-        let writer_cancel = cancel.clone();
-        let _writer_task = tokio::spawn(async move {
-            writer_loop(
-                writer_rx,
-                writer_shared,
-                writer_connector,
-                writer_config,
-                writer_cancel,
-            )
-            .await;
-        });
-
-        // The reader task: FramedRead over the codec, dispatch by sequence.
+        // The connection task: FramedRead over the codec, dispatch by
+        // sequence. It owns the stream and writes every queued `Outbound`
+        // (the graceful stop runs on the bound connection itself and writes
+        // the final `unbind` there).
         let reader_shared = Arc::clone(&shared);
+        let reader_connector = Arc::clone(connector);
         let _reader_task = tokio::spawn(async move {
             reader_loop(
                 reader_shared,
                 reader_connector,
                 config,
                 jitter,
-                window,
                 cancel,
                 submit_rx,
+                writer_rx,
             )
             .await;
         });
@@ -565,90 +547,29 @@ impl Session {
     }
 }
 
-/// The writer task (plan §R4.8): owns the write half; requests and
-/// responses share the bounded queue (capacity 64).
+/// Writes one queued response on the running connection.
 ///
-/// The task connects, writes every [`Outbound`] it receives, and exits when
-/// the session's cancel token fires.
-async fn writer_loop(
-    mut writer_rx: mpsc::Receiver<Outbound>,
-    _shared: Arc<SessionShared>,
-    connector: Arc<dyn Connector>,
-    _config: SessionConfig,
-    cancel: CancellationToken,
-) {
-    let mut stream: Option<BoxedStream> = None;
-    loop {
-        // The graceful stop: the session cancels its token. The `select!`
-        // races the queue's `recv()` against the cancel, so a cancel that
-        // fires before the `recv()` would drop a queued `Outbound`. The
-        // cancel arm therefore drains the queue before exiting: every
-        // queued `Outbound` is written before the task exits.
-        let received = tokio::select! {
-            received = writer_rx.recv() => received,
-            () = cancel.cancelled() => {
-                // Drain the queue: write every queued frame before exiting.
-                while let Ok(queued) = writer_rx.try_recv() {
-                    if stream.is_none() {
-                        let Ok(connected) = connector.connect().await else {
-                            continue;
-                        };
-                        stream = Some(connected);
-                    }
-                    let Some(connected) = stream.as_mut() else {
-                        continue;
-                    };
-                    let _written = write_outbound(connected, &queued).await;
-                }
-                break;
-            }
-        };
-        let Some(outbound) = received else {
-            // The queue closed: the session is stopping.
-            break;
-        };
-        if stream.is_none() {
-            let Ok(connected) = connector.connect().await else {
-                continue;
-            };
-            stream = Some(connected);
-        }
-        let Some(connected) = stream.as_mut() else {
-            continue;
-        };
-        let written = write_outbound(connected, &outbound).await;
-        if !written {
-            // The transport failed (the peer closed): drop the stream so the
-            // next iteration reconnects instead of spinning on a dead pipe.
-            let _dropped = stream.take();
-        }
+/// A response of an old connection is dropped (that connection is gone,
+/// the MC sends the PDU again). Returns `false` when the transport failed
+/// (the peer closed).
+async fn write_response(
+    framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
+    outbound: &Outbound,
+    connection: u64,
+) -> bool {
+    if outbound.connection != connection {
+        tracing::debug!("smpp: a response of an old connection is dropped");
+        return true;
     }
-}
-
-/// Writes one outbound frame (encode, write, flush) over `connected`.
-///
-/// Returns `false` when the transport failed (the peer closed).
-async fn write_outbound(connected: &mut BoxedStream, outbound: &Outbound) -> bool {
-    let options = if outbound.tlvs_allowed {
-        EncodeOptions::tlvs()
-    } else {
-        EncodeOptions::no_tlvs()
-    };
-    let frame = encode_outbound(&outbound.command, options);
-    let write = connected.write_all(&frame).await;
-    let flush = connected.flush().await;
-    write.is_ok() && flush.is_ok()
-}
-
-/// Encodes `command` into its wire frame.
-///
-/// `encode_pdu` writes the header's `command_length` verbatim and then
-/// verifies it against the written frame, so the length is computed by a
-/// probe encode (declared length 0) and patched into the real command.
-fn encode_outbound(command: &Command, options: EncodeOptions) -> Bytes {
-    let mut out = BytesMut::new();
-    let _encode = encode_pdu_with_length(command, &mut out, options);
-    out.freeze()
+    let written = write_command(framed, &outbound.command, outbound.tlvs_allowed).await;
+    match written {
+        Written::Yes => true,
+        Written::NotEncodable => {
+            tracing::error!("smpp: a PDU could not be encoded");
+            true
+        }
+        Written::Broken => false,
+    }
 }
 
 /// The outcome of one [`write_command`]: the frame was written, the PDU
@@ -709,12 +630,14 @@ enum ConnectionOutcome {
 /// written on the bound connection itself, the in-flight submits are
 /// awaited during the grace, and the `unbind_resp` ends the stop.
 // cancel-safe: the stop is idempotent; a cancelled stop leaves the session
-// unbound and the writer task parked on its queue.
+// unbound and the connection task parked on its queue.
 async fn graceful_stop(
     shared: &Arc<SessionShared>,
     config: &SessionConfig,
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     tlvs_allowed: bool,
+    connection: u64,
+    writer_rx: &mut mpsc::Receiver<Outbound>,
 ) {
     shared.set_state(SessionState::Unbinding);
     // Phase 1: wait up to `shutdown_grace` for the in-flight responses
@@ -736,11 +659,24 @@ async fn graceful_stop(
             frame = framed.next() => {
                 let stop = match frame {
                     Some(Ok(command)) => {
-                        dispatch(shared, config, framed, command, tlvs_allowed).await
+                        dispatch(shared, config, framed, command, tlvs_allowed, connection).await
                     }
                     Some(Err(_)) | None => true,
                 };
                 if stop {
+                    drain_pending(shared);
+                    return;
+                }
+            }
+            outbound = writer_rx.recv() => {
+                // The shared state holds a sender, so `None` cannot happen.
+                let Some(queued) = outbound else {
+                    drain_pending(shared);
+                    return;
+                };
+                let written = write_response(framed, &queued, connection).await;
+                if !written {
+                    // The transport failed (the peer closed): end the stop.
                     drain_pending(shared);
                     return;
                 }
@@ -750,6 +686,10 @@ async fn graceful_stop(
     }
     // Unanswered in-flight submits become Ambiguous (§R4.8).
     drain_pending(shared);
+    // Write every response the queue still yields before the unbind.
+    while let Ok(queued) = writer_rx.try_recv() {
+        let _written = write_response(framed, &queued, connection).await;
+    }
     // Send the unbind on the bound connection, wait for `unbind_resp` up
     // to `UNBIND_RESP_TIMEOUT` (§R4.8).
     let sequence = shared.next_sequence();
@@ -769,31 +709,51 @@ async fn graceful_stop(
     // Phase 2: wait for the `unbind_resp` (other commands go to
     // `dispatch`); the peer closing ends the stop.
     let _wait = timeout(UNBIND_RESP_TIMEOUT, async {
-        while let Some(frame) = framed.next().await {
-            match frame {
-                Ok(command) => {
-                    if matches!(command.pdu, Pdu::UnbindResp) {
+        loop {
+            tokio::select! {
+                frame = framed.next() => {
+                    let Some(next_frame) = frame else {
+                        break;
+                    };
+                    match next_frame {
+                        Ok(command) => {
+                            if matches!(command.pdu, Pdu::UnbindResp) {
+                                break;
+                            }
+                            let _close =
+                                dispatch(shared, config, framed, command, tlvs_allowed, connection)
+                                    .await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                outbound = writer_rx.recv() => {
+                    // The shared state holds a sender, so `None` cannot happen.
+                    let Some(queued) = outbound else {
+                        break;
+                    };
+                    let written = write_response(framed, &queued, connection).await;
+                    if !written {
+                        // The transport failed (the peer closed): end the stop.
                         break;
                     }
-                    let _close = dispatch(shared, config, framed, command, tlvs_allowed).await;
                 }
-                Err(_) => break,
             }
         }
     })
     .await;
 }
 
-/// The reader task (plan §R4.8): the connection lifecycle, bind
-/// negotiation, dispatch, timers and reconnect.
+/// The connection task (plan §R4.8): the connection lifecycle, bind
+/// negotiation, dispatch, timers, reconnect and the queued responses.
 async fn reader_loop(
     shared: Arc<SessionShared>,
     connector: Arc<dyn Connector>,
     config: SessionConfig,
     jitter: Arc<dyn JitterSource>,
-    window: Arc<Semaphore>,
     cancel: CancellationToken,
     mut submit_rx: mpsc::Receiver<SubmitRequest>,
+    mut writer_rx: mpsc::Receiver<Outbound>,
 ) {
     let mut attempt: u32 = 0;
     loop {
@@ -823,8 +783,15 @@ async fn reader_loop(
                 .await;
             continue;
         };
-        let outcome =
-            connection_loop(&shared, &config, stream, &window, &mut submit_rx, &cancel).await;
+        let outcome = connection_loop(
+            &shared,
+            &config,
+            stream,
+            &mut submit_rx,
+            &mut writer_rx,
+            &cancel,
+        )
+        .await;
         match outcome {
             ConnectionOutcome::Stopped => {
                 // The graceful stop completed: end disconnected.
@@ -879,8 +846,8 @@ async fn connection_loop(
     shared: &Arc<SessionShared>,
     config: &SessionConfig,
     mut stream: BoxedStream,
-    window: &Arc<Semaphore>,
     submit_rx: &mut mpsc::Receiver<SubmitRequest>,
+    writer_rx: &mut mpsc::Receiver<Outbound>,
     cancel: &CancellationToken,
 ) -> ConnectionOutcome {
     let connection = shared
@@ -944,8 +911,30 @@ async fn connection_loop(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                graceful_stop(shared, config, &mut framed, negotiated.tlvs_allowed).await;
+                graceful_stop(
+                    shared,
+                    config,
+                    &mut framed,
+                    negotiated.tlvs_allowed,
+                    connection,
+                    writer_rx,
+                )
+                .await;
                 return ConnectionOutcome::Stopped;
+            }
+            outbound = writer_rx.recv() => {
+                // The shared state holds a sender, so `None` cannot happen.
+                let Some(queued) = outbound else {
+                    drain_pending(shared);
+                    return ConnectionOutcome::Dropped;
+                };
+                let written = write_response(&mut framed, &queued, connection).await;
+                if !written {
+                    // The transport failed (the peer closed): the connection
+                    // is dropped.
+                    drain_pending(shared);
+                    return ConnectionOutcome::Dropped;
+                }
             }
             frame = framed.next() => {
                 let Some(next_frame) = frame else {
@@ -962,6 +951,7 @@ async fn connection_loop(
                             &mut framed,
                             command,
                             negotiated.tlvs_allowed,
+                            connection,
                         )
                         .await;
                         if close {
@@ -985,7 +975,6 @@ async fn connection_loop(
                 };
                 let submitted = handle_submit(
                     shared,
-                    window,
                     &mut framed,
                     next_request,
                     negotiated.tlvs_allowed,
@@ -1128,13 +1117,14 @@ async fn dispatch(
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     command: Command,
     tlvs_allowed: bool,
+    connection: u64,
 ) -> bool {
     shared.record_pdu(Direction::Inbound, command.header.command_id);
     match &command.pdu {
         Pdu::DeliverSm(_) | Pdu::DataSm(_) => {
             // Inbound deliver_sm/data_sm: emit as an event with an Acker
             // (§R4.8); responses may go out of order.
-            let ack = Acker::new(shared.writer_tx.clone(), &command, tlvs_allowed);
+            let ack = Acker::new(shared.writer_tx.clone(), &command, tlvs_allowed, connection);
             shared
                 .emit(SessionEvent::Deliver {
                     command: Box::new(command.clone()),
@@ -1347,13 +1337,12 @@ where
 /// Returns `false` when the write failed (the peer closed the connection).
 async fn handle_submit(
     shared: &Arc<SessionShared>,
-    window: &Arc<Semaphore>,
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     request: SubmitRequest,
     tlvs_allowed: bool,
 ) -> bool {
     // The window semaphore: at most `window` outstanding requests (§R4.8).
-    let _permit = window.acquire().await;
+    let _permit = shared.window.acquire().await;
     // The throttle pause: new submits wait until the pause expires (§R4.8).
     wait_throttle(shared).await;
     let sequence = shared.next_sequence();

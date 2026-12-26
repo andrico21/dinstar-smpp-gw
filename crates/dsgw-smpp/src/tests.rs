@@ -55,7 +55,7 @@ use core::{
     fmt,
     fmt::Formatter,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -592,6 +592,53 @@ impl Connector for SharedDuplexConnector {
                 lock_fut: None,
                 closed: Arc::new(AtomicBool::new(false)),
             });
+            Ok(boxed)
+        })
+    }
+}
+
+/// A connector that counts every `connect` call and hands out the stream
+/// once: the second call fails with `io::Error::other`.
+struct CountingConnector {
+    /// The stream the connector hands out (taken once).
+    stream: Arc<Mutex<Option<DuplexStream>>>,
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+}
+
+impl CountingConnector {
+    /// Builds a connector over `stream`.
+    #[must_use]
+    fn new(stream: DuplexStream) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(Some(stream))),
+            connects: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl fmt::Debug for CountingConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CountingConnector")
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for CountingConnector {
+    /// Hands out the stream once; every later call fails.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
+        let stream = Arc::clone(&self.stream);
+        Box::pin(async move {
+            let taken = {
+                let mut stream = stream.lock().await;
+                stream.take()
+            };
+            let Some(stream) = taken else {
+                return Err(io::Error::other("the stream was already handed out"));
+            };
+            let boxed: crate::BoxedStream = Box::new(stream);
             Ok(boxed)
         })
     }
@@ -1343,6 +1390,9 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
                 tlvs: Vec::new(),
             },
             ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
             ScriptStep::DropConnection,
         ],
         fast_config(),
@@ -1399,6 +1449,9 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
                 tlvs: Vec::new(),
             },
             ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRxTAppn,
+            },
             ScriptStep::DropConnection,
         ],
         fast_config(),
@@ -1844,7 +1897,7 @@ async fn probe_watch_visibility() -> Result<(), Box<dyn Error>> {
 #[tokio::test(start_paused = true)]
 async fn acker_dropped_clone_sends_nothing() -> Result<(), Box<dyn Error>> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
-    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
     let clone = acker.clone();
     drop(clone);
     assert!(
@@ -1878,7 +1931,7 @@ async fn acker_dropped_clone_sends_nothing() -> Result<(), Box<dyn Error>> {
 #[tokio::test(start_paused = true)]
 async fn acker_first_answer_wins() -> Result<(), Box<dyn Error>> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
-    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
     let clone = acker.clone();
     acker.ok();
     clone.temp_error();
@@ -1906,7 +1959,7 @@ async fn acker_first_answer_wins() -> Result<(), Box<dyn Error>> {
 #[tokio::test(start_paused = true)]
 async fn acker_last_drop_answers_appn() -> Result<(), Box<dyn Error>> {
     let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
-    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
     let clone = acker.clone();
     drop(clone);
     drop(acker);
@@ -1915,6 +1968,10 @@ async fn acker_last_drop_answers_appn() -> Result<(), Box<dyn Error>> {
         outbound.command.header.command_status,
         CommandStatus::Known(KnownStatus::EsmeRxTAppn),
         "the last drop answers ESME_RX_T_APPN"
+    );
+    assert_eq!(
+        outbound.connection, 7_u64,
+        "the response carries the connection number"
     );
     assert!(
         writer_rx.try_recv().is_err(),
@@ -1963,6 +2020,164 @@ async fn bound_event_counts_connections() -> Result<(), Box<dyn Error>> {
         connections,
         vec![1_u64, 2_u64],
         "the Bound events carry the connection numbers 1 and 2"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that one connection carries everything: the bind, the injected
+/// `deliver_sm` and its `deliver_sm_resp`, and the unbind all travel on
+/// the bound connection, and the connector is called exactly once.
+#[tokio::test(start_paused = true)]
+async fn one_connection_carries_everything() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let fake = FakeSmsc::spawn(
+        server,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::ExpectUnbind,
+        ],
+    );
+    let counting = Arc::new(CountingConnector::new(client));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The session emits `Bound` before the injected `deliver_sm` arrives:
+    // skip the `Bound` events until the `Deliver` event.
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Deliver { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    ack.ok();
+    // Wait until the fake recorded the bind and the deliver_sm_resp (the
+    // fake records the client's PDUs: the injected deliver_sm is a write).
+    wait_received(&fake, 2).await?;
+    cancel.cancel();
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "the connector is called exactly once"
+    );
+    let received = fake.received();
+    assert_eq!(
+        received.len(),
+        3_usize,
+        "the fake recorded exactly 3 PDUs: {received:?}"
+    );
+    let bind = decode_frame(&received[0].raw)?;
+    assert_eq!(
+        bind.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "the first PDU is the bind"
+    );
+    let deliver_resp = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        deliver_resp.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the second PDU is the deliver_sm_resp"
+    );
+    assert_eq!(
+        deliver_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the deliver_sm_resp carries ESME_ROK"
+    );
+    let unbind = decode_frame(&received[2].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the third PDU is the unbind"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that the answer of an old connection is dropped: the
+/// `deliver_sm_resp` of the first connection never reaches the fake after
+/// the reconnect, so no recorded PDU is a `Pdu::DeliverSmResp(_)`.
+#[tokio::test(start_paused = true)]
+async fn answer_of_an_old_connection_is_dropped() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // Wait until the second `Bound` event has arrived (the first
+    // connection bound, injected the deliver, dropped; the session
+    // reconnected and bound again).
+    let mut bound = 0_usize;
+    while bound < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Bound { .. }) {
+            bound = bound.saturating_add(1);
+        }
+    }
+    // The `Acker` of the first connection is still alive: its answer is
+    // queued with connection 1 and dropped by the second connection.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        !received.iter().any(|pdu| {
+            matches!(
+                &pdu.command,
+                Some(command) if matches!(command.pdu, Pdu::DeliverSmResp(_))
+            )
+        }),
+        "no recorded PDU is a deliver_sm_resp: {received:?}"
     );
     drop(handle);
     Ok(())
