@@ -236,8 +236,11 @@ fn receipt_state(tlvs: &[Tlv]) -> Result<crate::records::ReceiptState, StoreErro
 
 /// The receipt `network_error_code` TLV, when present (§R4.12).
 fn receipt_network_error_code(tlvs: &[Tlv]) -> Option<u32> {
-    tlvs.iter()
-        .find_map(|tlv| tlv.network_error_code().ok().map(u32::from))
+    tlvs.iter().find_map(|tlv| {
+        tlv.network_error_code()
+            .ok()
+            .map(|(_network_type, code)| u32::from(code))
+    })
 }
 
 /// The receipt `message_state` value, when present (§R4.12).

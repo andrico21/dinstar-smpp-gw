@@ -4143,15 +4143,35 @@ fn tlv_message_state_reads() {
     assert_eq!(state, 1, "state mismatch");
 }
 
-/// `Tlv::network_error_code` reads the code.
+/// `Tlv::network_error_code` reads the 3-octet value: network type and
+/// 2-octet code; 1-octet and 4-octet values are errors.
 #[test]
 fn tlv_network_error_code_reads() {
     let tlv = Tlv::new(
         TlvTag::Known(KnownTag::NetworkErrorCode),
-        Bytes::from_static(b"\x02"),
+        Bytes::from_static(b"\x03\x00\x45"),
     );
-    let code = tlv.network_error_code().unwrap_or_else(|_| unreachable!());
-    assert_eq!(code, 2, "code mismatch");
+    let (network_type, code) = tlv.network_error_code().unwrap_or_else(|_| unreachable!());
+    assert_eq!(network_type, 3, "network type mismatch");
+    assert_eq!(code, 0x45, "code mismatch");
+
+    let short = Tlv::new(
+        TlvTag::Known(KnownTag::NetworkErrorCode),
+        Bytes::from_static(b"\x03"),
+    );
+    assert!(
+        short.network_error_code().is_err(),
+        "1-octet value must be an error"
+    );
+
+    let long = Tlv::new(
+        TlvTag::Known(KnownTag::NetworkErrorCode),
+        Bytes::from_static(b"\x03\x00\x45\x00"),
+    );
+    assert!(
+        long.network_error_code().is_err(),
+        "4-octet value must be an error"
+    );
 }
 
 /// `Tlv::congestion_state` reads the state.
@@ -8947,6 +8967,75 @@ async fn pipeline_receipt_without_id_is_dropped() -> Result<(), Box<dyn core::er
     cancel.cancel();
     drop(pipeline);
     Ok(())
+}
+
+/// A receipt with `message_state` 5 (UNDELIVERABLE) and a
+/// `network_error_code` TLV is stored with state `Failed` and the
+/// 2-octet code (without the network type) as `network_error_code`.
+#[tokio::test]
+async fn pipeline_receipt_network_error_code_is_stored() {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        &gsm7("receipt"),
+        vec![
+            Tlv::new(
+                TlvTag::Known(KnownTag::ReceiptedMessageId),
+                Bytes::from_static(b"x-1"),
+            ),
+            Tlv::new(
+                TlvTag::Known(KnownTag::MessageState),
+                Bytes::from_static(b"\x05"),
+            ),
+            Tlv::new(
+                TlvTag::Known(KnownTag::NetworkErrorCode),
+                Bytes::from_static(b"\x03\x00\x45"),
+            ),
+        ],
+    );
+    let event = deliver_event(command);
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut receipts = Vec::new();
+    for _ in 0..100 {
+        receipts = fixture.pending_receipts().await;
+        if !receipts.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        receipts.len(),
+        1,
+        "exactly one pending receipt must be stored"
+    );
+    let receipt = &receipts[0];
+    assert_eq!(
+        receipt.state,
+        ReceiptState::Failed,
+        "message_state 5 (UNDELIVERABLE) maps to Failed"
+    );
+    assert_eq!(
+        receipt.message_id.as_deref(),
+        Some("x-1"),
+        "the receipted_message_id TLV is the message id"
+    );
+    assert_eq!(
+        receipt.network_error_code,
+        Some(0x45),
+        "the 2-octet code without the network type is stored"
+    );
+    cancel.cancel();
+    drop(pipeline);
 }
 
 /// A receipt with no `message_state` TLV and no `stat:` text defaults to

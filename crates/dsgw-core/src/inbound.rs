@@ -588,10 +588,11 @@ impl InboundPipeline {
                     state,
                     message_id,
                     err: receipt.err.as_deref().and_then(|err| err.parse().ok()),
-                    network_error_code: pdu
-                        .tlvs
-                        .iter()
-                        .find_map(|tlv| tlv.network_error_code().ok().map(u32::from)),
+                    network_error_code: pdu.tlvs.iter().find_map(|tlv| {
+                        tlv.network_error_code()
+                            .ok()
+                            .map(|(_network_type, code)| u32::from(code))
+                    }),
                     received_at,
                 }),
                 raw_pdu: None,

@@ -453,15 +453,32 @@ impl Tlv {
         typed_u8(self, KnownTag::MessageState)
     }
 
-    /// The `network_error_code` value as a `u8` (§R4.4).
+    /// The `network_error_code` value: the network type and the 2-octet
+    /// error code (§R4.4, SMPP v5.0 §4.8.4.42).
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::ShortTlvValue`] when the TLV is not
-    /// `network_error_code` or its value is not exactly 1 octet.
+    /// `network_error_code` or its value is not exactly 3 octets.
     #[inline]
-    pub fn network_error_code(&self) -> Result<u8, DecodeError> {
-        typed_u8(self, KnownTag::NetworkErrorCode)
+    pub fn network_error_code(&self) -> Result<(u8, u16), DecodeError> {
+        if self.tag != TlvTag::Known(KnownTag::NetworkErrorCode) || self.value.len() != 3 {
+            return Err(DecodeError::ShortTlvValue {
+                tag: self.tag.raw(),
+                need: 3,
+                have: self.value.len(),
+            });
+        }
+        let have: usize = self.value.len();
+        let error = DecodeError::ShortTlvValue {
+            tag: self.tag.raw(),
+            need: 3,
+            have,
+        };
+        let (head, _rest) = self.value.split_first_chunk::<3>().ok_or(error)?;
+        let network_type = head[0];
+        let code = u16::from_be_bytes([head[1], head[2]]);
+        Ok((network_type, code))
     }
 
     /// The `congestion_state` value as a `u8` (§R4.4).
