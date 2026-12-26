@@ -707,6 +707,47 @@ impl Connector for FlakyConnector {
     }
 }
 
+/// A connector whose first connect never completes and then delegates to
+/// the inner connector (plan §R4.8 tests).
+struct HangingConnector {
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+    /// The connector behind the hang.
+    inner: CountingConnector,
+}
+
+impl HangingConnector {
+    /// Builds a connector that hangs the first connect, then delegates to
+    /// `inner`.
+    #[must_use]
+    fn new(inner: CountingConnector) -> Self {
+        Self {
+            connects: AtomicUsize::new(0),
+            inner,
+        }
+    }
+}
+
+impl fmt::Debug for HangingConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HangingConnector")
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for HangingConnector {
+    /// Hangs the first connect forever; later calls delegate to the inner
+    /// connector.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let call = self.connects.fetch_add(1, Ordering::Relaxed);
+        if call == 0_usize {
+            return Box::pin(core::future::pending());
+        }
+        self.inner.connect()
+    }
+}
+
 /// Spawns a session over a duplex pair and returns the handle and the fake.
 ///
 /// The client end of the duplex pair is held by the
@@ -1493,6 +1534,130 @@ async fn failed_connects_are_retried_with_growing_backoff() -> Result<(), Box<dy
         flaky.connects.load(Ordering::Relaxed),
         4_usize,
         "the connector is called four times"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a hanging connect is retried (plan §R4.8): the first connect
+/// never completes, the 2 s `bind_timeout` expires, the session reconnects
+/// after the 500 ms `reconnect_min` backoff (`MaxJitter`) and the second
+/// connect binds: `Bound` arrives exactly 2500 ms after the spawn and the
+/// connector is called exactly twice.
+#[tokio::test(start_paused = true)]
+async fn connect_timeout_is_retried() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let hanging = Arc::new(HangingConnector::new(CountingConnector::new(vec![client])));
+    let shared_connector: Arc<HangingConnector> = Arc::clone(&hanging);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let config = fast_config();
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let spawned = Instant::now();
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let _bind = server.accept_bind().await?;
+    let (bound_at, _bound) = wait_bound_at(&mut events).await?;
+    assert_eq!(
+        bound_at.checked_duration_since(spawned),
+        Some(Duration::from_millis(2500)),
+        "the second connect binds exactly 2500 ms after the spawn"
+    );
+    assert_eq!(
+        hanging.connects.load(Ordering::Relaxed),
+        2_usize,
+        "the connector is called exactly twice"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a refused reconnect after a drop does not stop the session
+/// (plan §R4.8): the first connection is dropped, the next connect is
+/// refused and the session retries after the 500 ms `reconnect_min`
+/// backoff (`MaxJitter`); the second connection binds exactly 1500 ms
+/// after the first (500 ms, refused, 1000 ms), the connector is called
+/// exactly three times and a submit over the second connection resolves
+/// `Ok` with the answered message id.
+#[tokio::test(start_paused = true)]
+async fn reconnect_after_drop_survives_a_refused_connect() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let flaky = Arc::new(FlakyConnector::new(
+        0_usize,
+        CountingConnector::new(vec![client1, client2]),
+    ));
+    let shared_connector: Arc<FlakyConnector> = Arc::clone(&flaky);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let mut config = hand_config();
+    config.timers.reconnect_min = Duration::from_millis(500);
+    config.timers.reconnect_max = Duration::from_secs(10);
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server1 = HandServer { stream: server1 };
+    let _first_bind = server1.accept_bind().await?;
+    let (first_at, _first) = wait_bound_at(&mut events).await?;
+    flaky.failures.store(1_usize, Ordering::Relaxed);
+    drop(server1);
+    let mut server2 = HandServer { stream: server2 };
+    let _second_bind = server2.accept_bind().await?;
+    let (second_at, _second) = wait_bound_at(&mut events).await?;
+    assert_eq!(
+        second_at.checked_duration_since(first_at),
+        Some(Duration::from_millis(1500)),
+        "the second bind arrives exactly 1500 ms after the first: 500 ms, refused, 1000 ms"
+    );
+    assert_eq!(
+        flaky.connects.load(Ordering::Relaxed),
+        3_usize,
+        "the connector is called exactly three times"
+    );
+    // The submit is spawned: a future does nothing until it is polled, so
+    // the test reads the request while the submit task is in flight.
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    let request = server2.read().await?;
+    assert!(
+        matches!(request.pdu, Pdu::SubmitSm(_)),
+        "the request is a submit_sm: {request:?}"
+    );
+    server2
+        .answer(
+            &request,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let Ok(Ok(crate::SubmitOk {
+        message_id,
+        status: _,
+    })) = result
+    else {
+        panic!("the submit resolves Ok: {result:?}");
+    };
+    assert_eq!(
+        message_id,
+        b"msg-2".to_vec(),
+        "the submit resolves with the answered message id: {message_id:?}"
     );
     drop(handle);
     Ok(())
