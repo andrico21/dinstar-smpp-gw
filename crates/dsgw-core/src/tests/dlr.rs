@@ -3,8 +3,7 @@
 //!
 //! Receipts come in through `RecordDeliver` and a `dlr_wake.notify_one()`;
 //! every test waits for a saved state with a time limit and proves "nothing
-//! more" with one more wake and a counted `ListPendingReceipts`, never with
-//! a sleep.
+//! more" with one more wake and a counted finished pass, never with a sleep.
 
 use std::{
     pin::Pin,
@@ -27,22 +26,24 @@ use uuid::Uuid;
 
 use super::{
     DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, advance,
-    outbound::{insert, row},
+    outbound::{insert, row, start},
 };
 use crate::{
     dlr::DlrProcessor,
-    fakes::{FakeMessenger, MessengerCall},
+    fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::StorePort,
     messenger::{Reaction, RetryButton},
+    model::TransportState,
     wake::DlrWake,
 };
 
-/// A `StorePort` wrapper that counts `ListPendingReceipts` commands and
-/// waits until `n` MORE passes are done (never a sleep).
+/// A `StorePort` wrapper that counts FINISHED passes and waits until `n`
+/// MORE of them are done (never a sleep). A pass is finished when its last
+/// command, `ExpireNoReport`, has been answered.
 struct ListCounter {
     /// The inner store.
     inner: Arc<dyn StorePort>,
-    /// The number of `ListPendingReceipts` commands seen.
+    /// The number of FINISHED passes.
     passes: AtomicUsize,
 }
 
@@ -55,7 +56,7 @@ impl ListCounter {
         }
     }
 
-    /// Waits until `n` MORE `ListPendingReceipts` passes are done.
+    /// Waits until `n` MORE finished passes are done.
     async fn wait_passes(&self, n: usize) {
         let target = self
             .passes
@@ -70,6 +71,16 @@ impl ListCounter {
         }
         let passes = self.passes.load(Ordering::SeqCst);
         panic!("the counter must reach {target} passes, passes: {passes}");
+    }
+
+    /// Wakes the processor and waits for two finished passes. The first
+    /// pass may have started before the test changed something, the second
+    /// one has not.
+    async fn full_pass(&self, wake: &DlrWake) {
+        wake.notify_one();
+        self.wait_passes(1).await;
+        wake.notify_one();
+        self.wait_passes(1).await;
     }
 }
 
@@ -87,10 +98,12 @@ impl StorePort for ListCounter {
         let inner = &self.inner;
         let passes = &self.passes;
         Box::pin(async move {
-            if matches!(command, StoreCommand::ListPendingReceipts) {
+            let last = matches!(command, StoreCommand::ExpireNoReport { before: _ });
+            let result = inner.send(command).await;
+            if last {
                 let _counted = passes.fetch_add(1, Ordering::SeqCst);
             }
-            inner.send(command).await
+            result
         })
     }
 
@@ -312,6 +325,20 @@ impl DlrFixture {
         );
     }
 
+    /// Waits until the messenger recorded a reply (5 s limit), then panics
+    /// with the recorded replies.
+    async fn wait_reply(&self) -> (i64, i32, String, Option<RetryButton>) {
+        for _ in 0..500 {
+            let replies = self.replies();
+            if !replies.is_empty() {
+                return replies[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let replies = self.replies();
+        panic!("the messenger must record a reply, recorded replies: {replies:?}");
+    }
+
     /// Reads every `tg_outbox` row.
     async fn tg_outbox_rows(&self) -> Vec<TgOutboxRecord> {
         let db = Arc::clone(self.fixture.handle.db());
@@ -497,7 +524,7 @@ async fn dlr_delivered_reacts_once() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Delivered).await;
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
     // "Nothing more": one more wake, one more counted pass, still one react.
@@ -556,7 +583,7 @@ async fn dlr_intermediate_then_delivered() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Accepted).await;
     assert!(
         harness.reacts().is_empty(),
@@ -604,7 +631,7 @@ async fn dlr_two_segments_failed_replies() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Submitted).await;
     assert!(harness.reacts().is_empty(), "no call for the first receipt");
     harness
@@ -612,24 +639,24 @@ async fn dlr_two_segments_failed_replies() {
         .await;
     harness.wait_state(id, OutboundState::Failed).await;
     harness.wait_reaction(id, Reaction::ThumbsDown).await;
-    for _ in 0..500 {
-        let replies = harness.replies();
-        if !replies.is_empty() {
-            assert_eq!(replies.len(), 1, "exactly one reply: {replies:?}");
-            assert_eq!(
-                replies[0],
-                (
-                    OWNER,
-                    22_i32,
-                    "Not delivered (error 69, network error 45)".to_owned(),
-                    None
-                ),
-                "the reply text and retry"
-            );
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let row = harness
+        .row(id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_message_id = i32::try_from(row.tg_message).unwrap_or(0_i32);
+    let reply = harness.wait_reply().await;
+    assert_eq!(
+        reply,
+        (
+            OWNER,
+            expected_message_id,
+            "Not delivered (error 69, network error 45)".to_owned(),
+            None
+        ),
+        "the reply text and retry"
+    );
+    let replies = harness.replies();
+    assert_eq!(replies.len(), 1, "exactly one reply: {replies:?}");
     let outbox = harness.tg_outbox_rows().await;
     assert_eq!(outbox.len(), 1, "exactly one tg_outbox row: {outbox:?}");
     assert_eq!(
@@ -661,7 +688,7 @@ async fn dlr_receipt_before_ids() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     let stored = harness
         .row(id)
         .await
@@ -713,7 +740,7 @@ async fn dlr_case_insensitive_match() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Delivered).await;
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
     cancel.cancel();
@@ -746,7 +773,7 @@ async fn dlr_no_report_after_dlr_wait() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     // 48 h minus 10 s: still Submitted.
     advance(&harness.fixture, 48 * 3600 - 10);
     harness.fixture.dlr_wake.notify_one();
@@ -800,7 +827,7 @@ async fn dlr_unknown_id_expires_after_one_hour() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     // 59 min: still in the store.
     advance(&harness.fixture, 59 * 60);
     harness.fixture.dlr_wake.notify_one();
@@ -874,13 +901,7 @@ async fn dlr_apply_receipt_failure_retries() {
         .record_receipt("abc123", ReceiptState::Delivered, None)
         .await;
     counting.wait_passes(1).await;
-    // Wait for the injected failure to be used (the pass ends after it).
-    for _ in 0..500 {
-        if scripted.failures_left() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // The injected failure is used by exactly that pass.
     assert_eq!(scripted.failures_left(), 0, "the injected failure was used");
     let pending = harness.fixture.pending_receipts().await;
     assert_eq!(pending.len(), 1, "the receipt is still pending");
@@ -925,7 +946,7 @@ async fn dlr_restart_reacts_once() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Delivered).await;
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
     cancel.cancel();
@@ -975,7 +996,7 @@ async fn dlr_unknown_state_ignores_receipt() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     let pending = harness.fixture.pending_receipts().await;
     assert!(pending.is_empty(), "the receipt is gone: {pending:?}");
     let stored = harness
@@ -1025,7 +1046,7 @@ async fn dlr_tg_outbox_rows() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Failed).await;
     harness.wait_reaction(id, Reaction::ThumbsDown).await;
     let outbox = harness.tg_outbox_rows().await;
@@ -1035,6 +1056,188 @@ async fn dlr_tg_outbox_rows() {
         "the queued reply text"
     );
     assert_eq!(outbox[0].chat, OWNER, "the queued reply chat");
+    cancel.cancel();
+    drop(processor);
+}
+
+/// Pins the real pipeline and the DLR processor on one fixture: the
+/// pipeline submits "hello" (the row ends Submitted), the receipt for the
+/// submitted id reaches the processor and the row ends Delivered with one
+/// ThumbsUpDouble. The test never calls `RecordMessageIds` or `Transition`
+/// itself.
+#[tokio::test]
+async fn dlr_receipt_reaches_the_sent_message() {
+    let harness = DlrFixture::new();
+    let id = harness.insert(outbound_row("hello")).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ok("real-1".to_owned())]);
+    let cancel = CancellationToken::new();
+    let pipeline = start(
+        &harness.fixture,
+        harness.port(),
+        Arc::clone(&transport),
+        cancel.clone(),
+    );
+    harness.wait_state(id, OutboundState::Submitted).await;
+    harness
+        .record_receipt("real-1", ReceiptState::Delivered, None)
+        .await;
+    let counting = Arc::new(ListCounter::new(harness.port()));
+    let shared: Arc<ListCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let processor = harness.processor_on(port, cancel.clone());
+    counting.full_pass(&harness.dlr_wake()).await;
+    harness.wait_state(id, OutboundState::Delivered).await;
+    harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
+    cancel.cancel();
+    drop(processor);
+    drop(pipeline);
+}
+
+/// Pins that two submitted segments need two receipts: after the receipt
+/// for the first segment and a finished pass the row is still Submitted
+/// with no ThumbsUpDouble; after the receipt for the second segment it is
+/// Delivered.
+#[tokio::test]
+async fn dlr_two_sent_segments_need_two_receipts() {
+    let harness = DlrFixture::new();
+    let text = "\u{043F}".repeat(71);
+    let id = harness.insert(outbound_row(&text)).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ok("real-1".to_owned()),
+        SubmitScript::Ok("real-2".to_owned()),
+    ]);
+    let cancel = CancellationToken::new();
+    let pipeline = start(
+        &harness.fixture,
+        harness.port(),
+        Arc::clone(&transport),
+        cancel.clone(),
+    );
+    harness.wait_state(id, OutboundState::Submitted).await;
+    assert_eq!(
+        transport.calls().len(),
+        2,
+        "both segments must be submitted"
+    );
+    harness
+        .record_receipt("real-1", ReceiptState::Delivered, None)
+        .await;
+    let counting = Arc::new(ListCounter::new(harness.port()));
+    let shared: Arc<ListCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let processor = harness.processor_on(port, cancel.clone());
+    counting.full_pass(&harness.dlr_wake()).await;
+    harness.wait_state(id, OutboundState::Submitted).await;
+    let reacts = harness.reacts();
+    assert!(
+        !reacts
+            .iter()
+            .any(|(_, _, reaction)| *reaction == Reaction::ThumbsUpDouble),
+        "no ThumbsUpDouble yet: {reacts:?}"
+    );
+    harness
+        .record_receipt("real-2", ReceiptState::Delivered, None)
+        .await;
+    harness.wait_state(id, OutboundState::Delivered).await;
+    cancel.cancel();
+    drop(processor);
+    drop(pipeline);
+}
+
+/// Pins that a failed `ApplyReceipt` does not block the other receipts of
+/// the same pass: after the FIRST finished pass exactly one of the two rows
+/// is Delivered (the injected failure hit the first `ApplyReceipt`), after
+/// a `full_pass` both are.
+#[tokio::test]
+async fn dlr_failed_apply_does_not_block_the_others() {
+    let harness = DlrFixture::new();
+    let first = harness.insert(outbound_row("one")).await;
+    let mut second_record = outbound_row("two");
+    second_record.tg_message = 23;
+    let second = harness.insert(second_record).await;
+    for (id, message_id) in [(first, "one"), (second, "two")] {
+        transition(
+            &harness.fixture,
+            id,
+            vec![OutboundState::Pending],
+            OutboundState::Submitting,
+        )
+        .await;
+        record_message_id(&harness.fixture, id, 1, message_id).await;
+        transition(
+            &harness.fixture,
+            id,
+            vec![OutboundState::Submitting],
+            OutboundState::Submitted,
+        )
+        .await;
+    }
+    let scripted = Arc::new(super::ScriptedStore::new(harness.fixture.handle.clone()));
+    scripted.add_fail(|command| {
+        matches!(
+            command,
+            StoreCommand::ApplyReceipt {
+                key: _,
+                outbound_id: _,
+                segment: _,
+                failed_reply: _
+            }
+        )
+    });
+    let scripted_port: Arc<super::ScriptedStore> = Arc::clone(&scripted);
+    let counting = Arc::new(ListCounter::new(scripted_port));
+    let shared: Arc<ListCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let processor = harness.processor_on(port, cancel.clone());
+    // The startup pass runs first: no receipt is stored yet.
+    counting.wait_passes(1).await;
+    // Record the first receipt and wake: the next pass fails its
+    // ApplyReceipt and ends the pass.
+    harness
+        .record_receipt("one", ReceiptState::Delivered, None)
+        .await;
+    counting.wait_passes(1).await;
+    let first_row = harness
+        .row(first)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        first_row.state,
+        OutboundState::Submitted,
+        "the first row is still Submitted after the failed pass"
+    );
+    assert_eq!(scripted.failures_left(), 0, "the injected failure was used");
+    // Record the second receipt and wake: the next pass delivers it and
+    // goes on with the first one (the failure is used up).
+    harness
+        .record_receipt("two", ReceiptState::Delivered, None)
+        .await;
+    counting.wait_passes(1).await;
+    let second_row = harness
+        .row(second)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        second_row.state,
+        OutboundState::Delivered,
+        "the second row is Delivered after the next pass"
+    );
+    let first_row_after = harness
+        .row(first)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        first_row_after.state,
+        OutboundState::Delivered,
+        "the first row is Delivered after the next pass"
+    );
+    let pending = harness.fixture.pending_receipts().await;
+    assert!(pending.is_empty(), "no receipt is pending: {pending:?}");
     cancel.cancel();
     drop(processor);
 }

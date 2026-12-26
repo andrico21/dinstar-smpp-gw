@@ -125,7 +125,7 @@ pub(super) async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundR
 }
 
 /// Starts the outbound pipeline on `store` until `cancel`.
-fn start<T>(
+pub(super) fn start<T>(
     fixture: &PipelineFixture,
     store: Arc<dyn StorePort>,
     transport: Arc<T>,

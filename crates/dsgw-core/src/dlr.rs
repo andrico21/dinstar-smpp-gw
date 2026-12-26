@@ -13,6 +13,7 @@ use alloc::sync::Arc;
 use core::{fmt, time::Duration};
 
 use dsgw_observe::Metrics;
+use dsgw_sms::SmsText;
 use dsgw_store::{
     ApplyOutcome, Command as StoreCommand, CommandResult, OutboundState, ReceiptState, StatusReply,
     StoreError,
@@ -139,14 +140,18 @@ impl DlrProcessor {
                 return;
             }
         };
+        let mut failed = 0_u32;
+        let mut last = String::new();
         for entry in listed {
             let Some((outbound_id, segment)) = entry.target else {
                 // The submit result may not be recorded yet: the entry
                 // stays and a later pass applies it.
                 continue;
             };
-            let failed_reply = (entry.receipt.state == ReceiptState::Failed).then(|| StatusReply {
-                text: failed_reply_text(entry.receipt.err, entry.receipt.network_error_code),
+            let failed_text = (entry.receipt.state == ReceiptState::Failed)
+                .then(|| failed_reply_text(entry.receipt.err, entry.receipt.network_error_code));
+            let failed_reply = failed_text.clone().map(|text| StatusReply {
+                text,
                 keyboard: None,
             });
             match self
@@ -164,7 +169,7 @@ impl DlrProcessor {
                     chat,
                     tg_message,
                 })) => {
-                    self.react_final(chat, tg_message, state);
+                    self.react_final(chat, tg_message, state, failed_text);
                 }
                 Ok(CommandResult::ApplyReceipt(
                     ApplyOutcome::Applied
@@ -177,10 +182,13 @@ impl DlrProcessor {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    tracing::error!(%err, "dlr: apply receipt failed");
-                    return;
+                    failed = failed.saturating_add(1);
+                    last = err.to_string();
                 }
             }
+        }
+        if failed != 0_u32 {
+            tracing::error!(count = failed, error = %last, "dlr: apply receipt failed");
         }
         let expired = match self
             .store
@@ -220,16 +228,22 @@ impl DlrProcessor {
     }
 
     /// The reaction and reply of one final state (§R6.7).
-    fn react_final(&self, chat: i64, tg_message: i64, state: OutboundState) {
+    fn react_final(
+        &self,
+        chat: i64,
+        tg_message: i64,
+        state: OutboundState,
+        failed_text: Option<String>,
+    ) {
         let Ok(message_id) = i32::try_from(tg_message) else {
             tracing::error!(
-                outbound_id = tg_message,
+                tg_message = tg_message,
                 "dlr: telegram message id does not fit"
             );
             return;
         };
         if message_id == 0_i32 {
-            tracing::error!(outbound_id = tg_message, "dlr: telegram message id is zero");
+            tracing::error!(tg_message = tg_message, "dlr: telegram message id is zero");
             return;
         }
         match state {
@@ -239,6 +253,10 @@ impl DlrProcessor {
             }
             OutboundState::Failed => {
                 self.messenger.react(chat, message_id, Reaction::ThumbsDown);
+                if let Some(text) = failed_text {
+                    self.messenger
+                        .reply_queued(chat, message_id, SmsText::new(text), None);
+                }
             }
             OutboundState::Submitted
             | OutboundState::Accepted
