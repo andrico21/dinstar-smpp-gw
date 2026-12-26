@@ -1853,7 +1853,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): at-most-once outbound pipeline with segment-level ambiguity handling
   Recommended task executor category: deep-high - duplicate-SMS safety argued from state-machine invariants.
 
-- [ ] 30. Delivery-receipt correlation and final-state aggregation (`dsgw-core/src/dlr.rs`)
+- [x] 30. Delivery-receipt correlation and final-state aggregation (`dsgw-core/src/dlr.rs`)
   What to do / Must NOT do:
   - TDD. `DlrProcessor::run(dlr_wake: DlrWake, store, messenger, clock, cancel)` (woken by inbound and outbound, plus a 60s tick):
     - correlate per §R4.12 (`receipted_message_id` TLV first, then text id; case-insensitive);
