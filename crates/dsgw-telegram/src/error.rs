@@ -49,6 +49,12 @@ pub enum TelegramError {
     /// A response body that did not decode into the expected type.
     #[error("telegram decode: {0}")]
     Decode(#[from] serde_json::Error),
+
+    /// The request (send + body read) exceeded its time limit.
+    ///
+    /// Never retried inside the client; the caller decides.
+    #[error("telegram request timed out")]
+    Timeout,
 }
 
 /// The typed classification of a Bot API error (plan todo 20 QA).

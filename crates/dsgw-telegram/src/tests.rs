@@ -54,7 +54,11 @@ use dsgw_tls::{KxObserver, PqMode, TlsPolicy, client_config};
 use rustls::NamedGroup;
 use serde::de::Error as DeError;
 use serde_json::{Value, json};
-use tokio::{io::AsyncReadExt as _, net::TcpListener, time::timeout};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+    time::{sleep, timeout},
+};
 
 use crate::{
     ApiError, BotClient, Clock, SendMessage, SystemClock, TelegramError, limiter::RateLimiter,
@@ -148,6 +152,87 @@ async fn build_client(
         metrics,
         Duration::from_secs(3_600_u64),
     )
+}
+
+/// Builds a client against `api_base_url` with a real clock and a small
+/// per-request limit (the hang tests).
+///
+/// # Errors
+///
+/// Propagates the TLS-config and client-build errors.
+async fn build_client_with_limit(
+    api_base_url: &str,
+    request_limit: Duration,
+) -> Result<BotClient, TelegramError> {
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut client = build_client(api_base_url, None, &system_clock, None).await?;
+    client.set_request_limit(request_limit);
+    Ok(client)
+}
+
+/// A server that accepts every connection and never answers: the request
+/// hangs until the client's own limit fires.
+///
+/// # Errors
+///
+/// Propagates the accept errors.
+async fn silent_server(listener: TcpListener) -> Result<(), Box<dyn Error + Send + Sync>> {
+    loop {
+        let (mut stream, _peer) = listener.accept().await?;
+        drop(tokio::spawn(async move {
+            let mut buf = vec![0_u8; 4_096];
+            while stream.read(&mut buf).await.unwrap_or(0) > 0 {}
+        }));
+    }
+}
+
+/// A server that answers with `content-length: 100` and three octets, then
+/// closes the socket: the body read ends in a `Network` error whose source
+/// chain carries no token.
+///
+/// # Errors
+///
+/// Propagates the accept and write errors.
+async fn truncated_server(listener: TcpListener) -> Result<(), Box<dyn Error + Send + Sync>> {
+    loop {
+        let (mut stream, _peer) = listener.accept().await?;
+        drop(tokio::spawn(async move {
+            let _write = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nabc")
+                .await;
+            let _flush = stream.shutdown().await;
+        }));
+    }
+}
+
+/// A server that reads the request, waits `first`, writes the response
+/// headers, waits `second`, then writes the body: the send phase and the
+/// body read share ONE time limit, so `first + second > limit` times out
+/// even though each phase alone stays under `limit`.
+///
+/// # Errors
+///
+/// Propagates the accept, read and write errors.
+async fn slow_server(
+    listener: TcpListener,
+    first: Duration,
+    second: Duration,
+    headers: &'static [u8],
+    body: &'static [u8],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    loop {
+        let (mut stream, _peer) = listener.accept().await?;
+        let delayed = tokio::spawn(async move {
+            let mut buf = vec![0_u8; 4_096];
+            let _read = stream.read(&mut buf).await;
+            sleep(first).await;
+            let _headers_write = stream.write_all(headers).await;
+            sleep(second).await;
+            let _body_write = stream.write_all(body).await;
+            let _flush = stream.shutdown().await;
+        });
+        drop(delayed);
+    }
 }
 
 /// Builds a client against the fake with a real clock.
@@ -408,6 +493,345 @@ async fn closed_port_network_error_hides_the_token() -> Result<(), Box<dyn Error
         !debug.contains(TOKEN),
         "the Debug of the network error carries no token"
     );
+    Ok(())
+}
+
+/// A server that accepts and never answers: the request ends in
+/// [`TelegramError::Timeout`] (the client's own limit, not the test
+/// hang guard).
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn hung_server_times_out() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(silent_server(listener));
+    let client =
+        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+
+    let result = timeout(TEST_TIMEOUT, client.get_me()).await;
+    let error = result?;
+    assert!(
+        matches!(error, Err(TelegramError::Timeout)),
+        "the hung server maps to Timeout, got {error:?}"
+    );
+
+    server.abort();
+    Ok(())
+}
+
+/// A server that sends `content-length: 100` and three octets then closes:
+/// the body read ends in [`TelegramError::Network`] whose `{:?}` and every
+/// `source()` carry neither the token nor `/bot` (the URL is stripped).
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn truncated_body_network_error_hides_the_token() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(truncated_server(listener));
+    let client =
+        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+
+    let result = timeout(TEST_TIMEOUT, client.get_me()).await;
+    let error = result?;
+    let debug = format!("{error:?}");
+    let Some(TelegramError::Network { kind: _, source }) = error.err() else {
+        return Err(format!("the truncated body maps to Network, got {debug}").into());
+    };
+    assert!(
+        !debug.contains(TOKEN),
+        "the Debug of the network error carries no token"
+    );
+    assert!(
+        !debug.contains("/bot"),
+        "the Debug of the network error carries no /bot"
+    );
+    let mut chain = source.source();
+    let mut checked = 1_u32;
+    while let Some(cause) = chain {
+        let cause_debug = format!("{cause:?}");
+        assert!(
+            !cause_debug.contains(TOKEN),
+            "source {checked} carries no token"
+        );
+        assert!(
+            !cause_debug.contains("/bot"),
+            "source {checked} carries no /bot"
+        );
+        chain = cause.source();
+        checked = checked.saturating_add(1_u32);
+    }
+
+    server.abort();
+    Ok(())
+}
+
+/// A `getUpdates` result whose second element cannot be decoded: the other
+/// two updates still arrive and the broken one keeps only its `update_id`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn broken_update_does_not_stop_the_others() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response(
+        "getUpdates",
+        ScriptedResponse::Fixed {
+            body: json!({
+                "ok": true,
+                "result": [
+                    {
+                        "update_id": 7_i32,
+                        "message": {
+                            "message_id": 10_i32,
+                            "chat": { "id": 100_i32, "type": "private" },
+                            "text": "hello",
+                        },
+                    },
+                    { "update_id": 8_i32, "message": 5_i32 },
+                    {
+                        "update_id": 9_i32,
+                        "message": {
+                            "message_id": 12_i32,
+                            "chat": { "id": 101_i32, "type": "private" },
+                            "text": "world",
+                        },
+                    },
+                ],
+            }),
+            status: 200_u16,
+        },
+    );
+    let client = client_for(&fake).await?;
+
+    let updates = timeout(
+        TEST_TIMEOUT,
+        client.get_updates(Some(6_i64), Some(0_u32), None),
+    )
+    .await??;
+    assert_eq!(
+        updates.len(),
+        3,
+        "the broken update does not stop the others"
+    );
+    let first = updates.first().ok_or("the first update is missing")?;
+    assert_eq!(first.update_id, 7_i64, "the first update keeps its id");
+    let first_message = first
+        .message
+        .as_ref()
+        .ok_or("the first message is parsed")?;
+    assert_eq!(
+        first_message.message_id, 10_i64,
+        "the first message is parsed"
+    );
+    let second = updates.get(1).ok_or("the second update is missing")?;
+    assert_eq!(second.update_id, 8_i64, "the broken update keeps its id");
+    assert!(
+        second.message.is_none(),
+        "the broken update keeps no message"
+    );
+    let third = updates.get(2).ok_or("the third update is missing")?;
+    assert_eq!(third.update_id, 9_i64, "the third update keeps its id");
+    let third_message = third
+        .message
+        .as_ref()
+        .ok_or("the third message is parsed")?;
+    assert_eq!(
+        third_message.message_id, 12_i64,
+        "the third message is parsed"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// A nested `reply_to_message` JSON is parsed into the typed
+/// [`Message::reply_to_message`].
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn reply_to_message_is_parsed() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_default_response(json!({
+        "ok": true,
+        "result": {
+            "message_id": 20_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+            "text": "reply",
+            "reply_to_message": {
+                "message_id": 19_i32,
+                "chat": { "id": 100_i32, "type": "private" },
+                "text": "original",
+            },
+        },
+    }));
+    let client = client_for(&fake).await?;
+
+    let request = SendMessage::new(100_i64, "reply".to_owned());
+    let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
+    let reply = message
+        .reply_to_message
+        .as_ref()
+        .ok_or("the nested reply_to_message is parsed")?;
+    assert_eq!(reply.message_id, 19_i64, "the nested message_id is parsed");
+    assert_eq!(
+        reply.text.as_deref(),
+        Some("original"),
+        "the nested text is parsed"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// The JSON of [`SendMessage::new`] carries no `parse_mode` and disables the
+/// link preview.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn send_message_new_disables_link_preview() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_default_response(json!({
+        "ok": true,
+        "result": {
+            "message_id": 13_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+        },
+    }));
+    let client = client_for(&fake).await?;
+
+    let request = SendMessage::new(100_i64, "hello".to_owned());
+    let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
+    assert_eq!(message.message_id, 13_i64, "the sent message is decoded");
+
+    let recorded = fake
+        .wait_for(|requests| !requests.is_empty(), Duration::from_secs(5))
+        .await;
+    assert!(recorded, "the fake recorded the sendMessage request");
+    let requests = fake.requests();
+    let recorded_request = requests.first().ok_or("the fake logged no request")?;
+    assert!(
+        recorded_request.body.get("parse_mode").is_none(),
+        "the sendMessage body carries no parse_mode key"
+    );
+    let link_preview = recorded_request
+        .body
+        .get("link_preview_options")
+        .ok_or("the link_preview_options are sent")?;
+    assert_eq!(
+        link_preview,
+        &json!({ "is_disabled": true }),
+        "the link preview is disabled"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// The send phase and the body read share ONE time limit: the server
+/// spends 150 ms on the headers and 150 ms on the body (each phase under
+/// the 200 ms limit, 300 ms total over it), so the call must time out.
+/// Two separate per-phase limits would let it through.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn send_and_body_read_share_one_limit() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let headers = b"HTTP/1.1 200 OK\r\ncontent-length: 48\r\n\r\n";
+    let body = br#"{"ok":true,"result":{"id":1,"first_name":"bot"}}"#;
+    let server = tokio::spawn(slow_server(
+        listener,
+        Duration::from_millis(150_u64),
+        Duration::from_millis(150_u64),
+        headers,
+        body,
+    ));
+    let client =
+        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+
+    let result = timeout(TEST_TIMEOUT, client.get_me()).await;
+    let error = result?;
+    assert!(
+        matches!(error, Err(TelegramError::Timeout)),
+        "one shared limit fires before 2x limit, got {error:?}"
+    );
+
+    server.abort();
+    Ok(())
+}
+
+/// [`SendMessage::reply_to`] takes the message id as `Option<i64>` and
+/// turns it into `reply_parameters` (the step's builder shape).
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn reply_to_builder_takes_a_message_id() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_default_response(json!({
+        "ok": true,
+        "result": {
+            "message_id": 14_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+        },
+    }));
+    let client = client_for(&fake).await?;
+
+    let request = SendMessage::new(100_i64, "reply".to_owned()).reply_to(Some(19_i64));
+    let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
+    assert_eq!(message.message_id, 14_i64, "the sent message is decoded");
+
+    let recorded = fake
+        .wait_for(|requests| !requests.is_empty(), Duration::from_secs(5))
+        .await;
+    assert!(recorded, "the fake recorded the sendMessage request");
+    let requests = fake.requests();
+    let recorded_request = requests.first().ok_or("the fake logged no request")?;
+    let reply_parameters = recorded_request
+        .body
+        .get("reply_parameters")
+        .ok_or("the reply_parameters are sent")?;
+    assert_eq!(
+        reply_parameters,
+        &json!({ "message_id": 19_i64, "chat_id": null }),
+        "reply_to(Some(19)) becomes reply_parameters.message_id = 19"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// The compile-time check: the future of `send_message` is `Send`.
+#[tokio::test]
+async fn send_message_future_is_send() -> Result<(), Box<dyn Error>> {
+    fn assert_send<T>(_: &T)
+    where
+        T: Send,
+    {
+    }
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client("https://api.telegram.org", None, &system_clock, None).await?;
+    let request = SendMessage::new(100_i64, "hello".to_owned());
+    let future = BotClient::send_message(&client, &request);
+    assert_send(&future);
     Ok(())
 }
 

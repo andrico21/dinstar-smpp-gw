@@ -9,12 +9,32 @@ use crate::types::{InlineKeyboardMarkup, LinkPreviewOptions, ReactionType, Reply
 #[non_exhaustive]
 pub struct GetMe;
 
+impl GetMe {
+    /// The `getMe` request.
+    #[must_use]
+    #[inline]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
 /// The `deleteWebhook` request (§R6.9: long polling requires no webhook).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DeleteWebhook {
     /// Whether pending updates are dropped (always `false` here).
     pub drop_pending_updates: bool,
+}
+
+impl DeleteWebhook {
+    /// The `deleteWebhook` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(drop_pending_updates: bool) -> Self {
+        Self {
+            drop_pending_updates,
+        }
+    }
 }
 
 /// The `getUpdates` request (long polling, §R6.9).
@@ -29,6 +49,25 @@ pub struct GetUpdates {
     pub allowed_updates: Option<Vec<String>>,
     /// The limit of returned updates.
     pub limit: Option<u32>,
+}
+
+impl GetUpdates {
+    /// The `getUpdates` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        offset: Option<i64>,
+        timeout: Option<u32>,
+        allowed_updates: Option<Vec<String>>,
+        limit: Option<u32>,
+    ) -> Self {
+        Self {
+            offset,
+            timeout,
+            allowed_updates,
+            limit,
+        }
+    }
 }
 
 /// The `sendMessage` request.
@@ -52,6 +91,49 @@ pub struct SendMessage {
     pub reply_markup: Option<InlineKeyboardMarkup>,
 }
 
+impl SendMessage {
+    /// A plain-text send to `chat_id` with link previews disabled.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64, text: String) -> Self {
+        Self {
+            chat_id,
+            text,
+            message_thread_id: None,
+            reply_parameters: None,
+            link_preview_options: Some(LinkPreviewOptions {
+                is_disabled: Some(true),
+            }),
+            reply_markup: None,
+        }
+    }
+
+    /// Sets the forum topic (message thread) to post into.
+    #[must_use]
+    #[inline]
+    pub const fn in_thread(mut self, message_thread_id: Option<i32>) -> Self {
+        self.message_thread_id = message_thread_id;
+        self
+    }
+
+    /// Sets the message id to reply to (the chat defaults to the target
+    /// chat).
+    #[must_use]
+    #[inline]
+    pub fn reply_to(mut self, message_id: Option<i64>) -> Self {
+        self.reply_parameters = message_id.map(ReplyParameters::new);
+        self
+    }
+
+    /// Sets the inline keyboard.
+    #[must_use]
+    #[inline]
+    pub fn with_keyboard(mut self, reply_markup: InlineKeyboardMarkup) -> Self {
+        self.reply_markup = Some(reply_markup);
+        self
+    }
+}
+
 /// The `setMessageReaction` request (§R6.7).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -66,6 +148,25 @@ pub struct SetMessageReaction {
     pub is_big: Option<bool>,
 }
 
+impl SetMessageReaction {
+    /// The `setMessageReaction` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        chat_id: i64,
+        message_id: i64,
+        reaction: Vec<ReactionType>,
+        is_big: Option<bool>,
+    ) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            reaction,
+            is_big,
+        }
+    }
+}
+
 /// The `answerCallbackQuery` request (§R6.7).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -76,6 +177,23 @@ pub struct AnswerCallbackQuery {
     pub text: Option<String>,
     /// Whether the notification is shown as an alert.
     pub show_alert: Option<bool>,
+}
+
+impl AnswerCallbackQuery {
+    /// The `answerCallbackQuery` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        callback_query_id: String,
+        text: Option<String>,
+        show_alert: Option<bool>,
+    ) -> Self {
+        Self {
+            callback_query_id,
+            text,
+            show_alert,
+        }
+    }
 }
 
 /// The `editMessageReplyMarkup` request (removes the Retry button).
@@ -90,6 +208,23 @@ pub struct EditMessageReplyMarkup {
     pub reply_markup: Option<InlineKeyboardMarkup>,
 }
 
+impl EditMessageReplyMarkup {
+    /// The `editMessageReplyMarkup` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        chat_id: i64,
+        message_id: i64,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Self {
+        Self {
+            chat_id,
+            message_id,
+            reply_markup,
+        }
+    }
+}
+
 /// The `createForumTopic` request (§R6.6).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -102,12 +237,34 @@ pub struct CreateForumTopic {
     pub icon_color: Option<u32>,
 }
 
+impl CreateForumTopic {
+    /// The `createForumTopic` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64, name: String, icon_color: Option<u32>) -> Self {
+        Self {
+            chat_id,
+            name,
+            icon_color,
+        }
+    }
+}
+
 /// The `getChat` request (§R6.8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct GetChat {
     /// The chat to fetch.
     pub chat_id: i64,
+}
+
+impl GetChat {
+    /// The `getChat` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64) -> Self {
+        Self { chat_id }
+    }
 }
 
 /// The `getChatMember` request (§R6.8).
@@ -120,12 +277,30 @@ pub struct GetChatMember {
     pub user_id: i64,
 }
 
+impl GetChatMember {
+    /// The `getChatMember` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64, user_id: i64) -> Self {
+        Self { chat_id, user_id }
+    }
+}
+
 /// The `getChatMemberCount` request (§R6.8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct GetChatMemberCount {
     /// The chat.
     pub chat_id: i64,
+}
+
+impl GetChatMemberCount {
+    /// The `getChatMemberCount` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64) -> Self {
+        Self { chat_id }
+    }
 }
 
 /// The `banChatMember` request (§R6.8 kick).
@@ -136,6 +311,15 @@ pub struct BanChatMember {
     pub chat_id: i64,
     /// The user to ban.
     pub user_id: i64,
+}
+
+impl BanChatMember {
+    /// The `banChatMember` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64, user_id: i64) -> Self {
+        Self { chat_id, user_id }
+    }
 }
 
 /// The `unbanChatMember` request (§R6.8 unban after kick).
@@ -150,6 +334,19 @@ pub struct UnbanChatMember {
     pub only_if_banned: bool,
 }
 
+impl UnbanChatMember {
+    /// The `unbanChatMember` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(chat_id: i64, user_id: i64, only_if_banned: bool) -> Self {
+        Self {
+            chat_id,
+            user_id,
+            only_if_banned,
+        }
+    }
+}
+
 /// The `setMyCommands` request (§R6.6 command registration).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -158,6 +355,15 @@ pub struct SetMyCommands {
     pub commands: Vec<BotCommand>,
     /// The scope of the command list.
     pub scope: Option<BotCommandScope>,
+}
+
+impl SetMyCommands {
+    /// The `setMyCommands` request.
+    #[must_use]
+    #[inline]
+    pub const fn new(commands: Vec<BotCommand>, scope: Option<BotCommandScope>) -> Self {
+        Self { commands, scope }
+    }
 }
 
 /// One registered bot command.
@@ -170,6 +376,18 @@ pub struct BotCommand {
     pub description: String,
 }
 
+impl BotCommand {
+    /// One registered bot command.
+    #[must_use]
+    #[inline]
+    pub const fn new(command: String, description: String) -> Self {
+        Self {
+            command,
+            description,
+        }
+    }
+}
+
 /// The scope of a command list.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -177,4 +395,13 @@ pub struct BotCommandScope {
     /// The scope type (`default`, `all_private_chats`, ...).
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+impl BotCommandScope {
+    /// The scope of a command list.
+    #[must_use]
+    #[inline]
+    pub const fn new(kind: String) -> Self {
+        Self { kind }
+    }
 }

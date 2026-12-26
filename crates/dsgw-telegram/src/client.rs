@@ -13,6 +13,7 @@ use reqwest::{Client, Proxy, StatusCode};
 use rustls::{ClientConfig, crypto::aws_lc_rs};
 use serde::de::{DeserializeOwned, Error as DeError};
 use serde_json::Value;
+use tokio::time::timeout as tokio_timeout;
 use tracing::{debug, warn};
 
 use crate::{
@@ -42,6 +43,10 @@ pub const TELEGRAM_ENDPOINT: &str = "telegram";
 
 /// The default PQ fallback cooldown (§R12).
 pub const DEFAULT_PQ_COOLDOWN: Duration = Duration::from_secs(3_600_u64);
+
+/// The default per-request time limit: a connection that hangs must not
+/// stop every delivery for ever (§R6.9).
+const DEFAULT_REQUEST_LIMIT: Duration = Duration::from_secs(30_u64);
 
 /// The typed Bot API client.
 ///
@@ -73,6 +78,8 @@ pub struct BotClient {
     /// The last completion count seen (for "no completion since the last
     /// attempt").
     last_completion: Mutex<u32>,
+    /// The per-request time limit (send + body read).
+    request_limit: Duration,
 }
 
 impl fmt::Debug for BotClient {
@@ -137,7 +144,15 @@ impl BotClient {
             observer: Arc::clone(&counting),
             metrics: metrics.map(Arc::clone),
             last_completion: Mutex::new(0_u32),
+            request_limit: DEFAULT_REQUEST_LIMIT,
         })
+    }
+
+    /// Sets the per-request time limit (the hang tests lower it).
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn set_request_limit(&mut self, limit: Duration) {
+        self.request_limit = limit;
     }
 
     /// The `getMe` call (§R6.9 startup check).
@@ -147,7 +162,7 @@ impl BotClient {
     /// Propagates [`TelegramError`] from the request.
     #[inline]
     pub async fn get_me(&self) -> Result<User, TelegramError> {
-        self.call("getMe", &GetMe).await
+        self.call("getMe", &GetMe, self.request_limit).await
     }
 
     /// The `deleteWebhook` call (§R6.9: long polling requires no webhook).
@@ -160,7 +175,10 @@ impl BotClient {
         let request = DeleteWebhook {
             drop_pending_updates,
         };
-        drop(self.call::<Value, _>("deleteWebhook", &request).await?);
+        drop(
+            self.call::<Value, _>("deleteWebhook", &request, self.request_limit)
+                .await?,
+        );
         Ok(())
     }
 
@@ -190,7 +208,31 @@ impl BotClient {
             })),
             limit: Some(100_u32),
         };
-        self.call("getUpdates", &request).await
+        let limit = self
+            .request_limit
+            .saturating_add(timeout.map_or(Duration::ZERO, |seconds| {
+                Duration::from_secs(u64::from(seconds))
+            }));
+        let values: Vec<Value> = self.call("getUpdates", &request, limit).await?;
+        let mut updates = Vec::with_capacity(values.len());
+        for value in values {
+            let Some(update_id) = value.get("update_id").and_then(Value::as_i64) else {
+                continue;
+            };
+            if let Ok(update) = serde_json::from_value::<Update>(value) {
+                updates.push(update);
+            } else {
+                warn!(
+                    update_id,
+                    "telegram update did not decode; keeping its id only"
+                );
+                updates.push(Update {
+                    update_id,
+                    ..Update::default()
+                });
+            }
+        }
+        Ok(updates)
     }
 
     /// The `sendMessage` call (no `parse_mode`, §R6.6).
@@ -200,7 +242,7 @@ impl BotClient {
     /// Propagates [`TelegramError`] from the request.
     #[inline]
     pub async fn send_message(&self, request: &SendMessage) -> Result<Message, TelegramError> {
-        self.call("sendMessage", request).await
+        self.call("sendMessage", request, self.request_limit).await
     }
 
     /// The `setMessageReaction` call (§R6.7).
@@ -213,7 +255,8 @@ impl BotClient {
         &self,
         request: &SetMessageReaction,
     ) -> Result<bool, TelegramError> {
-        self.call("setMessageReaction", request).await
+        self.call("setMessageReaction", request, self.request_limit)
+            .await
     }
 
     /// The `answerCallbackQuery` call (§R6.7).
@@ -226,7 +269,8 @@ impl BotClient {
         &self,
         request: &AnswerCallbackQuery,
     ) -> Result<bool, TelegramError> {
-        self.call("answerCallbackQuery", request).await
+        self.call("answerCallbackQuery", request, self.request_limit)
+            .await
     }
 
     /// The `editMessageReplyMarkup` call (§R6.7).
@@ -239,7 +283,8 @@ impl BotClient {
         &self,
         request: &EditMessageReplyMarkup,
     ) -> Result<Message, TelegramError> {
-        self.call("editMessageReplyMarkup", request).await
+        self.call("editMessageReplyMarkup", request, self.request_limit)
+            .await
     }
 
     /// The `createForumTopic` call (§R6.6).
@@ -252,7 +297,8 @@ impl BotClient {
         &self,
         request: &CreateForumTopic,
     ) -> Result<ForumTopic, TelegramError> {
-        self.call("createForumTopic", request).await
+        self.call("createForumTopic", request, self.request_limit)
+            .await
     }
 
     /// The `getChat` call (§R6.8).
@@ -262,7 +308,7 @@ impl BotClient {
     /// Propagates [`TelegramError`] from the request.
     #[inline]
     pub async fn get_chat(&self, request: &GetChat) -> Result<Chat, TelegramError> {
-        self.call("getChat", request).await
+        self.call("getChat", request, self.request_limit).await
     }
 
     /// The `getChatMember` call (§R6.8).
@@ -275,7 +321,8 @@ impl BotClient {
         &self,
         request: &GetChatMember,
     ) -> Result<ChatMember, TelegramError> {
-        self.call("getChatMember", request).await
+        self.call("getChatMember", request, self.request_limit)
+            .await
     }
 
     /// The `getChatMemberCount` call (§R6.8).
@@ -288,7 +335,8 @@ impl BotClient {
         &self,
         request: &GetChatMemberCount,
     ) -> Result<u32, TelegramError> {
-        self.call("getChatMemberCount", request).await
+        self.call("getChatMemberCount", request, self.request_limit)
+            .await
     }
 
     /// The `banChatMember` call (§R6.8 kick).
@@ -298,7 +346,8 @@ impl BotClient {
     /// Propagates [`TelegramError`] from the request.
     #[inline]
     pub async fn ban_chat_member(&self, request: &BanChatMember) -> Result<bool, TelegramError> {
-        self.call("banChatMember", request).await
+        self.call("banChatMember", request, self.request_limit)
+            .await
     }
 
     /// The `unbanChatMember` call (§R6.8 unban after kick).
@@ -311,7 +360,8 @@ impl BotClient {
         &self,
         request: &UnbanChatMember,
     ) -> Result<bool, TelegramError> {
-        self.call("unbanChatMember", request).await
+        self.call("unbanChatMember", request, self.request_limit)
+            .await
     }
 
     /// The `setMyCommands` call (§R6.6).
@@ -321,7 +371,8 @@ impl BotClient {
     /// Propagates [`TelegramError`] from the request.
     #[inline]
     pub async fn set_my_commands(&self, request: &SetMyCommands) -> Result<bool, TelegramError> {
-        self.call("setMyCommands", request).await
+        self.call("setMyCommands", request, self.request_limit)
+            .await
     }
 
     /// One Bot API call: rate-limit wait, POST, 429 retry-once, decode.
@@ -330,37 +381,35 @@ impl BotClient {
     ///
     /// Propagates [`TelegramError`] from the request, the 429 retry and
     /// the decode.
-    #[expect(
-        clippy::future_not_send,
-        reason = "the request body is serialised before the first await; the future is only awaited on the calling task"
-    )]
-    async fn call<T, R>(&self, method: &str, request: &R) -> Result<T, TelegramError>
+    async fn call<T, R>(
+        &self,
+        method: &str,
+        request: &R,
+        limit: Duration,
+    ) -> Result<T, TelegramError>
     where
         T: DeserializeOwned,
-        R: serde::Serialize,
+        R: serde::Serialize + Sync,
     {
         let url = format!("{}/bot{token}/{method}", self.base_url, token = self.token);
         let body: Value = serde_json::to_value(request)?;
         let chat_id = chat_id_of(request);
         let mut attempt = 0_u32;
         loop {
-            self.wait_rate(chat_id);
-            let response = self
-                .send_request(&url, &body)
-                .await
-                .map_err(|error| self.classify_network(error, method))?;
-            let status = response.status();
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|source| TelegramError::Network {
-                    kind: ErrorKind::Other,
-                    source,
-                })?;
+            self.wait_rate(chat_id).await;
+            let (status, bytes) = tokio_timeout(limit, async {
+                let response = self.send_request(&url, &body).await?;
+                let status = response.status();
+                let bytes = response.bytes().await?;
+                Ok::<_, reqwest::Error>((status, bytes))
+            })
+            .await
+            .map_err(|_elapsed| TelegramError::Timeout)?
+            .map_err(|error| self.classify_network(error, method))?;
             if status == StatusCode::TOO_MANY_REQUESTS && attempt < 1_u32 {
                 attempt = attempt.saturating_add(1_u32);
                 let retry_after = retry_after_from_bytes(&bytes);
-                self.wait_retry_after(retry_after);
+                self.wait_retry_after(retry_after).await;
                 continue;
             }
             return self.decode(method, status, &bytes);
@@ -368,12 +417,12 @@ impl BotClient {
     }
 
     /// Waits for the rate limiter (per-chat and global buckets).
-    fn wait_rate(&self, chat_id: Option<i64>) {
+    async fn wait_rate(&self, chat_id: Option<i64>) {
         let is_group = chat_id.is_some_and(|id| id < 0_i64);
         let deadline = self.limiter.wait_until(chat_id.unwrap_or(0_i64), is_group);
         let now = self.clock.now();
         if deadline > now {
-            self.clock.sleep(deadline);
+            self.clock.sleep_async(deadline).await;
         }
         self.limiter.record_send(chat_id.unwrap_or(0_i64), is_group);
     }
@@ -432,11 +481,11 @@ impl BotClient {
     }
 
     /// Waits `retry_after` seconds via the clock.
-    fn wait_retry_after(&self, retry_after: Option<u64>) {
+    async fn wait_retry_after(&self, retry_after: Option<u64>) {
         let seconds = retry_after.unwrap_or(1_u64);
         let now = self.clock.now();
         if let Some(deadline) = now.checked_add(Duration::from_secs(seconds)) {
-            self.clock.sleep(deadline);
+            self.clock.sleep_async(deadline).await;
         }
     }
 

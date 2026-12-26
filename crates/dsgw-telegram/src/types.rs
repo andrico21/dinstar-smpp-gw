@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the Bot API wire names are `update_id` and the struct name"
+)]
 pub struct Update {
     /// The update identifier (the offset is `update_id + 1`).
-    #[expect(
-        clippy::struct_field_names,
-        reason = "the Bot API wire name is `update_id`"
-    )]
     pub update_id: i64,
     /// The new message.
     pub message: Option<Message>,
@@ -33,12 +33,12 @@ pub struct Update {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the Bot API wire names start or end with the struct name `Message`"
+)]
 pub struct Message {
     /// The message identifier.
-    #[expect(
-        clippy::struct_field_names,
-        reason = "the Bot API wire name is `message_id`"
-    )]
     pub message_id: i64,
     /// The chat the message belongs to.
     pub chat: Chat,
@@ -47,13 +47,13 @@ pub struct Message {
     /// The message text.
     pub text: Option<String>,
     /// The topic (forum message thread) the message belongs to.
-    #[expect(
-        clippy::struct_field_names,
-        reason = "the Bot API wire name is `message_thread_id`"
-    )]
     pub message_thread_id: Option<i32>,
     /// The entities (link, bot command, ...) of the text.
     pub entities: Vec<MessageEntity>,
+    /// The message this one replies to.
+    pub reply_to_message: Option<Box<Self>>,
+    /// Whether the message is a forum-topic message.
+    pub is_topic_message: Option<bool>,
 }
 
 /// A Telegram chat.
@@ -178,6 +178,22 @@ pub enum ReactionType {
     },
 }
 
+impl ReactionType {
+    /// An emoji reaction.
+    #[must_use]
+    #[inline]
+    pub const fn emoji(emoji: String) -> Self {
+        Self::Emoji { emoji }
+    }
+
+    /// A custom-emoji reaction.
+    #[must_use]
+    #[inline]
+    pub const fn custom_emoji(id: String) -> Self {
+        Self::CustomEmoji { id }
+    }
+}
+
 /// An inline keyboard (§R6.7 Retry button).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -185,6 +201,15 @@ pub enum ReactionType {
 pub struct InlineKeyboardMarkup {
     /// The rows of buttons.
     pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>,
+}
+
+impl InlineKeyboardMarkup {
+    /// A keyboard with the given rows.
+    #[must_use]
+    #[inline]
+    pub const fn new(inline_keyboard: Vec<Vec<InlineKeyboardButton>>) -> Self {
+        Self { inline_keyboard }
+    }
 }
 
 /// One inline-button.
@@ -200,6 +225,30 @@ pub struct InlineKeyboardButton {
     pub url: Option<String>,
 }
 
+impl InlineKeyboardButton {
+    /// A button with text and `callback_data`.
+    #[must_use]
+    #[inline]
+    pub const fn new(text: String, callback_data: Option<String>) -> Self {
+        Self {
+            text,
+            callback_data,
+            url: None,
+        }
+    }
+
+    /// A button with text and a URL.
+    #[must_use]
+    #[inline]
+    pub const fn url(text: String, url: Option<String>) -> Self {
+        Self {
+            text,
+            callback_data: None,
+            url,
+        }
+    }
+}
+
 /// Reply parameters (a reply to a message).
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -209,6 +258,19 @@ pub struct ReplyParameters {
     pub message_id: i64,
     /// The chat of that message (defaults to the target chat).
     pub chat_id: Option<i64>,
+}
+
+impl ReplyParameters {
+    /// Reply parameters for `message_id` (the chat defaults to the target
+    /// chat).
+    #[must_use]
+    #[inline]
+    pub const fn new(message_id: i64) -> Self {
+        Self {
+            message_id,
+            chat_id: None,
+        }
+    }
 }
 
 /// Link-preview options (every send disables them, §R6.6).
