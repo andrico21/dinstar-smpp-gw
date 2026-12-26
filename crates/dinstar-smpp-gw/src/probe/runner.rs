@@ -732,12 +732,18 @@ fn build_submit(
     let user_data = segment.map_or_else(Vec::new, |first| {
         let mut bytes = first.user_data.clone();
         if let Some(udh) = &first.udh {
-            let udh_bytes = dsgw_sms::encode(udh);
+            let udh_bytes = dsgw_sms::encode_with_length(udh);
             let _splice = bytes.splice(..0, udh_bytes);
         }
         bytes
     });
     let data_coding = test.data_coding();
+    let esm_class = if segment.is_some_and(|first| first.udh.is_some()) {
+        0x40_u8
+    } else {
+        0_u8
+    };
+    let payload_only = test.uses_payload && tlvs_allowed;
     let fields = MessageFields::new(
         Bytes::new(),
         valid.gateway.source_ton,
@@ -746,7 +752,7 @@ fn build_submit(
         valid.gateway.dest_ton,
         valid.gateway.dest_npi,
         Bytes::copy_from_slice(number.as_bytes()),
-        0_u8,
+        esm_class,
         0_u8,
         0_u8,
         Bytes::new(),
@@ -755,8 +761,16 @@ fn build_submit(
         0_u8,
         data_coding,
         0_u8,
-        u8::try_from(user_data.len()).unwrap_or(u8::MAX),
-        Bytes::copy_from_slice(&user_data),
+        if payload_only {
+            0_u8
+        } else {
+            u8::try_from(user_data.len()).unwrap_or(u8::MAX)
+        },
+        if payload_only {
+            Bytes::new()
+        } else {
+            Bytes::copy_from_slice(&user_data)
+        },
     );
     let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
     let tlvs = if test.uses_payload && tlvs_allowed {
@@ -973,5 +987,277 @@ impl SendTest {
             "gsm7-short" => 0_u8,
             _ => 8_u8,
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+mod tests {
+
+    use core::error::Error;
+    use std::{
+        fs::File,
+        io::Write as _,
+        path::{Path, PathBuf},
+    };
+
+    use bytes::Bytes;
+    use dsgw_core::{Config, ValidConfig, validate};
+    use dsgw_smpp_codec::{KnownTag, TlvTag};
+    use dsgw_sms::encode_utf16be;
+    use tempfile::TempDir;
+    use toml::from_str;
+
+    use super::{SendTest, build_submit};
+
+    /// The base config document of the probe test fixture: one line, one
+    /// user, one direct destination. The secret paths are substituted by
+    /// [`valid_config`].
+    const BASE_CONFIG: &str = r#"
+[instance]
+data_dir = "@DATA_DIR@"
+worker_threads = 2
+allow_gid_zero = false
+landlock = "best-effort"
+
+[logging]
+format = "json"
+filter = "info"
+pii = "masked"
+
+[health]
+listen = "0.0.0.0:9464"
+
+[crypto]
+storage_keys_file = "@STORAGE_KEYS@"
+export_recipients = ["age1pq..."]
+
+[gateway]
+transport = "smpp"
+host = "192.0.2.10"
+port = 2775
+system_id = "dsgw"
+password_file = "@PASSWORD@"
+system_type = ""
+interface_version = "auto"
+bind = "transceiver"
+window = 1
+bind_timeout = "15s"
+response_timeout = "60s"
+enquire_link_interval = "30s"
+reconnect_min = "2s"
+reconnect_max = "120s"
+throttle_pause = "10s"
+shutdown_grace = "10s"
+max_pdu_len = 66560
+dest_ton = 0
+dest_npi = 1
+dest_plus = false
+source_addr = ""
+source_ton = 0
+source_npi = 0
+dc0_alphabet = "gsm7-unpacked"
+outbound_gsm7 = false
+long_message = "udh8"
+registered_delivery = true
+inbound_line_resolution = "only-line"
+
+[gateway.tls]
+enabled = false
+
+[[lines]]
+id = "personal"
+port = 0
+label = "Personal SIM"
+routing_prefix = ""
+owner = 111111111
+send_enabled = true
+daily_send_cap = 200
+national_prefix_8_to_plus7 = false
+
+[telegram]
+bot_token_file = "@BOT_TOKEN@"
+api_base_url = "https://api.telegram.org"
+poll_timeout = "50s"
+display_time_zone = "UTC"
+pq_mode = "prefer"
+pq_fallback_cooldown = "1h"
+min_tls = "1.3"
+
+[[telegram.users]]
+id = 111111111
+name = "owner"
+lines = ["personal"]
+may_select_line = false
+allowed_destination_prefixes = ["+7"]
+per_minute = 5
+per_day = 50
+
+[[telegram.destinations]]
+user = 111111111
+line = "personal"
+chat_id = 111111111
+mode = "direct"
+default_for_chat = true
+allow_shared_chat = false
+allowed_extra_member_ids = []
+
+[limits]
+max_segments = 6
+inbound_backlog_max = 10000
+outbound_pending_ttl = "30m"
+dlr_wait = "48h"
+reassembly_timeout = "10m"
+dedup_ttl = "10m"
+
+[retention]
+metadata_ttl = "7d"
+unknown_body_ttl = "7d"
+conversation_ttl = "30d"
+quarantine_ttl = "7d"
+history = []
+"#;
+
+    /// Writes one secret file with the owner-only mode the config
+    /// validation requires.
+    fn write_secret(dir: &Path, name: &str, content: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let path = dir.join(name);
+        let mut file = File::create(&path)?;
+        file.write_all(content.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::{fs::Permissions, os::unix::fs::PermissionsExt as _};
+            file.set_permissions(Permissions::from_mode(0o600_u32))?;
+        }
+        Ok(path)
+    }
+
+    /// Builds the [`ValidConfig`] of the probe tests: the base document
+    /// with the secret files of a temp dir substituted.
+    fn valid_config() -> Result<ValidConfig, Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let password = write_secret(dir.path(), "smpp_password", "pw\n")?;
+        let bot_token = write_secret(dir.path(), "bot_token", "token\n")?;
+        let storage_keys = write_secret(
+            dir.path(),
+            "storage_keys",
+            "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+        )?;
+        let document = BASE_CONFIG
+            .replace("@DATA_DIR@", &dir.path().display().to_string())
+            .replace("@STORAGE_KEYS@", &storage_keys.display().to_string())
+            .replace("@PASSWORD@", &password.display().to_string())
+            .replace("@BOT_TOKEN@", &bot_token.display().to_string());
+        let config: Config = from_str(&document)?;
+        let valid = validate(&config).map_err(|violations| -> Box<dyn Error> {
+            violations.into_iter().next().map_or_else(
+                || Box::<dyn Error>::from("config invalid"),
+                |violation| Box::new(violation),
+            )
+        })?;
+        Ok(valid)
+    }
+
+    /// Pins that the probe's `submit_sm` for a two-segment UCS-2 message
+    /// carries the UDHL-prefixed 8-bit UDH (`05 00 03 2A 02 01`) at the
+    /// front of `short_message` and sets the UDHI `esm_class` bit.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the UDH encoding or the UDHI bit changes.
+    #[test]
+    fn build_submit_udh8_pins_udhl_and_udhi() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let test = SendTest {
+            name: "ucs2-long-udh8",
+            uses_payload: false,
+        };
+        let body = "\u{043F}".repeat(71);
+        let submit = build_submit(&valid, "+10000000000", &test, &body, false);
+        let expected_prefix: [u8; 6] = [0x05, 0x00, 0x03, 0x2A, 0x02, 0x01];
+        assert!(
+            submit.fields.short_message.starts_with(&expected_prefix),
+            "short_message must start with the UDHL-prefixed UDH"
+        );
+        assert_eq!(
+            submit.fields.esm_class, 0x40_u8,
+            "esm_class must carry the UDHI bit for a UDH segment"
+        );
+        Ok(())
+    }
+
+    /// Pins that a single-segment UCS-2 probe message carries no UDHI bit
+    /// and its `short_message` is exactly the UTF-16BE text.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the `esm_class` or the `short_message` encoding changes.
+    #[test]
+    fn build_submit_short_pins_no_udhi_and_utf16be() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let test = SendTest {
+            name: "ucs2-short",
+            uses_payload: false,
+        };
+        let body = "probe-ucs2-short";
+        let submit = build_submit(&valid, "+10000000000", &test, body, false);
+        assert_eq!(
+            submit.fields.esm_class, 0_u8,
+            "esm_class must be 0 without a UDH"
+        );
+        assert_eq!(
+            submit.fields.short_message,
+            Bytes::copy_from_slice(&encode_utf16be(body)),
+            "short_message must be the UTF-16BE text"
+        );
+        Ok(())
+    }
+
+    /// Pins that a payload probe message with negotiated TLVs moves the
+    /// whole first segment into the `message_payload` TLV and empties
+    /// `sm_length` and `short_message`.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the payload-only split changes.
+    #[test]
+    fn build_submit_payload_pins_tlv_only() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let test = SendTest {
+            name: "ucs2-long-payload",
+            uses_payload: true,
+        };
+        let body = "probe-ucs2-long-payload text that exceeds the single-segment capacity of UCS-2 with the message_payload TLV and forces at least two segments to be planned and submitted by the probe";
+        let submit = build_submit(&valid, "+10000000000", &test, body, true);
+        assert_eq!(
+            submit.fields.sm_length, 0_u8,
+            "sm_length must be 0 for a payload-only message"
+        );
+        assert!(
+            submit.fields.short_message.is_empty(),
+            "short_message must be empty for a payload-only message"
+        );
+        assert_eq!(
+            submit.tlvs.len(),
+            1_usize,
+            "exactly one TLV must carry the payload"
+        );
+        let tlv = submit.tlvs.first().ok_or("missing payload TLV")?;
+        assert_eq!(
+            tlv.tag,
+            TlvTag::Known(KnownTag::MessagePayload),
+            "the TLV must be message_payload"
+        );
+        let first_segment: String = body.chars().take(70).collect();
+        assert_eq!(
+            tlv.value,
+            Bytes::copy_from_slice(&encode_utf16be(&first_segment)),
+            "the TLV must carry the whole first segment"
+        );
+        Ok(())
     }
 }
