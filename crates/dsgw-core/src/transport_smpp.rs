@@ -16,7 +16,8 @@ use std::sync::{Mutex, PoisonError};
 use bytes::Bytes;
 use dsgw_smpp::{SessionEvent, SessionHandle, SessionState};
 use dsgw_smpp_codec::{
-    CommandStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag,
+    CommandStatus, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
+    TlvTag,
 };
 use dsgw_sms::{ConcatMode, ConcatRef, plan_segments};
 use tokio::sync::mpsc;
@@ -227,89 +228,220 @@ fn model_error(error: dsgw_smpp::SubmitError) -> SubmitError {
     }
 }
 
+/// The definite `submit_sm` refusals of [`build_submit`]: nothing was sent
+/// and trying again would never help, so they are never `NotBound`.
+#[must_use]
+#[inline]
+const fn refusal(status: KnownStatus) -> SubmitError {
+    SubmitError::Rejected(status.raw())
+}
+
+/// The wire form of one planned segment's user data (todo 28): the UDH
+/// (with its length octet) followed by the text when the segment carries a
+/// UDH, the text alone otherwise.
+#[must_use]
+fn segment_wire(segment: &dsgw_sms::Segment) -> Vec<u8> {
+    let mut wire = segment
+        .udh
+        .as_ref()
+        .map_or_else(Vec::new, dsgw_sms::encode_with_length);
+    wire.extend_from_slice(&segment.user_data);
+    wire
+}
+
+/// The `esm_class`, user data and TLVs of one planned segment in the UDH
+/// concatenation modes (todo 28): the `esm_class` depends on the segment's
+/// UDH, not on the mode.
+#[must_use]
+fn udh_mode_parts(segment: &dsgw_sms::Segment) -> (u8, Vec<u8>, Vec<Tlv>) {
+    if segment.udh.is_some() {
+        (0x40_u8, segment_wire(segment), Vec::new())
+    } else {
+        (0_u8, segment.user_data.clone(), Vec::new())
+    }
+}
+
+/// The SAR `esm_class`, user data and TLVs of one planned segment (todo 28).
+///
+/// With one segment only the text, no TLVs; with more, the peer must allow
+/// TLVs, and the TLVs are `SarMsgRefNum` (2 octets big-endian),
+/// `SarTotalSegments` (1 octet) and `SarSegmentSeqnum` (1 octet), in this
+/// order.
+///
+/// # Errors
+///
+/// [`SubmitError::Rejected`] with the raw value of `EsmeRinvTlvStream` when
+/// the message has more segments and the peer disallows TLVs.
+fn sar_mode_parts(
+    segments: &[dsgw_sms::Segment],
+    segment: &dsgw_sms::Segment,
+    sms: &OutboundSms,
+    tlvs_allowed: bool,
+) -> Result<(u8, Vec<u8>, Vec<Tlv>), SubmitError> {
+    if segments.len() == 1 {
+        return Ok((0_u8, segment.user_data.clone(), Vec::new()));
+    }
+    if !tlvs_allowed {
+        return Err(refusal(KnownStatus::EsmeRinvTlvStream));
+    }
+    let reference_num = sms.udh_ref.unwrap_or(0_u16);
+    let total_segments = u8::try_from(segments.len()).unwrap_or(u8::MAX);
+    let sequence = u8::try_from(sms.segment).unwrap_or(u8::MAX);
+    Ok((
+        0_u8,
+        segment.user_data.clone(),
+        vec![
+            Tlv::new(
+                TlvTag::Known(KnownTag::SarMsgRefNum),
+                Bytes::from(reference_num.to_be_bytes().to_vec()),
+            ),
+            Tlv::new(
+                TlvTag::Known(KnownTag::SarTotalSegments),
+                Bytes::from(vec![total_segments]),
+            ),
+            Tlv::new(
+                TlvTag::Known(KnownTag::SarSegmentSeqnum),
+                Bytes::from(vec![sequence]),
+            ),
+        ],
+    ))
+}
+
+/// The payload `esm_class`, user data and TLVs of one planned segment
+/// (todo 28).
+///
+/// When the text fits one segment, a normal `short_message` without TLV;
+/// otherwise the peer must allow TLVs, `sm_length` is 0, the
+/// `short_message` is empty and one `MessagePayload` TLV carries the text
+/// encoded by joining the `user_data` of all planned segments.
+///
+/// # Errors
+///
+/// [`SubmitError::Rejected`] with the raw value of `EsmeRinvTlvStream` when
+/// the message has more segments and the peer disallows TLVs.
+fn payload_mode_parts(
+    segments: &[dsgw_sms::Segment],
+    segment: &dsgw_sms::Segment,
+    tlvs_allowed: bool,
+) -> Result<(u8, Vec<u8>, Vec<Tlv>), SubmitError> {
+    if segments.len() == 1 {
+        return Ok((0_u8, segment.user_data.clone(), Vec::new()));
+    }
+    if !tlvs_allowed {
+        return Err(refusal(KnownStatus::EsmeRinvTlvStream));
+    }
+    let mut payload = Vec::new();
+    for planned in segments {
+        payload.extend_from_slice(&planned.user_data);
+    }
+    Ok((
+        0_u8,
+        Vec::new(),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::MessagePayload),
+            Bytes::from(payload),
+        )],
+    ))
+}
+
+/// Builds the `submit_sm` of one outbound segment (todo 28): the addressing
+/// (§R4.9), the encoding and the concatenation (§R5.4) come from the config.
+///
+/// The definite refusals ([`SubmitError::Rejected`]) are: an unknown line
+/// (`EsmeRinvDstAdr`), unplannable text or a missing segment or a
+/// `segments_total` that disagrees with the plan (`EsmeRinvMsgLen`), a
+/// multi-segment SAR or payload PDU when the peer disallows TLVs
+/// (`EsmeRinvTlvStream`), and a `short_message` that does not fit `sm_length`
+/// (`EsmeRinvMsgLen`).
+///
+/// # Errors
+///
+/// The refusals above; never [`SubmitError::NotBound`].
+pub(crate) fn build_submit(
+    config: &ValidConfig,
+    sms: &OutboundSms,
+    tlvs_allowed: bool,
+) -> Result<SubmitSm, SubmitError> {
+    let gateway = &config.gateway;
+    let Some(line) = config.line(&sms.line) else {
+        return Err(refusal(KnownStatus::EsmeRinvDstAdr));
+    };
+    let (dest_ton, dest_npi, destination_addr) =
+        destination_address(gateway, line, &sms.destination);
+    let encoding = outbound_encoding(gateway);
+    let concat = outbound_concat(gateway);
+    let data_coding = outbound_data_coding(encoding);
+    let reference = match sms.udh_ref {
+        Some(reference) if concat == ConcatMode::Udh16 => ConcatRef::Sixteen(reference),
+        Some(reference) => ConcatRef::Eight(u8::try_from(reference).unwrap_or(u8::MAX)),
+        None => ConcatRef::Eight(0_u8),
+    };
+    let max_segments = usize::try_from(config.limits.max_segments).unwrap_or(usize::MAX);
+    let segments = plan_segments(
+        sms.text.expose_for_delivery(),
+        encoding,
+        concat,
+        reference,
+        max_segments,
+    )
+    .map_err(|_segment_error| refusal(KnownStatus::EsmeRinvMsgLen))?;
+    let total = usize::try_from(sms.segments_total).unwrap_or(usize::MAX);
+    if total != segments.len() {
+        return Err(refusal(KnownStatus::EsmeRinvMsgLen));
+    }
+    let segment = segments
+        .get(
+            usize::try_from(sms.segment)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(1),
+        )
+        .ok_or_else(|| refusal(KnownStatus::EsmeRinvMsgLen))?;
+    let (esm_class, user_data, tlvs) = match concat {
+        ConcatMode::Udh8 | ConcatMode::Udh16 => udh_mode_parts(segment),
+        ConcatMode::Sar => sar_mode_parts(&segments, segment, sms, tlvs_allowed)?,
+        ConcatMode::Payload => payload_mode_parts(&segments, segment, tlvs_allowed)?,
+        ConcatMode::None | _ => (0_u8, segment.user_data.clone(), Vec::new()),
+    };
+    let sm_length = u8::try_from(user_data.len())
+        .map_err(|_length_error| refusal(KnownStatus::EsmeRinvMsgLen))?;
+    let registered_delivery = u8::from(gateway.registered_delivery);
+    let fields = MessageFields::new(
+        Bytes::new(),
+        gateway.source_ton,
+        gateway.source_npi,
+        Bytes::from(gateway.source_addr.clone()),
+        dest_ton,
+        dest_npi,
+        Bytes::from(destination_addr),
+        esm_class,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        registered_delivery,
+        0_u8,
+        data_coding,
+        0_u8,
+        sm_length,
+        Bytes::from(user_data),
+    );
+    let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
+    Ok(SubmitSm::new(fields, specific, tlvs))
+}
+
 impl DeviceTransport for SmppTransport {
     /// Submits one segment of an outbound SMS as a `submit_sm` (todo 29).
     ///
     /// The addressing (§R4.9), the encoding and the concatenation (§R5.4)
-    /// come from the config; the session maps its outcome onto
-    /// [`SubmitError`] 1:1.
+    /// come from the config ([`build_submit`]); the session maps its outcome
+    /// onto [`SubmitError`] 1:1.
     #[inline]
     async fn submit(&self, sms: OutboundSms) -> Result<SubmitReceipt, SubmitError> {
-        let gateway = &self.config.gateway;
-        let Some(line) = self.config.line(&sms.line) else {
+        let state = self.state();
+        let TransportState::Bound { tlvs_allowed } = state else {
             return Err(SubmitError::NotBound);
         };
-        let (dest_ton, dest_npi, destination_addr) =
-            destination_address(gateway, line, &sms.destination);
-        let encoding = outbound_encoding(gateway);
-        let concat = outbound_concat(gateway);
-        let data_coding = outbound_data_coding(encoding);
-        let reference = match sms.udh_ref {
-            Some(reference) if concat == ConcatMode::Udh16 => ConcatRef::Sixteen(reference),
-            Some(reference) => ConcatRef::Eight(u8::try_from(reference).unwrap_or(u8::MAX)),
-            None => ConcatRef::Eight(0_u8),
-        };
-        let max_segments = usize::try_from(self.config.limits.max_segments).unwrap_or(usize::MAX);
-        let segments = plan_segments(
-            sms.text.expose_for_delivery(),
-            encoding,
-            concat,
-            reference,
-            max_segments,
-        )
-        .map_err(|_segment_error| SubmitError::NotBound)?;
-        let segment = segments
-            .get(
-                usize::try_from(sms.segment)
-                    .unwrap_or(usize::MAX)
-                    .saturating_sub(1),
-            )
-            .ok_or(SubmitError::NotBound)?;
-        let user_data = segment.udh.as_ref().map_or_else(
-            || segment.user_data.clone(),
-            |udh| {
-                let mut user_data = dsgw_sms::encode(udh);
-                user_data.extend_from_slice(&segment.user_data);
-                user_data
-            },
-        );
-        let esm_class = if matches!(concat, ConcatMode::Udh8 | ConcatMode::Udh16) {
-            0x40_u8
-        } else {
-            0_u8
-        };
-        let registered_delivery = u8::from(gateway.registered_delivery);
-        let fields = MessageFields::new(
-            Bytes::new(),
-            gateway.source_ton,
-            gateway.source_npi,
-            Bytes::from(gateway.source_addr.clone()),
-            dest_ton,
-            dest_npi,
-            Bytes::from(destination_addr),
-            esm_class,
-            0_u8,
-            0_u8,
-            Bytes::new(),
-            Bytes::new(),
-            registered_delivery,
-            0_u8,
-            data_coding,
-            0_u8,
-            u8::try_from(user_data.len()).unwrap_or(u8::MAX),
-            Bytes::from(user_data),
-        );
-        let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
-        let tlvs = match (concat, self.state()) {
-            (ConcatMode::Payload, TransportState::Bound { tlvs_allowed: true }) => {
-                vec![Tlv::new(
-                    TlvTag::Known(KnownTag::MessagePayload),
-                    Bytes::from(segment.user_data.clone()),
-                )]
-            }
-            _ => Vec::new(),
-        };
-        let submit = SubmitSm::new(fields, specific, tlvs);
+        let submit = build_submit(&self.config, &sms, tlvs_allowed)?;
         self.submit_pdu(submit).await
     }
 

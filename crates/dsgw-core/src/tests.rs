@@ -3,10 +3,12 @@
 //! order, the §R6.5 resolution rules, the shared seams (§R19), the audit
 //! events (§R11.6) and the example configuration (§R12).
 #![expect(
+    clippy::missing_errors_doc,
     clippy::missing_panics_doc,
     reason = "test code is not rendered API documentation"
 )]
 #![expect(clippy::panic, reason = "a test fails by panicking")]
+#![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
     clippy::absolute_paths,
     reason = "test code keeps fully-qualified paths for readability"
@@ -59,7 +61,7 @@ use dsgw_smpp_codec::{
     EncodeOptions, Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SequenceNumber,
     SubmitSm, SubmitSmSpecific, Tlv, TlvTag, Writer, decode_pdu, encode_pdu, encode_tlvs_checked,
 };
-use dsgw_sms::{Address, SmsText};
+use dsgw_sms::{Address, SmsText, encode_utf16be};
 use dsgw_testkit::{FakeSmsc, ScriptStep};
 use dsgw_tls::{PqMode, Roots, Tls12, TlsPolicy};
 use serde::Deserialize as _;
@@ -87,7 +89,7 @@ use crate::{
     paused::PausedDestinations,
     resolve::{Denial, MessageContext, resolve_target},
     transport::{DeviceTransport as _, Shared, SharedFlag},
-    transport_smpp::{ack_status, session_state_name},
+    transport_smpp::{ack_status, build_submit, session_state_name},
     wake::DlrWake,
 };
 
@@ -8109,8 +8111,216 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
     assert_eq!(submit.fields.dest_addr_ton, 0_u8, "dest_addr_ton mismatch");
     assert_eq!(submit.fields.dest_addr_npi, 1_u8, "dest_addr_npi mismatch");
     assert_eq!(submit.fields.data_coding, 0x08_u8, "data_coding mismatch");
+    assert_eq!(submit.fields.esm_class, 0_u8, "esm_class mismatch");
+    assert_eq!(
+        submit.fields.short_message,
+        Bytes::from(encode_utf16be("hello")),
+        "short_message mismatch"
+    );
     drop(fake);
     cancel.cancel();
+}
+
+/// Builds the `OutboundSms` of the `build_submit` tests: the base config's
+/// line, `+79991234567`, `text` with `reference` and the segment numbers.
+fn submit_sms(text: &str, segment: u32, segments_total: u32, udh_ref: Option<u16>) -> OutboundSms {
+    OutboundSms {
+        outbound_id: Uuid::from_u128(1),
+        line: line_id(),
+        destination: MsisdnE164::parse("+79991234567").unwrap_or_else(|_| unreachable!()),
+        text: SmsText::new(text),
+        segment,
+        segments_total,
+        udh_ref,
+    }
+}
+
+/// Builds a `ValidConfig` for the `build_submit` tests with `long_message`
+/// set to `mode`; the base config is UCS-2 (`outbound_gsm7 = false`).
+fn valid_config_with(mode: crate::config::LongMessageMode) -> ValidConfig {
+    let mut config = base_valid();
+    config.gateway.long_message = mode;
+    config
+}
+
+/// Pins the plain single-segment PDU (todo 28): "hello" with `udh8` planned
+/// as one segment carries no UDH: esm_class 0, `short_message` exactly the
+/// UTF-16BE of "hello" (10 octets), sm_length 10, no TLV.
+#[test]
+fn build_submit_single_segment_is_plain() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Udh8);
+    let sms = submit_sms("hello", 1, 1, Some(0x2A_u16));
+    let submit = build_submit(&config, &sms, false)?;
+    assert_eq!(submit.fields.esm_class, 0_u8, "esm_class mismatch");
+    assert_eq!(
+        submit.fields.short_message,
+        Bytes::from(encode_utf16be("hello")),
+        "short_message mismatch"
+    );
+    assert_eq!(submit.fields.sm_length, 10_u8, "sm_length mismatch");
+    assert!(submit.tlvs.is_empty(), "the plain PDU carries no TLV");
+    Ok(())
+}
+
+/// Pins the udh8 multipart PDU (todo 28): 71 x U+043F with reference 0x2A
+/// plans 2 segments; segment 1 of 2 carries esm_class 0x40 and the UDH
+/// `[0x05, 0x00, 0x03, 0x2A, 0x02, 0x01]` before the text (sm_length 140),
+/// segment 2 of 2 the sequence `0x02` (sm_length 14).
+#[test]
+fn build_submit_udh8_multipart() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Udh8);
+    let text = "\u{043F}".repeat(71);
+    let first = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let submit = build_submit(&config, &first, false)?;
+    assert_eq!(submit.fields.esm_class, 0x40_u8, "esm_class mismatch");
+    let head: [u8; 6] = [0x05, 0x00, 0x03, 0x2A, 0x02, 0x01];
+    assert!(
+        submit.fields.short_message.starts_with(&head),
+        "udh8 segment 1 header mismatch"
+    );
+    assert_eq!(submit.fields.sm_length, 140_u8, "sm_length mismatch");
+    let second = submit_sms(&text, 2, 2, Some(0x2A_u16));
+    let second_submit = build_submit(&config, &second, false)?;
+    assert_eq!(
+        second_submit.fields.esm_class, 0x40_u8,
+        "esm_class mismatch"
+    );
+    let second_head: [u8; 6] = [0x05, 0x00, 0x03, 0x2A, 0x02, 0x02];
+    assert!(
+        second_submit.fields.short_message.starts_with(&second_head),
+        "udh8 segment 2 header mismatch"
+    );
+    assert_eq!(second_submit.fields.sm_length, 14_u8, "sm_length mismatch");
+    Ok(())
+}
+
+/// Pins the udh16 multipart PDU (todo 28): the same text with reference
+/// 0x1234 carries the 16-bit UDH `[0x06, 0x08, 0x04, 0x12, 0x34, 0x02, 0x01]`
+/// in segment 1.
+#[test]
+fn build_submit_udh16_multipart() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Udh16);
+    let text = "\u{043F}".repeat(71);
+    let sms = submit_sms(&text, 1, 2, Some(0x1234_u16));
+    let submit = build_submit(&config, &sms, false)?;
+    assert_eq!(submit.fields.esm_class, 0x40_u8, "esm_class mismatch");
+    let head: [u8; 7] = [0x06, 0x08, 0x04, 0x12, 0x34, 0x02, 0x01];
+    assert!(
+        submit.fields.short_message.starts_with(&head),
+        "udh16 segment 1 header mismatch"
+    );
+    Ok(())
+}
+
+/// Pins the SAR PDU (todo 28): 71 x U+043F, segment 2 of 2; with TLVs allowed
+/// esm_class is 0, the text is 2 octets (1 unit) and the TLVs are
+/// `SarMsgRefNum` `[0x00, 0x2A]`, `SarTotalSegments` `[0x02]` and
+/// `SarSegmentSeqnum` `[0x02]`; without TLVs allowed the PDU is rejected with
+/// the raw value of `EsmeRinvTlvStream`.
+#[test]
+fn build_submit_sar_multipart() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Sar);
+    let text = "\u{043F}".repeat(71);
+    let sms = submit_sms(&text, 2, 2, Some(0x2A_u16));
+    let submit = build_submit(&config, &sms, true)?;
+    assert_eq!(submit.fields.esm_class, 0_u8, "esm_class mismatch");
+    assert_eq!(
+        submit.fields.short_message,
+        Bytes::from(encode_utf16be("\u{043F}")),
+        "sar segment 2 text mismatch"
+    );
+    assert_eq!(submit.tlvs.len(), 3, "sar TLV count mismatch");
+    assert_eq!(
+        submit.tlvs[0].value,
+        Bytes::from_static(&[0x00_u8, 0x2A_u8]),
+        "sar_msg_ref_num mismatch"
+    );
+    assert_eq!(
+        submit.tlvs[1].value,
+        Bytes::from_static(&[0x02_u8]),
+        "sar_total_segments mismatch"
+    );
+    assert_eq!(
+        submit.tlvs[2].value,
+        Bytes::from_static(&[0x02_u8]),
+        "sar_segment_seqnum mismatch"
+    );
+    let refused = submit_sms(&text, 2, 2, Some(0x2A_u16));
+    let error = build_submit(&config, &refused, false).err();
+    assert_eq!(
+        error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvTlvStream.raw())),
+        "sar without TLVs must be rejected"
+    );
+    Ok(())
+}
+
+/// Pins the payload PDU (todo 28): 71 x U+043F, 1 of 1; with TLVs allowed
+/// sm_length is 0, `short_message` is empty and exactly one `MessagePayload`
+/// TLV carries the 142 octets of the joined text; without TLVs allowed the
+/// PDU is rejected.
+#[test]
+fn build_submit_payload_multipart() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Payload);
+    let text = "\u{043F}".repeat(71);
+    let sms = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let submit = build_submit(&config, &sms, true)?;
+    assert_eq!(submit.fields.esm_class, 0_u8, "esm_class mismatch");
+    assert_eq!(submit.fields.sm_length, 0_u8, "sm_length mismatch");
+    assert!(
+        submit.fields.short_message.is_empty(),
+        "the payload PDU carries no short_message"
+    );
+    assert_eq!(submit.tlvs.len(), 1, "payload TLV count mismatch");
+    assert!(
+        submit.tlvs[0].is_message_payload(),
+        "the payload TLV must be message_payload"
+    );
+    assert_eq!(
+        submit.tlvs[0].value.len(),
+        142_usize,
+        "the payload TLV must carry the joined text"
+    );
+    let refused = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let error = build_submit(&config, &refused, false).err();
+    assert_eq!(
+        error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvTlvStream.raw())),
+        "payload without TLVs must be rejected"
+    );
+    Ok(())
+}
+
+/// Pins the segment-count refusals (todo 28): segment 3 of a 2-part text and
+/// `segments_total` 3 for a 2-part text are both rejected with the raw value
+/// of `EsmeRinvMsgLen`, never `NotBound`, while segment 1 of 2 plans fine.
+#[test]
+fn build_submit_segment_count_mismatch_is_rejected() -> Result<(), Box<dyn core::error::Error>> {
+    let config = valid_config_with(crate::config::LongMessageMode::Udh8);
+    let text = "\u{043F}".repeat(71);
+    // The same text with segment 1 of 2 plans fine, so the refusals below
+    // are about the segment numbers, not the text.
+    let planned = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let planned_submit = build_submit(&config, &planned, false)?;
+    assert_eq!(
+        planned_submit.fields.esm_class, 0x40_u8,
+        "esm_class mismatch"
+    );
+    let over = submit_sms(&text, 3, 2, Some(0x2A_u16));
+    let error = build_submit(&config, &over, false).err();
+    assert_eq!(
+        error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvMsgLen.raw())),
+        "segment 3 of 2 must be rejected"
+    );
+    let mismatched = submit_sms(&text, 1, 3, Some(0x2A_u16));
+    let mismatched_error = build_submit(&config, &mismatched, false).err();
+    assert_eq!(
+        mismatched_error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvMsgLen.raw())),
+        "segments_total 3 for a 2-part text must be rejected"
+    );
+    Ok(())
 }
 
 /// A test connector over a duplex pair (todo 28 tests).
