@@ -17,5 +17,7 @@ extend-exclude = [
 ACCEPTD = "ACCEPTD"
 SME = "SME"
 MC = "MC"
+# The crate `writeable` (ICU4X) is listed in supply-chain/config.toml.
+writeable = "writeable"
 # Linux capability names (proc(5), CAP_INH): "Inh" is the kernel's spelling.
 Inh = "Inh"
