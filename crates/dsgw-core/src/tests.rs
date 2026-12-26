@@ -7096,10 +7096,12 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
         "the injected failure must be used"
     );
     advance(&fixture, 1);
+    // The resent mark and the body delete are two store commands: wait
+    // for both (the row `Delivered` and its body deleted) before reading.
     let saved = wait_rows(&fixture, |pending| {
         pending
             .iter()
-            .any(|row| row.state == InboundState::Delivered)
+            .any(|row| row.state == InboundState::Delivered && row.body_deleted)
     })
     .await;
     assert_eq!(saved.len(), 1, "one row must exist");
@@ -7256,8 +7258,11 @@ async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::erro
         "the row is still Delivering while the marks fail"
     );
     advance(&fixture, 1);
+    // The resent mark and the body delete are two store commands: wait
+    // for both (the row `Delivered` and its body deleted) before reading.
     let saved = wait_rows(&fixture, |rows| {
-        rows.iter().any(|row| row.state == InboundState::Delivered)
+        rows.iter()
+            .any(|row| row.state == InboundState::Delivered && row.body_deleted)
     })
     .await;
     assert_eq!(saved.len(), 1, "one row must exist");
