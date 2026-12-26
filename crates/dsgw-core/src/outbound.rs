@@ -463,15 +463,19 @@ where
                 .await;
             return;
         }
-        let reference = match self.udh_reference().await {
-            Ok(reference) => reference,
-            Err(err) => {
-                tracing::error!(%err, "outbound: udh reference failed");
-                let now = self.time.now();
-                let until = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
-                self.pause_line(record.line.as_str(), until);
-                return;
+        let reference = if transmissions > 1_u32 {
+            match self.udh_reference().await {
+                Ok(reference) => reference,
+                Err(err) => {
+                    tracing::error!(%err, "outbound: udh reference failed");
+                    let now = self.time.now();
+                    let until = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+                    self.pause_line(record.line.as_str(), until);
+                    return;
+                }
             }
+        } else {
+            None
         };
         if cancel.is_cancelled() {
             return;
@@ -741,7 +745,7 @@ where
                 tracing::error!(%id, %err, "outbound: persist throttle resume failed");
             }
         } else {
-            tracing::debug!(%id, "outbound: throttle pause without a reference");
+            tracing::error!(%id, "outbound: throttle pause without a reference");
         }
         self.pause_line(record.line.as_str(), until);
         if throttled {
@@ -759,7 +763,6 @@ where
 
     /// Finishes `record` as Submitted after its last segment (plan §R7.1).
     async fn submit_finished(&self, record: &OutboundRecord, total: u32) {
-        let id = record.id;
         let verdict = Verdict {
             to: OutboundState::Submitted,
             outcome: SubmitOutcome::Submitted,
@@ -774,7 +777,7 @@ where
         match finished {
             Ok(true) => self.dlr_wake.notify_one(),
             Ok(false) => {}
-            Err(err) => tracing::error!(%id, %err, "outbound: finish failed"),
+            Err(_err) => {}
         }
     }
 
@@ -840,7 +843,10 @@ where
                 | CommandResult::SubmittingRows(_)
                 | CommandResult::Shutdown,
             ) => return Ok(false),
-            Err(err) => return Err(err),
+            Err(err) => {
+                tracing::error!(%id, %err, "outbound: the result of a message was not saved");
+                return Err(err);
+            }
         };
         audit_submit_result(
             id,
