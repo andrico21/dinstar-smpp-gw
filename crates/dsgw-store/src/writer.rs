@@ -4,7 +4,7 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::fmt::{self, Debug, Formatter};
-use std::sync::Mutex;
+use std::{collections::HashSet, sync::Mutex};
 
 use redb::{Database, ReadableTable as _, ReadableTableMetadata as _, WriteTransaction};
 use tokio::sync::mpsc;
@@ -41,6 +41,9 @@ pub struct StoreWriter {
     db: Arc<Mutex<Database>>,
     /// The keys.
     keyring: Arc<KeyRing>,
+    /// Reassembly part keys already reported as unreadable, so the
+    /// warning is logged once per key and not on every listing.
+    reported_parts: Mutex<HashSet<Vec<u8>>>,
 }
 
 impl Debug for StoreWriter {
@@ -52,8 +55,12 @@ impl Debug for StoreWriter {
 impl StoreWriter {
     /// Builds the writer.
     #[must_use]
-    pub const fn new(db: Arc<Mutex<Database>>, keyring: Arc<KeyRing>) -> Self {
-        Self { db, keyring }
+    pub fn new(db: Arc<Mutex<Database>>, keyring: Arc<KeyRing>) -> Self {
+        Self {
+            db,
+            keyring,
+            reported_parts: Mutex::new(HashSet::new()),
+        }
     }
 
     /// Runs the actor loop until a `Shutdown` command or a closed channel.
@@ -463,6 +470,9 @@ impl StoreWriter {
                 .blind(DOMAIN_REASSEMBLY, &part_key_bytes(&part));
             let sealed = seal(self, "reassembly", &reassembly_key, &part)?;
             drop(reassembly.insert(reassembly_key.as_slice(), sealed.as_slice())?);
+            // A part has no inbound row: the dedup entry carries
+            // `Uuid::nil()` (§R4.14).
+            self.insert_dedup(&mut dedup, &dedup_key, delivery, Uuid::nil())?;
             return Ok(CommandResult::Deliver(DeliverOutcome::ReassemblyPending));
         }
 
@@ -485,6 +495,22 @@ impl StoreWriter {
         drop(inbound.insert(id, sealed.as_slice())?);
         drop(inbound_open.insert(id, ())?);
 
+        self.insert_dedup(&mut dedup, &dedup_key, delivery, id)?;
+        Ok(CommandResult::Deliver(DeliverOutcome::Stored(id)))
+    }
+
+    /// Writes the dedup entry for `dedup_key` in the caller's transaction
+    /// (§R4.14).
+    ///
+    /// `id` is the inbound row the entry points at. A reassembly part has
+    /// no inbound row, so its entry carries `Uuid::nil()`.
+    fn insert_dedup(
+        &self,
+        dedup: &mut redb::Table<'_, &[u8], &[u8]>,
+        dedup_key: &[u8],
+        delivery: &DeliverRequest,
+        id: Uuid,
+    ) -> Result<(), StoreError> {
         let entry = DedupEntry {
             schema: SCHEMA_VERSION,
             expires_at: delivery.received_at.as_second().saturating_add(
@@ -492,9 +518,9 @@ impl StoreWriter {
             ),
             id,
         };
-        let sealed = seal(self, "inbound_dedup", &dedup_key, &entry)?;
-        drop(dedup.insert(dedup_key.as_slice(), sealed.as_slice())?);
-        Ok(CommandResult::Deliver(DeliverOutcome::Stored(id)))
+        let sealed = seal(self, "inbound_dedup", dedup_key, &entry)?;
+        drop(dedup.insert(dedup_key, sealed.as_slice())?);
+        Ok(())
     }
 
     /// Applies one pending receipt (§R4.12).
@@ -756,7 +782,23 @@ impl StoreWriter {
             BTreeMap::new();
         for entry in reassembly.range(..)? {
             let (key, value) = entry?;
-            let part: ReassemblyPart = open_record(self, "reassembly", key.value(), value.value())?;
+            let part: ReassemblyPart =
+                match open_record(self, "reassembly", key.value(), value.value()) {
+                    Ok(part) => part,
+                    Err(err) => {
+                        // A part that cannot be opened is skipped, not
+                        // fatal: log it once per key, never on every call.
+                        let already_reported = self
+                            .reported_parts
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(key.value().to_vec());
+                        if !already_reported {
+                            tracing::error!(%err, "store: reassembly skipped an unreadable part");
+                        }
+                        continue;
+                    }
+                };
             let group = GroupKey {
                 line: part.line.clone(),
                 source: part.source.clone(),

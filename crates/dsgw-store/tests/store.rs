@@ -70,9 +70,9 @@ use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
-    OUTBOUND_TABLE, OutboundRecord, OutboundState, RateCheckOutcome, RateScope, ReceiptRecord,
-    ReceiptState, RetryCasRequest, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy,
-    SweepReport, TransitionOutcome, open_envelope_for_test,
+    OUTBOUND_TABLE, OutboundRecord, OutboundState, REASSEMBLY_TABLE, RateCheckOutcome, RateScope,
+    ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION, Store, StoreError, StoreHandle,
+    SweepPolicy, SweepReport, TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -1061,6 +1061,229 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
         Some(good_id),
         "the due row must be the good one"
     );
+    Ok(())
+}
+
+/// Builds a part delivery of one concatenated message (§R5.5).
+fn fixture_part(
+    received_at: Timestamp,
+    reference: u16,
+    total: u16,
+    seq: u16,
+    user_data: Vec<u8>,
+) -> Result<DeliverRequest, Box<dyn Error>> {
+    let mut delivery = fixture_delivery(received_at)?;
+    delivery.udh_ref = Some(reference);
+    delivery.udh_total = Some(total);
+    delivery.udh_seq = Some(seq);
+    delivery.user_data = user_data;
+    Ok(delivery)
+}
+
+/// Pins §R4.14 for parts: a part sent twice is a duplicate before and
+/// after completion, and the group listing returns nothing once the
+/// parts are committed.
+#[tokio::test]
+async fn part_sent_twice_is_a_duplicate() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    let part1 = fixture_part(base, 7_u16, 2_u16, 1_u16, b"AAA".to_vec())?;
+    let first = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: part1.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "part 1 of 2 must be pending: {first:?}"
+    );
+
+    let again = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: part1.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(again, CommandResult::Deliver(DeliverOutcome::Duplicate)),
+        "the same part must dedup: {again:?}"
+    );
+
+    let part2 = fixture_part(base, 7_u16, 2_u16, 2_u16, b"BBB".to_vec())?;
+    let second = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: part2.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "part 2 of 2 must be pending: {second:?}"
+    );
+
+    let commit = handle
+        .send(StoreCommand::CommitReassembly {
+            reference: 7_u16,
+            total: 2_u16,
+            expected_parts: 2_usize,
+            delivery: part2.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(commit, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "the complete group must store: {commit:?}"
+    );
+
+    let part2_again = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: part2.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            part2_again,
+            CommandResult::Deliver(DeliverOutcome::Duplicate)
+        ),
+        "part 2 after completion must dedup: {part2_again:?}"
+    );
+
+    let future = Timestamp::from_second(1_800_000_000_i64)?;
+    let groups = handle
+        .send(StoreCommand::ReassemblyGroups { older_than: future })
+        .await?;
+    let CommandResult::ReassemblyGroups(groups) = groups else {
+        panic!("expected ReassemblyGroups, got {groups:?}");
+    };
+    assert_eq!(groups.len(), 0_usize, "no group may remain: {groups:?}");
+    Ok(())
+}
+
+/// Pins §R4.14 for parts: the same part after the dedup TTL is new.
+#[tokio::test]
+async fn same_part_after_the_ttl_is_new() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut part = fixture_part(base, 7_u16, 2_u16, 1_u16, b"AAA".to_vec())?;
+    part.dedup_ttl_secs = 600_u64;
+
+    let first = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: part.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "part 1 of 2 must be pending: {first:?}"
+    );
+
+    let later = base + jiff::SignedDuration::from_secs(601_i64);
+    part.received_at = later;
+    let again = handle
+        .send(StoreCommand::RecordDeliver { delivery: part })
+        .await?;
+    assert!(
+        matches!(
+            again,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "the same part after the TTL must be new: {again:?}"
+    );
+    Ok(())
+}
+
+/// Pins §R5.5: an unreadable part row is skipped, the other group is
+/// still returned.
+#[tokio::test]
+async fn unreadable_part_does_not_block_the_others() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    let part_a = fixture_part(base, 7_u16, 2_u16, 1_u16, b"AAA".to_vec())?;
+    let stored_a = handle
+        .send(StoreCommand::RecordDeliver { delivery: part_a })
+        .await?;
+    assert!(
+        matches!(
+            stored_a,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "group a part 1 must be pending: {stored_a:?}"
+    );
+
+    let part_b = fixture_part(base, 9_u16, 2_u16, 1_u16, b"BBB".to_vec())?;
+    let stored_b = handle
+        .send(StoreCommand::RecordDeliver { delivery: part_b })
+        .await?;
+    assert!(
+        matches!(
+            stored_b,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "group b part 1 must be pending: {stored_b:?}"
+    );
+
+    // Corrupt the value of the first reassembly row: the sealed bytes
+    // are replaced with garbage, so `open_bytes` under "reassembly" fails.
+    {
+        let db = Arc::clone(handle.db());
+        tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .begin_write()?;
+            {
+                let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+                let key = {
+                    let mut rows = reassembly.iter()?;
+                    let Some(entry) = rows.next() else {
+                        return Ok(());
+                    };
+                    let (key, _value) = entry?;
+                    key.value().to_vec()
+                };
+                drop(reassembly.insert(key.as_slice(), b"garbage".as_slice())?);
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await??;
+    }
+
+    let future = Timestamp::from_second(1_800_000_000_i64)?;
+    let groups = handle
+        .send(StoreCommand::ReassemblyGroups { older_than: future })
+        .await?;
+    let CommandResult::ReassemblyGroups(groups) = groups else {
+        panic!("expected ReassemblyGroups, got {groups:?}");
+    };
+    assert_eq!(
+        groups.len(),
+        1_usize,
+        "only the readable group must be returned: {groups:?}"
+    );
+    let group = groups
+        .first()
+        .ok_or_else(|| std::io::Error::other("no group returned"))?;
+    assert_eq!(group.reference, 9_u16, "the good group must survive");
+    assert_eq!(group.total, 2_u16);
+    assert_eq!(group.parts.len(), 1_usize);
+    let segment = group
+        .parts
+        .first()
+        .map(|part| part.segment)
+        .ok_or_else(|| std::io::Error::other("no part returned"))?;
+    assert_eq!(segment, 1_u16);
     Ok(())
 }
 
