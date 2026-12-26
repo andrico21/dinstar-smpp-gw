@@ -1365,8 +1365,16 @@ async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> 
         matches!(first, Err(crate::error::SubmitError::Throttled)),
         "the first submit is throttled: {first:?}"
     );
+    let before = Instant::now();
     let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
     assert!(second.is_ok(), "the second submit succeeds: {second:?}");
+    let elapsed = Instant::now()
+        .checked_duration_since(before)
+        .unwrap_or_default();
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "at least 500 ms of tokio time pass between the results: {elapsed:?}"
+    );
     // The fake answers both submits (the first `ESME_RTHROTTLED`, the second
     // `ESME_ROK`): the script ends and the fake finishes.
     let done = timeout(TEST_TIMEOUT, fake.done()).await?;
@@ -1376,6 +1384,139 @@ async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> 
         received.len() >= 3,
         "the fake recorded the bind and both submits: {received:?}"
     );
+    drop(handle);
+    Ok(())
+}
+
+/// The expiry of the response deadline frees the window: the next submit
+/// is written and succeeds (plan §R4.8).
+#[tokio::test(start_paused = true)]
+async fn timed_out_submit_frees_the_window() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.window = 1;
+    config.timers.response_timeout = Duration::from_secs(3);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                // The fake's delay outlasts the 3 s response timeout but
+                // stays under the 10 s `TEST_TIMEOUT`: the first submit
+                // resolves `Ambiguous` at 3 s, the response lands at 5 s,
+                // the script ends at the `DropConnection` and `done()`
+                // resolves.
+                delay: Duration::from_secs(5),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(first, Err(crate::error::SubmitError::Ambiguous(_))),
+        "the first submit is ambiguous: {first:?}"
+    );
+    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
+        "the second submit succeeds with message_id msg-2: {second:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// The throttle pause does not block the read/dispatch loop: an injected
+/// `deliver_sm` arrives and is acked while the pause runs, and the second
+/// submit is written only after the pause expires (plan §R4.8).
+#[tokio::test(start_paused = true)]
+async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.timers.throttle_pause = Duration::from_millis(500);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRthrottled,
+                message_id: Bytes::new(),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    // The events receiver is taken ONCE: `events()` gives `None` the second
+    // time, so `bind_and_wait` is not called.
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(first, Err(crate::error::SubmitError::Throttled)),
+        "the first submit is throttled: {first:?}"
+    );
+    let first_at = Instant::now();
+    let event = timeout(TEST_TIMEOUT, events.recv())
+        .await?
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    let deliver_at = Instant::now();
+    let since_first = deliver_at
+        .checked_duration_since(first_at)
+        .unwrap_or_default();
+    assert!(
+        since_first < Duration::from_millis(500),
+        "the deliver arrives during the pause: {since_first:?}"
+    );
+    ack.ok();
+    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
+        "the second submit succeeds with message_id msg-2: {second:?}"
+    );
+    let since_first = Instant::now()
+        .checked_duration_since(first_at)
+        .unwrap_or_default();
+    assert!(
+        since_first >= Duration::from_millis(500),
+        "the second submit is written only after the pause: {since_first:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
     drop(handle);
     Ok(())
 }

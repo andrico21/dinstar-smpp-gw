@@ -3,7 +3,7 @@
 //! # Overview
 //!
 //! The session is one task per session that owns the stream, plus
-//! the window semaphore, per-request response timeouts, the idle
+//! the window, per-request response deadlines, the idle
 //! `enquire_link` timer, the equal-jitter reconnect backoff, the throttle
 //! pause and the graceful stop.
 //!
@@ -22,13 +22,14 @@
 //! # Policies
 //!
 //! On top of the connection loop sit the §R4.8 policies: the `auto` version
-//! negotiation, the window semaphore, the per-request response timeouts, the
+//! negotiation, the window, the per-request response deadlines, the
 //! idle `enquire_link` timer, the equal-jitter reconnect backoff with an
 //! injected [`JitterSource`], the throttle pause and the graceful stop.
 
 use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter},
+    future::pending,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
@@ -49,7 +50,7 @@ use dsgw_smpp_codec::{
 use futures_util::StreamExt as _;
 use tokio::{
     io::AsyncWriteExt as _,
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval_at, sleep, sleep_until, timeout},
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -216,10 +217,13 @@ enum SubmitOutcome {
     NotSent,
 }
 
-/// A pending request: the oneshot the response resolves.
+/// A pending request: the oneshot the response resolves and the deadline
+/// the session expires it at (plan §R4.8).
 struct PendingRequest {
     /// The response sender.
     responder: oneshot::Sender<SubmitOutcome>,
+    /// The response deadline: the request expires at this instant.
+    deadline: Instant,
 }
 
 /// The shared state of the session (plan §R4.8).
@@ -237,8 +241,6 @@ struct SessionShared {
     events: mpsc::Sender<SessionEvent>,
     /// The event receiver (single-consumer; `SessionHandle::events` takes it).
     events_rx: Mutex<Option<mpsc::Receiver<SessionEvent>>>,
-    /// The per-request response timeout (plan §R4.8).
-    response_timeout: Duration,
     /// The writer channel: requests and responses share it (capacity 64).
     writer_tx: mpsc::Sender<Outbound>,
     /// The throttle-pause deadline as an `Instant` (paused-time
@@ -251,8 +253,6 @@ struct SessionShared {
     /// The interface version of the next bind attempt (§R4.1): `auto`
     /// starts at 0x50 and falls back to 0x34 after a failed bind.
     auto_version: AtomicU32,
-    /// The window semaphore: the maximum outstanding requests (§R4.8).
-    window: Arc<Semaphore>,
     /// The number of the current connection, 0 before the first one.
     connection: AtomicU64,
 }
@@ -300,6 +300,9 @@ impl SessionShared {
     }
 
     /// Records the submit result of one resolved request (plan §R11.4).
+    ///
+    /// [`SubmitOutcome::NotSent`] is not counted at all: the submit was
+    /// never written.
     fn record_submit_outcome(&self, outcome: &SubmitOutcome) {
         let result = match outcome {
             SubmitOutcome::Responded {
@@ -312,7 +315,8 @@ impl SessionShared {
                     SubmitResult::Rejected
                 }
             }
-            SubmitOutcome::Ambiguous | SubmitOutcome::NotSent => SubmitResult::Unknown,
+            SubmitOutcome::NotSent => return,
+            SubmitOutcome::Ambiguous => SubmitResult::Unknown,
         };
         self.record_submit(result);
     }
@@ -357,13 +361,16 @@ impl fmt::Debug for SessionHandle {
 impl SessionHandle {
     /// Submits one `submit_sm` (plan §R4.8).
     ///
+    /// The session owns the deadline: this call waits for the answer
+    /// without a timeout of its own.
+    ///
     /// # Errors
     ///
     /// [`SubmitError::NotBound`] while the session is not bound,
     /// [`SubmitError::Throttled`] on `ESME_RTHROTTLED`/`ESME_RMSGQFUL`,
-    /// [`SubmitError::Ambiguous`] on a response timeout, a connection drop
-    /// or a cancelled future, [`SubmitError::Rejected`] on any other
-    /// non-OK status.
+    /// [`SubmitError::Ambiguous`] on a response timeout (the session's
+    /// deadline), a connection drop or a cancelled future,
+    /// [`SubmitError::Rejected`] on any other non-OK status.
     // cancel-safe: a cancelled submit future resolves to
     // SubmitError::Ambiguous through the pending-map cleanup, never "lost"
     // (core section 5).
@@ -390,16 +397,11 @@ impl SessionHandle {
         if self.submit_tx.send(request).await.is_err() {
             return Err(SubmitError::NotBound);
         }
-        // The per-request response timeout (plan §R4.8): a timed-out or
-        // vanished response resolves to `Ambiguous`, never "lost".
-        let outcome = match timeout(self.shared.response_timeout, response_rx).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(_err)) => {
-                return Err(SubmitError::Ambiguous(
-                    "the response timed out or the session vanished".to_owned(),
-                ));
-            }
-            Err(_elapsed) => {
+        // The session owns the deadline (plan §R4.8): a vanished response
+        // resolves to `Ambiguous`, never "lost".
+        let outcome = match response_rx.await {
+            Ok(outcome) => outcome,
+            Err(_err) => {
                 return Err(SubmitError::Ambiguous(
                     "the response timed out or the session vanished".to_owned(),
                 ));
@@ -531,15 +533,11 @@ impl Session {
             current: Mutex::new(SessionState::Disconnected),
             events: events_tx,
             events_rx: Mutex::new(Some(events_rx)),
-            response_timeout: config.timers.response_timeout,
             writer_tx,
             throttle_until: Mutex::new(None),
             metrics: config.metrics.clone(),
             line: config.line.clone(),
             auto_version: AtomicU32::new(u32::from(config.interface_version)),
-            window: Arc::new(Semaphore::new(
-                usize::try_from(config.window).unwrap_or(1_usize),
-            )),
             connection: AtomicU64::new(0),
         });
         let handle = SessionHandle {
@@ -928,11 +926,11 @@ async fn connection_loop(
         // The bind failed: close, back off, rebind with the fallback.
         return ConnectionOutcome::Dropped;
     };
+    refuse_queued(submit_rx);
     shared.set_state(SessionState::Bound {
         tlvs_allowed: negotiated.tlvs_allowed,
         version: negotiated.version,
     });
-    refuse_queued(submit_rx);
     shared
         .emit(SessionEvent::Bound {
             version: negotiated.version,
@@ -949,9 +947,27 @@ async fn connection_loop(
         config.timers.enquire_link_interval,
     );
     idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut iter: u32 = 0;
     loop {
-        iter = iter.saturating_add(1);
+        // The window (plan §R4.8): at most `config.window` outstanding
+        // requests, and no submit is written while a throttle pause runs.
+        let (window_open, earliest_deadline) = {
+            let pending = lock(&shared.pending);
+            let open = pending.len()
+                < usize::try_from(config.window)
+                    .unwrap_or(1_usize)
+                    .max(1_usize);
+            let earliest = pending.values().map(|request| request.deadline).min();
+            drop(pending);
+            (open, earliest)
+        };
+        let throttle = *lock(&shared.throttle_until);
+        let wake = match (earliest_deadline, throttle) {
+            (Some(deadline), Some(until)) => Some(deadline.min(until)),
+            (Some(deadline), None) => Some(deadline),
+            (None, Some(until)) => Some(until),
+            (None, None) => None,
+        };
+        let may_submit = window_open && throttle.is_none();
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -1016,7 +1032,7 @@ async fn connection_loop(
                     }
                 }
             }
-            request = submit_rx.recv() => {
+            request = submit_rx.recv(), if may_submit => {
                 let Some(next_request) = request else {
                     drain_pending(shared);
                     refuse_queued(submit_rx);
@@ -1024,6 +1040,7 @@ async fn connection_loop(
                 };
                 let submitted = handle_submit(
                     shared,
+                    config,
                     &mut framed,
                     next_request,
                     negotiated.tlvs_allowed,
@@ -1037,6 +1054,13 @@ async fn connection_loop(
                     refuse_queued(submit_rx);
                     return ConnectionOutcome::Dropped;
                 }
+            }
+            () = wait_until(wake) => {
+                // The deadline or the throttle pause expired: the expired
+                // requests resolve `Ambiguous` and the pause ends (plan
+                // §R4.8). The loop never sleeps for the throttle: reading
+                // goes on.
+                expire_pending(shared);
             }
             _ = idle.tick() => {
                 // The idle enquire_link timer (§R4.8).
@@ -1077,6 +1101,34 @@ fn drain_pending(shared: &Arc<SessionShared>) {
     for request in pending.drain().map(|(_sequence, request)| request) {
         shared.record_submit_outcome(&SubmitOutcome::Ambiguous);
         drop(request.responder.send(SubmitOutcome::Ambiguous));
+    }
+}
+
+/// Expires every pending request whose deadline passed (plan §R4.8): the
+/// request resolves [`SubmitOutcome::Ambiguous`]. A throttle pause that is
+/// over is cleared, so the next submit is written at once.
+fn expire_pending(shared: &Arc<SessionShared>) {
+    let now = Instant::now();
+    let mut pending = lock(&shared.pending);
+    let expired: Vec<(u32, PendingRequest)> = pending
+        .extract_if(|_sequence, request| request.deadline <= now)
+        .collect();
+    drop(pending);
+    for (_sequence, request) in expired {
+        shared.record_submit_outcome(&SubmitOutcome::Ambiguous);
+        drop(request.responder.send(SubmitOutcome::Ambiguous));
+    }
+    let mut throttle = lock(&shared.throttle_until);
+    if throttle.is_some_and(|until| until <= now) {
+        *throttle = None;
+    }
+}
+
+/// Sleeps until `deadline` (plan §R4.8); `None` sleeps forever.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(until) => sleep_until(until).await,
+        None => pending().await,
     }
 }
 
@@ -1390,21 +1442,19 @@ where
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Handles one submit request (plan §R4.8): the window semaphore, the
-/// sequence number and the pending map.
+/// Handles one submit request (plan §R4.8): the sequence number, the
+/// response deadline and the pending map. The window and the throttle
+/// pause are checked by the connection loop before this runs.
 ///
 /// Returns `false` when the write failed (the peer closed the connection).
 async fn handle_submit(
     shared: &Arc<SessionShared>,
+    config: &SessionConfig,
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     request: SubmitRequest,
     tlvs_allowed: bool,
 ) -> bool {
-    // The window semaphore: at most `window` outstanding requests (§R4.8).
-    let _permit = shared.window.acquire().await;
-    // The throttle pause: new submits wait until the pause expires (§R4.8).
-    wait_throttle(shared).await;
-    // The caller is gone: nothing is sent, the request is refused.
+    // The caller is gone: nothing is sent.
     if request.response_tx.is_closed() {
         return true;
     }
@@ -1419,12 +1469,18 @@ async fn handle_submit(
         Pdu::SubmitSm(request.submit),
     );
     shared.record_pdu(Direction::Outbound, command.header.command_id);
+    // The per-request response deadline (plan §R4.8): the session expires
+    // the request at this instant.
+    let deadline = Instant::now()
+        .checked_add(config.timers.response_timeout)
+        .unwrap_or_else(Instant::now);
     {
         let mut pending = lock(&shared.pending);
         let _inserted = pending.insert(
             sequence,
             PendingRequest {
                 responder: request.response_tx,
+                deadline,
             },
         );
     }
@@ -1446,16 +1502,4 @@ async fn handle_submit(
         }
         Written::Broken => false,
     }
-}
-
-/// Waits until the throttle pause expires (plan §R4.8).
-async fn wait_throttle(shared: &Arc<SessionShared>) {
-    let deadline = {
-        let mut guard = lock(&shared.throttle_until);
-        guard.take()
-    };
-    let Some(until) = deadline else {
-        return;
-    };
-    sleep_until(until).await;
 }
