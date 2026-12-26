@@ -12,7 +12,7 @@ use std::{
 
 use dsgw_sms::{ConcatMode, ConcatRef, Encoding, Segment, SegmentError, SmsText, plan_segments};
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, OutboundRecord, OutboundState, StoreError,
+    Command as StoreCommand, CommandResult, OutboundRecord, OutboundState, StatusReply, StoreError,
     TransitionOutcome,
 };
 use dsgw_telegram::Clock;
@@ -807,13 +807,31 @@ where
         verdict: Verdict,
     ) -> Result<bool, StoreError> {
         let id = record.id;
+        let tg_message = i32::try_from(record.tg_message);
+        let message_id = tg_message.unwrap_or(0_i32);
+        if tg_message.is_err() || message_id == 0_i32 {
+            tracing::error!(%id, "outbound: the Telegram message id does not fit");
+        }
+        let retry =
+            matches!(verdict.to, OutboundState::Unknown).then(|| RetryButton::for_outbound(id));
+        let reply = verdict
+            .notice
+            .as_ref()
+            .filter(|_| tg_message.is_ok() && message_id != 0_i32)
+            .map(|notice| StatusReply {
+                text: notice.clone(),
+                keyboard: retry
+                    .as_ref()
+                    .map(RetryButton::callback_data)
+                    .map(str::to_owned),
+            });
         let transition = self
             .store
             .send(StoreCommand::Transition {
                 id,
                 from: vec![from],
                 to: verdict.to,
-                reply: None,
+                reply,
             })
             .await;
         let outcome = match transition {
@@ -864,17 +882,11 @@ where
             SubmitOutcome::Unknown => Reaction::Thinking,
             SubmitOutcome::Throttled => Reaction::None,
         };
-        let tg_message = i32::try_from(record.tg_message);
-        let message_id = tg_message.unwrap_or(0_i32);
-        if tg_message.is_err() || message_id == 0_i32 {
-            tracing::error!(%id, "outbound: the Telegram message id does not fit");
-        } else {
+        if tg_message.is_ok() && message_id != 0_i32 {
             self.messenger.react(record.chat, message_id, reaction);
             if let Some(notice) = verdict.notice {
-                let retry = matches!(verdict.to, OutboundState::Unknown)
-                    .then(|| RetryButton::for_outbound(id));
                 self.messenger
-                    .reply(record.chat, message_id, SmsText::new(notice), retry);
+                    .reply_queued(record.chat, message_id, SmsText::new(notice), retry);
             }
         }
         Ok(outcome)

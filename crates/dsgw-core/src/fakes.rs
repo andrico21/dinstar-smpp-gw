@@ -495,6 +495,22 @@ impl Messenger for FakeMessenger {
     }
 
     #[inline]
+    fn reply_queued(
+        &self,
+        chat: i64,
+        message_id: i32,
+        text: dsgw_sms::SmsText,
+        retry: Option<RetryButton>,
+    ) {
+        lock(&self.calls).push(MessengerCall::Reply {
+            chat,
+            message_id,
+            text,
+            retry,
+        });
+    }
+
+    #[inline]
     fn ensure_topic(
         &self,
         chat: i64,

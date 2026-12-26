@@ -113,6 +113,11 @@ pub trait Messenger: Send + Sync {
     /// (plan §R6.7).
     fn reply(&self, chat: i64, message_id: i32, text: SmsText, retry: Option<RetryButton>);
 
+    /// The reply is already saved in `tg_outbox`. The implementation only
+    /// wakes its sender and never sends or saves the text a second time; the
+    /// arguments are for fakes and tests.
+    fn reply_queued(&self, chat: i64, message_id: i32, text: SmsText, retry: Option<RetryButton>);
+
     /// Ensures a forum topic exists for a conversation (plan §R6.6).
     ///
     /// # Errors
