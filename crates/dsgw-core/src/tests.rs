@@ -3494,6 +3494,17 @@ async fn fake_smsc_received_count() {
 // dsgw-testkit: FakeBotApi (§R18.5).
 // ---------------------------------------------------------------------------
 
+/// An HTTP client with a crypto provider installed.
+///
+/// `reqwest` is built with `rustls-no-provider`, so the provider must be
+/// installed before the first request. A second call answers `Err` because
+/// the provider is installed already.
+#[must_use]
+fn http_client() -> reqwest::Client {
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    reqwest::Client::new()
+}
+
 /// `FakeBotApi` serves the scripted updates.
 #[tokio::test]
 async fn fake_bot_api_serves_updates() {
@@ -3502,7 +3513,7 @@ async fn fake_bot_api_serves_updates() {
         .unwrap_or_else(|_| unreachable!());
     api.push_update(serde_json::json!({ "update_id": 1 }));
     let url = format!("{}/bot<token>/getUpdates", api.base_url());
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(&url)
         .header("connection", "close")
         .json(&serde_json::json!({}))
@@ -3528,7 +3539,7 @@ async fn fake_bot_api_records_requests() {
         .unwrap_or_else(|_| unreachable!());
     let url = format!("{}/bot<token>/getMe", api.base_url());
     drop(
-        reqwest::Client::new()
+        http_client()
             .post(&url)
             .header("connection", "close")
             .json(&serde_json::json!({}))
@@ -3554,7 +3565,7 @@ async fn fake_bot_api_scripts_errors() {
         },
     );
     let url = format!("{}/bot<token>/getMe", api.base_url());
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(&url)
         .header("connection", "close")
         .json(&serde_json::json!({}))
@@ -3574,7 +3585,7 @@ async fn fake_bot_api_default_response() {
         .unwrap_or_else(|_| unreachable!());
     api.set_default_response(serde_json::json!({ "ok": true, "result": "custom" }));
     let url = format!("{}/bot<token>/getMe", api.base_url());
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(&url)
         .header("connection", "close")
         .json(&serde_json::json!({}))
