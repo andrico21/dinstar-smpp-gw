@@ -48,7 +48,7 @@ use dsgw_smpp_codec::{
     BindRequest, Command, CommandId, CommandStatus, EncodeOptions, Header, KnownCommand,
     KnownStatus, Pdu, SequenceNumber, SubmitSm, Tlv, encode_pdu_with_length,
 };
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::StreamExt as _;
 use tokio::{
     io::AsyncWriteExt as _,
     sync::{Semaphore, mpsc, oneshot, watch},
@@ -679,6 +679,45 @@ fn encode_outbound(command: &Command, options: EncodeOptions) -> Bytes {
     out.freeze()
 }
 
+/// The outcome of one [`write_command`]: the frame was written, the PDU
+/// could not be encoded, or the transport failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Written {
+    /// The frame was written and flushed.
+    Yes,
+    /// The PDU could not be encoded: nothing was written.
+    NotEncodable,
+    /// The transport failed (the peer closed).
+    Broken,
+}
+
+/// Writes one PDU of the bound connection (encode, write, flush).
+///
+/// A PDU that cannot be encoded never closes the connection: the encode
+/// error returns [`Written::NotEncodable`] and writes nothing.
+async fn write_command(
+    framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
+    command: &Command,
+    tlvs_allowed: bool,
+) -> Written {
+    let options = if tlvs_allowed {
+        EncodeOptions::tlvs()
+    } else {
+        EncodeOptions::no_tlvs()
+    };
+    let mut frame = BytesMut::new();
+    let encoded = encode_pdu_with_length(command, &mut frame, options);
+    if encoded.is_err() {
+        return Written::NotEncodable;
+    }
+    let write = framed.get_mut().write_all(&frame).await;
+    let flush = framed.get_mut().flush().await;
+    if write.is_err() || flush.is_err() {
+        return Written::Broken;
+    }
+    Written::Yes
+}
+
 /// The outcome of one connection (plan §R4.8).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConnectionOutcome {
@@ -903,12 +942,15 @@ async fn connection_loop(
     let bind_version = u8::try_from(shared.auto_version.load(Ordering::Relaxed))
         .unwrap_or(config.interface_version);
     let bind_command = bind_request(config, bind_sequence, bind_version);
-    let bind_send = framed.send(bind_command).await;
-    let flush = framed.flush().await;
-    if bind_send.is_err() || flush.is_err() {
-        // The transport failed (the peer closed): the connection is
-        // dropped before the bind completes.
-        return ConnectionOutcome::Dropped;
+    let bind_written = write_command(&mut framed, &bind_command, false).await;
+    match bind_written {
+        Written::Yes => {}
+        Written::NotEncodable | Written::Broken => {
+            // The transport failed (the peer closed) or the bind could
+            // not be encoded: the connection is dropped before the bind
+            // completes.
+            return ConnectionOutcome::Dropped;
+        }
     }
     let bind_response = match framed.next().await {
         Some(Ok(command)) => command,
@@ -988,8 +1030,14 @@ async fn connection_loop(
                     drain_pending(shared);
                     return ConnectionOutcome::Dropped;
                 };
-                let submitted =
-                    handle_submit(shared, window, &mut framed, next_request).await;
+                let submitted = handle_submit(
+                    shared,
+                    window,
+                    &mut framed,
+                    next_request,
+                    negotiated.tlvs_allowed,
+                )
+                .await;
                 if !submitted {
                     // The transport failed (the peer closed): the connection
                     // is dropped (the fake's `DropConnection` closed the
@@ -1010,13 +1058,18 @@ async fn connection_loop(
                     ),
                     Pdu::EnquireLink,
                 );
-                let enq_sent = framed.send(command).await;
-                let enq_flushed = framed.flush().await;
-                if enq_sent.is_err() || enq_flushed.is_err() {
-                    // The transport failed (the peer closed): the connection
-                    // is dropped.
-                    drain_pending(shared);
-                    return ConnectionOutcome::Dropped;
+                let enq_written = write_command(&mut framed, &command, false).await;
+                match enq_written {
+                    Written::Yes => {}
+                    Written::NotEncodable => {
+                        tracing::error!("smpp: a PDU could not be encoded");
+                    }
+                    Written::Broken => {
+                        // The transport failed (the peer closed): the connection
+                        // is dropped.
+                        drain_pending(shared);
+                        return ConnectionOutcome::Dropped;
+                    }
                 }
             }
         }
@@ -1148,12 +1201,17 @@ async fn dispatch(
                 ),
                 Pdu::EnquireLinkResp,
             );
-            let el_resp_sent = framed.send(response).await;
-            let el_resp_flushed = framed.flush().await;
-            if el_resp_sent.is_err() || el_resp_flushed.is_err() {
-                // The transport failed (the peer closed): the connection is
-                // dropped.
-                return true;
+            let el_resp_written = write_command(framed, &response, false).await;
+            match el_resp_written {
+                Written::Yes => {}
+                Written::NotEncodable => {
+                    tracing::error!("smpp: a PDU could not be encoded");
+                }
+                Written::Broken => {
+                    // The transport failed (the peer closed): the connection is
+                    // dropped.
+                    return true;
+                }
             }
         }
         Pdu::Unbind => {
@@ -1168,12 +1226,15 @@ async fn dispatch(
                 ),
                 Pdu::UnbindResp,
             );
-            let unbind_sent = framed.send(response).await;
-            let unbind_flushed = framed.flush().await;
-            if unbind_sent.is_err() || unbind_flushed.is_err() {
-                // The transport failed (the peer closed): the connection is
-                // dropped.
-                return true;
+            let unbind_written = write_command(framed, &response, false).await;
+            match unbind_written {
+                Written::NotEncodable => {
+                    tracing::error!("smpp: a PDU could not be encoded");
+                }
+                // The connection closes after the `unbind_resp` whatever
+                // the write outcome: a transport failure (the peer closed)
+                // drops it too.
+                Written::Yes | Written::Broken => {}
             }
             return true;
         }
@@ -1219,12 +1280,17 @@ async fn dispatch(
                 ),
                 Pdu::GenericNack,
             );
-            let nack_sent = framed.send(nack).await;
-            let nack_flushed = framed.flush().await;
-            if nack_sent.is_err() || nack_flushed.is_err() {
-                // The transport failed (the peer closed): the connection is
-                // dropped.
-                return true;
+            let nack_written = write_command(framed, &nack, false).await;
+            match nack_written {
+                Written::Yes => {}
+                Written::NotEncodable => {
+                    tracing::error!("smpp: a PDU could not be encoded");
+                }
+                Written::Broken => {
+                    // The transport failed (the peer closed): the connection is
+                    // dropped.
+                    return true;
+                }
             }
         }
         Pdu::BindTransceiver(_)
@@ -1331,6 +1397,7 @@ async fn handle_submit(
     window: &Arc<Semaphore>,
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     request: SubmitRequest,
+    tlvs_allowed: bool,
 ) -> bool {
     // The window semaphore: at most `window` outstanding requests (§R4.8).
     let _permit = window.acquire().await;
@@ -1356,9 +1423,24 @@ async fn handle_submit(
             },
         );
     }
-    let sent = framed.send(command).await;
-    let flushed = framed.flush().await;
-    sent.is_ok() && flushed.is_ok()
+    let written = write_command(framed, &command, tlvs_allowed).await;
+    match written {
+        Written::Yes => true,
+        Written::NotEncodable => {
+            // The submit carries a TLV the peer did not negotiate: refuse
+            // it with ESME_RINVTLVSTREAM (0xC0); the connection lives on.
+            resolve_pending(
+                shared,
+                sequence,
+                SubmitOutcome::Responded {
+                    message_id: Vec::new(),
+                    status: CommandStatus::Known(KnownStatus::EsmeRinvTlvStream),
+                },
+            );
+            true
+        }
+        Written::Broken => false,
+    }
 }
 
 /// Waits until the throttle pause expires (plan §R4.8).

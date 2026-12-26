@@ -63,8 +63,8 @@ use std::{io, sync::Arc};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    Command, CommandId, CommandStatus, Header, KnownCommand, KnownStatus, MessageFields, Pdu,
-    SubmitSm, SubmitSmSpecific, decode_pdu,
+    Command, CommandId, CommandStatus, Header, KnownCommand, KnownStatus, KnownTag, MessageFields,
+    Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag, decode_pdu,
 };
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
 use tokio::{
@@ -972,6 +972,73 @@ async fn scenario_2_bind_ok_negotiates_version() -> Result<(), Box<dyn Error>> {
     );
     timeout(TEST_TIMEOUT, fake.done()).await??;
     wait_bound_event_assert(&handle, 0x34_u8, true).await?;
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a `submit_sm` carrying a TLV on a connection whose bind did
+/// not negotiate TLVs is refused with `ESME_RINVTLVSTREAM` (0xC0) without
+/// closing the connection, and that the next submit on the same connection
+/// succeeds (the refused PDU was never written: exactly one `submit_sm`
+/// reaches the MC).
+#[tokio::test(start_paused = true)]
+async fn submit_with_tlv_without_negotiation_is_refused() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    wait_bound_event_assert(&handle, 0x50_u8, false).await?;
+    let mut with_tlv = submit_sm();
+    with_tlv.tlvs.push(Tlv::new(
+        TlvTag::Known(KnownTag::MessagePayload),
+        Bytes::from_static(b"payload"),
+    ));
+    let first = handle.submit(with_tlv);
+    let first_result = timeout(TEST_TIMEOUT, first).await?;
+    assert!(
+        matches!(
+            first_result,
+            Err(crate::error::SubmitError::Rejected(0x0000_00C0_u32))
+        ),
+        "the submit with a TLV is refused with 0xC0: {first_result:?}"
+    );
+    let second = handle.submit(submit_sm());
+    let second_result = timeout(TEST_TIMEOUT, second).await?;
+    assert!(
+        matches!(
+            &second_result,
+            Ok(ok) if ok.message_id == b"msg-2".to_vec()
+        ),
+        "the second submit succeeds with message_id msg-2: {second_result:?}"
+    );
+    wait_received(&fake, 2).await?;
+    let submits = fake
+        .received()
+        .iter()
+        .filter(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+            })
+        })
+        .count();
+    assert_eq!(
+        submits, 1,
+        "exactly one submit_sm was recorded: the refused PDU was never written"
+    );
     drop(handle);
     Ok(())
 }
