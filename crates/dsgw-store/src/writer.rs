@@ -24,8 +24,9 @@ use crate::{
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
-        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup,
-        RetryCasRequest, SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
+        IngestAction, NewOutboundRequest, PendingReceipt, RateCheckOutcome, RateScope,
+        ReassemblyGroup, RetryCasRequest, SweepPolicy, SweepReport, TransitionOutcome,
+        WriterCommand,
     },
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
@@ -113,8 +114,11 @@ impl StoreWriter {
                 key,
                 outbound_id,
                 segment,
-            } => self.apply_receipt(txn, &key, outbound_id, segment),
+                failed_reply,
+            } => self.apply_receipt(txn, &key, outbound_id, segment, failed_reply),
             Command::ExpirePendingDlr { now } => self.expire_pending_dlr(txn, now),
+            Command::ListPendingReceipts => self.list_pending_receipts(txn),
+            Command::ExpireNoReport { before } => self.expire_no_report(txn, before),
             Command::MarkInbound {
                 id,
                 from,
@@ -297,6 +301,7 @@ impl StoreWriter {
         record.pause_started_at = None;
         record.accepted_ids = Vec::new();
         record.message_ids = Vec::new();
+        record.receipts = Vec::new();
         let sealed = seal(self, "outbound", request.outbound_id.as_bytes(), &record)?;
         drop(outbound.insert(request.outbound_id, sealed.as_slice())?);
         Ok(())
@@ -581,6 +586,7 @@ impl StoreWriter {
         key: &[u8],
         outbound_id: Uuid,
         segment: u16,
+        failed_reply: Option<StatusReply>,
     ) -> Result<CommandResult, StoreError> {
         let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
         let Some(receipt) =
@@ -588,31 +594,96 @@ impl StoreWriter {
         else {
             return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Missing));
         };
-        drop(pending_dlr.remove(key)?);
 
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let Some(existing) =
             read_record::<OutboundRecord>(self, &outbound, "outbound", outbound_id.as_bytes())?
         else {
-            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Missing));
+            drop(pending_dlr.remove(key)?);
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
         };
         let mut record = existing;
-        if record.state.is_final() {
-            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::AlreadyFinal));
-        }
-        let _ = segment;
-        record.state = match receipt.state {
-            ReceiptState::Delivered => OutboundState::Delivered,
-            ReceiptState::Failed => OutboundState::Failed,
-            ReceiptState::Accepted => OutboundState::Accepted,
-            ReceiptState::EnRoute => OutboundState::EnRoute,
-            ReceiptState::ReportUnknown => OutboundState::ReportUnknown,
+        let Some(message_id) = record.message_ids.get(usize::from(segment)) else {
+            drop(pending_dlr.remove(key)?);
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
         };
+        let Some(expected_key) = self.msgid_key(message_id) else {
+            drop(pending_dlr.remove(key)?);
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
+        };
+        if expected_key.as_slice() != key {
+            drop(pending_dlr.remove(key)?);
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
+        }
+        match record.state {
+            OutboundState::Submitting => {
+                return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Waiting));
+            }
+            OutboundState::Unknown | OutboundState::Pending | OutboundState::Rejected => {
+                drop(pending_dlr.remove(key)?);
+                return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
+            }
+            OutboundState::Delivered
+            | OutboundState::Failed
+            | OutboundState::Expired
+            | OutboundState::NoReport => {
+                drop(pending_dlr.remove(key)?);
+                return Ok(CommandResult::ApplyReceipt(ApplyOutcome::AlreadyFinal));
+            }
+            OutboundState::Submitted
+            | OutboundState::Accepted
+            | OutboundState::EnRoute
+            | OutboundState::ReportUnknown => {}
+        }
+        drop(pending_dlr.remove(key)?);
+        let index = usize::from(segment);
+        let already_final = record
+            .receipts
+            .get(index)
+            .is_some_and(|state| state.is_some_and(ReceiptState::is_final));
+        if !already_final {
+            record.receipts[index] = Some(receipt.state);
+        }
+        if record
+            .receipts
+            .iter()
+            .flatten()
+            .any(|state| *state == ReceiptState::Failed)
+        {
+            record.state = OutboundState::Failed;
+        } else if !record.receipts.is_empty()
+            && record
+                .receipts
+                .iter()
+                .all(|state| *state == Some(ReceiptState::Delivered))
+        {
+            record.state = OutboundState::Delivered;
+        } else {
+            record.state = match receipt.state {
+                ReceiptState::Accepted => OutboundState::Accepted,
+                ReceiptState::EnRoute => OutboundState::EnRoute,
+                ReceiptState::ReportUnknown => OutboundState::ReportUnknown,
+                ReceiptState::Delivered | ReceiptState::Failed => record.state,
+            };
+        }
         if record.state.is_final() {
             record.final_at = Some(jiff::Timestamp::now());
         }
         let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
         drop(outbound.insert(outbound_id, sealed.as_slice())?);
+        drop(outbound);
+        if record.state == OutboundState::Failed
+            && let Some(reply) = failed_reply
+        {
+            self.queue_status_reply(txn, &record, &reply)?;
+        }
+        if record.state.is_final() {
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: record.state,
+                chat: record.chat,
+                tg_message: record.tg_message,
+            }));
+        }
         Ok(CommandResult::ApplyReceipt(ApplyOutcome::Applied))
     }
 
@@ -625,23 +696,105 @@ impl StoreWriter {
         let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
         let cutoff = now.as_second().saturating_sub(3600_i64);
         let mut deleted = 0_u64;
-        let entries: Vec<(Vec<u8>, ReceiptRecord)> = pending_dlr
+        let entries: Vec<(Vec<u8>, Option<ReceiptRecord>)> = pending_dlr
             .range(..)
             .map_err(StoreError::from)?
-            .filter_map(|entry| {
-                let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let receipt: ReceiptRecord =
-                    open_record(self, "pending_dlr", key.value(), value.value()).ok()?;
-                Some((key.value().to_vec(), receipt))
+            .map(|entry| {
+                let (key, value) = entry
+                    .map_err(StoreError::from)
+                    .unwrap_or_else(|error| unreachable!("the pending_dlr range entry: {error}"));
+                let receipt =
+                    open_record::<ReceiptRecord>(self, "pending_dlr", key.value(), value.value())
+                        .ok();
+                (key.value().to_vec(), receipt)
             })
             .collect();
         for (key, receipt) in entries {
+            let Some(receipt) = receipt else {
+                drop(pending_dlr.remove(key.as_slice())?);
+                continue;
+            };
             if receipt.received_at.as_second() < cutoff {
                 drop(pending_dlr.remove(key.as_slice())?);
                 deleted = deleted.saturating_add(1_u64);
             }
         }
         Ok(CommandResult::ExpirePendingDlr(deleted))
+    }
+
+    /// Lists every pending receipt row, sorted by `received_at` (§R4.12).
+    fn list_pending_receipts(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+        let smpp_msgid = txn.open_table(SMPP_MSGID_TABLE)?;
+        let mut rows: Vec<PendingReceipt> = Vec::new();
+        for entry in pending_dlr.range(..)? {
+            let (key, value) = entry?;
+            let Ok(receipt) =
+                open_record::<ReceiptRecord>(self, "pending_dlr", key.value(), value.value())
+            else {
+                continue;
+            };
+            let target = self
+                .msgid_key(receipt.message_id.as_deref().unwrap_or_default())
+                .and_then(|blind| {
+                    read_blind_record::<MsgIdEntry>(self, &smpp_msgid, "smpp_msgid", &blind)
+                        .ok()
+                        .flatten()
+                        .map(|entry| (entry.outbound_id, entry.segment))
+                });
+            rows.push(PendingReceipt {
+                key: key.value().to_vec(),
+                receipt,
+                target,
+            });
+        }
+        rows.sort_by_key(|row| row.receipt.received_at);
+        Ok(CommandResult::PendingReceipts(rows))
+    }
+
+    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row older than
+    /// `before` as NoReport (§R7.1).
+    fn expire_no_report(
+        &self,
+        txn: &WriteTransaction,
+        before: jiff::Timestamp,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut expired = 0_u64;
+        let entries: Vec<(Uuid, OutboundRecord)> = {
+            let mut entries = Vec::new();
+            for entry in outbound.range(..)? {
+                let (key, value) = entry?;
+                if let Ok(record) = open_record::<OutboundRecord>(
+                    self,
+                    "outbound",
+                    key.value().as_ref(),
+                    value.value(),
+                ) {
+                    entries.push((record.id, record));
+                }
+            }
+            entries
+        };
+        for (id, record) in entries {
+            let waiting = matches!(
+                record.state,
+                OutboundState::Submitted
+                    | OutboundState::Accepted
+                    | OutboundState::EnRoute
+                    | OutboundState::ReportUnknown
+            );
+            if !waiting || record.pending_since >= before {
+                continue;
+            }
+            let mut expired_record = record;
+            expired_record.state = OutboundState::NoReport;
+            expired_record.final_at = Some(before);
+            let sealed = seal(self, "outbound", id.as_bytes(), &expired_record)?;
+            drop(outbound.insert(id, sealed.as_slice())?);
+            expired = expired.saturating_add(1_u64);
+        }
+        Ok(CommandResult::ExpireNoReport(expired))
     }
 
     /// Marks one inbound row (§R7.3).
@@ -1038,6 +1191,7 @@ impl StoreWriter {
         record.next_segment = None;
         record.accepted_ids = Vec::new();
         record.message_ids = Vec::new();
+        record.receipts = Vec::new();
         record.pause_started_at = None;
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
@@ -1085,6 +1239,7 @@ impl StoreWriter {
         record.pause_started_at = None;
         record.accepted_ids = Vec::new();
         record.message_ids = Vec::new();
+        record.receipts = Vec::new();
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
         Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
@@ -1165,6 +1320,7 @@ impl StoreWriter {
         }
         let mut record = existing;
         record.message_ids.push(message_id.to_owned());
+        record.receipts.push(None);
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
         let Some(blind) = self.msgid_key(message_id) else {

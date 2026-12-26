@@ -22,7 +22,7 @@ use crate::{
     keyring::KeyRing,
     records::{
         ConversationRecord, InboundRecord, InboundState, OutboundRecord, OutboundState,
-        SCHEMA_VERSION, StatusReply,
+        ReceiptRecord, SCHEMA_VERSION, StatusReply,
     },
     tables::{
         DB_FILE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA,
@@ -103,11 +103,23 @@ pub enum Command {
         outbound_id: Uuid,
         /// The segment index.
         segment: u16,
+        /// Queued in `tg_outbox` in the same transaction, only when this
+        /// receipt makes the row Failed.
+        failed_reply: Option<StatusReply>,
     },
     /// Expire pending DLR rows.
     ExpirePendingDlr {
         /// The expiry cutoff.
         now: jiff::Timestamp,
+    },
+    /// List every pending receipt row, sorted by `received_at` (§R4.12),
+    /// read-only.
+    ListPendingReceipts,
+    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row older than
+    /// `before` as NoReport (§R7.1).
+    ExpireNoReport {
+        /// The wait cutoff.
+        before: jiff::Timestamp,
     },
     /// Mark one inbound row (§R7.3).
     MarkInbound {
@@ -438,7 +450,7 @@ pub struct DeliverRequest {
     /// The decoded text, when decodable.
     pub text: Option<String>,
     /// The receipt, when this is a receipt PDU.
-    pub receipt: Option<crate::records::ReceiptRecord>,
+    pub receipt: Option<ReceiptRecord>,
     /// The raw PDU, when undecodable.
     pub raw_pdu: Option<Vec<u8>>,
     /// The quarantine reason, when `raw_pdu` is set (§R7.3):
@@ -491,6 +503,10 @@ pub enum CommandResult {
     ApplyReceipt(ApplyOutcome),
     /// The expire-pending-dlr count.
     ExpirePendingDlr(u64),
+    /// The pending receipt rows, sorted by `received_at` (§R4.12).
+    PendingReceipts(Vec<PendingReceipt>),
+    /// The expire-no-report count.
+    ExpireNoReport(u64),
     /// The mark-inbound result.
     MarkInbound(TransitionOutcome),
     /// The recover-delivering count.
@@ -541,12 +557,36 @@ pub enum TransitionOutcome {
 /// The apply-receipt outcome (§R4.12).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplyOutcome {
-    /// The receipt was applied.
+    /// The receipt was applied (saved, nothing to show).
     Applied,
-    /// The segment was already final.
+    /// The receipt made the row final.
+    BecameFinal {
+        /// The new final state.
+        state: OutboundState,
+        /// The chat of the row.
+        chat: i64,
+        /// The Telegram message id of the row.
+        tg_message: i64,
+    },
+    /// The message is still being submitted.
+    Waiting,
+    /// The receipt was removed without an effect.
+    Ignored,
+    /// The row was already final.
     AlreadyFinal,
     /// The pending DLR row was missing.
     Missing,
+}
+
+/// One pending receipt row (§R4.12).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingReceipt {
+    /// The pending DLR key.
+    pub key: Vec<u8>,
+    /// The receipt.
+    pub receipt: ReceiptRecord,
+    /// The outbound row and segment the receipt belongs to.
+    pub target: Option<(Uuid, u16)>,
 }
 
 /// The rate check outcome (§R6.4).

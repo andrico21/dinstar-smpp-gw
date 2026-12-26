@@ -64,6 +64,7 @@ fn outbound_row(text: &str, line: &str) -> OutboundRecord {
         final_at: None,
         not_before: None,
         message_ids: Vec::new(),
+        receipts: Vec::new(),
         concat_ref: None,
         accepted_ids: Vec::new(),
         next_segment: None,
@@ -417,6 +418,8 @@ async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error
         | CommandResult::Deliver(_)
         | CommandResult::ApplyReceipt(_)
         | CommandResult::ExpirePendingDlr(_)
+        | CommandResult::PendingReceipts(_)
+        | CommandResult::ExpireNoReport(_)
         | CommandResult::MarkInbound(_)
         | CommandResult::RecoverDelivering(_)
         | CommandResult::ReassemblyGroup(_)

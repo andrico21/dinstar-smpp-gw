@@ -843,6 +843,8 @@ where
                 | CommandResult::Deliver(_)
                 | CommandResult::ApplyReceipt(_)
                 | CommandResult::ExpirePendingDlr(_)
+                | CommandResult::PendingReceipts(_)
+                | CommandResult::ExpireNoReport(_)
                 | CommandResult::MarkInbound(_)
                 | CommandResult::RecoverDelivering(_)
                 | CommandResult::ReassemblyGroup(_)

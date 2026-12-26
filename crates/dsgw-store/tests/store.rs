@@ -67,7 +67,7 @@ extern crate alloc;
 
 use dsgw_smpp_codec::decode_pdu;
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
+    ApplyOutcome, Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
     OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE,
@@ -195,6 +195,7 @@ fn fixture_outbound(id: Uuid, state: OutboundState) -> OutboundRecord {
         final_at: None,
         not_before: None,
         message_ids: Vec::new(),
+        receipts: Vec::new(),
         concat_ref: None,
         accepted_ids: Vec::new(),
         next_segment: None,
@@ -2197,6 +2198,7 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
             "inbound" => txn.open_table(INBOUND_TABLE)?.len()?,
             "pending_dlr" => txn.open_table(PENDING_DLR_TABLE)?.len()?,
             "smpp_msgid" => txn.open_table(SMPP_MSGID_TABLE)?.len()?,
+            "tg_outbox" => txn.open_table(TG_OUTBOX_TABLE)?.len()?,
             other => panic!("unknown table {other}"),
         };
         Ok(count)
@@ -2204,6 +2206,463 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
     .await
     .map_err(|error| StoreError::Writer(error.to_string()))?;
     count
+}
+
+/// Pins that a receipt of one segment is not the message.
+///
+/// Delivered for segment 1 of two is `Applied` with the state still
+/// Submitted; Delivered for segment 2 is `BecameFinal` Delivered with the
+/// row's chat and Telegram message id.
+#[tokio::test]
+async fn receipt_of_one_segment_is_not_the_message() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["a".to_owned(), "b".to_owned()];
+    record.receipts = vec![None, None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    store_receipt(&handle, "b", ReceiptState::Delivered).await?;
+    let first = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(first, CommandResult::ApplyReceipt(ApplyOutcome::Applied)),
+        "got {first:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Submitted,
+        "one delivered segment is not the message"
+    );
+    let second = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
+            outbound_id: id,
+            segment: 1_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {second:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Delivered);
+    assert!(stored.final_at.is_some());
+    Ok(())
+}
+
+/// Pins that a Failed segment fails the whole message.
+///
+/// Delivered for a, Failed for b is `BecameFinal` Failed and queues
+/// exactly one `tg_outbox` row; a later Delivered for b is `AlreadyFinal`
+/// and the state stays Failed.
+#[tokio::test]
+async fn failed_segment_fails_the_message() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["a".to_owned(), "b".to_owned()];
+    record.receipts = vec![None, None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    store_receipt(&handle, "b", ReceiptState::Failed).await?;
+    let failed_reply = StatusReply {
+        text: "failed".to_owned(),
+        keyboard: None,
+    };
+    let first = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: Some(failed_reply.clone()),
+        })
+        .await?;
+    assert!(
+        matches!(first, CommandResult::ApplyReceipt(ApplyOutcome::Applied)),
+        "got {first:?}"
+    );
+    let second = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
+            outbound_id: id,
+            segment: 1_u16,
+            failed_reply: Some(failed_reply.clone()),
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Failed,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {second:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(queued.len(), 1_usize, "exactly one outbox row: {queued:?}");
+    let row = queued
+        .first()
+        .unwrap_or_else(|| panic!("the outbox row must exist: {queued:?}"));
+    assert_eq!(row.text, "failed");
+    assert_eq!(row.chat, 11_i64);
+    assert_eq!(row.reply_to, Some(22_i64));
+    store_receipt(&handle, "b", ReceiptState::Delivered).await?;
+    let third = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
+            outbound_id: id,
+            segment: 1_u16,
+            failed_reply: Some(failed_reply),
+        })
+        .await?;
+    assert!(
+        matches!(
+            third,
+            CommandResult::ApplyReceipt(ApplyOutcome::AlreadyFinal)
+        ),
+        "got {third:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Failed);
+    Ok(())
+}
+
+/// Pins that a receipt never changes an Unknown row: the receipt is
+/// removed, the state stays Unknown and `pending_dlr` is empty.
+#[tokio::test]
+async fn receipt_never_changes_unknown() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Unknown);
+    record.message_ids = vec!["a".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(applied, CommandResult::ApplyReceipt(ApplyOutcome::Ignored)),
+        "got {applied:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Unknown);
+    let count = count_rows(&handle, "pending_dlr").await?;
+    assert_eq!(count, 0_u64, "the receipt must be removed");
+    Ok(())
+}
+
+/// Pins that a receipt waits while the row is Submitting: `Waiting`, the
+/// receipt stays; after the Transition to Submitted the same receipt is
+/// `BecameFinal` Delivered.
+#[tokio::test]
+async fn receipt_waits_while_submitting() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitting);
+    record.message_ids = vec!["a".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    let waiting = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(waiting, CommandResult::ApplyReceipt(ApplyOutcome::Waiting)),
+        "got {waiting:?}"
+    );
+    let count = count_rows(&handle, "pending_dlr").await?;
+    assert_eq!(count, 1_u64, "the receipt must stay while submitting");
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Submitted,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            applied,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {applied:?}"
+    );
+    Ok(())
+}
+
+/// Pins that a receipt of an old attempt is ignored: after a `RetryCas`
+/// and a new submit, the receipt for the old id is `Ignored` with the state
+/// still Submitted; the receipt for the new id is `BecameFinal`.
+#[tokio::test]
+async fn receipt_of_an_old_attempt_is_ignored() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Unknown);
+    record.message_ids = vec!["old".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "old", ReceiptState::Delivered).await?;
+    let retry = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: id,
+                user: 7_i64,
+                now: Timestamp::from_second(1_700_000_100_i64)?,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(matches!(retry, CommandResult::IngestUpdate));
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let recorded = handle
+        .send(StoreCommand::RecordMessageIds {
+            id,
+            segment: 0_u16,
+            message_id: "new".to_owned(),
+        })
+        .await?;
+    assert!(
+        matches!(recorded, CommandResult::RecordMessageIds),
+        "got {recorded:?}"
+    );
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Submitted,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+    let old = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"old").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(old, CommandResult::ApplyReceipt(ApplyOutcome::Ignored)),
+        "got {old:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Submitted);
+    store_receipt(&handle, "new", ReceiptState::Delivered).await?;
+    let new = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"new").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            new,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {new:?}"
+    );
+    Ok(())
+}
+
+/// Pins that an intermediate receipt is not final: Accepted is `Applied`
+/// with the state Accepted and `final_at` None; a later Delivered is
+/// `BecameFinal`.
+#[tokio::test]
+async fn intermediate_receipt_is_not_final() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["a".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Accepted).await?;
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(applied, CommandResult::ApplyReceipt(ApplyOutcome::Applied)),
+        "got {applied:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Accepted);
+    assert_eq!(stored.final_at, None);
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    let final_receipt = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            final_receipt,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {final_receipt:?}"
+    );
+    Ok(())
+}
+
+/// Pins that `ExpireNoReport` only expires the waiting rows older than the
+/// cutoff.
+///
+/// The old Submitted row becomes `NoReport`, the count is 1 and the new
+/// Submitted, Delivered and Unknown rows are untouched.
+#[tokio::test]
+async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let old = Timestamp::from_second(1_700_000_000_i64)?;
+    let newer = Timestamp::from_second(1_700_000_100_i64)?;
+    let cutoff = Timestamp::from_second(1_700_000_050_i64)?;
+    let old_submitted_id = Uuid::now_v7();
+    let mut old_submitted = fixture_outbound(old_submitted_id, OutboundState::Submitted);
+    old_submitted.pending_since = old;
+    let new_submitted_id = Uuid::now_v7();
+    let mut new_submitted = fixture_outbound(new_submitted_id, OutboundState::Submitted);
+    new_submitted.pending_since = newer;
+    let delivered_id = Uuid::now_v7();
+    let mut delivered = fixture_outbound(delivered_id, OutboundState::Delivered);
+    delivered.pending_since = old;
+    let unknown_id = Uuid::now_v7();
+    let mut unknown = fixture_outbound(unknown_id, OutboundState::Unknown);
+    unknown.pending_since = old;
+    for (record, chat, tg_message) in [
+        (old_submitted, 11_i64, 22_i64),
+        (new_submitted, 12_i64, 23_i64),
+        (delivered, 13_i64, 24_i64),
+        (unknown, 14_i64, 25_i64),
+    ] {
+        ingest_outbound(&handle, record, chat, tg_message).await?;
+    }
+    let expired = handle
+        .send(StoreCommand::ExpireNoReport { before: cutoff })
+        .await?;
+    assert!(
+        matches!(expired, CommandResult::ExpireNoReport(1_u64)),
+        "got {expired:?}"
+    );
+    let stored = read_outbound(&handle, old_submitted_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {old_submitted_id} must exist"));
+    assert_eq!(stored.state, OutboundState::NoReport);
+    assert_eq!(stored.final_at, Some(cutoff));
+    let stored = read_outbound(&handle, new_submitted_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {new_submitted_id} must exist"));
+    assert_eq!(stored.state, OutboundState::Submitted);
+    let stored = read_outbound(&handle, delivered_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {delivered_id} must exist"));
+    assert_eq!(stored.state, OutboundState::Delivered);
+    let stored = read_outbound(&handle, unknown_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {unknown_id} must exist"));
+    assert_eq!(stored.state, OutboundState::Unknown);
+    Ok(())
 }
 
 /// Reads one i64 meta value through the handle's database.

@@ -139,6 +139,9 @@ pub struct OutboundRecord {
     pub not_before: Option<Timestamp>,
     /// The SMPP message ids of accepted segments.
     pub message_ids: Vec<String>,
+    /// The last receipt state per accepted segment, same index as
+    /// `message_ids`.
+    pub receipts: Vec<Option<ReceiptState>>,
     /// The concatenation reference in use.
     pub concat_ref: Option<u16>,
     /// The accepted segment ids of a throttled resume.
