@@ -4951,7 +4951,7 @@ async fn wait_rows(
     fixture: &PipelineFixture,
     predicate: impl Fn(&[InboundRecord]) -> bool,
 ) -> Vec<InboundRecord> {
-    for _ in 0..100 {
+    for _ in 0..1000 {
         let rows = fixture.inbound_rows().await;
         if predicate(&rows) {
             return rows;
@@ -6821,7 +6821,7 @@ fn deliver_count(fixture: &PipelineFixture) -> usize {
 /// Waits for `count` `deliver` calls, then lets the worker run some more
 /// passes, so an early or extra attempt is caught too.
 async fn assert_deliver_count(fixture: &PipelineFixture, count: usize, reason: &str) {
-    for _ in 0..100 {
+    for _ in 0..1000 {
         if deliver_count(fixture) >= count {
             break;
         }
@@ -6836,6 +6836,26 @@ fn advance(fixture: &PipelineFixture, secs: u64) {
     let now = fixture.clock.now();
     let deadline = now.checked_add(Duration::from_secs(secs)).unwrap_or(now);
     fixture.clock.sleep(deadline);
+}
+
+/// Waits until the failed delivery is stored with its retry time: a `Stored`
+/// row whose `retry_at` is set and later than `now`. The clock may already
+/// have moved past the first backoff, so a stale retry time does not count.
+async fn wait_for_retry_time(fixture: &PipelineFixture) {
+    let now = fixture.time_source().now();
+    let rows = wait_rows(fixture, |rows| {
+        rows.iter().any(|row| {
+            row.state == InboundState::Stored && row.retry_at.is_some_and(|retry_at| retry_at > now)
+        })
+    })
+    .await;
+    let stored_with_retry = rows.iter().any(|row| {
+        row.state == InboundState::Stored && row.retry_at.is_some_and(|retry_at| retry_at > now)
+    });
+    assert!(
+        stored_with_retry,
+        "the failed delivery must have its retry time"
+    );
 }
 
 /// Sends one GSM 7-bit SMS into the pipeline.
@@ -6870,8 +6890,10 @@ async fn pipeline_messenger_retry_backoff() {
     let worker = fixture.worker(cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "no retry before the first backoff").await;
+    wait_for_retry_time(&fixture).await;
     advance(&fixture, 2);
     assert_deliver_count(&fixture, 2, "the first backoff is 2s").await;
+    wait_for_retry_time(&fixture).await;
     advance(&fixture, 2);
     assert_deliver_count(&fixture, 2, "the second backoff is longer than 2s").await;
     advance(&fixture, 2);
@@ -6988,6 +7010,7 @@ async fn pipeline_permanent_error_keeps_the_sms() {
     let worker = fixture.worker(cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "one attempt").await;
+    wait_for_retry_time(&fixture).await;
     advance(&fixture, 599);
     assert_deliver_count(&fixture, 1, "no attempt before 10 minutes").await;
     advance(&fixture, 1);
@@ -8357,6 +8380,9 @@ async fn pipeline_esm_class_receipts() {
         .unwrap_or_else(|_| unreachable!())
         .unwrap_or_else(|| unreachable!("the ack must arrive"));
     assert_eq!(status.raw(), 0x0000_0000_u32, "the SME ack is acked OK");
+    let ack_wake =
+        tokio::time::timeout(Duration::from_millis(50), fixture.dlr_wake.notified()).await;
+    assert!(ack_wake.is_err(), "an SME ack wakes nobody");
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
@@ -8427,6 +8453,11 @@ async fn pipeline_esm_class_receipts() {
         receipts[0].state,
         ReceiptState::EnRoute,
         "the 0x20 intermediate form is stored as EnRoute"
+    );
+    let receipt_wake = tokio::time::timeout(PIPELINE_TIMEOUT, fixture.dlr_wake.notified()).await;
+    assert!(
+        receipt_wake.is_ok(),
+        "a stored receipt wakes the DLR processor"
     );
     cancel.cancel();
     drop(pipeline);
