@@ -5,7 +5,7 @@ https://github.com/andrico21/rust-guidelines.
 Read, in this order, before writing or reviewing Rust code here:
 
 1. `RUST_GUIDELINES.md` (universal core), pinned at commit
-   `5e41bd93dde2791de21dd30ffebe1a98363c5ec4`
+   `65dd1ab8e040995bbc55c60617e524dcacb50d28`
 2. `overlays/domains/binary-wire-protocols.md`
 3. `overlays/domains/hardened-linux-daemons.md`
 4. `overlays/domains/http-services.md`

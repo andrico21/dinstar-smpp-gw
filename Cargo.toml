@@ -2,7 +2,7 @@
 #
 # Lint profile: the four tables below are copied VERBATIM from the pinned
 # rust-guidelines core (RUST_GUIDELINES.md section 9 "The profile", lines
-# 1677-1902 at commit 5e41bd93dde2791de21dd30ffebe1a98363c5ec4).
+# 1677-1903 at commit 65dd1ab8e040995bbc55c60617e524dcacb50d28).
 # scripts/check-lint-policy.py enforces equality. Do not edit locally.
 
 [workspace]
@@ -12,7 +12,7 @@ exclude = ["fuzz", "spikes"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/andrico21/dinstar-smpp-gw"
 publish = false
@@ -131,7 +131,7 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
-# Every `restriction` lint except the documented exclusions (120 of 135)
+# Every `restriction` lint except the documented exclusions (121 of 137)
 absolute_paths = "deny"
 alloc_instead_of_core = "deny"
 allow_attributes = "deny"
@@ -150,6 +150,7 @@ decimal_literal_representation = "deny"
 default_numeric_fallback = "deny"
 default_union_representation = "deny"
 definition_in_module_root = "deny"
+deprecated_attributes_without_note = "deny"
 deref_by_slicing = "deny"
 disallowed_script_idents = "deny"
 doc_include_without_cfg = "deny"

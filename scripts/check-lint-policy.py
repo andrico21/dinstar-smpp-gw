@@ -13,8 +13,8 @@ non-zero on any failure:
       does not exist, counted as passing);
   (d) no #[allow( or #![allow( in crates/ or fuzz/;
   (e) the core §9 "Keeping the profile complete" check (RUST_GUIDELINES.md
-      lines 2018-2040, ported) prints exactly the 27 names of the core
-      exclusions table (29 rows minus clippy::redundant_pub_crate and
+      lines 2021-2043, ported) prints exactly the 29 names of the core
+      exclusions table (31 rows minus clippy::redundant_pub_crate and
       cargo::manual_readme, which the profile lists at allow);
   (f) every expect( lint attribute in crates/**/*.rs and fuzz/**/*.rs
       (including cfg_attr(..., expect(...))) matches a sanctioned §R3.6 form
@@ -35,7 +35,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 GUIDELINES_DEFAULT = Path("/home/andrico/rust-guidelines")
 LINT_TABLES = ("rust", "rustdoc", "clippy", "cargo")
-EXPECTED_EXCLUSIONS = 27
+EXPECTED_EXCLUSIONS = 29
 ALLOW_LEVEL_EXCLUDED = ("clippy::redundant_pub_crate", "cargo::manual_readme")
 
 FAILURES = 0
@@ -251,8 +251,8 @@ def completeness_names(guidelines_text: str) -> set[str]:
 
 
 def check_e(guidelines_text: str) -> None:
-    """(e) the ported completeness check prints exactly the 27 names."""
-    # The exclusions table of the guidelines: 29 rows minus the two lints the
+    """(e) the ported completeness check prints exactly the 29 names."""
+    # The exclusions table of the guidelines: 31 rows minus the two lints the
     # profile lists at allow (the manifest contains them, so the ported
     # snippet never prints them).
     table = re.search(r"### Exclusions\n(.*?)\n### ", guidelines_text, re.S)
