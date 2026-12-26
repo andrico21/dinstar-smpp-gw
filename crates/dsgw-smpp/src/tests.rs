@@ -656,6 +656,57 @@ impl Connector for CountingConnector {
     }
 }
 
+/// A connector that refuses the first `failures` connects and then hands
+/// out the inner connector's streams (plan §R4.8 tests).
+struct FlakyConnector {
+    /// The number of connects still refused.
+    failures: AtomicUsize,
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+    /// The connector behind the refusals.
+    inner: CountingConnector,
+}
+
+impl FlakyConnector {
+    /// Builds a connector that refuses `failures` connects, then delegates
+    /// to `inner`.
+    #[must_use]
+    fn new(failures: usize, inner: CountingConnector) -> Self {
+        Self {
+            failures: AtomicUsize::new(failures),
+            connects: AtomicUsize::new(0),
+            inner,
+        }
+    }
+}
+
+impl fmt::Debug for FlakyConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlakyConnector")
+            .field("failures", &self.failures.load(Ordering::Relaxed))
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for FlakyConnector {
+    /// Refuses the first `failures` connects, then delegates to the inner
+    /// connector.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
+        let refused = self
+            .failures
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            return Box::pin(async { Err(io::Error::other("refused")) });
+        }
+        self.inner.connect()
+    }
+}
+
 /// Spawns a session over a duplex pair and returns the handle and the fake.
 ///
 /// The client end of the duplex pair is held by the
@@ -1380,6 +1431,68 @@ async fn bind_timeout_reconnects() -> Result<(), Box<dyn Error>> {
         elapsed,
         Duration::from_millis(2500),
         "the Bound event arrives exactly 2500 ms after the spawn: {elapsed:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that failed connects are retried with growing backoff (plan
+/// §R4.8): the flaky connector refuses the first three connects, so the
+/// session reconnects with backoffs of 0 + 500 + 1000 + 2000 ms (paused
+/// time, `reconnect_min` 500 ms, `MaxJitter`) and the `Bound` event
+/// arrives exactly 3500 ms after the spawn.
+#[tokio::test(start_paused = true)]
+async fn failed_connects_are_retried_with_growing_backoff() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let flaky = Arc::new(FlakyConnector::new(
+        3_usize,
+        CountingConnector::new(vec![client]),
+    ));
+    let shared_connector: Arc<FlakyConnector> = Arc::clone(&flaky);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let config = fast_config();
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let spawned = Instant::now();
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let _bind = server.accept_bind().await?;
+    let mut disconnected = 0_usize;
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break;
+            };
+            match event {
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::IoError,
+                } => disconnected += 1,
+                SessionEvent::Disconnected { reason: _ } | SessionEvent::Deliver { .. } => {}
+                SessionEvent::Bound { .. } => break,
+            }
+        }
+    })
+    .await?;
+    assert_eq!(disconnected, 3_usize, "three failed connects are counted");
+    let elapsed = Instant::now()
+        .checked_duration_since(spawned)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        elapsed,
+        Duration::from_millis(3500),
+        "the Bound event arrives exactly 3500 ms after the spawn: {elapsed:?}"
+    );
+    assert_eq!(
+        flaky.connects.load(Ordering::Relaxed),
+        4_usize,
+        "the connector is called four times"
     );
     drop(handle);
     Ok(())

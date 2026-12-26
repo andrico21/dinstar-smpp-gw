@@ -841,53 +841,26 @@ async fn reader_loop(
     mut submit_rx: mpsc::Receiver<SubmitRequest>,
     mut writer_rx: mpsc::Receiver<Outbound>,
 ) {
-    // The backoff future is pinned outside of the loop: during the backoff
-    // the queued submits are refused at once (plan §R4.8). It is built
-    // from the shared counter: a successful bind resets it to 0 (§R4.8),
-    // so the future is created AFTER `connection_loop` returned, when the
-    // counter is known.
-    let mut backoff = Box::pin(reconnect_backoff(
-        shared.attempt.load(Ordering::Relaxed),
-        &config,
-        jitter.as_ref(),
-    ));
-    // Whether the backoff arm was already polled: once the channel is
-    // closed the arm is never polled again (it would spin).
-    let mut backoff_done = false;
     loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                // The session is stopping: end disconnected.
-                shared.set_state(SessionState::Disconnected);
-                shared
-                    .emit(SessionEvent::Disconnected {
-                        reason: DisconnectReason::Stopped,
-                    })
-                    .await;
-                break;
-            }
-            request = submit_rx.recv(), if !backoff_done => {
-                // During the reconnect backoff the queued submits are
-                // refused at once, without starting the backoff again.
-                let Some(next_request) = request else {
-                    backoff_done = true;
-                    continue;
-                };
-                drop(next_request.response_tx.send(SubmitOutcome::NotSent));
-                continue;
-            }
-            () = &mut backoff => {
-                // One more connection: the counter grows per connection
-                // (plan §R4.8). The backoff future is rebuilt AFTER
-                // `connection_loop` returned, when the counter is known.
-                let _previous = shared
-                    .attempt
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |attempt| {
-                        Some(attempt.saturating_add(1))
-                    });
-            }
+        if !wait_for_backoff(&shared, &config, jitter.as_ref(), &cancel, &mut submit_rx).await {
+            // The session is stopping: end disconnected.
+            shared.set_state(SessionState::Disconnected);
+            shared
+                .emit(SessionEvent::Disconnected {
+                    reason: DisconnectReason::Stopped,
+                })
+                .await;
+            break;
         }
+        // One more connection: the counter grows per connection
+        // (plan §R4.8). The backoff future is rebuilt AFTER
+        // `connection_loop` returned, when the counter is known.
+        let _before_connect =
+            shared
+                .attempt
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |attempt| {
+                    Some(attempt.saturating_add(1))
+                });
         shared.set_state(SessionState::Connecting);
         let connect_outcome =
             connect_with_timeout(&shared, connector.as_ref(), &config, &cancel).await;
@@ -944,13 +917,38 @@ async fn reader_loop(
         // (the first reconnect after a bound connection), and a second
         // failure in a row waits twice that. The counter is at least 1
         // before the next backoff: a gateway that binds and closes at
-        // once is not hit in a tight loop.
+        // once is not hit in a tight loop. The backoff future is created
+        // in `wait_for_backoff`, in one place, from the counter; a failed
+        // connect has already counted.
         let _previous = shared.attempt.fetch_max(1, Ordering::Relaxed);
-        backoff = Box::pin(reconnect_backoff(
-            shared.attempt.load(Ordering::Relaxed),
-            &config,
-            jitter.as_ref(),
-        ));
+    }
+}
+
+/// Waits for the reconnect backoff (plan §R4.8).
+///
+/// During the wait the queued submits are refused at once, without
+/// starting the backoff again. Returns `true` when the backoff elapsed
+/// and the session should connect, `false` when the session is stopping.
+async fn wait_for_backoff(
+    shared: &SessionShared,
+    config: &SessionConfig,
+    jitter: &dyn JitterSource,
+    cancel: &CancellationToken,
+    submit_rx: &mut mpsc::Receiver<SubmitRequest>,
+) -> bool {
+    let attempt = shared.attempt.load(Ordering::Relaxed);
+    let mut backoff = Box::pin(reconnect_backoff(attempt, config, jitter));
+    let mut submits_closed = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return false,
+            request = submit_rx.recv(), if !submits_closed => match request {
+                Some(next_request) => drop(next_request.response_tx.send(SubmitOutcome::NotSent)),
+                None => submits_closed = true,
+            },
+            () = &mut backoff => return true,
+        }
     }
 }
 
