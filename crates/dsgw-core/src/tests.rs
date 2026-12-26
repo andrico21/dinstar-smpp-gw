@@ -6111,7 +6111,6 @@ async fn pipeline_reassembly_timeout_partial() {
         let _result = reassembly_timeout_ticker_with(
             ticker_port,
             ticker_time,
-            Duration::from_secs(600),
             Duration::from_secs(1),
             ticker_config,
             ticker_cancel_inner,
@@ -6309,7 +6308,6 @@ async fn pipeline_forum_partial_text_is_exact() {
         let _result = reassembly_timeout_ticker_with(
             ticker_port,
             ticker_time,
-            Duration::from_secs(600),
             Duration::from_millis(10),
             ticker_config,
             ticker_cancel_inner,
@@ -8824,9 +8822,10 @@ async fn pipeline_quarantine_notice_posts() {
     assert_eq!(replies, 1, "the owner notice must be posted");
 }
 
-/// `reassembly_timeout_ticker` delivers the partials (todo 28, §R5.5).
+/// `reassembly_timeout_ticker` stops on cancel and returns `Ok(())`
+/// (todo 28, §R5.5).
 #[tokio::test(start_paused = true)]
-async fn pipeline_reassembly_ticker_runs() {
+async fn reassembly_ticker_stops_on_cancel() {
     let fixture = PipelineFixture::new();
     let cancel = CancellationToken::new();
     let ticker_port = fixture.port();
@@ -8834,13 +8833,91 @@ async fn pipeline_reassembly_ticker_runs() {
     let ticker_config = Arc::new(fixture.config.clone());
     let ticker_cancel_inner = cancel.clone();
     let ticker = tokio::spawn(async move {
-        let _result =
-            reassembly_timeout_ticker(ticker_port, ticker_time, ticker_config, ticker_cancel_inner)
-                .await;
+        reassembly_timeout_ticker(ticker_port, ticker_time, ticker_config, ticker_cancel_inner)
+            .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
     cancel.cancel();
+    let outcome = tokio::time::timeout(PIPELINE_TIMEOUT, ticker).await;
+    assert!(outcome.is_ok(), "the ticker task must end after cancel");
+    let result = outcome.unwrap_or_else(|_| unreachable!());
+    assert!(result.is_ok(), "the task join must succeed: {result:?}");
+    let inner = result.unwrap_or_else(|_| unreachable!());
+    assert!(inner.is_ok(), "the ticker must return Ok(()): {inner:?}");
+}
+
+/// The reassembly ticker reads its timeout from the configuration: with
+/// `limits.reassembly_timeout = "2m"` the partial arrives after 121 s of
+/// the injected clock, not after the fixed 600 s (todo 28, §R5.5).
+#[tokio::test]
+async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn core::error::Error>>
+{
+    let mut fixture = PipelineFixture::new();
+    fixture.config.limits.reassembly_timeout = "2m".parse()?;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let mut user_data = udh8(0x2A, 2, 1);
+    user_data.extend_from_slice(&gsm7("first"));
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            &user_data,
+            Vec::new(),
+        )))
+        .await?;
+    let mut parts = Vec::new();
+    for _ in 0..100 {
+        parts = fixture.reassembly_parts().await;
+        if parts.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(parts.len(), 1, "the part must be stored before the timeout");
+    let ticker_port = fixture.port();
+    let ticker_time = fixture.time_source();
+    let ticker_config = Arc::new(fixture.config.clone());
+    let ticker_cancel = CancellationToken::new();
+    let ticker_cancel_inner = ticker_cancel.clone();
+    let ticker = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            ticker_port,
+            ticker_time,
+            Duration::from_millis(10),
+            ticker_config,
+            ticker_cancel_inner,
+        )
+        .await;
+    });
+    // 119 s: inside the 2-minute limit, no row may exist yet.
+    advance(&fixture, 119);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        fixture.inbound_rows().await.is_empty(),
+        "the partial must not arrive before the configured timeout"
+    );
+    // 121 s: past the limit, the partial must arrive with the marker.
+    advance(&fixture, 2);
+    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    assert_eq!(rows.len(), 1, "exactly one partial row must exist");
+    assert_eq!(
+        rows[0].segments_missing,
+        Some((1_u32, 2_u32)),
+        "the missing marker must be 1/2"
+    );
+    assert_eq!(rows[0].text, "first", "the partial text must be exact");
+    ticker_cancel.cancel();
     drop(ticker);
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
 }
 
 /// Builds a `DeliverRequest` for a reassembly group commit.
@@ -8956,7 +9033,6 @@ async fn reassembly_commit_timeout_leaves_one_row() {
         let _result = reassembly_timeout_ticker_with(
             port,
             time,
-            Duration::from_secs(600),
             Duration::from_secs(1),
             config,
             ticker_cancel,

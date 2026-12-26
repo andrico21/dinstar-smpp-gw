@@ -1966,18 +1966,13 @@ pub async fn reassembly_timeout_ticker(
     config: Arc<ValidConfig>,
     cancel: CancellationToken,
 ) -> Result<(), InboundError> {
-    reassembly_timeout_ticker_with(
-        store,
-        time,
-        Duration::from_secs(600),
-        REASSEMBLY_TICK,
-        config,
-        cancel,
-    )
-    .await
+    reassembly_timeout_ticker_with(store, time, REASSEMBLY_TICK, config, cancel).await
 }
 
-/// The reassembly timeout ticker with an explicit timeout and tick interval.
+/// The reassembly timeout ticker with an explicit tick interval.
+///
+/// The timeout comes from `config.limits.reassembly_timeout`, read once
+/// before the loop.
 ///
 /// # Errors
 ///
@@ -1986,17 +1981,16 @@ pub async fn reassembly_timeout_ticker(
 pub async fn reassembly_timeout_ticker_with(
     store: Arc<dyn StorePort>,
     time: TimeSource,
-    timeout: Duration,
     tick: Duration,
     config: Arc<ValidConfig>,
     cancel: CancellationToken,
 ) -> Result<(), InboundError> {
+    let timeout_secs = i64::try_from(config.limits.reassembly_timeout.as_secs()).unwrap_or(600_i64);
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => break Ok(()),
             () = sleep(tick) => {
-                let timeout_secs = i64::try_from(timeout.as_secs()).unwrap_or(600_i64);
                 let now = time.now();
                 let cutoff = now
                     .checked_sub(SignedDuration::from_secs(timeout_secs))
