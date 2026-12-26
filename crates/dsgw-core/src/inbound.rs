@@ -1119,6 +1119,10 @@ pub struct DeliveryWorker {
     time: TimeSource,
     /// The per-row retry attempts (the backoff schedule).
     attempts: Arc<Mutex<HashMap<Uuid, u32>>>,
+    /// Rows that must wait although the store could not save it: the
+    /// in-memory retry time of `mark_stored_with_backoff` (in memory only,
+    /// never persisted).
+    not_before: Mutex<HashMap<Uuid, Timestamp>>,
     /// The last `due_inbound` failure that was logged (at most once per minute).
     last_store_error_log: Mutex<Option<Timestamp>>,
 }
@@ -1148,6 +1152,7 @@ impl DeliveryWorker {
             paused,
             time: TimeSource::new(clock),
             attempts: Arc::new(Mutex::new(HashMap::new())),
+            not_before: Mutex::new(HashMap::new()),
             last_store_error_log: Mutex::new(None),
         }
     }
@@ -1234,6 +1239,21 @@ impl DeliveryWorker {
         reason = "the row state machine is one straight-line sequence per state"
     )]
     async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
+        // A row that must wait although the store could not save its retry
+        // time (in memory only): a later entry holds it, an over entry is
+        // removed.
+        {
+            let mut not_before = self
+                .not_before
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = not_before.get(&id).copied() {
+                if entry > self.time.now() {
+                    return;
+                }
+                let _removed: Option<Timestamp> = not_before.remove(&id);
+            }
+        }
         let state = record.state;
         if state == InboundState::Delivered {
             return;
@@ -1304,14 +1324,14 @@ impl DeliveryWorker {
                 owner: default_owner,
             })
             .await;
-        let owner = match &conversation {
-            Ok(CommandResult::Conversation(resolved)) => resolved.owner,
-            _ => default_owner,
+        // The store could not resolve the conversation: never guess an
+        // owner, the row is retried with the short backoff.
+        let Ok(CommandResult::Conversation(resolved)) = &conversation else {
+            self.mark_stored_with_backoff(id, &line, false).await;
+            return;
         };
-        let history_opt_in = matches!(
-            &conversation,
-            Ok(CommandResult::Conversation(resolved)) if resolved.history_opt_in
-        );
+        let owner = resolved.owner;
+        let history_opt_in = resolved.history_opt_in;
         let Routing::Deliver {
             destination,
             owner: _owner,
@@ -1321,6 +1341,14 @@ impl DeliveryWorker {
             TgUserId::from_str(&owner.to_string()).ok(),
         )
         else {
+            // The owner has no destination on this line: log it and retry
+            // every 10 minutes (the row is never lost).
+            tracing::error!(
+                line = line.as_str(),
+                %id,
+                "inbound: the owner has no destination on this line"
+            );
+            self.mark_stored_with_backoff(id, &line, true).await;
             return;
         };
         // Paused destination: hold the row (§R6.8).
@@ -1465,6 +1493,11 @@ impl DeliveryWorker {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&id);
+                let _removed_wait: Option<Timestamp> = self
+                    .not_before
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
             }
             Err(err) => {
                 // Never wait here: the row carries its retry time, and the
@@ -1513,6 +1546,15 @@ impl DeliveryWorker {
         let retry_at = now
             .checked_add(SignedDuration::from_secs(backoff_secs))
             .unwrap_or(now);
+        // The retry time is kept in memory first: if the store could not
+        // save it, the row still waits (never a tight loop).
+        {
+            let mut not_before = self
+                .not_before
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _previous: Option<Timestamp> = not_before.insert(id, retry_at);
+        }
         let _stored = self
             .store
             .send(StoreCommand::MarkInbound {

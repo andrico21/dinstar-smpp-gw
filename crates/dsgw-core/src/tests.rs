@@ -6837,6 +6837,174 @@ async fn pipeline_isolation_two_lines() {
     drop(worker);
 }
 
+/// The worker never guesses the owner: when the first `ResolveConversation`
+/// of the worker fails, the row waits (no delivery, no default owner); after
+/// the retry backoff the conversation resolves and the SMS reaches the
+/// SECOND user, whose conversation was created first.
+#[tokio::test]
+async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Error>> {
+    let mut fixture = PipelineFixture::new();
+    // A second user with its own destination on the base line (the config
+    // of `pipeline_isolation_two_lines`, both users on one line).
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let base_line = line_id();
+    fixture.config.users.push(TelegramUser {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![base_line.clone()],
+        may_select_line: false,
+        allowed_destination_prefixes: vec!["+7".to_owned()],
+        per_minute: 5,
+        per_day: 50,
+    });
+    fixture.config.destinations.push(Destination {
+        user: second_id,
+        line: base_line.clone(),
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    // The conversation of the second user on the base line, created first.
+    let _resolved = fixture
+        .handle
+        .send(StoreCommand::ResolveConversation {
+            line: LINE_ID.to_owned(),
+            remote: "56982337484".to_owned(),
+            owner: second_id.get(),
+        })
+        .await?;
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(|command| {
+        matches!(
+            command,
+            StoreCommand::ResolveConversation {
+                line: _,
+                remote: _,
+                owner: _,
+            }
+        )
+    });
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker_on(scripted, cancel.clone());
+    // One SMS from the number of the second user's conversation.
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            &gsm7("owner"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let _rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    assert_deliver_count(&fixture, 0, "no delivery before the owner is known").await;
+    advance(&fixture, 2);
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    assert_deliver_count(&fixture, 1, "one delivery after the retry backoff").await;
+    let calls = fixture.messenger.calls();
+    let delivered_user = calls
+        .iter()
+        .find_map(|call| {
+            let MessengerCall::Deliver {
+                destination,
+                render: _,
+            } = call
+            else {
+                return None;
+            };
+            Some(destination.user.get())
+        })
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        delivered_user, SECOND,
+        "the delivery must reach the SECOND user, never the line owner"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// The owner has no destination on the line: the row is never delivered,
+/// stays `Stored` and carries a retry time about 600 s after now.
+#[tokio::test]
+async fn worker_waits_when_the_owner_has_no_destination() -> Result<(), Box<dyn core::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    // A user id without a destination on the base line.
+    let owner_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let _resolved = fixture
+        .handle
+        .send(StoreCommand::ResolveConversation {
+            line: LINE_ID.to_owned(),
+            remote: "56982337484".to_owned(),
+            owner: owner_id.get(),
+        })
+        .await?;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"79991234567",
+            0_u8,
+            0_u8,
+            &gsm7("ownerless"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.retry_at.is_some())
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(rows[0].state, InboundState::Stored, "the row stays Stored");
+    let retry_at = rows[0].retry_at.unwrap_or_else(|| unreachable!());
+    let now = fixture.time_source().now();
+    let secs = retry_at
+        .as_second()
+        .checked_sub(now.as_second())
+        .unwrap_or(i64::MAX);
+    assert!(
+        (590..=610).contains(&secs),
+        "the retry must be about 600 s after now, got {secs}"
+    );
+    assert_deliver_count(&fixture, 0, "no delivery without a destination").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
 /// (k) A row left in `Delivering` (simulated crash): back to `Stored` at
 /// startup and delivered once more.
 #[tokio::test]
