@@ -101,7 +101,7 @@ pub enum Command {
         key: Vec<u8>,
         /// The outbound row id.
         outbound_id: Uuid,
-        /// The segment index.
+        /// The segment number, the first one is 1.
         segment: u16,
         /// Queued in `tg_outbox` in the same transaction, only when this
         /// receipt makes the row Failed.
@@ -186,7 +186,7 @@ pub enum Command {
     RecordMessageIds {
         /// The outbound row id.
         id: Uuid,
-        /// The segment index.
+        /// The segment number, the first one is 1.
         segment: u16,
         /// The SMPP message id.
         message_id: String,

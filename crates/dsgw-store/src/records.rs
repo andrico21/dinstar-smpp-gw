@@ -354,7 +354,7 @@ pub struct MsgIdEntry {
     pub schema: u16,
     /// The outbound row id.
     pub outbound_id: Uuid,
-    /// The segment index.
+    /// The segment number, the first one is 1.
     pub segment: u16,
 }
 

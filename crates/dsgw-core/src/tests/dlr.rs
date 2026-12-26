@@ -481,7 +481,7 @@ async fn dlr_delivered_reacts_once() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -540,7 +540,7 @@ async fn dlr_intermediate_then_delivered() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -587,8 +587,8 @@ async fn dlr_two_segments_failed_replies() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
-    record_message_id(&harness.fixture, id, 1, "def456").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
+    record_message_id(&harness.fixture, id, 2, "def456").await;
     transition(
         &harness.fixture,
         id,
@@ -669,7 +669,7 @@ async fn dlr_receipt_before_ids() {
     assert_eq!(stored.state, OutboundState::Submitting, "still Submitting");
     assert!(harness.reacts().is_empty(), "nothing visible yet");
     // Record the id, transition to Submitted, wake.
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -697,7 +697,7 @@ async fn dlr_case_insensitive_match() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "ab-cd").await;
+    record_message_id(&harness.fixture, id, 1, "ab-cd").await;
     transition(
         &harness.fixture,
         id,
@@ -733,7 +733,7 @@ async fn dlr_no_report_after_dlr_wait() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -784,7 +784,7 @@ async fn dlr_unknown_id_expires_after_one_hour() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -841,7 +841,7 @@ async fn dlr_apply_receipt_failure_retries() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -909,7 +909,7 @@ async fn dlr_restart_reacts_once() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -959,7 +959,7 @@ async fn dlr_unknown_state_ignores_receipt() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
     transition(
         &harness.fixture,
         id,
@@ -1005,8 +1005,8 @@ async fn dlr_tg_outbox_rows() {
         OutboundState::Submitting,
     )
     .await;
-    record_message_id(&harness.fixture, id, 0, "abc123").await;
-    record_message_id(&harness.fixture, id, 1, "def456").await;
+    record_message_id(&harness.fixture, id, 1, "abc123").await;
+    record_message_id(&harness.fixture, id, 2, "def456").await;
     transition(
         &harness.fixture,
         id,

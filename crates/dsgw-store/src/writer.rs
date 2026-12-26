@@ -603,7 +603,11 @@ impl StoreWriter {
             return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
         };
         let mut record = existing;
-        let Some(message_id) = record.message_ids.get(usize::from(segment)) else {
+        let Some(index) = usize::from(segment).checked_sub(1_usize) else {
+            drop(pending_dlr.remove(key)?);
+            return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
+        };
+        let Some(message_id) = record.message_ids.get(index) else {
             drop(pending_dlr.remove(key)?);
             return Ok(CommandResult::ApplyReceipt(ApplyOutcome::Ignored));
         };
@@ -636,13 +640,12 @@ impl StoreWriter {
             | OutboundState::ReportUnknown => {}
         }
         drop(pending_dlr.remove(key)?);
-        let index = usize::from(segment);
         let already_final = record
             .receipts
             .get(index)
             .is_some_and(|state| state.is_some_and(ReceiptState::is_final));
-        if !already_final {
-            record.receipts[index] = Some(receipt.state);
+        if !already_final && let Some(slot) = record.receipts.get_mut(index) {
+            *slot = Some(receipt.state);
         }
         if record
             .receipts

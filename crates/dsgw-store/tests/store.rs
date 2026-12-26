@@ -336,7 +336,7 @@ async fn empty_message_ids_do_not_collide() -> Result<(), Box<dyn Error>> {
         let recorded = handle
             .send(StoreCommand::RecordMessageIds {
                 id,
-                segment: 0_u16,
+                segment: 1_u16,
                 message_id: String::new(),
             })
             .await?;
@@ -2228,7 +2228,7 @@ async fn receipt_of_one_segment_is_not_the_message() -> Result<(), Box<dyn Error
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2248,7 +2248,7 @@ async fn receipt_of_one_segment_is_not_the_message() -> Result<(), Box<dyn Error
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
             outbound_id: id,
-            segment: 1_u16,
+            segment: 2_u16,
             failed_reply: None,
         })
         .await?;
@@ -2295,7 +2295,7 @@ async fn failed_segment_fails_the_message() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: Some(failed_reply.clone()),
         })
         .await?;
@@ -2307,7 +2307,7 @@ async fn failed_segment_fails_the_message() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
             outbound_id: id,
-            segment: 1_u16,
+            segment: 2_u16,
             failed_reply: Some(failed_reply.clone()),
         })
         .await?;
@@ -2335,7 +2335,7 @@ async fn failed_segment_fails_the_message() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
             outbound_id: id,
-            segment: 1_u16,
+            segment: 2_u16,
             failed_reply: Some(failed_reply),
         })
         .await?;
@@ -2369,7 +2369,7 @@ async fn receipt_never_changes_unknown() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2403,7 +2403,7 @@ async fn receipt_waits_while_submitting() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2432,7 +2432,7 @@ async fn receipt_waits_while_submitting() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2491,7 +2491,7 @@ async fn receipt_of_an_old_attempt_is_ignored() -> Result<(), Box<dyn Error>> {
     let recorded = handle
         .send(StoreCommand::RecordMessageIds {
             id,
-            segment: 0_u16,
+            segment: 1_u16,
             message_id: "new".to_owned(),
         })
         .await?;
@@ -2518,7 +2518,7 @@ async fn receipt_of_an_old_attempt_is_ignored() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"old").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2535,7 +2535,7 @@ async fn receipt_of_an_old_attempt_is_ignored() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"new").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2570,7 +2570,7 @@ async fn intermediate_receipt_is_not_final() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2588,7 +2588,7 @@ async fn intermediate_receipt_is_not_final() -> Result<(), Box<dyn Error>> {
         .send(StoreCommand::ApplyReceipt {
             key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
             outbound_id: id,
-            segment: 0_u16,
+            segment: 1_u16,
             failed_reply: None,
         })
         .await?;
@@ -2662,6 +2662,69 @@ async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
         .await?
         .unwrap_or_else(|| panic!("outbound row {unknown_id} must exist"));
     assert_eq!(stored.state, OutboundState::Unknown);
+    Ok(())
+}
+
+/// Pins that segment numbers of receipts start at 1: segment 1 indexes
+/// the first message id, segment 0 is like a missing message id
+/// (`Ignored`, the row stays Submitted, the receipt row is removed).
+#[tokio::test]
+async fn segment_numbers_start_at_one() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["a".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 1_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            applied,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {applied:?}"
+    );
+
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["b".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 23_i64).await?;
+    store_receipt(&handle, "b", ReceiptState::Delivered).await?;
+    let ignored = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"b").to_vec(),
+            outbound_id: id,
+            segment: 0_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(ignored, CommandResult::ApplyReceipt(ApplyOutcome::Ignored)),
+        "got {ignored:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Submitted);
+    let receipt = read_receipt(&handle, &handle.keyring().blind(b"smpp-msgid", b"b")).await?;
+    assert!(
+        receipt.is_none(),
+        "the receipt must be removed: {receipt:?}"
+    );
     Ok(())
 }
 
