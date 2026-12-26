@@ -688,6 +688,249 @@ async fn fakebotapi_scripted_error() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The fake answers `sendMessage` with real-looking messages whose
+/// `message_id` counts up from 1000 over all chats and whose `chat.id`
+/// and `message_thread_id` come from the request.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_send_message_ids_count_up() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+
+    let (_status, body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "sendMessage",
+        &json!({
+            "chat_id": 100_i32,
+            "text": "first",
+            "message_thread_id": 42_i32,
+        }),
+    )
+    .await?;
+    assert_eq!(
+        body.get("result")
+            .and_then(|result| result.get("message_id")),
+        Some(&json!(1000_i32)),
+        "the first message_id is 1000"
+    );
+    assert_eq!(
+        body.get("result")
+            .and_then(|result| result.get("chat"))
+            .and_then(|chat| chat.get("id")),
+        Some(&json!(100_i32)),
+        "the chat id is copied from the request"
+    );
+    assert_eq!(
+        body.get("result")
+            .and_then(|result| result.get("chat"))
+            .and_then(|chat| chat.get("type")),
+        Some(&json!("private")),
+        "the chat type is private"
+    );
+    assert_eq!(
+        body.get("result").and_then(|result| result.get("text")),
+        Some(&json!("first")),
+        "the text is copied from the request"
+    );
+    assert_eq!(
+        body.get("result")
+            .and_then(|result| result.get("message_thread_id")),
+        Some(&json!(42_i32)),
+        "the message_thread_id is copied from the request"
+    );
+
+    let (_second_status, second_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "sendMessage",
+        &json!({
+            "chat_id": 200_i32,
+            "text": "second",
+        }),
+    )
+    .await?;
+    assert_eq!(
+        second_body
+            .get("result")
+            .and_then(|result| result.get("message_id")),
+        Some(&json!(1001_i32)),
+        "the second message_id is 1001, counting up over all chats"
+    );
+    assert_eq!(
+        second_body
+            .get("result")
+            .and_then(|result| result.get("chat"))
+            .and_then(|chat| chat.get("id")),
+        Some(&json!(200_i32)),
+        "the second chat id is copied from the request"
+    );
+    assert!(
+        second_body
+            .get("result")
+            .and_then(|result| result.get("message_thread_id"))
+            .is_none(),
+        "a request without message_thread_id gets none"
+    );
+    Ok(())
+}
+
+/// A sticky update is served by every `getUpdates` without an offset and
+/// stops being served once an offset confirms it.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_sticky_update_until_confirmed() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.push_sticky_update(json!({
+        "update_id": 7_i32,
+        "message": {
+            "message_id": 10_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+            "text": "sticky",
+        },
+    }));
+
+    let (_first_status, first_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "getUpdates",
+        &json!({}),
+    )
+    .await?;
+    let first = first_body
+        .get("result")
+        .and_then(|result| result.as_array())
+        .ok_or("the first getUpdates returns an array")?;
+    assert_eq!(
+        first.len(),
+        1_usize,
+        "the first getUpdates serves the sticky update"
+    );
+    assert_eq!(
+        first.first().and_then(|update| update.get("update_id")),
+        Some(&json!(7_i32)),
+        "the served update is the sticky one"
+    );
+
+    let (_status, second_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "getUpdates",
+        &json!({}),
+    )
+    .await?;
+    let second = second_body
+        .get("result")
+        .and_then(|result| result.as_array())
+        .ok_or("the second getUpdates returns an array")?;
+    assert_eq!(
+        second.len(),
+        1_usize,
+        "the sticky update is served again without an offset"
+    );
+
+    let (_third_status, third_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "getUpdates",
+        &json!({ "offset": 8_i32 }),
+    )
+    .await?;
+    let third = third_body
+        .get("result")
+        .and_then(|result| result.as_array())
+        .ok_or("the third getUpdates returns an array")?;
+    assert!(
+        third.is_empty(),
+        "the offset 8 confirms the sticky update, nothing is left"
+    );
+    Ok(())
+}
+
+/// A scripted sequence answers in order and the default takes over
+/// afterwards.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_script_sequence_then_default() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_sequence(
+        "sendMessage",
+        vec![
+            ScriptedResponse::ServerError {
+                description: "Bad Gateway".to_owned(),
+            },
+            ScriptedResponse::BadRequest {
+                description: "Bad Request: chat not found".to_owned(),
+            },
+        ],
+    );
+    fake.set_default_response(json!({
+        "ok": true,
+        "result": { "message_id": 1_i32 },
+    }));
+
+    let request = json!({
+        "chat_id": 100_i32,
+        "text": "hi",
+    });
+
+    let (status, body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "sendMessage",
+        &request,
+    )
+    .await?;
+    assert_eq!(status, 500_u16, "the first sequence entry is a 500");
+    assert_eq!(
+        body.get("error_code"),
+        Some(&json!(500_i32)),
+        "the first sequence entry carries error_code 500"
+    );
+
+    let (second_status, second_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "sendMessage",
+        &request,
+    )
+    .await?;
+    assert_eq!(second_status, 400_u16, "the second sequence entry is a 400");
+    assert_eq!(
+        second_body.get("error_code"),
+        Some(&json!(400_i32)),
+        "the second sequence entry carries error_code 400"
+    );
+
+    let (third_status, third_body) = post_json(
+        &mut TcpStream::connect(fake.addr()).await?,
+        "123",
+        "sendMessage",
+        &request,
+    )
+    .await?;
+    assert_eq!(
+        third_status, 200_u16,
+        "after the sequence the default answers"
+    );
+    assert_eq!(
+        third_body
+            .get("result")
+            .and_then(|result| result.get("message_id")),
+        Some(&json!(1_i32)),
+        "the default response body is served"
+    );
+    Ok(())
+}
+
 /// The MO UCS-2 fixture round-trips through the codec (plan §R18.5).
 ///
 /// # Errors

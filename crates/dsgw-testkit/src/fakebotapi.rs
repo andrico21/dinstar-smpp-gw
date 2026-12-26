@@ -1,9 +1,14 @@
 //! The scriptable fake Bot API (plan §R18.5): an axum server on
 //! `127.0.0.1:0` that answers `/bot<token>/<method>` with scripted
-//! responses, queues scripted updates and records every request.
+//! responses, queues scripted and sticky updates and records every
+//! request.
 
-use alloc::sync::Arc;
-use core::{net::SocketAddr, time::Duration};
+use alloc::{collections::VecDeque, sync::Arc};
+use core::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use std::{
     collections::HashMap,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -147,12 +152,22 @@ struct Shared {
     requests: Mutex<Vec<RecordedRequest>>,
     /// The scripted updates queue, in FIFO order.
     updates: Mutex<Vec<Value>>,
+    /// The sticky updates queue, served until an offset confirms it.
+    sticky_updates: Mutex<Vec<Value>>,
     /// The scripted responses per method.
     responses: Mutex<HashMap<String, ScriptedResponse>>,
-    /// The default response when a method has no script.
-    default_response: Mutex<Value>,
+    /// The one-shot response sequences per method, in order.
+    sequences: Mutex<HashMap<String, VecDeque<ScriptedResponse>>>,
+    /// The default response set with `set_default_response`, if any.
+    default_response: Mutex<Option<Value>>,
+    /// The next `message_id` handed out by `sendMessage`.
+    next_message_id: AtomicU64,
+    /// The next `message_thread_id` handed out by `createForumTopic`.
+    next_thread_id: AtomicU64,
     /// Notified after every recorded request.
     recorded: Notify,
+    /// Notified when an update is pushed to either queue.
+    update_pushed: Notify,
     /// Notified to shut the server down gracefully.
     shutdown: Notify,
     /// The outcome of the server task, resolved when it finishes.
@@ -170,8 +185,11 @@ struct AppState {
 ///
 /// The fake serves `POST /bot<token>/<method>` on `127.0.0.1:0`. Every
 /// request is recorded (token, method, body). The response is the scripted
-/// one for the method, or the default `{"ok":true,"result":...}` body.
-/// `getUpdates` pops one update from the scripted queue per call.
+/// one for the method, one of its sequenced ones, or the default
+/// `{"ok":true,"result":...}` body. Without a script and without a default,
+/// the methods the bridge uses get real Telegram-like answers.
+/// `getUpdates` pops one update from the scripted queue per call and serves
+/// sticky updates until an offset confirms them.
 ///
 /// # Example
 ///
@@ -213,9 +231,14 @@ impl FakeBotApi {
         let shared = Arc::new(Shared {
             requests: Mutex::new(Vec::new()),
             updates: Mutex::new(Vec::new()),
+            sticky_updates: Mutex::new(Vec::new()),
             responses: Mutex::new(HashMap::new()),
-            default_response: Mutex::new(json!({ "ok": true, "result": [] })),
+            sequences: Mutex::new(HashMap::new()),
+            default_response: Mutex::new(None),
+            next_message_id: AtomicU64::new(1000),
+            next_thread_id: AtomicU64::new(500),
             recorded: Notify::new(),
+            update_pushed: Notify::new(),
             shutdown: Notify::new(),
             done: Mutex::new(Some(done_rx)),
         });
@@ -245,6 +268,17 @@ impl FakeBotApi {
     #[inline]
     pub fn push_update(&self, update: Value) {
         lock(&self.shared.updates).push(update);
+        self.shared.update_pushed.notify_waiters();
+    }
+
+    /// Pushes one update onto the sticky `getUpdates` queue: like
+    /// Telegram, every `getUpdates` returns all sticky updates with
+    /// `update_id >= offset` until a later request confirms them with an
+    /// offset.
+    #[inline]
+    pub fn push_sticky_update(&self, update: Value) {
+        lock(&self.shared.sticky_updates).push(update);
+        self.shared.update_pushed.notify_waiters();
     }
 
     /// Scripts the response for `method`.
@@ -253,10 +287,18 @@ impl FakeBotApi {
         let _insert = lock(&self.shared.responses).insert(method.to_owned(), response);
     }
 
+    /// Scripts one-shot responses for `method`, served in this order;
+    /// afterwards the default applies. `script_response` wins.
+    #[inline]
+    pub fn script_sequence(&self, method: &str, responses: Vec<ScriptedResponse>) {
+        let _insert =
+            lock(&self.shared.sequences).insert(method.to_owned(), VecDeque::from(responses));
+    }
+
     /// Sets the default response body for methods without a script.
     #[inline]
     pub fn set_default_response(&self, body: Value) {
-        *lock(&self.shared.default_response) = body;
+        *lock(&self.shared.default_response) = Some(body);
     }
 
     /// Every request received so far, in arrival order.
@@ -372,12 +414,11 @@ async fn handle(
         requests.push(RecordedRequest {
             token: token.clone(),
             method: method.clone(),
-            body: parsed,
+            body: parsed.clone(),
         });
     }
     state.shared.recorded.notify_waiters();
     tracing::debug!(
-        token = %token,
         method = %method,
         "fake Bot API recorded a request"
     );
@@ -388,21 +429,132 @@ async fn handle(
         return json_response(status, &response_body);
     }
 
+    let sequenced = {
+        let mut sequences = lock(&state.shared.sequences);
+        let popped = sequences.get_mut(&method).and_then(VecDeque::pop_front);
+        if sequences.get(&method).is_some_and(VecDeque::is_empty) {
+            let _removed = sequences.remove(&method);
+        }
+        popped
+    };
+    if let Some(response) = sequenced {
+        let (status, response_body) = response.render();
+        return json_response(status, &response_body);
+    }
+
     if method == "getUpdates" {
-        let update = {
-            let mut queue = lock(&state.shared.updates);
-            if queue.is_empty() {
-                None
-            } else {
-                Some(queue.remove(0))
-            }
-        };
-        let result = update.map_or_else(|| json!([]), |popped| json!([popped]));
+        let offset = request_offset(&parsed);
+        let mut result = take_updates(&state.shared, offset);
+        if result.as_array().is_some_and(Vec::is_empty) {
+            let notified = state.shared.update_pushed.notified();
+            tokio::pin!(notified);
+            let _timeout = timeout(Duration::from_millis(100), notified).await;
+            result = take_updates(&state.shared, offset);
+        }
+        let updates_body = json!({ "ok": true, "result": result });
+        return json_response(StatusCode::OK, &updates_body);
+    }
+
+    let default_response = lock(&state.shared.default_response).clone();
+    if let Some(default) = default_response {
+        return json_response(StatusCode::OK, &default);
+    }
+
+    if let Some(result) = real_result(&state.shared, &method, &parsed) {
         return json_response(StatusCode::OK, &json!({ "ok": true, "result": result }));
     }
 
-    let default = lock(&state.shared.default_response).clone();
-    json_response(StatusCode::OK, &default)
+    json_response(StatusCode::OK, &json!({ "ok": true, "result": [] }))
+}
+
+/// Takes the updates one `getUpdates` call returns.
+///
+/// An `offset` first drops every sticky update with a smaller
+/// `update_id`. One scripted update is popped when the scripted queue is
+/// not empty; otherwise every sticky update that is left is returned.
+fn take_updates(shared: &Shared, offset: Option<u64>) -> Value {
+    if let Some(confirmed) = offset {
+        let mut sticky = lock(&shared.sticky_updates);
+        sticky.retain(|update| {
+            update
+                .get("update_id")
+                .and_then(Value::as_u64)
+                .is_none_or(|update_id| update_id >= confirmed)
+        });
+    }
+    let mut queue = lock(&shared.updates);
+    if queue.is_empty() {
+        drop(queue);
+        let sticky = lock(&shared.sticky_updates);
+        let result = json!(sticky.clone());
+        drop(sticky);
+        return result;
+    }
+    let popped = queue.remove(0);
+    drop(queue);
+    json!([popped])
+}
+
+/// The offset a `getUpdates` request carries, if any.
+fn request_offset(request: &Value) -> Option<u64> {
+    request.get("offset").and_then(Value::as_u64)
+}
+
+/// Sets `message_thread_id` on the message object without indexing.
+fn with_thread_id(message: &mut Value, thread_id: &Value) {
+    if let Value::Object(object) = message {
+        let _insert = object.insert("message_thread_id".to_owned(), thread_id.clone());
+    }
+}
+
+/// The real Telegram-like answer of `method`, when the fake answers it.
+///
+/// Used only when the method has no script and no default response was set.
+fn real_result(shared: &Shared, method: &str, request: &Value) -> Option<Value> {
+    match method {
+        "sendMessage" => {
+            let chat_id = request
+                .get("chat")
+                .and_then(|chat| chat.get("id"))
+                .or_else(|| request.get("chat_id"))?
+                .clone();
+            let text = request.get("text")?.clone();
+            let message_id = shared.next_message_id.fetch_add(1, Ordering::Relaxed);
+            let mut message = json!({
+                "message_id": message_id,
+                "date": 0,
+                "chat": { "id": chat_id, "type": "private" },
+                "text": text,
+            });
+            if let Some(thread_id) = request.get("message_thread_id") {
+                with_thread_id(&mut message, thread_id);
+            }
+            Some(message)
+        }
+        "createForumTopic" => {
+            let name = request.get("name")?.clone();
+            let thread_id = shared.next_thread_id.fetch_add(1, Ordering::Relaxed);
+            Some(json!({
+                "message_thread_id": thread_id,
+                "name": name,
+                "icon_color": 0,
+            }))
+        }
+        "getMe" => Some(json!({
+            "id": 42,
+            "is_bot": true,
+            "first_name": "bot",
+            "username": "dsgw_bot",
+        })),
+        "setMessageReaction"
+        | "answerCallbackQuery"
+        | "setMyCommands"
+        | "deleteWebhook"
+        | "banChatMember"
+        | "unbanChatMember"
+        | "editMessageReplyMarkup" => Some(json!(true)),
+        _ => None,
+    }
 }
 
 /// Builds a JSON response tuple: status, content type and serialised body.
