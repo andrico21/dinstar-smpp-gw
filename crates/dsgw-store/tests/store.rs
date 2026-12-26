@@ -60,7 +60,7 @@
 )]
 
 use alloc::sync::Arc;
-use core::error::Error;
+use core::{error::Error, time::Duration};
 use std::{fs, path::PathBuf};
 
 extern crate alloc;
@@ -192,6 +192,7 @@ fn fixture_outbound(id: Uuid, state: OutboundState) -> OutboundRecord {
             .unwrap_or_else(|error| panic!("timestamp: {error}")),
         pending_since: Timestamp::from_second(1_700_000_000_i64)
             .unwrap_or_else(|error| panic!("timestamp: {error}")),
+        submitted_at: None,
         final_at: None,
         not_before: None,
         message_ids: Vec::new(),
@@ -2662,6 +2663,70 @@ async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
         .await?
         .unwrap_or_else(|| panic!("outbound row {unknown_id} must exist"));
     assert_eq!(stored.state, OutboundState::Unknown);
+    Ok(())
+}
+/// Pins that `ExpireNoReport` counts from the submit time.
+///
+/// A row with a very old `pending_since` but a fresh `submitted_at` (set by
+/// the `Transition` to Submitted) is not expired by a cutoff between the
+/// two, and is expired once the cutoff passes the submit.
+#[tokio::test]
+async fn no_report_counts_from_the_submit() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitting);
+    record.pending_since = Timestamp::from_second(1_700_000_000_i64)?;
+    record.message_ids = vec!["a".to_owned()];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    let transitioned = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Submitted,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transitioned,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transitioned:?}"
+    );
+    let before_submit = Timestamp::now()
+        .checked_sub(Duration::from_secs(3600_u64))
+        .unwrap_or_else(|_| panic!("timestamp minus one hour"));
+    let expired = handle
+        .send(StoreCommand::ExpireNoReport {
+            before: before_submit,
+        })
+        .await?;
+    assert!(
+        matches!(expired, CommandResult::ExpireNoReport(0_u64)),
+        "the fresh submit must not expire: {expired:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Submitted);
+    let after_submit = Timestamp::now()
+        .checked_add(Duration::from_secs(60_u64))
+        .unwrap_or_else(|_| panic!("timestamp plus one minute"));
+    let expired = handle
+        .send(StoreCommand::ExpireNoReport {
+            before: after_submit,
+        })
+        .await?;
+    assert!(
+        matches!(expired, CommandResult::ExpireNoReport(1_u64)),
+        "the submit must expire: {expired:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::NoReport);
+    assert_eq!(stored.final_at, Some(after_submit));
     Ok(())
 }
 

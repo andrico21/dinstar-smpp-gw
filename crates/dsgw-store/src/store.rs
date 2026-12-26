@@ -115,8 +115,8 @@ pub enum Command {
     /// List every pending receipt row, sorted by `received_at` (§R4.12),
     /// read-only.
     ListPendingReceipts,
-    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row older than
-    /// `before` as NoReport (§R7.1).
+    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row submitted
+    /// before `before` as NoReport (§R7.1).
     ExpireNoReport {
         /// The wait cutoff.
         before: jiff::Timestamp,

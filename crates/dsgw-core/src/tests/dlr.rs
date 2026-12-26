@@ -449,6 +449,7 @@ fn outbound_row(text: &str) -> OutboundRecord {
         state: OutboundState::Pending,
         created_at: Timestamp::now(),
         pending_since: Timestamp::now(),
+        submitted_at: None,
         final_at: None,
         not_before: None,
         message_ids: Vec::new(),

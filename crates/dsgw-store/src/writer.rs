@@ -301,6 +301,7 @@ impl StoreWriter {
         record.pause_started_at = None;
         record.accepted_ids = Vec::new();
         record.message_ids = Vec::new();
+        record.submitted_at = None;
         record.receipts = Vec::new();
         let sealed = seal(self, "outbound", request.outbound_id.as_bytes(), &record)?;
         drop(outbound.insert(request.outbound_id, sealed.as_slice())?);
@@ -328,6 +329,9 @@ impl StoreWriter {
         record.state = to;
         if to.is_final() {
             record.final_at = Some(jiff::Timestamp::now());
+        }
+        if to == OutboundState::Submitted {
+            record.submitted_at = Some(jiff::Timestamp::now());
         }
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
@@ -699,19 +703,16 @@ impl StoreWriter {
         let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
         let cutoff = now.as_second().saturating_sub(3600_i64);
         let mut deleted = 0_u64;
-        let entries: Vec<(Vec<u8>, Option<ReceiptRecord>)> = pending_dlr
-            .range(..)
-            .map_err(StoreError::from)?
-            .map(|entry| {
-                let (key, value) = entry
-                    .map_err(StoreError::from)
-                    .unwrap_or_else(|error| unreachable!("the pending_dlr range entry: {error}"));
-                let receipt =
-                    open_record::<ReceiptRecord>(self, "pending_dlr", key.value(), value.value())
-                        .ok();
-                (key.value().to_vec(), receipt)
-            })
-            .collect();
+        let mut entries: Vec<(Vec<u8>, Option<ReceiptRecord>)> = Vec::new();
+        for entry in pending_dlr.range(..)? {
+            let (key, value) = entry?;
+            let receipt =
+                open_record::<ReceiptRecord>(self, "pending_dlr", key.value(), value.value()).ok();
+            if receipt.is_none() {
+                tracing::error!("store: an unreadable pending receipt was removed");
+            }
+            entries.push((key.value().to_vec(), receipt));
+        }
         for (key, receipt) in entries {
             let Some(receipt) = receipt else {
                 drop(pending_dlr.remove(key.as_slice())?);
@@ -755,8 +756,8 @@ impl StoreWriter {
         Ok(CommandResult::PendingReceipts(rows))
     }
 
-    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row older than
-    /// `before` as NoReport (§R7.1).
+    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row submitted
+    /// before `before` as NoReport (§R7.1).
     fn expire_no_report(
         &self,
         txn: &WriteTransaction,
@@ -787,7 +788,8 @@ impl StoreWriter {
                     | OutboundState::EnRoute
                     | OutboundState::ReportUnknown
             );
-            if !waiting || record.pending_since >= before {
+            let since = record.submitted_at.unwrap_or(record.pending_since);
+            if !waiting || since >= before {
                 continue;
             }
             let mut expired_record = record;
