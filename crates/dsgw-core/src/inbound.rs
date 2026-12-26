@@ -634,7 +634,8 @@ impl InboundPipeline {
             self.config.gateway.dc0_alphabet,
             &user_data,
         );
-        let single = udh_total.is_none_or(|total| total <= 1_u16);
+        let single = !is_concat_part(udh_ref, udh_total, udh_seq);
+        warn_impossible_part(line.as_ref(), udh_total, udh_seq);
         // Broken text: quarantine `undecodable` (§R7.3). Binary and
         // unsupported payloads are delivered with their marker text; a
         // concatenated part is decoded after the join.
@@ -995,6 +996,34 @@ fn split_udh(pdu: &DeliverSm) -> (Option<u16>, Option<u16>, Option<u16>, Vec<u8>
         .find_map(|tlv| tlv.sar_segment_seqnum().ok())
         .map(u16::from);
     (reference, total, seq, user_data)
+}
+
+/// Whether the UDH numbers describe a real part of a long SMS: the same
+/// rule as `is_part` in the store writer.
+pub(crate) const fn is_concat_part(
+    reference: Option<u16>,
+    total: Option<u16>,
+    seq: Option<u16>,
+) -> bool {
+    if let (Some(_), Some(part_total), Some(part_seq)) = (reference, total, seq) {
+        part_total > 1_u16 && part_seq >= 1_u16 && part_seq <= part_total
+    } else {
+        false
+    }
+}
+
+/// Logs the §R5.5 WARN for impossible part numbers: no sender, no text.
+fn warn_impossible_part(line: Option<&LineId>, total: Option<u16>, seq: Option<u16>) {
+    if let (Some(part_total), Some(part_seq)) = (total, seq)
+        && (part_total == 0_u16 || part_seq == 0_u16 || part_seq > part_total)
+    {
+        tracing::warn!(
+            line = line_id_or_empty(line),
+            total = part_total,
+            seq = part_seq,
+            "inbound: impossible part numbers, treated as a single message"
+        );
+    }
 }
 
 /// The `(reference, total, seq)` of a parsed concatenation element.

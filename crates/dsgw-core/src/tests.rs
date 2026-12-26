@@ -5244,6 +5244,329 @@ async fn pipeline_unpaired_surrogate_quarantines() {
     drop(pipeline);
 }
 
+/// Pins that a part with impossible numbers (`seq` > `total`) carrying
+/// binary content is delivered as a single SMS with its binary marker and
+/// is never lost as a part.
+#[tokio::test]
+async fn pipeline_impossible_part_binary_is_delivered() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let mut body = udh8(0x2A_u8, 2_u8, 3_u8);
+    body.extend_from_slice(&[1_u8, 2_u8]);
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0xF4_u8,
+            body.as_slice(),
+            Vec::new(),
+        )))
+        .await?;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count(),
+        1,
+        "the row must be Delivered"
+    );
+    let delivered = rows
+        .iter()
+        .find(|row| row.state == InboundState::Delivered)
+        .ok_or("the row must be Delivered")?;
+    assert_eq!(
+        delivered.segments_missing, None,
+        "segments_missing must be None"
+    );
+    let mut markers: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        markers = fixture
+            .messenger
+            .calls()
+            .iter()
+            .filter_map(|call| match call {
+                MessengerCall::Deliver {
+                    destination: _,
+                    render,
+                } => Some(render.text.expose_for_delivery()),
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: _,
+                }
+                | MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+                | MessengerCall::EnsureTopic { chat: _, name: _ }
+                | MessengerCall::NotifyPaused { destination: _ } => None,
+            })
+            .filter(|rendered| rendered.contains("[binary SMS, "))
+            .map(str::to_owned)
+            .collect();
+        if markers.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(markers.len(), 1, "exactly one deliver call");
+    assert!(
+        markers[0].ends_with("\n\n[binary SMS, 2 bytes]"),
+        "the marker must match the 2-byte binary marker: {}",
+        markers[0]
+    );
+    let parts = fixture.reassembly_parts().await;
+    assert!(parts.is_empty(), "reassembly is empty: {parts:?}");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// Pins that a part with impossible numbers carrying broken UCS-2 is
+/// quarantined `undecodable` and never acknowledged as a part.
+#[tokio::test]
+async fn pipeline_impossible_part_broken_is_quarantined() -> Result<(), Box<dyn core::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let mut body = udh8(0x2A_u8, 2_u8, 3_u8);
+    body.extend_from_slice(&[0xD8_u8, 0x3D_u8, 0x00_u8, 0x41_u8]);
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            8_u8,
+            body.as_slice(),
+            Vec::new(),
+        )))
+        .await?;
+    let mut quarantined = Vec::new();
+    for _ in 0..100 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "exactly one quarantine row must exist"
+    );
+    assert_eq!(
+        quarantined[0].reason, "undecodable",
+        "the reason must be `undecodable`"
+    );
+    let rows = fixture.inbound_rows().await;
+    assert!(rows.is_empty(), "no inbound row: {rows:?}");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// A `Write` sink that records every byte for the WARN assertions.
+#[derive(Clone)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pins that `is_concat_part` accepts only real parts of a long SMS and
+/// rejects impossible or missing numbers.
+#[test]
+fn concat_part_numbers() {
+    assert!(
+        crate::inbound::is_concat_part(Some(1_u16), Some(2_u16), Some(1_u16)),
+        "(1, 2, 1) is a real part"
+    );
+    assert!(
+        crate::inbound::is_concat_part(Some(1_u16), Some(2_u16), Some(2_u16)),
+        "(1, 2, 2) is a real part"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), Some(2_u16), Some(3_u16)),
+        "(1, 2, 3) is impossible"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), Some(2_u16), Some(0_u16)),
+        "(1, 2, 0) is impossible"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), Some(0_u16), Some(1_u16)),
+        "(1, 0, 1) is impossible"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), Some(1_u16), Some(1_u16)),
+        "(1, 1, 1) is a single message"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(None, Some(2_u16), Some(1_u16)),
+        "a missing reference is not a part"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), None, Some(1_u16)),
+        "a missing total is not a part"
+    );
+    assert!(
+        !crate::inbound::is_concat_part(Some(1_u16), Some(2_u16), None),
+        "a missing seq is not a part"
+    );
+}
+/// Pins that three texts with impossible part numbers are each delivered as
+/// a single SMS and log exactly one WARN without number and text.
+#[tokio::test]
+async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
+-> Result<(), Box<dyn core::error::Error>> {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = LogBuffer(Arc::clone(&buffer));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    let subscriber_guard = tracing::subscriber::set_default(subscriber);
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    for (sequence, total, seq, text) in [
+        (1_u32, 0_u8, 1_u8, "zero total"),
+        (2_u32, 2_u8, 0_u8, "zero seq"),
+        (3_u32, 2_u8, 3_u8, "seq over total"),
+    ] {
+        let mut body = udh8(0x2A_u8, total, seq);
+        body.extend_from_slice(&gsm7(text));
+        events_tx
+            .send(deliver_event(deliver_command(
+                sequence,
+                b"56982337484",
+                b"00000000000",
+                0x40_u8,
+                0_u8,
+                body.as_slice(),
+                Vec::new(),
+            )))
+            .await?;
+    }
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 3
+    })
+    .await;
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count(),
+        3,
+        "all three rows must be Delivered"
+    );
+    let mut texts: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        texts = fixture
+            .messenger
+            .calls()
+            .iter()
+            .filter_map(|call| match call {
+                MessengerCall::Deliver {
+                    destination: _,
+                    render,
+                } => Some(render.text.expose_for_delivery()),
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: _,
+                }
+                | MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+                | MessengerCall::EnsureTopic { chat: _, name: _ }
+                | MessengerCall::NotifyPaused { destination: _ } => None,
+            })
+            .map(str::to_owned)
+            .collect();
+        if texts.len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(texts.len(), 3, "exactly three deliver calls");
+    for expected in ["zero total", "zero seq", "seq over total"] {
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|rendered| rendered.contains(expected))
+                .count(),
+            1,
+            "each text must occur in exactly one deliver call"
+        );
+    }
+    let parts = fixture.reassembly_parts().await;
+    assert!(parts.is_empty(), "reassembly is empty: {parts:?}");
+    let mut logged = String::new();
+    for _ in 0..100 {
+        logged = {
+            let guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&guard).into_owned()
+        };
+        if logged.matches("impossible part numbers").count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        logged.matches("impossible part numbers").count(),
+        3,
+        "exactly three WARN lines: {logged}"
+    );
+    assert!(
+        !logged.contains("56982337484"),
+        "no phone number in the log: {logged}"
+    );
+    assert!(!logged.contains("zero"), "no text in the log: {logged}");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    // The subscriber is thread-local: drop it before the buffer is read
+    // again so no task writes to it after the assertions.
+    drop(subscriber_guard);
+    Ok(())
+}
+
 /// (a2) A forum destination: `ensure_topic` runs before the delivery and
 /// the topic is mapped onto the conversation.
 #[tokio::test]
