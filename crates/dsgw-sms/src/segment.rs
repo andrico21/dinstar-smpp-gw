@@ -363,7 +363,7 @@ fn finish_segment(
     index: usize,
     total: u8,
 ) -> Segment {
-    let user_data = encode_clusters(clusters, encoding);
+    let user_data = encode_clusters(clusters, encoding, fill_bits_for(concat));
     let udh = match concat {
         ConcatMode::Udh8 | ConcatMode::Udh16 => {
             let sequence = u8::try_from(index.saturating_add(1)).unwrap_or(1);
@@ -374,8 +374,22 @@ fn finish_segment(
     Segment { user_data, udh }
 }
 
-/// Encodes the clusters of one segment into user-data bytes.
-fn encode_clusters(clusters: &[Cluster], encoding: Encoding) -> Vec<u8> {
+/// The number of fill bits that stand before the first septet of a packed
+/// segment (TS 23.040 section 9.2.3.24).
+///
+/// The UDH8 header is 6 octets with UDHL, so the septets start 1 bit off
+/// the octet boundary; every other mode leaves them on the boundary.
+const fn fill_bits_for(concat: ConcatMode) -> u32 {
+    match concat {
+        ConcatMode::Udh8 => 1,
+        ConcatMode::Udh16 | ConcatMode::None | ConcatMode::Sar | ConcatMode::Payload => 0,
+    }
+}
+
+/// Encodes the clusters of one segment into user-data bytes. `fill_bits`
+/// are the fill bits that stand before the first septet; unpacked and
+/// UCS-2 ignore them.
+fn encode_clusters(clusters: &[Cluster], encoding: Encoding, fill_bits: u32) -> Vec<u8> {
     match encoding {
         Encoding::Ucs2 => {
             let mut text = String::new();
@@ -405,8 +419,6 @@ fn encode_clusters(clusters: &[Cluster], encoding: Encoding) -> Vec<u8> {
                     Cluster::Scalar(ch) => push_septets(&mut septets, &ch.to_string()),
                 }
             }
-            let total_bits = septets.len().checked_mul(7).unwrap_or(0_usize);
-            let fill_bits = u32::try_from(total_bits.checked_rem(8).unwrap_or(0)).unwrap_or(0);
             pack(&septets, fill_bits)
         }
     }
@@ -464,7 +476,7 @@ mod tests {
 
     use super::{ConcatMode, Encoding, SegmentError, capacity_for, plan_segments};
     use crate::{
-        gsm7::{decode_unpacked, septet_len},
+        gsm7::{decode_unpacked, encode_unpacked, pack, septet_len, unpack},
         ucs2::decode_utf16be,
         udh::{ConcatRef, IEI_CONCAT_8BIT, Udh, encode},
     };
@@ -877,6 +889,11 @@ mod tests {
     /// Pins the packed encoding: the golden 161-char split packs to 134
     /// octets in the first segment (153 septets = 1071 bits, one fill bit).
     ///
+    /// The second segment carries 8 octets: 8 septets = 56 bits plus 1 fill
+    /// bit = 57 bits, which need 8 octets; 7 would hold only 56. The old
+    /// expectation of 7 octets belonged to the mistake of appending the fill
+    /// bits after the last septet.
+    ///
     /// # Panics
     ///
     /// Fails if the packed encoding changes.
@@ -911,7 +928,96 @@ mod tests {
             134,
             "153 septets pack to 134 octets"
         );
-        assert_eq!(second_seg.user_data.len(), 7, "8 septets pack to 7 octets");
+        assert_eq!(
+            second_seg.user_data.len(),
+            8,
+            "8 septets + 1 fill bit = 57 bits pack to 8 octets"
+        );
+    }
+
+    /// Pins the packed UDH8 split of 161 x 'a': the first segment carries
+    /// 134 octets whose 153 septets unpack to 153 x 'a', the second 8
+    /// octets whose 8 septets unpack to 8 x 'a'.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the packed UDH8 split changes.
+    #[test]
+    fn packed_udh8_split_unpacks() -> Result<(), Box<dyn Error>> {
+        let text = "a".repeat(161);
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Packed,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 2, "the text must split into two");
+        let (first_pair, second_pair) = segments.split_at(1);
+        let Some((first_seg, _)) = first_pair.split_first() else {
+            assert!(!first_pair.is_empty(), "first segment");
+            return Ok(());
+        };
+        let Some((second_seg, _)) = second_pair.split_first() else {
+            assert!(!second_pair.is_empty(), "second segment");
+            return Ok(());
+        };
+        assert_eq!(
+            first_seg.user_data.len(),
+            134,
+            "the first segment must carry 134 octets"
+        );
+        let first_unpacked =
+            unpack(&first_seg.user_data, 1_u32, 153).ok_or("the first segment must unpack")?;
+        assert_eq!(
+            first_unpacked,
+            vec![b'a'; 153],
+            "the first segment must unpack to 153 x 'a'"
+        );
+        assert_eq!(
+            second_seg.user_data.len(),
+            8,
+            "the second segment must carry 8 octets"
+        );
+        let second_unpacked =
+            unpack(&second_seg.user_data, 1_u32, 8).ok_or("the second segment must unpack")?;
+        assert_eq!(
+            second_unpacked,
+            vec![b'a'; 8],
+            "the second segment must unpack to 8 x 'a'"
+        );
+        Ok(())
+    }
+
+    /// Pins that 'Hello' as a single packed segment equals `pack(.., 0)`:
+    /// without a UDH the septets start on the octet boundary.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the no-UDH packed encoding changes.
+    #[test]
+    fn packed_hello_single_segment_no_fill() -> Result<(), Box<dyn Error>> {
+        let segments = plan(
+            "Hello",
+            Encoding::Gsm7Packed,
+            ConcatMode::None,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 1, "'Hello' must stay one segment");
+        let (first_pair, _) = segments.split_at(1);
+        let Some((first_seg, _)) = first_pair.split_first() else {
+            assert!(!first_pair.is_empty(), "first segment");
+            return Ok(());
+        };
+        let septets = septet_len("Hello").ok_or("'Hello' must be 5 septets")?;
+        let expected = pack(&encode_unpacked("Hello"), 0_u32);
+        assert_eq!(septets, 5, "'Hello' must be 5 septets");
+        assert_eq!(
+            first_seg.user_data, expected,
+            "'Hello' packed without a UDH must equal pack(.., 0)"
+        );
+        Ok(())
     }
 
     /// Pins the non-encodable error for Cyrillic in a GSM encoding.

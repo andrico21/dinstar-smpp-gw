@@ -181,9 +181,10 @@ pub fn decode_unpacked(septets: &[u8]) -> String {
 /// section 6.1.2.1.
 ///
 /// The bit stream of the septets (LSB first within each septet) is cut into
-/// octets; `fill_bits` zero bits are appended after the last septet so the
-/// stream can reach a septet boundary, and the final octet is zero-padded to
-/// completion.
+/// octets; `fill_bits` zero bits stand BEFORE the first septet (TS 23.040
+/// section 9.2.3.24: with a UDH the septets start on a septet boundary
+/// counted from the start of the user data), and the final octet is
+/// zero-padded to completion. Values above 7 are clamped to 7.
 ///
 /// `0x00` (`@`) inside the result is data, never a terminator.
 #[must_use]
@@ -195,7 +196,7 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
                 .map_or(0_usize, |total| total >> 3_u32)
         }));
     let mut acc: u64 = 0;
-    let mut put_bits: u32 = 0;
+    let mut put_bits: u32 = fill_bits.min(7);
     for &septet in septets {
         acc |= u64::from(septet) << put_bits;
         put_bits = put_bits.saturating_add(7);
@@ -204,10 +205,6 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
             acc >>= 8_u64;
             put_bits = put_bits.saturating_sub(8);
         }
-    }
-    if fill_bits > 0 {
-        acc |= u64::from(fill_bits) << put_bits;
-        put_bits = put_bits.saturating_add(fill_bits);
     }
     if put_bits > 0 {
         out.push((acc & 0xFF).to_le_bytes()[0]);
@@ -218,11 +215,15 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
 /// Unpacks `septet_count` septets from packed octets per TS 23.040 section
 /// 9.2.3.24 / TS 23.038 section 6.1.2.1.
 ///
-/// The last `fill_bits` bits of the stream are ignored. Returns `None` when
-/// the octets carry fewer septets.
+/// The lowest `fill_bits` bits of the first octet are fill bits and are
+/// dropped; values above 7 are not valid and yield `None`. Returns `None`
+/// when the octets carry fewer septets.
 #[must_use]
 #[inline]
 pub fn unpack(octets: &[u8], fill_bits: u32, septet_count: usize) -> Option<Vec<u8>> {
+    if fill_bits > 7 {
+        return None;
+    }
     let total_bits: usize = octets
         .len()
         .checked_mul(8)?
@@ -234,7 +235,14 @@ pub fn unpack(octets: &[u8], fill_bits: u32, septet_count: usize) -> Option<Vec<
     let mut out: Vec<u8> = Vec::with_capacity(septet_count);
     let mut acc: u64 = 0;
     let mut get_bits: u32 = 0;
-    let mut octet_index: usize = 0;
+    let mut octet_index: usize = if fill_bits > 0 {
+        let first = *octets.first()?;
+        acc = u64::from(first) >> fill_bits;
+        get_bits = 8_u32.saturating_sub(fill_bits);
+        1_usize
+    } else {
+        0_usize
+    };
     for _ in 0..septet_count {
         while get_bits < 7 {
             let octet = *octets.get(octet_index)?;
@@ -429,6 +437,31 @@ mod tests {
         );
     }
 
+    /// Pins that one fill bit stands before the first septet: `0x61 << 1`
+    /// is `0xC2` in the first octet.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the fill bits move to the end of the stream.
+    #[test]
+    fn pack_fill_bits_before_first_septet() {
+        assert_eq!(
+            pack(&[0x61], 1_u32),
+            vec![0xC2],
+            "0x61 << 1 = 0xC2 in the first octet"
+        );
+        assert_eq!(
+            pack(&[0x61, 0x62], 1_u32),
+            vec![0xC2, 0x62],
+            "the second septet lands in the second octet"
+        );
+        assert_eq!(
+            unpack(&[0xC2, 0x62], 1_u32, 2),
+            Some(vec![0x61, 0x62]),
+            "unpack must drop the leading fill bits"
+        );
+    }
+
     proptest! {
         /// Pins the unpacked round-trip over strings drawn from the GSM charset.
         #[test]
@@ -445,6 +478,16 @@ mod tests {
             let packed = pack(&septets, 0_u32);
             let unpacked = unpack(&packed, 0_u32, septets.len());
             prop_assert_eq!(unpacked, Some(septets), "packed round-trip must hold");
+        }
+
+        /// Pins the packed round-trip with leading fill bits 0..=6 over
+        /// strings drawn from the GSM charset.
+        #[test]
+        fn packed_round_trip_with_fill(text in gsm_text(), fill_bits in 0_u32..=6_u32) {
+            let septets = super::encode_unpacked(&text);
+            let packed = pack(&septets, fill_bits);
+            let unpacked = unpack(&packed, fill_bits, septets.len());
+            prop_assert_eq!(unpacked, Some(septets), "packed round-trip with fill bits must hold");
         }
     }
 
