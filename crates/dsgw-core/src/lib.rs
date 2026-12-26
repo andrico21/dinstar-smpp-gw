@@ -11,13 +11,6 @@
 //! `telegram_ui`, `guard`, `retention`, `transport_smpp`) are filled by
 //! todos 28-32 and 35.
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 #![expect(
     clippy::multiple_crate_versions,

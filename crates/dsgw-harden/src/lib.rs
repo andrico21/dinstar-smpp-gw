@@ -27,13 +27,6 @@
 //!   reading `/etc/hostname` fails with `PermissionDenied` when the reported
 //!   ABI is enforced (the outcome is recorded either way).
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 
 extern crate alloc;
