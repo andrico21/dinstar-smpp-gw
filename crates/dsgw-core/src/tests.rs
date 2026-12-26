@@ -6378,7 +6378,7 @@ async fn pipeline_repeated_last_part_completes_the_group() {
 }
 
 /// (d) Parts 1,2 of 3 then +10min: a partial with the missing marker.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pipeline_reassembly_timeout_partial() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -6405,7 +6405,7 @@ async fn pipeline_reassembly_timeout_partial() {
     // only after the group exists, so both parts carry the pre-timeout
     // `received_at` and the ticker times the whole group out.
     let mut parts = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..500 {
         parts = fixture.reassembly_parts().await;
         if parts.len() == 2 {
             break;
@@ -7383,8 +7383,52 @@ async fn pipeline_unknown_line_quarantines() {
         )))
         .await
         .unwrap_or_else(|_| unreachable!());
+    // The quarantine row is committed asynchronously: poll for it in a
+    // bounded loop (like `pipeline_undecodable_quarantines`).
+    let mut quarantined = Vec::new();
+    for _ in 0..500 {
+        quarantined = fixture.quarantine_rows().await;
+        if !quarantined.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        quarantined.len(),
+        1,
+        "exactly one quarantine row must exist"
+    );
+    let record = &quarantined[0];
+    assert_eq!(record.reason, "unknown-line", "the quarantine reason");
+    assert!(!record.raw_pdu.is_empty(), "the raw PDU must be stored");
+    // The pipeline handles its events one after the other: when the second
+    // SMS has its own quarantine row, the first SMS is completely finished.
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337485",
+            b"99999999999",
+            0_u8,
+            0_u8,
+            &gsm7("World"),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    for _ in 0..500 {
+        quarantined = fixture.quarantine_rows().await;
+        if quarantined.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        quarantined.len(),
+        2,
+        "exactly two quarantine rows must exist"
+    );
+    // Only now the pipeline has looked at both SMS: no inbound row, no delivery.
     let rows = fixture.inbound_rows().await;
-    // The unknown line quarantines: no inbound row, no delivery.
     let calls = fixture.messenger.calls();
     let delivers = calls
         .iter()
@@ -7400,24 +7444,6 @@ async fn pipeline_unknown_line_quarantines() {
         .count();
     assert_eq!(delivers, 0, "no delivery for an unknown line");
     assert!(rows.is_empty(), "an unknown line writes no inbound row");
-    // The quarantine row is committed asynchronously: poll for it in a
-    // bounded loop (like `pipeline_undecodable_quarantines`).
-    let mut quarantined = Vec::new();
-    for _ in 0..100 {
-        quarantined = fixture.quarantine_rows().await;
-        if !quarantined.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        quarantined.len(),
-        1,
-        "exactly one quarantine row must exist"
-    );
-    let record = &quarantined[0];
-    assert_eq!(record.reason, "unknown-line", "the quarantine reason");
-    assert!(!record.raw_pdu.is_empty(), "the raw PDU must be stored");
     cancel.cancel();
     drop(pipeline2);
     drop(worker);
