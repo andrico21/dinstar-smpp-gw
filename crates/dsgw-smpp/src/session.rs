@@ -1053,6 +1053,9 @@ async fn connection_loop(
         config.timers.enquire_link_interval,
     );
     idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The enquire_link response deadline (§R4.8): `Some` while an
+    // enquire_link waits for an answer, `None` otherwise.
+    let mut enquire_deadline: Option<Instant> = None;
     loop {
         // The window (plan §R4.8): at most `config.window` outstanding
         // requests, and no submit is written while a throttle pause runs.
@@ -1113,6 +1116,12 @@ async fn connection_loop(
                 };
                 match next_frame {
                     Ok(command) => {
+                        // Every frame that arrives and decodes proves that
+                        // the peer is alive (§R4.8): the idle timer starts
+                        // again and a pending enquire_link_resp is no longer
+                        // waited for.
+                        enquire_deadline = None;
+                        idle.reset();
                         let close = dispatch(
                             shared,
                             config,
@@ -1168,30 +1177,47 @@ async fn connection_loop(
                 // goes on.
                 expire_pending(shared);
             }
+            () = wait_until(enquire_deadline) => {
+                // The enquire_link went unanswered within
+                // `response_timeout`: the connection is dropped and the
+                // session reconnects (§R4.8).
+                tracing::warn!("smpp: no enquire_link_resp, reconnecting");
+                drain_pending(shared);
+                refuse_queued(submit_rx);
+                return ConnectionOutcome::Dropped;
+            }
             _ = idle.tick() => {
-                // The idle enquire_link timer (§R4.8).
-                let sequence = shared.next_sequence();
-                let command = Command::new(
-                    Header::new(
-                        0_u32,
-                        CommandId::Known(KnownCommand::EnquireLink),
-                        CommandStatus::Known(KnownStatus::EsmeRok),
-                        sequence,
-                    ),
-                    Pdu::EnquireLink,
-                );
-                let enq_written = write_command(&mut framed, &command, false).await;
-                match enq_written {
-                    Written::Yes => {}
-                    Written::NotEncodable => {
-                        tracing::error!("smpp: a PDU could not be encoded");
-                    }
-                    Written::Broken => {
-                        // The transport failed (the peer closed): the connection
-                        // is dropped.
-                        drain_pending(shared);
-                        refuse_queued(submit_rx);
-                        return ConnectionOutcome::Dropped;
+                // The idle enquire_link timer (§R4.8): only sent while no
+                // enquire_link waits for an answer.
+                if enquire_deadline.is_none() {
+                    let sequence = shared.next_sequence();
+                    let command = Command::new(
+                        Header::new(
+                            0_u32,
+                            CommandId::Known(KnownCommand::EnquireLink),
+                            CommandStatus::Known(KnownStatus::EsmeRok),
+                            sequence,
+                        ),
+                        Pdu::EnquireLink,
+                    );
+                    let enq_written = write_command(&mut framed, &command, false).await;
+                    match enq_written {
+                        Written::Yes => {
+                            // The peer has `response_timeout` to answer the
+                            // enquire_link (§R4.8).
+                            enquire_deadline = Instant::now()
+                                .checked_add(config.timers.response_timeout);
+                        }
+                        Written::NotEncodable => {
+                            tracing::error!("smpp: a PDU could not be encoded");
+                        }
+                        Written::Broken => {
+                            // The transport failed (the peer closed): the connection
+                            // is dropped.
+                            drain_pending(shared);
+                            refuse_queued(submit_rx);
+                            return ConnectionOutcome::Dropped;
+                        }
                     }
                 }
             }

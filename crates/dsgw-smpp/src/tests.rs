@@ -63,9 +63,9 @@ use std::{collections::VecDeque, io, sync::Arc};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    BindResponse, Command, CommandId, CommandStatus, EncodeOptions, Header, KnownCommand,
-    KnownStatus, KnownTag, MessageFields, MessageResponse, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
-    TlvTag, decode_pdu, encode_pdu_with_length,
+    BindResponse, Command, CommandId, CommandStatus, DeliverSmResponse, EncodeOptions, Header,
+    KnownCommand, KnownStatus, KnownTag, MessageFields, MessageResponse, Pdu, SubmitSm,
+    SubmitSmSpecific, Tlv, TlvTag, decode_pdu, encode_pdu_with_length,
 };
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
 use tokio::{
@@ -83,6 +83,11 @@ use crate::{
 
 /// The hang guard of every real-time test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The hang guard of the `enquire_link` tests: the paused time advances
+/// past 90 s (the interval plus the response timeout), so the real-time
+/// budget must outlast it.
+const ENQUIRE_TEST_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// Installs a DEBUG tracing subscriber for the scenario runs (the first
 /// `try_init` wins; the rest are no-ops).
@@ -2954,6 +2959,343 @@ async fn answer_of_an_old_connection_is_dropped() -> Result<(), Box<dyn Error>> 
             )
         }),
         "no recorded PDU is a deliver_sm_resp: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Builds an `enquire_link_resp` command echoing `request`'s sequence
+/// number.
+#[must_use]
+fn enquire_link_resp(request: &Command) -> Command {
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            request.header.sequence_number,
+        ),
+        Pdu::EnquireLinkResp,
+    )
+}
+
+/// Waits for the next `Bound` event on `events` and returns it together
+/// with the paused instant at which it was observed (the `enquire_link`
+/// tests measure their deadlines from it).
+///
+/// # Errors
+///
+/// Propagates the `watch` receive errors.
+async fn wait_bound_at(
+    events: &mut mpsc::Receiver<SessionEvent>,
+) -> Result<(Instant, SessionEvent), Box<dyn Error>> {
+    let event = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    Ok((Instant::now(), event))
+}
+
+/// Pins the dead-connection detection (plan §R4.8): a peer that accepts
+/// the bind and reads the `enquire_link` (exactly 30 s after `Bound`) but
+/// never answers stays silent; the session drops the connection exactly
+/// `enquire_link_interval` + `response_timeout` (90 s) after `Bound` with
+/// `Disconnected { reason: Closed }` and reconnects (the second `Bound`
+/// event follows).
+#[tokio::test(start_paused = true)]
+async fn missing_enquire_link_resp_reconnects() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The first server accepts the bind and reads the enquire_link: the
+    // connection is alive and the peer is silent.
+    let mut server1 = HandServer { stream: server1 };
+    let first = server1.accept_bind().await?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    let (bound_at, _bound) = wait_bound_at(&mut events).await?;
+    // The enquire_link arrives exactly 30 s after the `Bound` event.
+    let enquire = server1.read().await?;
+    assert_eq!(
+        enquire.pdu,
+        Pdu::EnquireLink,
+        "the second PDU is an enquire_link: {enquire:?}"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(30),
+        "the enquire_link arrives exactly 30 s after the Bound event: {since_bound:?}"
+    );
+    // The peer stays silent and alive: the session drops the connection
+    // exactly 90 s after the `Bound` event (30 s interval + 60 s response
+    // timeout).
+    let disconnect = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Disconnected { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Disconnected { reason } = disconnect else {
+        panic!("the event is Disconnected: {disconnect:?}");
+    };
+    assert_eq!(
+        reason,
+        crate::types::DisconnectReason::Closed,
+        "the silent peer is dropped as Closed"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(90),
+        "the drop arrives exactly 90 s after the Bound event: {since_bound:?}"
+    );
+    // The second server accepts the bind: a second `Bound` event follows.
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the second bind carries 0x50"
+    );
+    let (_second_at, second_bound) = wait_bound_at(&mut events).await?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection,
+    } = second_bound
+    else {
+        panic!("the event is Bound: {second_bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    assert_eq!(connection, 2_u64, "the reconnect is connection 2");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that traffic delays the `enquire_link` (plan §R4.8): a `deliver_sm`
+/// at 20 s resets the idle timer, so the next `enquire_link` arrives
+/// exactly 50 s after `Bound` (20 s + 30 s), not 30 s.
+#[tokio::test(start_paused = true)]
+async fn traffic_delays_enquire_link() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let bind = server.accept_bind().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    let bound = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = bound
+    else {
+        panic!("the event is Bound: {bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let bound_at = Instant::now();
+    // The server waits 20 s: no PDU arrives (the idle timer has not fired
+    // yet).
+    let silent = timeout(Duration::from_secs(20), server.read()).await;
+    assert!(
+        silent.is_err(),
+        "the server stays silent for 20 s: {silent:?}"
+    );
+    // The server writes a `deliver_sm`: the session answers it and the
+    // idle timer starts again.
+    server.write(&deliver_sm_command()).await?;
+    let event = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Deliver { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    ack.ok();
+    // The server reads the `deliver_sm_resp`, then the next PDU is the
+    // `enquire_link` exactly 50 s after `Bound` (20 s + 30 s).
+    let resp = server.read().await?;
+    assert_eq!(
+        resp.pdu,
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+        "the session answers the deliver_sm: {resp:?}"
+    );
+    let enquire = server.read().await?;
+    assert_eq!(
+        enquire.pdu,
+        Pdu::EnquireLink,
+        "the next PDU is an enquire_link: {enquire:?}"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(50),
+        "the enquire_link arrives exactly 50 s after the Bound event: {since_bound:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that an answered `enquire_link` keeps the connection (plan
+/// §R4.8): three `enquire_link_resp` answers arrive exactly 30, 60 and
+/// 90 s after `Bound`; exactly 1 connect was counted.
+#[tokio::test(start_paused = true)]
+async fn answered_enquire_link_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let bind = server.accept_bind().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    let bound = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = bound
+    else {
+        panic!("the event is Bound: {bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let bound_at = Instant::now();
+    // The server answers three enquire_links in a row: they arrive exactly
+    // 30, 60 and 90 s after the `Bound` event.
+    let mut answers = Vec::new();
+    for expected in [30_u64, 60_u64, 90_u64] {
+        let enquire = server.read().await?;
+        assert_eq!(
+            enquire.pdu,
+            Pdu::EnquireLink,
+            "the PDU is an enquire_link: {enquire:?}"
+        );
+        let since_bound = Instant::now()
+            .checked_duration_since(bound_at)
+            .ok_or("the clock moved forward")?;
+        assert_eq!(
+            since_bound,
+            Duration::from_secs(expected),
+            "the enquire_link arrives exactly {expected} s after the Bound event: {since_bound:?}"
+        );
+        server.write(&enquire_link_resp(&enquire)).await?;
+        answers.push(expected);
+    }
+    assert_eq!(
+        answers,
+        vec![30_u64, 60_u64, 90_u64],
+        "the three enquire_links arrive at 30, 60 and 90 s"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "exactly 1 connect was counted"
     );
     drop(handle);
     Ok(())
