@@ -21,7 +21,7 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture};
+use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, ScriptedStore, advance};
 use crate::{
     config::LineId,
     fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
@@ -528,5 +528,306 @@ async fn missing_line_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     );
     cancel.cancel();
     drop(pipeline);
+    Ok(())
+}
+
+/// Fails every `BeginSubmit` command (the (a6) injected failure).
+fn begin_submit(command: &StoreCommand) -> bool {
+    matches!(
+        command,
+        StoreCommand::BeginSubmit {
+            id: _,
+            reference: _,
+        }
+    )
+}
+
+/// (a2) A script `Ambiguous` answer: the row ends Unknown with one Reply
+/// carrying the Unknown notice and a Retry button for this id;
+/// `advance(3600)` and 3 passes later there is still exactly one transport
+/// call.
+#[tokio::test]
+async fn ambiguous_answer_ends_as_unknown_with_retry() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ambiguous("lost".to_owned())]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let calls = fixture.messenger.calls();
+    let replies: Vec<&MessengerCall> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        UNKNOWN_NOTICE,
+        "the reply must carry the Unknown notice"
+    );
+    let button = retry
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("the Retry button"));
+    assert_eq!(
+        button,
+        &RetryButton::for_outbound(id),
+        "the Retry button must target this row"
+    );
+    advance(&fixture, 3600);
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a3) A script `Rejected(0x0b)` answer: the row ends Rejected with one
+/// transport call, one ThumbsDown reaction and one Reply
+/// "Not sent: rejected by the gateway (0x0000000b)" without a Retry button.
+#[tokio::test]
+async fn rejected_answer_ends_as_rejected_without_retry() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Rejected(0x0b)]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Rejected).await;
+    assert_eq!(transport.calls().len(), 1, "exactly one call");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let calls = fixture.messenger.calls();
+    let reacts = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::ThumbsDown,
+                }
+            )
+        })
+        .count();
+    assert_eq!(reacts, 1, "exactly one ThumbsDown reaction");
+    let replies: Vec<&MessengerCall> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        "Not sent: rejected by the gateway (0x0000000b)",
+        "the reply must carry the rejection notice"
+    );
+    assert!(retry.is_none(), "the Rejected reply has no Retry button");
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a5) A destination that is not valid ("12ab"): the row ends Rejected
+/// with 0 transport calls and one Reply "Not sent: the number is not valid".
+#[tokio::test]
+async fn invalid_destination_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let mut record = outbound_row("hello", LINE_ID);
+    record.destination = "12ab".to_owned();
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Rejected).await;
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let calls = fixture.messenger.calls();
+    let replies: Vec<&MessengerCall> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry: _,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        "Not sent: the number is not valid",
+        "the reply must carry the invalid-number notice"
+    );
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 0, "still nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a6) `BeginSubmit` fails once (`ScriptedStore` inside `PassCounter`):
+/// 3 passes later there are 0 transport calls and the row is Pending and
+/// the injected failure was used (`failures_left()` is 0); `advance(6)`
+/// ends the 5 s line pause and the row becomes Submitted with exactly one
+/// call.
+#[tokio::test]
+async fn begin_submit_failure_pauses_the_line_and_retries() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ok("m-1".to_owned())]);
+    let scripted: Arc<ScriptedStore> = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(begin_submit);
+    let dyn_scripted = Arc::clone(&scripted);
+    let counting = Arc::new(PassCounter::new(dyn_scripted));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Pending,
+        "the row stays Pending after the failed BeginSubmit"
+    );
+    assert_eq!(
+        scripted.failures_left(),
+        0_usize,
+        "the injected failure was really used"
+    );
+    advance(&fixture, 6);
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    assert_eq!(transport.calls().len(), 1, "exactly one call");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a7) Cancel before the first pass with a Pending row and Bound: the
+/// pipeline task ends (within a 5 s timeout around the JoinHandle), there
+/// are 0 transport calls and the row is Pending.
+#[tokio::test]
+async fn cancel_before_the_first_pass_submits_nothing() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    cancel.cancel();
+    timeout(Duration::from_secs(5), pipeline).await??;
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Pending,
+        "the row stays Pending"
+    );
     Ok(())
 }

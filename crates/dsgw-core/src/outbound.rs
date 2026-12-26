@@ -84,6 +84,8 @@ pub struct OutboundPipeline<T> {
     last_store_error_log: Mutex<Option<Timestamp>>,
     /// The rows a send task works on, mapped to their line.
     active: Mutex<HashMap<Uuid, String>>,
+    /// Lines that refuse a new submission before this time (plan §R7.1).
+    line_pause: Mutex<HashMap<String, Timestamp>>,
 }
 
 /// Removes the row from [`OutboundPipeline::active`] when the send task ends.
@@ -140,6 +142,7 @@ where
             time: TimeSource::new(clock),
             last_store_error_log: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
+            line_pause: Mutex::new(HashMap::new()),
         });
         let _scanned = pipeline.startup_scan(cancel.clone()).await;
         pipeline.run_loop(cancel).await
@@ -275,10 +278,20 @@ where
     }
 
     /// Claims `record` for a send task: `false` when the row is already
-    /// active or its line already fills the window.
+    /// active, its line is paused or its line already fills the window.
     fn claim(&self, record: &OutboundRecord) -> bool {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if active.contains_key(&record.id) {
+            return false;
+        }
+        let now = self.time.now();
+        let paused = self
+            .line_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(record.line.as_str())
+            .is_some_and(|until| *until > now);
+        if paused {
             return false;
         }
         let window = self.config.gateway.window.max(1_u32);
@@ -291,6 +304,15 @@ where
         }
         let _inserted = active.insert(record.id, record.line.clone());
         true
+    }
+
+    /// Pauses new submissions on `line` until `until` (plan §R7.1).
+    fn pause_line(&self, line: &str, until: Timestamp) {
+        let mut pause = self
+            .line_pause
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _inserted = pause.insert(line.to_owned(), until);
     }
 
     /// Sends one segment of `record` (plan §R7.1).
@@ -345,6 +367,9 @@ where
         ) {
             if let Err(err) = answer {
                 tracing::error!(%id, %err, "outbound: begin submit failed");
+                let now = self.time.now();
+                let until = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+                self.pause_line(record.line.as_str(), until);
             }
             return;
         }
