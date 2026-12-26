@@ -245,7 +245,10 @@ impl Default for FakeTransport {
 
 impl DeviceTransport for FakeTransport {
     #[inline]
-    fn submit(&self, sms: OutboundSms) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> {
+    fn submit(
+        &self,
+        sms: OutboundSms,
+    ) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> + Send {
         let id = sms.outbound_id;
         let transport = self;
         lock(&self.in_flight).push(id);

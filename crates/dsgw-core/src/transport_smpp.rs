@@ -19,7 +19,7 @@ use dsgw_smpp_codec::{
     CommandStatus, DeliverSm, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm,
     SubmitSmSpecific, Tlv, TlvTag,
 };
-use dsgw_sms::{ConcatMode, ConcatRef, plan_segments};
+use dsgw_sms::ConcatMode;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -28,7 +28,10 @@ use crate::{
         AckHandle, OutboundSms, RawDeliver, SubmitError, SubmitReceipt, TransportEvent,
         TransportState,
     },
-    outbound::{destination_address, outbound_concat, outbound_data_coding, outbound_encoding},
+    outbound::{
+        destination_address, outbound_concat, outbound_data_coding, outbound_encoding,
+        plan_outbound, transmission_count,
+    },
     transport::DeviceTransport,
 };
 
@@ -393,22 +396,13 @@ pub(crate) fn build_submit(
     let encoding = outbound_encoding(gateway);
     let concat = outbound_concat(gateway);
     let data_coding = outbound_data_coding(encoding);
-    let reference = match sms.udh_ref {
-        Some(reference) if concat == ConcatMode::Udh16 => ConcatRef::Sixteen(reference),
-        Some(reference) => ConcatRef::Eight(u8::try_from(reference).unwrap_or(u8::MAX)),
-        None => ConcatRef::Eight(0_u8),
-    };
-    let max_segments = usize::try_from(config.limits.max_segments).unwrap_or(usize::MAX);
-    let segments = plan_segments(
-        sms.text.expose_for_delivery(),
-        encoding,
-        concat,
-        reference,
-        max_segments,
-    )
-    .map_err(|_segment_error| refusal(KnownStatus::EsmeRinvMsgLen))?;
-    let total = usize::try_from(sms.segments_total).unwrap_or(usize::MAX);
-    if total != segments.len() {
+    let text = sms.text.expose_for_delivery();
+    let segments = plan_outbound(config, text, sms.udh_ref)
+        .map_err(|_segment_error| refusal(KnownStatus::EsmeRinvMsgLen))?;
+    let transmissions = transmission_count(config, text)
+        .map_err(|_segment_error| refusal(KnownStatus::EsmeRinvMsgLen))?;
+    let total = sms.segments_total;
+    if total != transmissions {
         return Err(refusal(KnownStatus::EsmeRinvMsgLen));
     }
     let segment = segments

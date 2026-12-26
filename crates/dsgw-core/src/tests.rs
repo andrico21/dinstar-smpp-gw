@@ -87,6 +87,7 @@ use crate::{
         AckHandle, ChatMode, Destination, DestinationKey, InboundRender, Line, ModelError,
         MsisdnE164, OutboundSms, SubmitError, SubmitReceipt, TelegramUser, TransportState,
     },
+    outbound::transmission_count,
     paused::PausedDestinations,
     resolve::{Denial, MessageContext, resolve_target},
     transport::{DeviceTransport as _, Shared, SharedFlag},
@@ -2668,7 +2669,8 @@ fn audit_helpers_log() {
     );
     audit_submit_result(
         id,
-        &line_id(),
+        line_id().as_str(),
+        DEST_NUMBER,
         SubmitOutcome::Submitted,
         1,
         1,
@@ -9747,6 +9749,36 @@ fn valid_config_with(mode: crate::config::LongMessageMode) -> ValidConfig {
     config
 }
 
+/// Pins `transmission_count` (todo 29): udh8 "hello" -> 1, 71 x U+043F -> 2;
+/// payload 71 x U+043F -> 1 (one `submit_sm` carries the whole text);
+/// sar 71 x U+043F -> 2.
+#[test]
+fn transmission_count_counts_segments() {
+    let udh8 = valid_config_with(crate::config::LongMessageMode::Udh8);
+    assert_eq!(
+        transmission_count(&udh8, "hello").unwrap_or_else(|_err| unreachable!()),
+        1_u32,
+        "udh8 hello mismatch"
+    );
+    assert_eq!(
+        transmission_count(&udh8, &"\u{043F}".repeat(71)).unwrap_or_else(|_err| unreachable!()),
+        2_u32,
+        "udh8 71 x U+043F mismatch"
+    );
+    let payload = valid_config_with(crate::config::LongMessageMode::Payload);
+    assert_eq!(
+        transmission_count(&payload, &"\u{043F}".repeat(71)).unwrap_or_else(|_err| unreachable!()),
+        1_u32,
+        "payload 71 x U+043F mismatch"
+    );
+    let sar = valid_config_with(crate::config::LongMessageMode::Sar);
+    assert_eq!(
+        transmission_count(&sar, &"\u{043F}".repeat(71)).unwrap_or_else(|_err| unreachable!()),
+        2_u32,
+        "sar 71 x U+043F mismatch"
+    );
+}
+
 /// Pins the plain single-segment PDU (todo 28): "hello" with `udh8` planned
 /// as one segment carries no UDH: esm_class 0, `short_message` exactly the
 /// UTF-16BE of "hello" (10 octets), sm_length 10, no TLV.
@@ -9867,7 +9899,7 @@ fn build_submit_sar_multipart() -> Result<(), Box<dyn core::error::Error>> {
 fn build_submit_payload_multipart() -> Result<(), Box<dyn core::error::Error>> {
     let config = valid_config_with(crate::config::LongMessageMode::Payload);
     let text = "\u{043F}".repeat(71);
-    let sms = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let sms = submit_sms(&text, 1, 1, Some(0x2A_u16));
     let submit = build_submit(&config, &sms, true)?;
     assert_eq!(submit.fields.esm_class, 0_u8, "esm_class mismatch");
     assert_eq!(submit.fields.sm_length, 0_u8, "sm_length mismatch");
@@ -9885,12 +9917,26 @@ fn build_submit_payload_multipart() -> Result<(), Box<dyn core::error::Error>> {
         142_usize,
         "the payload TLV must carry the joined text"
     );
-    let refused = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let refused = submit_sms(&text, 1, 1, Some(0x2A_u16));
     let error = build_submit(&config, &refused, false).err();
     assert_eq!(
         error,
         Some(SubmitError::Rejected(KnownStatus::EsmeRinvTlvStream.raw())),
         "payload without TLVs must be rejected"
+    );
+    let second_of_two = submit_sms(&text, 2, 2, Some(0x2A_u16));
+    let second_error = build_submit(&config, &second_of_two, true).err();
+    assert_eq!(
+        second_error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvMsgLen.raw())),
+        "payload segment 2 of 2 must be rejected"
+    );
+    let first_of_two = submit_sms(&text, 1, 2, Some(0x2A_u16));
+    let first_error = build_submit(&config, &first_of_two, true).err();
+    assert_eq!(
+        first_error,
+        Some(SubmitError::Rejected(KnownStatus::EsmeRinvMsgLen.raw())),
+        "payload segment 1 of 2 must be rejected"
     );
     Ok(())
 }

@@ -25,7 +25,10 @@ pub trait DeviceTransport {
     /// [`SubmitError`] variants: a definite reject, throttling, an
     /// ambiguous outcome (connection lost mid-submit) or an unbound
     /// session.
-    fn submit(&self, sms: OutboundSms) -> impl Future<Output = Result<SubmitReceipt, SubmitError>>;
+    fn submit(
+        &self,
+        sms: OutboundSms,
+    ) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> + Send;
 
     /// The inbound event stream.
     fn events(&self) -> mpsc::Receiver<TransportEvent>;

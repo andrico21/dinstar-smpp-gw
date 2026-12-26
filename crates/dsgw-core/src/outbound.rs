@@ -6,7 +6,7 @@
 use alloc::sync::Arc;
 use core::fmt;
 
-use dsgw_sms::{ConcatMode, Encoding};
+use dsgw_sms::{ConcatMode, ConcatRef, Encoding, Segment, SegmentError, plan_segments};
 use dsgw_store::StoreError;
 
 use crate::{
@@ -109,6 +109,52 @@ pub const fn outbound_data_coding(encoding: Encoding) -> u8 {
         Encoding::Ucs2 => 0x08_u8,
         Encoding::Gsm7Unpacked | Encoding::Gsm7Packed | _ => 0x00_u8,
     }
+}
+
+/// Plans the segments of one outbound message (todo 29).
+///
+/// The encoding, the concatenation mode, the `ConcatRef` and
+/// `limits.max_segments` come from the config, so the pipeline and the
+/// transport can never disagree about the parts of a message.
+///
+/// # Errors
+///
+/// The [`SegmentError`] of [`plan_segments`]: [`SegmentError::TooLong`] when
+/// the text needs more than `limits.max_segments` segments,
+/// [`SegmentError::NotEncodable`] for a character outside the selected
+/// encoding.
+pub(crate) fn plan_outbound(
+    config: &ValidConfig,
+    text: &str,
+    reference: Option<u16>,
+) -> Result<Vec<Segment>, SegmentError> {
+    let gateway = &config.gateway;
+    let encoding = outbound_encoding(gateway);
+    let concat = outbound_concat(gateway);
+    let concat_ref = match reference {
+        Some(sixteen) if concat == ConcatMode::Udh16 => ConcatRef::Sixteen(sixteen),
+        Some(eight) => ConcatRef::Eight(u8::try_from(eight).unwrap_or(u8::MAX)),
+        None => ConcatRef::Eight(0_u8),
+    };
+    let max_segments = usize::try_from(config.limits.max_segments).unwrap_or(usize::MAX);
+    plan_segments(text, encoding, concat, concat_ref, max_segments)
+}
+
+/// The number of `submit_sm` transmissions of one outbound message (todo
+/// 29).
+///
+/// 1 in [`ConcatMode::Payload`] (one `submit_sm` carries the WHOLE text in
+/// the `message_payload` TLV), otherwise the number of planned segments.
+///
+/// # Errors
+///
+/// The [`SegmentError`] of [`plan_outbound`].
+pub(crate) fn transmission_count(config: &ValidConfig, text: &str) -> Result<u32, SegmentError> {
+    let segments = plan_outbound(config, text, None)?;
+    if outbound_concat(&config.gateway) == ConcatMode::Payload {
+        return Ok(1_u32);
+    }
+    Ok(u32::try_from(segments.len()).unwrap_or(u32::MAX))
 }
 
 /// Builds the [`LineId`] of the test line (todo 29 tests).
