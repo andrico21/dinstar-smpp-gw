@@ -164,6 +164,51 @@ async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
     panic!("the row must reach {state:?}, last state: {last}");
 }
 
+/// Waits until the messenger records exactly `count` `React` calls with
+/// `reaction` (5 s limit), then panics with the recorded count. The
+/// pipeline writes the row state to the store before it reacts, so a test
+/// that reads the reactions right after `wait_state` can still miss the
+/// reaction; this waits for exactly that condition.
+async fn wait_reactions(fixture: &PipelineFixture, reaction: Reaction, count: usize) {
+    for _ in 0..500 {
+        let recorded = fixture
+            .messenger
+            .calls()
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    MessengerCall::React {
+                        chat: _,
+                        message_id: _,
+                        reaction: recorded,
+                    } if *recorded == reaction
+                )
+            })
+            .count();
+        if recorded == count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: recorded,
+                } if *recorded == reaction
+            )
+        })
+        .count();
+    panic!("the messenger must record {count} {reaction:?} reactions, recorded: {last}");
+}
+
 /// Advances the fake clock by `secs` and waits until the row reaches
 /// `state` (5 s limit), then panics with the last state. The outbound
 /// pipeline ticks on real time but reads `self.time.now()` from the injected
@@ -2653,6 +2698,7 @@ async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
     assert_eq!(transport.calls().len(), 1, "still exactly one call");
     advance(&fixture, 2);
     wait_state(&fixture, id, OutboundState::Submitted).await;
+    wait_reactions(&fixture, Reaction::ThumbsUp, 1).await;
     assert_eq!(transport.calls().len(), 2, "exactly two calls");
     let reacts = fixture
         .messenger
