@@ -57,9 +57,10 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm, DeliverSmResponse,
-    EncodeOptions, Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SequenceNumber,
-    SubmitSm, SubmitSmSpecific, Tlv, TlvTag, Writer, decode_pdu, encode_pdu, encode_tlvs_checked,
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, DataSm, DeliverSm,
+    DeliverSmResponse, EncodeOptions, Header, KnownCommand, KnownStatus, KnownTag, MessageFields,
+    Pdu, SequenceNumber, SubmitSm, SubmitSmSpecific, Tlv, TlvTag, Writer, decode_pdu, encode_pdu,
+    encode_tlvs_checked,
 };
 use dsgw_sms::{Address, SmsText, encode_utf16be};
 use dsgw_testkit::{FakeSmsc, ScriptStep};
@@ -89,7 +90,7 @@ use crate::{
     paused::PausedDestinations,
     resolve::{Denial, MessageContext, resolve_target},
     transport::{DeviceTransport as _, Shared, SharedFlag},
-    transport_smpp::{ack_status, build_submit, session_state_name},
+    transport_smpp::{ack_status, build_submit, inbound_body, session_state_name},
     wake::DlrWake,
 };
 
@@ -8014,6 +8015,224 @@ async fn pipeline_smpp_transport_maps_events() {
     );
     drop(fake);
     cancel.cancel();
+}
+
+/// One response per inbound PDU over the real session (todo 28, §R4.13):
+/// the mapped [`TransportEvent::Deliver`] acknowledges exactly once and the
+/// FakeSmsc records exactly one `deliver_sm_resp`.
+#[tokio::test]
+async fn pipeline_smpp_transport_answers_once() -> Result<(), Box<dyn core::error::Error>> {
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_command(
+                1_u32,
+                b"56982337484",
+                b"00000000000",
+                0_u8,
+                0_u8,
+                b"Hello",
+                Vec::new(),
+            )),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::ExpectUnbind,
+        ],
+    );
+    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client_stream));
+    let cancel = CancellationToken::new();
+    let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    let handle = Session::spawn(config, &connector, cancel.clone());
+    let transport = Arc::new(SmppTransport::new(
+        handle,
+        line_id(),
+        Arc::new(base_valid()),
+    ));
+    SmppTransport::spawn_event_mapper(&transport);
+    let mut events = transport.events();
+    // The session binds and injects the `deliver_sm`; the mapper forwards
+    // the `Deliver` event (the `StateChanged` events are skipped).
+    let ack = tokio::time::timeout(PIPELINE_TIMEOUT, async {
+        loop {
+            let event = events.recv().await;
+            if let Some(TransportEvent::Deliver { raw: _, ack }) = event {
+                break ack;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    ack.ok();
+    // The session answers the injected PDU with a `deliver_sm_resp`: the
+    // fake records the bind and the response (two PDUs).
+    let reached = fake
+        .wait_for(|pdus| pdus.len() >= 2, PIPELINE_TIMEOUT)
+        .await;
+    assert!(reached, "the deliver_sm_resp must be recorded");
+    cancel.cancel();
+    fake.done().await?;
+    let responses = fake
+        .received()
+        .into_iter()
+        .filter(|pdu| {
+            pdu.command
+                .as_ref()
+                .is_some_and(|command| matches!(command.pdu, Pdu::DeliverSmResp(_)))
+        })
+        .count();
+    assert_eq!(responses, 1, "exactly one deliver_sm_resp must be recorded");
+    drop(fake);
+    cancel.cancel();
+    Ok(())
+}
+
+/// [`inbound_body`] maps a `data_sm` onto a `deliver_sm` body (§R4.13):
+/// the same addresses, `data_coding`, `sm_length` and TLVs; every other
+/// PDU is refused.
+#[test]
+fn inbound_body_maps_data_sm() -> Result<(), Box<dyn core::error::Error>> {
+    let tlvs = vec![Tlv::new(
+        TlvTag::Known(KnownTag::MessagePayload),
+        Bytes::from(ucs2("Hi")),
+    )];
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"56982337484"),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        8_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+    );
+    let data = DataSm::new(fields, tlvs.clone());
+    let mapped =
+        inbound_body(&Pdu::DataSm(data)).ok_or_else(|| unreachable!("the data_sm maps"))?;
+    assert_eq!(
+        mapped.fields.source_addr,
+        Bytes::from_static(b"56982337484"),
+        "the source address must carry over"
+    );
+    assert_eq!(
+        mapped.fields.destination_addr,
+        Bytes::from_static(b"00000000000"),
+        "the destination address must carry over"
+    );
+    assert_eq!(
+        mapped.fields.data_coding, 8_u8,
+        "the data_coding must carry over"
+    );
+    assert_eq!(mapped.fields.sm_length, 0_u8, "the sm_length must stay 0");
+    assert_eq!(mapped.tlvs, tlvs, "the TLVs must carry over");
+    assert!(
+        inbound_body(&Pdu::EnquireLink).is_none(),
+        "an enquire_link is not an inbound body"
+    );
+    Ok(())
+}
+
+/// A `data_sm` reaches the inbound store like a `deliver_sm` (§R4.13): the
+/// mapped `DeliverSm` carries the `message_payload` TLV text "Hi".
+#[tokio::test]
+async fn pipeline_data_sm_is_stored() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    let tlvs = vec![Tlv::new(
+        TlvTag::Known(KnownTag::MessagePayload),
+        Bytes::from(ucs2("Hi")),
+    )];
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"56982337484"),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        8_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+    );
+    let data = DataSm::new(fields, tlvs);
+    let mapped =
+        inbound_body(&Pdu::DataSm(data)).ok_or_else(|| unreachable!("the data_sm maps"))?;
+    let command = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::DeliverSm(mapped),
+    );
+    events_tx
+        .send(deliver_event(command))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "exactly one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    assert_eq!(delivers.len(), 1, "exactly one deliver call");
+    let MessengerCall::Deliver {
+        render,
+        destination: _,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    assert!(
+        render.text.expose_for_delivery().contains("Hi"),
+        "the payload TLV text must be delivered: {}",
+        render.text.expose_for_delivery()
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
 }
 
 /// A bound transport submits one segment as a `submit_sm` (todo 29): the

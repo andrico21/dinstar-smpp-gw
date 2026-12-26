@@ -16,8 +16,8 @@ use std::sync::{Mutex, PoisonError};
 use bytes::Bytes;
 use dsgw_smpp::{SessionEvent, SessionHandle, SessionState};
 use dsgw_smpp_codec::{
-    CommandStatus, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
-    TlvTag,
+    CommandStatus, DeliverSm, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm,
+    SubmitSmSpecific, Tlv, TlvTag,
 };
 use dsgw_sms::{ConcatMode, ConcatRef, plan_segments};
 use tokio::sync::mpsc;
@@ -153,7 +153,7 @@ impl SmppTransport {
                     received = inbound_events.recv() => {
                         let Some(event) = received else { break };
                         if let SessionEvent::Deliver { command, ack } = event {
-                            let Pdu::DeliverSm(pdu) = command.pdu else {
+                            let Some(pdu) = inbound_body(&command.pdu) else {
                                 continue;
                             };
                             let raw = RawDeliver {
@@ -165,7 +165,7 @@ impl SmppTransport {
                             // the response PDU. Forward one to the other.
                             let (status_tx, mut status_rx) =
                                 mpsc::channel::<CommandStatus>(4);
-                            let forwarder = ack.clone();
+                            let forwarder = ack;
                             let _forwarder = tokio::spawn(async move {
                                 while let Some(status) = status_rx.recv().await {
                                     match status.raw() {
@@ -199,6 +199,28 @@ impl SmppTransport {
         });
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(events_rx);
     }
+}
+
+/// Maps an inbound PDU onto the `deliver_sm` body (plan §R4.13).
+///
+/// An inbound `data_sm` is stored like a `deliver_sm`: both PDUs use
+/// [`MessageFields`], a `data_sm` carries its text in the
+/// `message_payload` TLV, and the inbound pipeline reads that TLV when
+/// `sm_length` is 0. Everything else is `None`: the command id is warned
+/// and the session `Acker` is dropped.
+#[must_use]
+pub(crate) fn inbound_body(pdu: &Pdu) -> Option<DeliverSm> {
+    if let Some(deliver) = pdu.deliver() {
+        return Some(deliver.clone());
+    }
+    if let Some(data) = pdu.data_sm() {
+        return Some(DeliverSm::new(data.fields.clone(), data.tlvs.clone()));
+    }
+    tracing::warn!(
+        command_id = pdu.command_id_raw(),
+        "inbound PDU is neither deliver_sm nor data_sm"
+    );
+    None
 }
 
 /// Maps a [`SessionState`] onto a [`TransportState`] (plan §R7.4).
