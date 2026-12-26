@@ -4627,6 +4627,16 @@ impl PipelineFixture {
         }
     }
 
+    /// A fixture whose gateway uses `window` (the outbound tests).
+    fn with_window(&self, window: u32) -> Self {
+        let mut config = self.config.clone();
+        config.gateway.window = window;
+        Self {
+            config,
+            ..Self::new()
+        }
+    }
+
     /// The shared time source (the pipeline and the ticker share one epoch).
     fn time_source(&self) -> TimeSource {
         self.time.clone()

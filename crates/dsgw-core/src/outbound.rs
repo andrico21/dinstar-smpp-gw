@@ -49,6 +49,9 @@ const OUTBOUND_TICK: Duration = Duration::from_millis(100);
 /// The notice of an Unknown row (plan §R7.1).
 const UNKNOWN_NOTICE: &str = "Outcome unknown: the gateway connection was lost before it confirmed. The recipient may already have received it.";
 
+/// The notice text of an Expired row (plan §R7.1).
+const EXPIRED_NOTICE: &str = "Not sent: gateway unavailable";
+
 /// The outcome of one outbound submit, carried from the submit to the
 /// finish (plan §R7.1).
 struct Verdict {
@@ -250,6 +253,7 @@ where
                 return;
             }
         };
+        let expired = self.expire_pending(&rows, now).await;
         if !matches!(
             self.transport.state(),
             TransportState::Bound { tlvs_allowed: _ }
@@ -258,6 +262,9 @@ where
         }
         tracing::trace!(count = rows.len(), "outbound: pass");
         for record in rows {
+            if expired.contains(&record.id) {
+                continue;
+            }
             if record.next_segment.is_some() {
                 continue;
             }
@@ -275,6 +282,51 @@ where
                 drop(guard);
             });
         }
+    }
+
+    /// Expires every Pending row of this pass whose `pending_since` plus the
+    /// outbound TTL is at most `now` and that is not active: `finish` is a
+    /// compare-and-set, so a row that was started meanwhile is not touched.
+    /// Returns the ids of the expired rows; an expired row is not submitted
+    /// in the same pass.
+    async fn expire_pending(&self, rows: &[OutboundRecord], now: Timestamp) -> Vec<Uuid> {
+        let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
+        let expired: Vec<Uuid> = {
+            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut expired: Vec<Uuid> = Vec::new();
+            for record in rows {
+                if record.state != OutboundState::Pending {
+                    continue;
+                }
+                if active.contains_key(&record.id) {
+                    continue;
+                }
+                let deadline = record
+                    .pending_since
+                    .checked_add(ttl)
+                    .unwrap_or(record.pending_since);
+                if deadline <= now {
+                    expired.push(record.id);
+                }
+            }
+            drop(active);
+            expired
+        };
+        for record in rows {
+            if !expired.contains(&record.id) {
+                continue;
+            }
+            let verdict = Verdict {
+                to: OutboundState::Expired,
+                outcome: SubmitOutcome::Expired,
+                accepted: 0_u32,
+                total: 1_u32,
+                status: None,
+                notice: Some(EXPIRED_NOTICE.to_owned()),
+            };
+            let _result = self.finish(record, OutboundState::Pending, verdict).await;
+        }
+        expired
     }
 
     /// Claims `record` for a send task: `false` when the row is already

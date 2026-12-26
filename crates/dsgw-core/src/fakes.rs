@@ -218,6 +218,36 @@ impl FakeTransport {
         }
     }
 
+    /// Releases the first deferred submit with `result` (todo 29 test (l)).
+    ///
+    /// Waits until the first deferred receiver has been taken by `submit`
+    /// (so a caller may release before the submit future is first polled),
+    /// then sends `result` to that sender only.
+    #[inline]
+    pub async fn release_deferred_one(&self, result: &Result<SubmitReceipt, SubmitError>) {
+        loop {
+            let pending = {
+                let deferred = lock(&self.deferred);
+                deferred.first().is_some_and(|(_tx, rx)| rx.is_some())
+            };
+            if !pending {
+                break;
+            }
+            self.deferred_notify.notified().await;
+        }
+        let taken = {
+            let mut deferred = lock(&self.deferred);
+            if deferred.is_empty() {
+                None
+            } else {
+                Some(deferred.remove(0).0)
+            }
+        };
+        if let Some(sender) = taken {
+            drop(sender.send(result.clone()));
+        }
+    }
+
     /// Injects a transport event.
     #[inline]
     pub fn inject_event(&self, event: TransportEvent) {

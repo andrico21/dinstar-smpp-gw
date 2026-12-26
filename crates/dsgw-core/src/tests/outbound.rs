@@ -13,7 +13,8 @@ use std::{
 
 use dsgw_store::{
     Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OUTBOUND_TABLE,
-    OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, open_envelope_for_test,
+    OutboundRecord, OutboundState, RetryCasRequest, SCHEMA_VERSION, StoreError,
+    open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _};
@@ -21,13 +22,13 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, ScriptedStore, advance};
+use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, SECOND, ScriptedStore, advance};
 use crate::{
-    config::{LineId, LongMessageMode},
+    config::{LineId, LongMessageMode, PortIndex, TgUserId},
     fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::StorePort,
     messenger::{Reaction, RetryButton},
-    model::{MsisdnE164, OutboundSms, TransportState},
+    model::{Line, MsisdnE164, OutboundSms, SubmitReceipt, TransportState},
     outbound::OutboundPipeline,
 };
 
@@ -219,6 +220,297 @@ impl StorePort for PassCounter {
     }
 }
 
+/// (g) Disconnected, `advance(1799)`, 3 passes: still Pending;
+/// `advance(2)`: Expired, 0 calls, one ThumbsDown and "Not sent: gateway
+/// unavailable".
+#[tokio::test]
+async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Disconnected);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    counting.wait_passes(1).await;
+    advance(&fixture, 1799);
+    counting.wait_passes(3).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Pending,
+        "the row stays Pending before the TTL"
+    );
+    advance(&fixture, 2);
+    let now = fixture.time_source().now();
+    let listed = fixture
+        .handle
+        .send(StoreCommand::ListOutbound { now })
+        .await
+        .unwrap_or_else(|_err| unreachable!());
+    let listed_rows = match listed {
+        CommandResult::OutboundRows(listed_rows) => listed_rows,
+        CommandResult::IngestUpdate
+        | CommandResult::Transition(_)
+        | CommandResult::SegmentResult
+        | CommandResult::Deliver(_)
+        | CommandResult::ApplyReceipt(_)
+        | CommandResult::ExpirePendingDlr(_)
+        | CommandResult::MarkInbound(_)
+        | CommandResult::RecoverDelivering(_)
+        | CommandResult::ReassemblyGroup(_)
+        | CommandResult::ReassemblyGroups(_)
+        | CommandResult::RecordMessageIds
+        | CommandResult::MapTgMessage
+        | CommandResult::MapTgTopic
+        | CommandResult::AckTgOutbox
+        | CommandResult::CheckAndIncrement(_)
+        | CommandResult::NextUdh8Ref(_)
+        | CommandResult::NextUdh16Ref(_)
+        | CommandResult::RecordHistoryIfOptedIn
+        | CommandResult::Sweep(_)
+        | CommandResult::Conversation(_)
+        | CommandResult::DeleteInboundBody
+        | CommandResult::SubmittingRows(_)
+        | CommandResult::Shutdown => Vec::new(),
+    };
+    let listed_record = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let listed_state = listed_rows
+        .iter()
+        .find(|listed_row| listed_row.id == id)
+        .map_or_else(
+            || "missing".to_owned(),
+            |listed_row| format!("{:?}", listed_row.state),
+        );
+    let pending_since = listed_record.pending_since;
+    let ttl = fixture.config.limits.outbound_pending_ttl.as_secs();
+    assert_eq!(
+        listed_state, "Pending",
+        "the row is listed as Pending (now: {now}, pending_since: {pending_since}, ttl: {ttl})"
+    );
+    counting.wait_passes(3).await;
+    wait_state(&fixture, id, OutboundState::Expired).await;
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    let calls = fixture.messenger.calls();
+    let reacts = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::ThumbsDown,
+                }
+            )
+        })
+        .count();
+    assert_eq!(reacts, 1, "exactly one ThumbsDown reaction");
+    let replies: Vec<&MessengerCall> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry: _,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    let expired_record = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(expired_record.tg_message).unwrap_or(0_i32);
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        "Not sent: gateway unavailable",
+        "the reply must carry the expiry notice"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// The `udh_ref` of every recorded call.
+fn calls_udh(transport: &FakeTransport) -> Vec<Option<u16>> {
+    transport
+        .calls()
+        .iter()
+        .map(|call| call.sms.udh_ref)
+        .collect()
+}
+
+/// (h) An Unknown row set to Pending with `IngestAction::RetryCas`: all 3
+/// segments are sent again, `udh_ref` is Some and differs from the first
+/// attempt.
+#[tokio::test]
+async fn retry_cas_resends_with_a_new_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ambiguous("lost".to_owned()),
+        SubmitScript::Ok("a".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let first_calls = transport.calls();
+    assert_eq!(first_calls.len(), 1, "exactly one call before the retry");
+    let first_udh = first_calls
+        .first()
+        .unwrap_or_else(|| unreachable!("the call"))
+        .sms
+        .udh_ref;
+    assert!(first_udh.is_some(), "the first udh_ref is Some");
+    let now = fixture.time_source().now();
+    let _retried = fixture
+        .handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 0,
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: id,
+                user: OWNER,
+                now,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    let retried = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        retried.state,
+        OutboundState::Pending,
+        "the RetryCas must set the row to Pending (state: {:?})",
+        retried.state
+    );
+    let before = transport.calls().len();
+    transport.script(vec![
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
+    ]);
+    for _ in 0..500 {
+        if transport.calls().len() >= before.saturating_add(3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after = transport.calls().len();
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let messenger_calls = fixture.messenger.calls();
+    let reacts = messenger_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::Thinking,
+                }
+            )
+        })
+        .count();
+    let replies = messenger_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        after,
+        before.saturating_add(3),
+        "the retry must submit 3 more segments (calls: {:?}, state: {:?}, message_ids: {:?}, udh: {:?}, next_segment: {:?}, accepted: {:?}, pause: {:?}, not_before: {:?}, concat_ref: {:?}, created_at: {:?}, pending_since: {:?}, final_at: {:?}, reacts: {reacts}, replies: {replies}, tg_message: {}, tg_message_hex: {:08x})",
+        transport.calls(),
+        stored.state,
+        stored.message_ids,
+        calls_udh(&transport),
+        stored.next_segment,
+        stored.accepted_ids,
+        stored.pause_started_at,
+        stored.not_before,
+        stored.concat_ref,
+        stored.created_at,
+        stored.pending_since,
+        stored.final_at,
+        stored.tg_message,
+        stored.tg_message
+    );
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 4, "1 call before plus 3 after");
+    let second: Vec<u32> = calls.iter().skip(1).map(|call| call.sms.segment).collect();
+    assert_eq!(second, vec![1_u32, 2_u32, 3_u32], "segments 1, 2, 3");
+    let second_udh = calls
+        .iter()
+        .skip(1)
+        .map(|call| call.sms.udh_ref)
+        .collect::<Vec<_>>();
+    assert!(
+        second_udh.iter().all(Option::is_some),
+        "the udh_ref is Some in every second call"
+    );
+    assert_eq!(
+        second_udh[0], second_udh[1],
+        "the second calls share one udh_ref"
+    );
+    assert_ne!(
+        second_udh[0], first_udh,
+        "the second udh_ref differs from the first attempt"
+    );
+    let submitted_row = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        submitted_row.state,
+        OutboundState::Submitted,
+        "the row must be Submitted (calls: {calls:?})"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
 /// (c) A Submitting row in the store becomes Unknown with one React Thinking
 /// and one Reply with the Unknown notice and a Retry button for this id;
 /// 3 passes later still exactly one Reply and no transport call.
@@ -298,6 +590,173 @@ async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std
         "the Retry button must target this row"
     );
     assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (l) `window = 2`, two rows with 3 segments, all scripts Deferred: wait
+/// until 2 calls are in flight: two different ids, and 3 passes later still
+/// exactly 2 calls; release step by step until both are Submitted: at no
+/// time `in_flight()` holds one id twice, 6 calls in total, segments of each
+/// message in the order 1, 2, 3.
+#[tokio::test]
+async fn window_two_keeps_two_rows_in_flight() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new().with_window(2_u32);
+    let first = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let first_id = first.id;
+    let _inserted = insert(&fixture, first).await;
+    let mut second = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    second.tg_message = 23;
+    let second_id = second.id;
+    let _inserted_second = insert(&fixture, second).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Deferred,
+        SubmitScript::Deferred,
+        SubmitScript::Ok("a".to_owned()),
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
+        SubmitScript::Ok("d".to_owned()),
+        SubmitScript::Ok("e".to_owned()),
+        SubmitScript::Ok("f".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    let mut in_flight = transport.in_flight();
+    for _ in 0..500 {
+        in_flight = transport.in_flight();
+        if in_flight.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stored_first = row(&fixture, first_id).await;
+    let stored_second = row(&fixture, second_id).await;
+    let window = fixture.config.gateway.window;
+    let ttl = fixture.config.limits.outbound_pending_ttl.as_secs();
+    let first_state = stored_first.map_or_else(
+        || "missing".to_owned(),
+        |record| format!("{:?}", record.state),
+    );
+    let second_state = stored_second.map_or_else(
+        || "missing".to_owned(),
+        |record| format!("{:?}", record.state),
+    );
+    assert_eq!(
+        in_flight.len(),
+        2,
+        "two calls are in flight (calls: {:?}, window: {window}, ttl: {ttl}, first_id: {first_id}, second_id: {second_id}, first_state: {first_state}, second_state: {second_state})",
+        transport.calls(),
+    );
+    assert_ne!(in_flight[0], in_flight[1], "two different ids");
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 2, "still exactly 2 calls");
+    let ok = || {
+        Ok(SubmitReceipt {
+            message_id: String::new(),
+        })
+    };
+    for _ in 0..6 {
+        transport.release_deferred_one(&ok()).await;
+        counting.wait_passes(1).await;
+    }
+    wait_state(&fixture, first_id, OutboundState::Submitted).await;
+    wait_state(&fixture, second_id, OutboundState::Submitted).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 6, "6 calls in total");
+    let first_segments: Vec<u32> = calls
+        .iter()
+        .filter(|call| call.sms.outbound_id == first_id)
+        .map(|call| call.sms.segment)
+        .collect();
+    let second_segments: Vec<u32> = calls
+        .iter()
+        .filter(|call| call.sms.outbound_id == second_id)
+        .map(|call| call.sms.segment)
+        .collect();
+    assert_eq!(
+        first_segments,
+        vec![1_u32, 2_u32, 3_u32],
+        "the segments of the first message are in order 1, 2, 3"
+    );
+    assert_eq!(
+        second_segments,
+        vec![1_u32, 2_u32, 3_u32],
+        "the segments of the second message are in order 1, 2, 3"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (r) `window = 1`, a second line as in `pipeline_isolation_two_lines`:
+/// the first submit (line personal) is Deferred, the SMS of the line work is
+/// Submitted meanwhile; a second SMS of the line personal is not submitted
+/// before the release.
+#[tokio::test]
+async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = PipelineFixture::new().with_window(1_u32);
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
+    fixture.config.lines.push(Line {
+        id: work_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: Some("79997654321".to_owned()),
+        routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
+        owner: second_id,
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+    });
+    let personal_first = outbound_row("personal first", LINE_ID);
+    let personal_first_id = personal_first.id;
+    let _inserted = insert(&fixture, personal_first).await;
+    let mut personal_second = outbound_row("personal second", LINE_ID);
+    personal_second.tg_message = 24;
+    let personal_second_id = personal_second.id;
+    let _inserted_personal_second = insert(&fixture, personal_second).await;
+    let mut work = outbound_row("work sms", "work");
+    work.tg_message = 23;
+    let work_id = work.id;
+    let _inserted_work = insert(&fixture, work).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Deferred,
+        SubmitScript::Ok("w".to_owned()),
+        SubmitScript::Ok("p".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, work_id, OutboundState::Submitted).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 2, "the work line is submitted meanwhile");
+    assert_eq!(
+        calls[1].sms.outbound_id, work_id,
+        "the second call is the work line"
+    );
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 2, "no second personal submit");
+    transport
+        .release_deferred_one(&Ok(SubmitReceipt {
+            message_id: "p".to_owned(),
+        }))
+        .await;
+    wait_state(&fixture, personal_first_id, OutboundState::Submitted).await;
+    wait_state(&fixture, personal_second_id, OutboundState::Submitted).await;
+    assert_eq!(transport.calls().len(), 3, "the release submits it");
     cancel.cancel();
     drop(pipeline);
     Ok(())
@@ -513,10 +972,10 @@ async fn missing_line_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         unreachable!("the call is a Reply");
     };
     assert_eq!(*chat, OWNER, "the reply must reach the owner");
-    let stored = row(&fixture, id)
+    let expired_record = row(&fixture, id)
         .await
         .unwrap_or_else(|| unreachable!("the row"));
-    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let expected_tg = i32::try_from(expired_record.tg_message).unwrap_or(0_i32);
     assert_eq!(
         *message_id, expected_tg,
         "the reply must target the Telegram message"
@@ -553,7 +1012,10 @@ async fn ambiguous_answer_ends_as_unknown_with_retry() -> Result<(), Box<dyn std
     let id = insert(&fixture, record).await;
     let transport = Arc::new(FakeTransport::new());
     transport.set_state(TransportState::Bound { tlvs_allowed: true });
-    transport.script(vec![SubmitScript::Ambiguous("lost".to_owned())]);
+    transport.script(vec![
+        SubmitScript::Ambiguous("lost".to_owned()),
+        SubmitScript::Ok("a".to_owned()),
+    ]);
     let counting = Arc::new(PassCounter::new(fixture.port()));
     let shared: Arc<PassCounter> = Arc::clone(&counting);
     let port: Arc<dyn StorePort> = shared;
