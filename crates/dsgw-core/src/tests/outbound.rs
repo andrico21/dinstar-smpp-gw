@@ -3,16 +3,17 @@
 //! after a Transitioned `BeginSubmit`.
 
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
-use dsgw_smpp::{Session, SessionConfig};
+use dsgw_smpp::{Connector, Session, SessionConfig};
 use dsgw_smpp_codec::{KnownStatus, Pdu, SubmitSm};
 use dsgw_sms::encode_utf16be;
 use dsgw_store::{
@@ -28,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore,
-    TestConnector, advance, line_id, udh8,
+    DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PIPELINE_TIMEOUT, PipelineFixture,
+    SECOND, ScriptedStore, TestConnector, advance, line_id, udh8,
 };
 use crate::{
     config::{DigitString, LineId, LongMessageMode, PortIndex, TgUserId},
@@ -102,7 +103,7 @@ async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundRecord> {
     tokio::task::spawn_blocking(move || {
         let txn = db
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_read()
             .unwrap_or_else(|_| unreachable!());
         let table = txn
@@ -253,6 +254,32 @@ impl StorePort for PassCounter {
     > {
         let inner = &self.inner;
         Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
+/// Hands out pre-connected streams one by one (todo 29): every connection
+/// gets its own stream, an empty queue answers an error.
+struct QueueConnector {
+    /// The streams still to hand out, front first.
+    streams: Mutex<VecDeque<tokio::io::DuplexStream>>,
+}
+
+impl Connector for QueueConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<dsgw_smpp::BoxedStream>> + Send>> {
+        let stream = self
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        Box::pin(async move {
+            let Some(taken_stream) = stream else {
+                return Err(std::io::Error::other("no more connections"));
+            };
+            let boxed: dsgw_smpp::BoxedStream = Box::new(taken_stream);
+            Ok(boxed)
+        })
     }
 }
 
@@ -2925,7 +2952,7 @@ fn wire_fixture() -> PipelineFixture {
 /// and short reconnect timers (todo 29).
 fn smpp_transport(
     fixture: &PipelineFixture,
-    connector: &Arc<dyn dsgw_smpp::Connector>,
+    connector: &Arc<dyn Connector>,
     cancel: CancellationToken,
 ) -> Arc<SmppTransport> {
     let mut config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
@@ -2991,7 +3018,7 @@ async fn outbound_reaches_the_smsc() -> Result<(), Box<dyn core::error::Error>> 
             },
         ],
     );
-    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client));
+    let connector: Arc<dyn Connector> = Arc::new(TestConnector::new(client));
     let cancel = CancellationToken::new();
     let transport = smpp_transport(&fixture, &connector, cancel.clone());
     let task = start(&fixture, fixture.port(), transport, cancel.clone());
@@ -3037,5 +3064,216 @@ async fn outbound_reaches_the_smsc() -> Result<(), Box<dyn core::error::Error>> 
     assert_eq!(joined, full, "the rests must be the UTF-16BE text");
     cancel.cancel();
     let _joined = timeout(Duration::from_secs(5), task).await?;
+    Ok(())
+}
+
+/// Pins (todo 29): a connection that is lost in the middle of a message.
+/// The first connection receives both `submit_sm` PDUs (the second one
+/// while the fake waits for an `enquire_link`, so it is recorded and never
+/// answered); after `drop(first)` the session sees the end of the stream,
+/// the row ends Unknown with one Reply carrying a Retry button for this id
+/// and `message_ids` `["m-1"]`; the second connection binds and waits, and
+/// `advance(3600)` with 3 passes records 0 `submit_sm` there — nothing is
+/// sent again.
+#[tokio::test]
+async fn outbound_connection_lost() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = wire_fixture();
+    let text = "\u{043F}".repeat(71);
+    let mut record = outbound_row(&text, LINE_ID);
+    record.destination = "+79991234567".to_owned();
+    let id = insert(&fixture, record).await;
+    let (client1, server1) = tokio::io::duplex(64 * 1024);
+    let (client2, server2) = tokio::io::duplex(64 * 1024);
+    let first = FakeSmsc::spawn(
+        server1,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"m-1"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::ExpectEnquireLink,
+        ],
+    );
+    let second = FakeSmsc::spawn(
+        server2,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+        ],
+    );
+    let mut streams = VecDeque::new();
+    streams.push_back(client1);
+    streams.push_back(client2);
+    let connector: Arc<dyn Connector> = Arc::new(QueueConnector {
+        streams: Mutex::new(streams),
+    });
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let transport = smpp_transport(&fixture, &connector, cancel.clone());
+    let task = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    let two_submits = first
+        .wait_for(
+            |pdus| {
+                pdus.iter().any(|pdu| {
+                    pdu.command
+                        .as_ref()
+                        .is_some_and(|command| matches!(command.pdu, Pdu::SubmitSm(_)))
+                }) && pdus
+                    .iter()
+                    .filter(|pdu| {
+                        pdu.command
+                            .as_ref()
+                            .is_some_and(|command| matches!(command.pdu, Pdu::SubmitSm(_)))
+                    })
+                    .count()
+                    >= 2
+            },
+            PIPELINE_TIMEOUT,
+        )
+        .await;
+    assert!(two_submits, "two submit_sm must reach the first fake");
+    let first_submits = submits(&first);
+    assert_eq!(first_submits.len(), 2, "exactly two submit_sm on the first");
+    let still_submitting = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        still_submitting.state,
+        OutboundState::Submitting,
+        "the row is still Submitting while the connection is lost"
+    );
+    drop(first);
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.message_ids,
+        vec!["m-1".to_owned()],
+        "only the answered segment is recorded"
+    );
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let messenger_calls = fixture.messenger.calls();
+    let replies: Vec<&MessengerCall> = messenger_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text: reply_text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        reply_text.expose_for_delivery(),
+        UNKNOWN_NOTICE,
+        "the reply must carry the Unknown notice"
+    );
+    let button = retry
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("the Retry button"));
+    assert_eq!(
+        button,
+        &RetryButton::for_outbound(id),
+        "the Retry button must target this row"
+    );
+    let bound = second
+        .wait_for(
+            |pdus| {
+                pdus.iter().any(|pdu| {
+                    pdu.command.as_ref().is_some_and(|command| {
+                        matches!(
+                            command.pdu,
+                            Pdu::BindTransceiver(_)
+                                | Pdu::BindTransmitter(_)
+                                | Pdu::BindReceiver(_)
+                        )
+                    })
+                })
+            },
+            PIPELINE_TIMEOUT,
+        )
+        .await;
+    assert!(bound, "the second fake must record a bind request");
+    let mut state = transport.state();
+    for _ in 0..500 {
+        if matches!(state, TransportState::Bound { tlvs_allowed: _ }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        state = transport.state();
+    }
+    assert!(
+        matches!(state, TransportState::Bound { tlvs_allowed: _ }),
+        "the transport must be Bound, state: {state:?}"
+    );
+    advance(&fixture, 3600);
+    counting.wait_passes(3).await;
+    assert_eq!(
+        submits(&second).len(),
+        0,
+        "no submit_sm is sent again on the second connection"
+    );
+    let final_row = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        final_row.state,
+        OutboundState::Unknown,
+        "the row is still Unknown"
+    );
+    let final_replies = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .count();
+    assert_eq!(final_replies, 1, "still exactly one Reply");
+    cancel.cancel();
+    timeout(Duration::from_secs(5), task).await??;
     Ok(())
 }
