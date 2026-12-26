@@ -2236,7 +2236,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | docs(guidelines): pin overlays commit
   Recommended task executor category: quick.
 
-- [ ] 46. Toolchain bump to Rust 1.101 (on or after 2026-12-24, once 1.101 is the stable release)
+- [x] 46. Toolchain bump to Rust 1.101 (on or after 2026-12-24, once 1.101 is the stable release)
   What to do / Must NOT do:
   - Precondition: `rustup update stable && rustc +stable --version` shows `1.101.x`. If not yet, leave the todo open (do not block other todos).
   - Then:
