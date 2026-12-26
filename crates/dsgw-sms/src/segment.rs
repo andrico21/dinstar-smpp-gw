@@ -90,6 +90,10 @@ pub const DEFAULT_MAX_SEGMENTS: usize = 6;
 ///
 /// The reference counter is supplied by the caller through `reference`.
 ///
+/// The reference and the UDH are only for messages with more than one part:
+/// a text that fits a single segment (160 septets / 70 UTF-16 code units,
+/// §R5.3) is planned with [`ConcatMode::None`] and carries no UDH.
+///
 /// # Errors
 ///
 /// - [`SegmentError::TooLong`] when the text needs more than `max_segments`
@@ -105,7 +109,6 @@ pub fn plan_segments(
     max_segments: usize,
 ) -> Result<Vec<Segment>, SegmentError> {
     let limit = max_segments.min(MAX_SEGMENTS_LIMIT);
-    let capacity = capacity_for(encoding, concat);
     if encoding != Encoding::Ucs2 {
         for ch in text.chars() {
             if char_to_septet(ch).is_none() && !is_extension_char(ch) {
@@ -117,6 +120,22 @@ pub fn plan_segments(
             }
         }
     }
+    // The reference and the UDH are only for messages with more than one
+    // part (§R5.3: single 160 septets / 70 units): count first with the
+    // capacity of `ConcatMode::None`; a text that fits one segment is
+    // planned without a UDH.
+    let effective = match concat {
+        ConcatMode::Udh8 | ConcatMode::Udh16 => {
+            let single_capacity = capacity_for(encoding, ConcatMode::None);
+            if count_segments(text, encoding, single_capacity) <= 1 {
+                ConcatMode::None
+            } else {
+                concat
+            }
+        }
+        ConcatMode::None | ConcatMode::Sar | ConcatMode::Payload => concat,
+    };
+    let capacity = capacity_for(encoding, effective);
     // Pass 1: count the segments the text needs (the UDH `total` field and
     // the `TooLong` check both need the count before any UDH is built).
     let needed = count_segments(text, encoding, capacity);
@@ -156,7 +175,7 @@ pub fn plan_segments(
                     segments.push(finish_segment(
                         &piece,
                         encoding,
-                        concat,
+                        effective,
                         reference,
                         segments.len(),
                         total,
@@ -172,7 +191,7 @@ pub fn plan_segments(
         segments.push(finish_segment(
             &current,
             encoding,
-            concat,
+            effective,
             reference,
             segments.len(),
             total,
@@ -184,7 +203,7 @@ pub fn plan_segments(
         segments.push(finish_segment(
             &current,
             encoding,
-            concat,
+            effective,
             reference,
             segments.len(),
             total,
@@ -621,10 +640,12 @@ mod tests {
     #[test]
     fn surrogate_pair_moves_to_next_segment() -> Result<(), Box<dyn Error>> {
         // 66 BMP chars, then an emoji occupying units 66-67 (0-based), then
-        // one more char: the emoji must not be split.
+        // three more chars: the text exceeds the 70-unit single-segment
+        // capacity, so the UDH8 capacity applies and the emoji must not be
+        // split.
         let mut text = "\u{043F}".repeat(66);
         text.push('\u{1F600}');
-        text.push('\u{043F}');
+        text.push_str("\u{043F}\u{043F}\u{043F}");
         let segments = plan(
             &text,
             Encoding::Ucs2,
@@ -670,7 +691,8 @@ mod tests {
     }
 
     /// Pins that the euro sign at septet 153 (an `ESC` pair straddling the
-    /// boundary) moves whole to the next segment.
+    /// boundary) moves whole to the next segment: the text exceeds the 160
+    /// septet single-segment capacity, so the UDH8 capacity applies.
     ///
     /// # Panics
     ///
@@ -680,6 +702,7 @@ mod tests {
         let mut text = "a".repeat(152);
         text.push('\u{20AC}');
         text.push('b');
+        text.push_str("aaaaaa");
         let segments = plan(
             &text,
             Encoding::Gsm7Unpacked,
@@ -707,8 +730,8 @@ mod tests {
         assert_eq!(first.len(), 152, "the first segment must hold 152 septets");
         let second = decode_unpacked(&second_seg.user_data);
         assert_eq!(
-            second, "\u{20AC}b",
-            "the euro sign and the trailing char must move together"
+            second, "\u{20AC}baaaaaa",
+            "the euro sign and the trailing chars must move together"
         );
     }
 
@@ -974,7 +997,13 @@ mod tests {
                 255,
             )
             .map_err(|err| TestCaseError::fail(err.to_string()))?;
-            let capacity = capacity_for(Encoding::Gsm7Unpacked, concat);
+            // A single segment carries the full 160 septets (no UDH);
+            // otherwise the UDH capacity of the mode applies.
+            let capacity = if segments.len() == 1 {
+                160
+            } else {
+                capacity_for(Encoding::Gsm7Unpacked, concat)
+            };
             for segment in &segments {
                 let septets = decode_unpacked(&segment.user_data);
                 prop_assert!(
@@ -1005,8 +1034,13 @@ mod tests {
             )
             .map_err(|err| TestCaseError::fail(err.to_string()))?;
             let septets = text.len();
-            let capacity = capacity_for(Encoding::Gsm7Unpacked, concat);
-            let expected = septets.div_ceil(capacity);
+            // A text that fits one segment (160 septets) is planned without
+            // a UDH; otherwise the UDH capacity of the mode applies.
+            let expected = if septets <= 160 {
+                septets.min(1)
+            } else {
+                septets.div_ceil(capacity_for(Encoding::Gsm7Unpacked, concat))
+            };
             prop_assert_eq!(
                 segments.len(),
                 expected,

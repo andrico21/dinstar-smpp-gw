@@ -140,6 +140,23 @@ pub fn encode(udh: &Udh) -> Vec<u8> {
     out
 }
 
+/// Encodes a User Data Header in the form that stands in front of the text
+/// in the user data: one octet UDHL holding the length of [`encode`]
+/// (TS 23.040 section 9.2.3.24), followed by the encoded header.
+///
+/// # Panics
+///
+/// Never: the output length is bounded by the inputs.
+#[must_use]
+#[inline]
+pub fn encode_with_length(udh: &Udh) -> Vec<u8> {
+    let encoded = encode(udh);
+    let mut out: Vec<u8> = Vec::with_capacity(encoded.len().saturating_add(1));
+    out.push(u8::try_from(encoded.len()).unwrap_or(u8::MAX));
+    out.extend_from_slice(&encoded);
+    out
+}
+
 /// Parses a User Data Header. The first element must be a concatenation
 /// element (IEI `0x00` or `0x08`); every element after it is kept verbatim.
 ///
@@ -284,7 +301,10 @@ mod tests {
 
     use core::error::Error;
 
-    use super::{ConcatElement, ConcatRef, IEI_CONCAT_8BIT, UdhError, build, encode, parse};
+    use super::{
+        ConcatElement, ConcatRef, IEI_CONCAT_8BIT, UdhError, build, encode, encode_with_length,
+        parse,
+    };
 
     /// Pins the wire form of the 8-bit reference element (TS 23.040
     /// section 9.2.3.24.1).
@@ -316,6 +336,48 @@ mod tests {
             vec![0x08, 0x04, 0x01, 0x02, 0x03, 0x02],
             "IEI 0x08 element must be 08 04 ref-be total seq"
         );
+    }
+
+    /// Pins the UDHL-prefixed wire form of the 8-bit reference element
+    /// (TS 23.040 section 9.2.3.24): the length octet precedes the header.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the UDHL form changes.
+    #[test]
+    fn encode_with_length_8bit() -> Result<(), Box<dyn Error>> {
+        let udh = build(ConcatRef::Eight(0x2A), 2, 1, &[]);
+        let encoded = encode_with_length(&udh);
+        assert_eq!(
+            encoded,
+            vec![0x05, 0x00, 0x03, 0x2A, 0x02, 0x01],
+            "UDHL octet must precede the encoded header"
+        );
+        let (udhl, body) = encoded.split_first_chunk::<1>().ok_or("empty encoding")?;
+        assert_eq!(udhl, &[0x05], "UDHL must be the header length");
+        assert_eq!(parse(body)?.concat, udh.concat, "body must parse back");
+        Ok(())
+    }
+
+    /// Pins the UDHL-prefixed wire form of the 16-bit reference element
+    /// (TS 23.040 section 9.2.3.24): the length octet precedes the header.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the UDHL form changes.
+    #[test]
+    fn encode_with_length_16bit() -> Result<(), Box<dyn Error>> {
+        let udh = build(ConcatRef::Sixteen(0x1234), 3, 2, &[]);
+        let encoded = encode_with_length(&udh);
+        assert_eq!(
+            encoded,
+            vec![0x06, 0x08, 0x04, 0x12, 0x34, 0x03, 0x02],
+            "UDHL octet must precede the encoded header"
+        );
+        let (udhl, body) = encoded.split_first_chunk::<1>().ok_or("empty encoding")?;
+        assert_eq!(udhl, &[0x06], "UDHL must be the header length");
+        assert_eq!(parse(body)?.concat, udh.concat, "body must parse back");
+        Ok(())
     }
 
     /// Pins that unknown IEIs are preserved verbatim on parse and survive a

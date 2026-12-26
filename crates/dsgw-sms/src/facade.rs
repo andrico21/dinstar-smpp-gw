@@ -21,6 +21,6 @@ pub use crate::{
     },
     udh::{
         ConcatElement, ConcatRef, IEI_CONCAT_8BIT, IEI_CONCAT_16BIT, Udh, UdhError, build, encode,
-        parse,
+        encode_with_length, parse,
     },
 };
