@@ -5533,10 +5533,9 @@ impl std::io::Write for CaptureWriter {
 /// One process-wide subscriber whose writer appends to a per-thread buffer.
 ///
 /// `#[tokio::test]` runs all tasks of a test on its own thread, therefore
-/// each test sees only its own lines.
-struct LogCapture {
-    _not_send: core::marker::PhantomData<*const ()>,
-}
+/// each test sees only its own lines. A unit struct: `Send + Sync`, so a
+/// `&LogCapture` held across an await stays `Send`.
+struct LogCapture;
 
 impl LogCapture {
     /// Installs the process-wide subscriber and starts this thread's buffer.
@@ -5552,9 +5551,7 @@ impl LogCapture {
                 .unwrap_or_else(|err| panic!("global subscriber: {err}"));
         });
         CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
-        Self {
-            _not_send: core::marker::PhantomData,
-        }
+        Self
     }
 
     /// A lossy UTF-8 copy of this thread's captured bytes.

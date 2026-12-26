@@ -147,8 +147,9 @@ where
 }
 
 /// Waits until the row reaches `state` (5 s limit), then panics with the
-/// last state.
-async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
+/// last state. Only the saved state: the reaction, the reply and the DLR
+/// wake of `finish` may still be missing.
+async fn wait_saved_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
     for _ in 0..500 {
         if let Some(record) = row(fixture, id).await
             && record.state == state
@@ -164,49 +165,93 @@ async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
     panic!("the row must reach {state:?}, last state: {last}");
 }
 
-/// Waits until the messenger records exactly `count` `React` calls with
-/// `reaction` (5 s limit), then panics with the recorded count. The
-/// pipeline writes the row state to the store before it reacts, so a test
-/// that reads the reactions right after `wait_state` can still miss the
-/// reaction; this waits for exactly that condition.
-async fn wait_reactions(fixture: &PipelineFixture, reaction: Reaction, count: usize) {
+/// Waits until the row reaches `state` (5 s limit) AND, for the four final
+/// states, until the messenger recorded the `MessengerCall::React` that
+/// `finish` makes for it (5 s limit), then panics with the state and the
+/// recorded calls. `finish` saves the new state first and only then reacts,
+/// replies and wakes the DLR task, so a test that reads the reactions right
+/// after the saved state can still miss the reaction; this waits for the
+/// reaction itself. `finish` does the reaction, the reply and the DLR wake
+/// without an await in between, so after the reaction all of them are
+/// visible. For every other state it returns right after
+/// [`wait_saved_state`].
+async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
+    wait_saved_state(fixture, id, state).await;
+    let expected_reaction = match state {
+        OutboundState::Submitted => Reaction::ThumbsUp,
+        OutboundState::Rejected | OutboundState::Expired => Reaction::ThumbsDown,
+        OutboundState::Unknown => Reaction::Thinking,
+        OutboundState::Pending
+        | OutboundState::Submitting
+        | OutboundState::Accepted
+        | OutboundState::EnRoute
+        | OutboundState::ReportUnknown
+        | OutboundState::Delivered
+        | OutboundState::Failed
+        | OutboundState::NoReport => return,
+    };
+    let record = row(fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_message_id = i32::try_from(record.tg_message).unwrap_or(0_i32);
+    let expected_chat = record.chat;
     for _ in 0..500 {
-        let recorded = fixture
-            .messenger
-            .calls()
-            .iter()
-            .filter(|call| {
-                matches!(
-                    call,
-                    MessengerCall::React {
-                        chat: _,
-                        message_id: _,
-                        reaction: recorded,
-                    } if *recorded == reaction
-                )
-            })
-            .count();
-        if recorded == count {
+        let recorded = fixture.messenger.calls().iter().any(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat,
+                    message_id,
+                    reaction,
+                } if *chat == expected_chat
+                    && *message_id == expected_message_id
+                    && *reaction == expected_reaction
+            )
+        });
+        if recorded {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let last = fixture
-        .messenger
-        .calls()
-        .iter()
-        .filter(|call| {
-            matches!(
-                call,
-                MessengerCall::React {
-                    chat: _,
-                    message_id: _,
-                    reaction: recorded,
-                } if *recorded == reaction
-            )
-        })
-        .count();
-    panic!("the messenger must record {count} {reaction:?} reactions, recorded: {last}");
+    let calls = fixture.messenger.calls();
+    panic!(
+        "the messenger must record {expected_reaction:?} for chat {expected_chat}, \
+         message_id {expected_message_id}, state {state:?}, recorded calls: {calls:?}"
+    );
+}
+
+/// Waits until the row has `not_before` Some (5 s limit), then panics with
+/// the row state. A test that moves the clock before the pause or deadline
+/// it wants to pass is saved must wait for exactly that condition.
+async fn wait_paused(fixture: &PipelineFixture, id: Uuid) -> OutboundRecord {
+    for _ in 0..500 {
+        if let Some(record) = row(fixture, id).await
+            && record.not_before.is_some()
+        {
+            return record;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = row(fixture, id).await.map_or_else(
+        || "missing".to_owned(),
+        |record| format!("{:?}", record.state),
+    );
+    panic!("the row must be paused (not_before Some), last state: {last}");
+}
+
+/// Waits until the capture contains `needle` (5 s limit), then panics with
+/// the captured text. The capture is not `Send` (it reads a thread-local
+/// buffer), so the loop runs synchronously and only the sleep is awaited.
+async fn wait_logged(capture: &LogCapture, needle: &str) -> String {
+    let mut logged = String::new();
+    for _ in 0..500 {
+        logged = capture.text();
+        if logged.contains(needle) {
+            return logged;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the log must contain {needle:?}: {logged}");
 }
 
 /// Advances the fake clock by `secs` and waits until the row reaches
@@ -221,6 +266,7 @@ async fn advance_until_state(fixture: &PipelineFixture, id: Uuid, state: Outboun
         if let Some(record) = row(fixture, id).await
             && record.state == state
         {
+            wait_state(fixture, id, state).await;
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -263,6 +309,8 @@ impl PassCounter {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let passes = self.passes.load(Ordering::SeqCst);
+        panic!("the counter must reach {target} passes, passes: {passes}");
     }
 }
 
@@ -486,6 +534,8 @@ async fn retry_cas_resends_with_a_new_reference() -> Result<(), Box<dyn std::err
     transport.script(vec![
         SubmitScript::Ambiguous("lost".to_owned()),
         SubmitScript::Ok("a".to_owned()),
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
     ]);
     let counting = Arc::new(PassCounter::new(fixture.port()));
     let shared: Arc<PassCounter> = Arc::clone(&counting);
@@ -524,16 +574,7 @@ async fn retry_cas_resends_with_a_new_reference() -> Result<(), Box<dyn std::err
         retried.state
     );
     let before = transport.calls().len();
-    transport.script(vec![
-        SubmitScript::Ok("b".to_owned()),
-        SubmitScript::Ok("c".to_owned()),
-    ]);
-    for _ in 0..500 {
-        if transport.calls().len() >= before.saturating_add(3) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_state(&fixture, id, OutboundState::Submitted).await;
     let after = transport.calls().len();
     let stored = row(&fixture, id)
         .await
@@ -1224,7 +1265,7 @@ async fn finish_with_an_unmappable_tg_message_logs_and_does_not_react()
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
-    wait_state(&fixture, id, OutboundState::Submitted).await;
+    wait_saved_state(&fixture, id, OutboundState::Submitted).await;
     assert_eq!(transport.calls().len(), 1, "exactly one call");
     let stored = row(&fixture, id)
         .await
@@ -1237,7 +1278,7 @@ async fn finish_with_an_unmappable_tg_message_logs_and_does_not_react()
             .unwrap_or(0x1_0000_0000_i64),
         "the stored row keeps the unmappable tg_message"
     );
-    let logged = capture.text();
+    let logged = wait_logged(&capture, "outbound: the Telegram message id does not fit").await;
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: the Telegram message id does not fit"))
@@ -1298,6 +1339,7 @@ async fn claim_resumes_at_exactly_the_pause_end() -> Result<(), Box<dyn std::err
         1,
         "exactly one call before the pause ends"
     );
+    let _paused = wait_paused(&fixture, id).await;
     advance(&fixture, 10);
     wait_state(&fixture, id, OutboundState::Submitted).await;
     assert_eq!(transport.calls().len(), 2, "exactly two calls");
@@ -1371,18 +1413,11 @@ async fn finish_with_a_zero_tg_message_logs_and_does_not_react()
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
-    wait_state(&fixture, id, OutboundState::Submitted).await;
+    wait_saved_state(&fixture, id, OutboundState::Submitted).await;
     assert_eq!(transport.calls().len(), 1, "exactly one call");
     // The error is logged after the `Submitted` transition is committed,
     // so waiting for the state is not enough: wait for the log line.
-    let mut logged = String::new();
-    for _ in 0..500 {
-        logged = capture.text();
-        if logged.contains("outbound: the Telegram message id does not fit") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let logged = wait_logged(&capture, "outbound: the Telegram message id does not fit").await;
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: the Telegram message id does not fit"))
@@ -2697,6 +2732,7 @@ async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
         1,
         "exactly one call after the throttle"
     );
+    let _paused = wait_paused(&fixture, id).await;
     counting.wait_passes(3).await;
     let first_stored = row(&fixture, id)
         .await
@@ -2722,7 +2758,6 @@ async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
     assert_eq!(transport.calls().len(), 1, "still exactly one call");
     advance(&fixture, 2);
     wait_state(&fixture, id, OutboundState::Submitted).await;
-    wait_reactions(&fixture, Reaction::ThumbsUp, 1).await;
     assert_eq!(transport.calls().len(), 2, "exactly two calls");
     let reacts = fixture
         .messenger
@@ -2915,6 +2950,12 @@ async fn throttle_watchdog_finishes_a_paused_row_as_unknown()
         2,
         "two calls before the disconnect"
     );
+    let paused = wait_paused(&fixture, id).await;
+    assert!(
+        paused.pause_started_at.is_some(),
+        "the paused row carries pause_started_at (state: {:?})",
+        paused.state
+    );
     transport.set_state(TransportState::Disconnected);
     advance(&fixture, 1801);
     wait_state(&fixture, id, OutboundState::Unknown).await;
@@ -3010,9 +3051,7 @@ async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
         1,
         "exactly one call after NotBound"
     );
-    let stored = row(&fixture, id)
-        .await
-        .unwrap_or_else(|| unreachable!("the row"));
+    let stored = wait_paused(&fixture, id).await;
     assert_eq!(
         stored.state,
         OutboundState::Pending,
