@@ -22,7 +22,10 @@ use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, SECOND, ScriptedStore, advance};
+use super::{
+    DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore,
+    advance,
+};
 use crate::{
     config::{LineId, LongMessageMode, PortIndex, TgUserId},
     fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
@@ -2742,5 +2745,153 @@ async fn throttle_paused_twice_resumes_at_the_same_segment()
     );
     cancel.cancel();
     drop(pipeline);
+    Ok(())
+}
+
+/// Builds one outbound run: inserts the row, runs the pipeline until the
+/// state `end` (advancing the clock by `secs` per pass when `secs > 0`,
+/// otherwise waiting for the state), then cancels and awaits the pipeline
+/// task with a 5 s limit.
+async fn finished_as(
+    script: Vec<SubmitScript>,
+    prepare: fn(&mut OutboundRecord),
+    state: TransportState,
+    end: OutboundState,
+    secs: u64,
+) -> Result<Uuid, Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let mut record = outbound_row("secret-body-42", LINE_ID);
+    prepare(&mut record);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(state);
+    if !script.is_empty() {
+        transport.script(script);
+    }
+    let cancel = CancellationToken::new();
+    let pipeline = start(
+        &fixture,
+        fixture.port(),
+        Arc::clone(&transport),
+        cancel.clone(),
+    );
+    if secs > 0_u64 {
+        advance_until_state(&fixture, id, end, secs).await;
+    } else {
+        wait_state(&fixture, id, end).await;
+    }
+    cancel.cancel();
+    timeout(Duration::from_secs(5), pipeline)
+        .await
+        .unwrap_or_else(|_elapsed| unreachable!("the pipeline must finish within 5 s"))?;
+    Ok(id)
+}
+
+/// Pins that every terminal outcome logs exactly one `sms_submit_result`
+/// audit line with the masked destination and without the full number and
+/// the message text.
+#[tokio::test]
+async fn audit_events_cover_every_terminal_outcome() -> Result<(), Box<dyn core::error::Error>> {
+    let capture = LogCapture::start();
+    let runs: [(Vec<SubmitScript>, TransportState, OutboundState, u64); 6] = [
+        (
+            vec![SubmitScript::Ok("a".to_owned())],
+            TransportState::Bound { tlvs_allowed: true },
+            OutboundState::Submitted,
+            0_u64,
+        ),
+        (
+            vec![SubmitScript::Rejected(0x40_u32)],
+            TransportState::Bound { tlvs_allowed: true },
+            OutboundState::Rejected,
+            0_u64,
+        ),
+        (
+            vec![SubmitScript::Ambiguous("lost".to_owned())],
+            TransportState::Bound { tlvs_allowed: true },
+            OutboundState::Unknown,
+            0_u64,
+        ),
+        (
+            Vec::new(),
+            TransportState::Bound { tlvs_allowed: true },
+            OutboundState::Unknown,
+            0_u64,
+        ),
+        (
+            Vec::new(),
+            TransportState::Disconnected,
+            OutboundState::Expired,
+            1801_u64,
+        ),
+        (
+            vec![SubmitScript::Throttled, SubmitScript::Ok("a".to_owned())],
+            TransportState::Bound { tlvs_allowed: true },
+            OutboundState::Submitted,
+            11_u64,
+        ),
+    ];
+    for (script, state, end, secs) in runs {
+        let prepare: fn(&mut OutboundRecord) =
+            if script.is_empty() && secs == 0_u64 && end == OutboundState::Unknown {
+                |record| {
+                    record.state = OutboundState::Submitting;
+                }
+            } else {
+                |_record| {}
+            };
+        let _id = finished_as(script, prepare, state, end, secs).await?;
+    }
+    let logged = capture.text();
+    let lines: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("sms_submit_result"))
+        .collect();
+    assert_eq!(lines.len(), 7, "exactly seven audit lines: {logged}");
+    let mut outcomes: Vec<String> = Vec::new();
+    for line in &lines {
+        let outcome = line
+            .split("outcome=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .or_else(|| {
+                line.split("outcome=")
+                    .nth(1)
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .unwrap_or_else(|| unreachable!("the line carries the outcome: {line}"))
+            .to_owned();
+        outcomes.push(outcome);
+        assert!(
+            line.contains(DEST_MASKED),
+            "the line carries the masked destination: {line}"
+        );
+    }
+    assert_eq!(
+        outcomes,
+        vec![
+            "submitted".to_owned(),
+            "rejected".to_owned(),
+            "unknown".to_owned(),
+            "unknown".to_owned(),
+            "expired".to_owned(),
+            "throttled".to_owned(),
+            "submitted".to_owned(),
+        ],
+        "the outcomes in order"
+    );
+    assert!(
+        !logged.contains(DEST_NUMBER),
+        "no full phone number in the log: {logged}"
+    );
+    assert!(
+        !logged.contains("79991234512"),
+        "no digits of the phone number in the log: {logged}"
+    );
+    assert!(
+        !logged.contains("secret-body-42"),
+        "no message text in the log: {logged}"
+    );
+    drop(capture);
     Ok(())
 }

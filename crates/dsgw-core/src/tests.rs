@@ -5416,21 +5416,74 @@ async fn pipeline_impossible_part_broken_is_quarantined() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// A `Write` sink that records every byte for the WARN assertions.
-#[derive(Clone)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+std::thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
 
-impl std::io::Write for LogBuffer {
+/// A `Write` sink that appends to the current thread's capture buffer.
+struct CaptureWriter;
+
+impl std::io::Write for CaptureWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
+        CAPTURED.with(|captured| {
+            let mut guard = captured.borrow_mut();
+            if let Some(buffer) = guard.as_mut() {
+                buffer.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        })
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// One process-wide subscriber whose writer appends to a per-thread buffer.
+///
+/// `#[tokio::test]` runs all tasks of a test on its own thread, therefore
+/// each test sees only its own lines.
+struct LogCapture {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl LogCapture {
+    /// Installs the process-wide subscriber and starts this thread's buffer.
+    fn start() -> Self {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(|| CaptureWriter)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .unwrap_or_else(|err| panic!("global subscriber: {err}"));
+        });
+        CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
+        Self {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+
+    /// A lossy UTF-8 copy of this thread's captured bytes.
+    fn text(&self) -> String {
+        let text = CAPTURED.with(|captured| {
+            captured
+                .borrow()
+                .as_deref()
+                .map_or_else(String::new, |bytes| {
+                    String::from_utf8_lossy(bytes).into_owned()
+                })
+        });
+        let _ = self;
+        text
+    }
+}
+
+impl Drop for LogCapture {
+    fn drop(&mut self) {
+        CAPTURED.with(|captured| *captured.borrow_mut() = None);
     }
 }
 
@@ -5480,14 +5533,7 @@ fn concat_part_numbers() {
 #[tokio::test]
 async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
 -> Result<(), Box<dyn core::error::Error>> {
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let writer = LogBuffer(Arc::clone(&buffer));
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let subscriber_guard = tracing::subscriber::set_default(subscriber);
+    let capture = LogCapture::start();
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
@@ -5573,10 +5619,7 @@ async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
     assert!(parts.is_empty(), "reassembly is empty: {parts:?}");
     let mut logged = String::new();
     for _ in 0..100 {
-        logged = {
-            let guard = buffer.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8_lossy(&guard).into_owned()
-        };
+        logged = capture.text();
         if logged.matches("impossible part numbers").count() >= 3 {
             break;
         }
@@ -5595,9 +5638,9 @@ async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
     cancel.cancel();
     drop(pipeline);
     drop(worker);
-    // The subscriber is thread-local: drop it before the buffer is read
+    // The capture is thread-local: drop it before the buffer is read
     // again so no task writes to it after the assertions.
-    drop(subscriber_guard);
+    drop(capture);
     Ok(())
 }
 
