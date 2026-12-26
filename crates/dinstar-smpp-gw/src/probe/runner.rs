@@ -728,6 +728,15 @@ fn build_submit(
     let max_segments = usize::try_from(valid.limits.max_segments).unwrap_or(6_usize);
     let segments =
         plan_segments(body, encoding, concat, reference, max_segments).unwrap_or_default();
+    let payload: Vec<u8> = if test.uses_payload && tlvs_allowed {
+        let mut joined: Vec<u8> = Vec::new();
+        for planned in &segments {
+            joined.extend_from_slice(&planned.user_data);
+        }
+        joined
+    } else {
+        Vec::new()
+    };
     let segment = segments.first();
     let user_data = segment.map_or_else(Vec::new, |first| {
         let mut bytes = first.user_data.clone();
@@ -776,7 +785,7 @@ fn build_submit(
     let tlvs = if test.uses_payload && tlvs_allowed {
         vec![Tlv::new(
             TlvTag::Known(KnownTag::MessagePayload),
-            Bytes::copy_from_slice(&user_data),
+            Bytes::copy_from_slice(&payload),
         )]
     } else {
         Vec::new()
@@ -1218,8 +1227,8 @@ history = []
     }
 
     /// Pins that a payload probe message with negotiated TLVs moves the
-    /// whole first segment into the `message_payload` TLV and empties
-    /// `sm_length` and `short_message`.
+    /// complete text (all segments joined) into the `message_payload` TLV
+    /// and empties `sm_length` and `short_message`.
     ///
     /// # Panics
     ///
@@ -1252,11 +1261,10 @@ history = []
             TlvTag::Known(KnownTag::MessagePayload),
             "the TLV must be message_payload"
         );
-        let first_segment: String = body.chars().take(70).collect();
         assert_eq!(
             tlv.value,
-            Bytes::copy_from_slice(&encode_utf16be(&first_segment)),
-            "the TLV must carry the whole first segment"
+            Bytes::copy_from_slice(&encode_utf16be(body)),
+            "the TLV must carry the complete text"
         );
         Ok(())
     }
