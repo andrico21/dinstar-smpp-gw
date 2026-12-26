@@ -118,6 +118,8 @@ pub enum Command {
         retry_at: Option<jiff::Timestamp>,
         /// The Telegram ids, when delivered.
         tg_ids: Vec<i64>,
+        /// Delete the text in the same write.
+        delete_body: bool,
     },
     /// Recover Delivering rows at startup.
     RecoverDelivering,

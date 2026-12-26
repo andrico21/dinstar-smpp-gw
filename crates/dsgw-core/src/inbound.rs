@@ -1364,6 +1364,7 @@ impl DeliveryWorker {
                         to: InboundState::Stored,
                         retry_at: None,
                         tg_ids: Vec::new(),
+                        delete_body: false,
                     })
                     .await;
                 if matches!(
@@ -1458,6 +1459,7 @@ impl DeliveryWorker {
                     to: InboundState::Stored,
                     retry_at: Some(retry_at),
                     tg_ids: Vec::new(),
+                    delete_body: false,
                 })
                 .await;
             return;
@@ -1514,6 +1516,7 @@ impl DeliveryWorker {
                     to: InboundState::Held,
                     retry_at: None,
                     tg_ids: Vec::new(),
+                    delete_body: false,
                 })
                 .await;
             match mark {
@@ -1549,6 +1552,7 @@ impl DeliveryWorker {
                 to: InboundState::Delivering,
                 retry_at: None,
                 tg_ids: Vec::new(),
+                delete_body: false,
             })
             .await;
         match mark {
@@ -1645,30 +1649,20 @@ impl DeliveryWorker {
                         to: InboundState::Delivered,
                         retry_at: None,
                         tg_ids: vec![message],
+                        delete_body,
                     })
                     .await;
                 // The row must not depend on one successful store write:
-                // a failed mark or a failed body delete is remembered and
-                // resent by `save_pending_marks`. The message is NOT
-                // delivered again.
+                // a failed mark (with the body delete in the same
+                // transaction) is remembered and resent by
+                // `save_pending_marks`. The message is NOT delivered again.
                 let mut unsaved: Option<PendingMark> = None;
                 match mark_result {
-                    Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned)) => {
-                        if delete_body {
-                            let delete_result = self
-                                .store
-                                .send(StoreCommand::DeleteInboundBody { id })
-                                .await;
-                            if delete_result.is_err() {
-                                unsaved = Some(PendingMark::Delivered {
-                                    message,
-                                    delete_body: true,
-                                });
-                            }
-                        }
-                    }
-                    // Another worker already saved the row: nothing to do.
-                    Ok(CommandResult::MarkInbound(TransitionOutcome::Conflict)) => {}
+                    // Another worker already saved the row, or the row is
+                    // saved now: nothing to do.
+                    Ok(CommandResult::MarkInbound(
+                        TransitionOutcome::Transitioned | TransitionOutcome::Conflict,
+                    )) => {}
                     // The store could not save the delivered state.
                     _ => {
                         unsaved = Some(PendingMark::Delivered {
@@ -1728,9 +1722,9 @@ impl DeliveryWorker {
     ///
     /// At most once per second of `self.time.now()`: a store that is down
     /// does not get hundreds of commands. `Conflict` counts as saved for
-    /// the mark (it was saved before), the body is still deleted. An entry
-    /// that fails again stays, and the pass ends (the store is down). A
-    /// saved entry leaves `unsaved`.
+    /// the mark (it was saved before). An entry that fails again stays,
+    /// and the pass ends (the store is down). An entry leaves `unsaved`
+    /// when the mark answered `Transitioned` or `Conflict`.
     async fn save_pending_marks(&self) {
         let entries: Vec<(Uuid, PendingMark)> = {
             let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1758,30 +1752,26 @@ impl DeliveryWorker {
         }
         let mut saved = 0_usize;
         for (id, mark) in entries {
-            let (command, delete_body) = match mark {
+            let command = match mark {
                 PendingMark::Delivered {
                     message,
                     delete_body,
-                } => (
-                    StoreCommand::MarkInbound {
-                        id,
-                        from: vec![InboundState::Delivering],
-                        to: InboundState::Delivered,
-                        retry_at: None,
-                        tg_ids: vec![message],
-                    },
+                } => StoreCommand::MarkInbound {
+                    id,
+                    from: vec![InboundState::Delivering],
+                    to: InboundState::Delivered,
+                    retry_at: None,
+                    tg_ids: vec![message],
                     delete_body,
-                ),
-                PendingMark::Stored { retry_at } => (
-                    StoreCommand::MarkInbound {
-                        id,
-                        from: vec![InboundState::Delivering],
-                        to: InboundState::Stored,
-                        retry_at: Some(retry_at),
-                        tg_ids: Vec::new(),
-                    },
-                    false,
-                ),
+                },
+                PendingMark::Stored { retry_at } => StoreCommand::MarkInbound {
+                    id,
+                    from: vec![InboundState::Delivering],
+                    to: InboundState::Stored,
+                    retry_at: Some(retry_at),
+                    tg_ids: Vec::new(),
+                    delete_body: false,
+                },
             };
             let mark_result = self.store.send(command).await;
             // `Conflict` counts as saved: the row was saved before.
@@ -1794,16 +1784,6 @@ impl DeliveryWorker {
             if !mark_saved {
                 // The store is down: the pass ends, the entry stays.
                 break;
-            }
-            if delete_body {
-                let delete_result = self
-                    .store
-                    .send(StoreCommand::DeleteInboundBody { id })
-                    .await;
-                if delete_result.is_err() {
-                    // The store is down: the pass ends, the entry stays.
-                    break;
-                }
             }
             let _removed: Option<PendingMark> = self
                 .unsaved
@@ -1871,6 +1851,7 @@ impl DeliveryWorker {
                 to: InboundState::Stored,
                 retry_at: Some(retry_at),
                 tg_ids: Vec::new(),
+                delete_body: false,
             })
             .await;
         // The failure mark failed with an error and the row may be

@@ -7207,6 +7207,7 @@ async fn worker_delivers_only_after_the_mark() -> Result<(), Box<dyn core::error
                 id: _,
                 retry_at: _,
                 tg_ids: _,
+                delete_body: _,
             } if matches!(from.as_slice(), [InboundState::Stored])
                 && *to == InboundState::Delivering
         )
@@ -7653,6 +7654,7 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
                 id: _,
                 retry_at: _,
                 tg_ids: _,
+                delete_body: _,
             } if matches!(from.as_slice(), [InboundState::Delivering])
                 && *to == InboundState::Delivered
         )
@@ -7680,12 +7682,12 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
         "the injected failure must be used"
     );
     advance(&fixture, 1);
-    // The resent mark and the body delete are two store commands: wait
-    // for both (the row `Delivered` and its body deleted) before reading.
+    // The resent mark deletes the body in the same write: wait for the
+    // row `Delivered` before reading.
     let saved = wait_rows(&fixture, |pending| {
         pending
             .iter()
-            .any(|row| row.state == InboundState::Delivered && row.body_deleted)
+            .any(|row| row.state == InboundState::Delivered)
     })
     .await;
     assert_eq!(saved.len(), 1, "one row must exist");
@@ -7732,6 +7734,7 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
                 id: _,
                 retry_at: _,
                 tg_ids: _,
+                delete_body: _,
             } if *to == InboundState::Stored && from.contains(&InboundState::Delivering)
         )
     });
@@ -7804,6 +7807,7 @@ async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::erro
                     id: _,
                     retry_at: _,
                     tg_ids: _,
+                    delete_body: _,
                 } if *to == InboundState::Delivered
             )
         });
@@ -7842,17 +7846,61 @@ async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::erro
         "the row is still Delivering while the marks fail"
     );
     advance(&fixture, 1);
-    // The resent mark and the body delete are two store commands: wait
-    // for both (the row `Delivered` and its body deleted) before reading.
+    // The resent mark deletes the body in the same write: wait for the
+    // row `Delivered` before reading.
     let saved = wait_rows(&fixture, |rows| {
-        rows.iter()
-            .any(|row| row.state == InboundState::Delivered && row.body_deleted)
+        rows.iter().any(|row| row.state == InboundState::Delivered)
     })
     .await;
     assert_eq!(saved.len(), 1, "one row must exist");
     assert_eq!(
         saved[0].text, "",
         "the body must be deleted with the saved mark"
+    );
+    assert_deliver_count(&fixture, 1, "the row is never delivered again").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// The `Delivered` mark and the body delete are ONE store write: with a
+/// `DeleteInboundBody` failure injected (never used), the row ends
+/// `Delivered` with an empty text and `body_deleted` true, and the
+/// injected failure stays unused: nobody sent a second command.
+#[tokio::test]
+async fn worker_needs_one_write_for_delivered() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(|command| matches!(command, StoreCommand::DeleteInboundBody { id: _ }));
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let dyn_scripted = Arc::clone(&scripted);
+    let worker = fixture.worker_on(dyn_scripted, cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    assert_eq!(
+        rows[0].text, "",
+        "the body must be deleted with the delivered mark"
+    );
+    assert!(
+        rows[0].body_deleted,
+        "the body must be deleted with the delivered mark"
+    );
+    assert_eq!(
+        scripted.failures_left(),
+        1,
+        "nobody sent a second command: the injected failure stays unused"
     );
     assert_deliver_count(&fixture, 1, "the row is never delivered again").await;
     cancel.cancel();

@@ -116,7 +116,8 @@ impl StoreWriter {
                 to,
                 retry_at,
                 tg_ids,
-            } => self.mark_inbound(txn, id, &from, to, retry_at, tg_ids),
+                delete_body,
+            } => self.mark_inbound(txn, id, &from, to, retry_at, tg_ids, delete_body),
             Command::RecoverDelivering => self.recover_delivering(txn),
             Command::ReassemblyPeek {
                 line,
@@ -602,6 +603,7 @@ impl StoreWriter {
         to: InboundState,
         retry_at: Option<jiff::Timestamp>,
         tg_ids: Vec<i64>,
+        delete_body: bool,
     ) -> Result<CommandResult, StoreError> {
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
         let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
@@ -617,6 +619,10 @@ impl StoreWriter {
         record.state = to;
         record.retry_at = retry_at;
         record.tg_ids = tg_ids;
+        if delete_body {
+            record.text.clear();
+            record.body_deleted = true;
+        }
         let sealed = seal(self, "inbound", id.as_bytes(), &record)?;
         drop(inbound.insert(id, sealed.as_slice())?);
         if to == InboundState::Delivered {

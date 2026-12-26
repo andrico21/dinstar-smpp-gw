@@ -878,6 +878,7 @@ async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
                 to,
                 retry_at: None,
                 tg_ids: Vec::new(),
+                delete_body: false,
             })
             .await?;
         assert!(
@@ -891,6 +892,199 @@ async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
     let due = handle.due_inbound(base).await?;
     assert!(due.is_empty(), "a delivered row must not be due: {due:?}");
     Ok(())
+}
+
+/// One `MarkInbound` to `Delivered` with `delete_body: true` deletes the
+/// text in the SAME write.
+#[tokio::test]
+async fn delivered_mark_deletes_the_text_in_the_same_write() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    // Row 1: Delivering -> Delivered with `delete_body: true`: the text is
+    // deleted in the same write.
+    let first_id = store_row(&handle, base, b"FIRST").await?;
+    deliver_row(&handle, first_id, 7_i64, true).await?;
+    let due = handle.due_inbound(base).await?;
+    assert!(due.is_empty(), "a delivered row must not be due: {due:?}");
+    let first_row = read_inbound_row(&handle, first_id).await?;
+    assert_eq!(
+        first_row.state,
+        InboundState::Delivered,
+        "the row must be Delivered"
+    );
+    assert_eq!(
+        first_row.text, "",
+        "the body must be deleted in the same write"
+    );
+    assert!(
+        first_row.body_deleted,
+        "the body must be deleted in the same write"
+    );
+
+    // Row 2: Delivering -> Delivered with `delete_body: false` keeps the text.
+    let second_id = store_row(&handle, base, b"SECOND").await?;
+    deliver_row(&handle, second_id, 8_i64, false).await?;
+    let second_row = read_inbound_row(&handle, second_id).await?;
+    assert_eq!(
+        second_row.state,
+        InboundState::Delivered,
+        "the row must be Delivered"
+    );
+    assert_eq!(
+        second_row.text, "SECOND",
+        "the text must stay when delete_body is false"
+    );
+    assert!(
+        !second_row.body_deleted,
+        "the body must stay when delete_body is false"
+    );
+
+    // Row 3: Stored, marked from `from: vec![Delivering]`: Conflict, text stays.
+    let third_id = store_row(&handle, base, b"THIRD").await?;
+    let mark = mark_inbound(
+        &handle,
+        third_id,
+        vec![InboundState::Delivering],
+        InboundState::Delivered,
+        None,
+        vec![9_i64],
+        true,
+    )
+    .await?;
+    assert!(
+        matches!(
+            mark,
+            CommandResult::MarkInbound(TransitionOutcome::Conflict)
+        ),
+        "the conflict must apply: {mark:?}"
+    );
+    let third_row = read_inbound_row(&handle, third_id).await?;
+    assert_eq!(
+        third_row.state,
+        InboundState::Stored,
+        "the row must stay Stored"
+    );
+    assert_eq!(third_row.text, "THIRD", "the conflict must keep the text");
+    assert!(!third_row.body_deleted, "the conflict must keep the body");
+    Ok(())
+}
+
+/// Marks one row `Delivering` then `Delivered` with `delete_body`, and
+/// asserts the delivered mark applied.
+async fn deliver_row(
+    handle: &StoreHandle,
+    id: Uuid,
+    tg_id: i64,
+    delete_body: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mark = mark_inbound(
+        handle,
+        id,
+        vec![InboundState::Stored],
+        InboundState::Delivering,
+        None,
+        Vec::new(),
+        false,
+    )
+    .await?;
+    assert!(
+        matches!(
+            mark,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "the row must reach Delivering: {mark:?}"
+    );
+    let mark = mark_inbound(
+        handle,
+        id,
+        vec![InboundState::Delivering],
+        InboundState::Delivered,
+        None,
+        vec![tg_id],
+        delete_body,
+    )
+    .await?;
+    assert!(
+        matches!(
+            mark,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "the delivered mark must apply: {mark:?}"
+    );
+    Ok(())
+}
+
+/// Sends one `MarkInbound` and returns its result.
+async fn mark_inbound(
+    handle: &StoreHandle,
+    id: Uuid,
+    from: Vec<InboundState>,
+    to: InboundState,
+    retry_at: Option<Timestamp>,
+    tg_ids: Vec<i64>,
+    delete_body: bool,
+) -> Result<CommandResult, Box<dyn Error>> {
+    handle
+        .send(StoreCommand::MarkInbound {
+            id,
+            from,
+            to,
+            retry_at,
+            tg_ids,
+            delete_body,
+        })
+        .await
+        .map_err(Into::into)
+}
+
+/// Stores one inbound row with `text` and returns its id.
+async fn store_row(
+    handle: &StoreHandle,
+    received_at: Timestamp,
+    text: &[u8],
+) -> Result<Uuid, Box<dyn Error>> {
+    let mut delivery = fixture_delivery(received_at)?;
+    delivery.user_data = text.to_vec();
+    delivery.text = Some(String::from_utf8(text.to_vec())?);
+    let stored = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(id)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    Ok(id)
+}
+
+/// Reads one inbound row back through the sealed table.
+async fn read_inbound_row(handle: &StoreHandle, id: Uuid) -> Result<InboundRecord, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let row = tokio::task::spawn_blocking(move || {
+        let txn = db
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .begin_read()
+            .unwrap_or_else(|err| panic!("read txn: {err}"));
+        let table = txn
+            .open_table(INBOUND_TABLE)
+            .unwrap_or_else(|err| panic!("open inbound: {err}"));
+        let Some(entry) = table
+            .get(&id)
+            .unwrap_or_else(|err| panic!("get inbound: {err}"))
+        else {
+            panic!("row {id} must exist");
+        };
+        let plaintext = open_envelope_for_test(&keyring, "inbound", id.as_bytes(), entry.value())
+            .unwrap_or_else(|err| panic!("open envelope: {err}"));
+        postcard::from_bytes::<InboundRecord>(&plaintext)
+            .unwrap_or_else(|err| panic!("decode inbound: {err}"))
+    })
+    .await?;
+    Ok(row)
 }
 
 /// (l) With `backlog_max = 1`: a delivered row frees the backlog slot.
@@ -920,6 +1114,7 @@ async fn backlog_counts_only_open_rows() -> Result<(), Box<dyn Error>> {
                 to,
                 retry_at: None,
                 tg_ids: Vec::new(),
+                delete_body: false,
             })
             .await?;
         assert!(
@@ -967,6 +1162,7 @@ async fn due_inbound_respects_retry_at() -> Result<(), Box<dyn Error>> {
             to: InboundState::Stored,
             retry_at: Some(retry_at),
             tg_ids: Vec::new(),
+            delete_body: false,
         })
         .await?;
     assert!(
