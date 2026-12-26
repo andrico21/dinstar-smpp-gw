@@ -289,7 +289,7 @@ pub struct ReassemblyGroup {
 pub struct RateScope {
     /// The scope name.
     pub name: String,
-    /// The UTC day key.
+    /// The UTC day: the number of days since 1970-01-01 UTC.
     pub day: i64,
 }
 

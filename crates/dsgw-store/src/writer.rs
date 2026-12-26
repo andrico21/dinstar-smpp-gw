@@ -19,7 +19,8 @@ use crate::{
     },
     records::{
         ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
-        OutboundState, ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
+        OutboundState, RateCounter, ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION,
+        TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -1057,11 +1058,15 @@ impl StoreWriter {
         let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
         let mut new_values = Vec::with_capacity(scopes.len());
         for (index, scope) in scopes.iter().enumerate() {
-            let blind = self
-                .keyring
-                .blind(crate::keyring::DOMAIN_RATE, scope.name.as_bytes());
-            let current =
-                read_u32(self, &rate_counters, "rate_counters", &blind)?.unwrap_or_default();
+            let key = rate_key_bytes(scope);
+            let blind = self.keyring.blind(crate::keyring::DOMAIN_RATE, &key);
+            let current = read_blind_record::<RateCounter>(
+                self,
+                &rate_counters,
+                "rate_counters",
+                blind.as_slice(),
+            )?
+            .map_or(0_u32, |counter| counter.count);
             let limit = limits.get(index).copied().unwrap_or(u32::MAX);
             if current >= limit {
                 return Ok(CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(
@@ -1071,13 +1076,17 @@ impl StoreWriter {
             new_values.push(current.saturating_add(1_u32));
         }
         for (index, scope) in scopes.iter().enumerate() {
-            let blind = self
-                .keyring
-                .blind(crate::keyring::DOMAIN_RATE, scope.name.as_bytes());
+            let key = rate_key_bytes(scope);
+            let blind = self.keyring.blind(crate::keyring::DOMAIN_RATE, &key);
             let Some(&value) = new_values.get(index) else {
                 continue;
             };
-            let sealed = seal(self, "rate_counters", &blind, &u64::from(value))?;
+            let counter = RateCounter {
+                schema: SCHEMA_VERSION,
+                day: scope.day,
+                count: value,
+            };
+            let sealed = seal(self, "rate_counters", &blind, &counter)?;
             drop(rate_counters.insert(blind.as_slice(), sealed.as_slice())?);
         }
         Ok(CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed))
@@ -1202,10 +1211,12 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let day = open_record::<u64>(self, "rate_counters", key.value(), value.value())
-                    .ok()
-                    .map_or(0_i64, |value| i64::try_from(value).unwrap_or(i64::MAX));
-                (day < rate_cutoff).then(|| key.value().to_vec())
+                let decoded =
+                    open_record::<RateCounter>(self, "rate_counters", key.value(), value.value())
+                        .ok();
+                let expired = decoded
+                    .is_none_or(|counter| counter.day.saturating_mul(86_400_i64) < rate_cutoff);
+                expired.then(|| key.value().to_vec())
             })
             .collect();
         for key in &rate_keys {
@@ -1384,20 +1395,6 @@ where
     Ok(Some(open_record(writer, name, row_key, guard.value())?))
 }
 
-/// Reads and opens one sealed `u32` counter row, or `None` when missing.
-fn read_u32(
-    writer: &StoreWriter,
-    table: &redb::Table<'_, &[u8], &[u8]>,
-    name: &str,
-    row_key: &[u8],
-) -> Result<Option<u32>, StoreError> {
-    let Some(guard) = table.get(row_key)? else {
-        return Ok(None);
-    };
-    let value = open_record::<u64>(writer, name, row_key, guard.value())?;
-    Ok(Some(u32::try_from(value).unwrap_or(u32::MAX)))
-}
-
 /// Reads the 8-bit UDH reference from meta (plaintext).
 fn read_udh8(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u8, StoreError> {
     let guard = meta.get(META_UDH8_REF)?;
@@ -1434,6 +1431,16 @@ fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
     bytes.extend_from_slice(&part.reference.to_le_bytes());
     bytes.extend_from_slice(&part.total.to_le_bytes());
     bytes.extend_from_slice(&part.segment.to_le_bytes());
+    bytes
+}
+
+/// Builds the canonical rate-counter key bytes (§R8.6): the scope name,
+/// one `0x00` octet and the UTC day as little-endian `i64`.
+fn rate_key_bytes(scope: &RateScope) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(scope.name.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(&scope.day.to_le_bytes());
     bytes
 }
 

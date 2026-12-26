@@ -11,7 +11,7 @@ pub use crate::{
     },
     records::{
         ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
-        InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateValue,
+        InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateCounter,
         ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
     },
     store::{

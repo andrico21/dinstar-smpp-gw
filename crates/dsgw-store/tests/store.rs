@@ -70,9 +70,9 @@ use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
-    OUTBOUND_TABLE, OutboundRecord, OutboundState, ReceiptRecord, ReceiptState, SCHEMA_VERSION,
-    Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TransitionOutcome,
-    open_envelope_for_test,
+    OUTBOUND_TABLE, OutboundRecord, OutboundState, RateCheckOutcome, RateScope, ReceiptRecord,
+    ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
+    TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -430,6 +430,211 @@ async fn dedup_within_ttl_then_stored() -> Result<(), Box<dyn Error>> {
     assert!(
         matches!(third, CommandResult::Deliver(DeliverOutcome::Stored(_))),
         "post-TTL delivery must store: {third:?}"
+    );
+    Ok(())
+}
+
+/// Pins the rate counters: one counter per scope and UTC day (§R8.6).
+#[tokio::test]
+async fn rate_counter_is_per_day() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let scope = RateScope {
+        name: "u:7".to_owned(),
+        day: 20_000_i64,
+    };
+    let first = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![scope.clone()],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "first call must be allowed: {first:?}"
+    );
+    let second = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![scope.clone()],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "second call must be allowed: {second:?}"
+    );
+    let third = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![scope.clone()],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            third,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(0))
+        ),
+        "third call must be denied: {third:?}"
+    );
+    let next_day = RateScope {
+        name: "u:7".to_owned(),
+        day: 20_001_i64,
+    };
+    let fourth = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![next_day],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            fourth,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "next day must be allowed: {fourth:?}"
+    );
+    Ok(())
+}
+
+/// Pins the all-or-nothing rate check: a denied call writes nothing (§R8.6).
+#[tokio::test]
+async fn rate_counter_denied_writes_nothing() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let denied = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![
+                RateScope {
+                    name: "a".to_owned(),
+                    day: 20_000_i64,
+                },
+                RateScope {
+                    name: "b".to_owned(),
+                    day: 20_000_i64,
+                },
+            ],
+            limits: vec![5_u32, 0_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            denied,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(1))
+        ),
+        "the denied call must report index 1: {denied:?}"
+    );
+    let allowed = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "a".to_owned(),
+                day: 20_000_i64,
+            }],
+            limits: vec![1_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            allowed,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "the denied call must not have counted for \"a\": {allowed:?}"
+    );
+    Ok(())
+}
+
+/// Pins the sweep: a rate counter survives on its own day and is
+/// deleted after 2 days (§R8.6, §R8.7).
+#[tokio::test]
+async fn sweep_keeps_todays_counter() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let today = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "u:7".to_owned(),
+                day: 20_000_i64,
+            }],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            today,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "today's count must be allowed: {today:?}"
+    );
+    let old = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "u:7".to_owned(),
+                day: 19_990_i64,
+            }],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            old,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "the old day's count must be allowed: {old:?}"
+    );
+    let now = Timestamp::from_second(
+        20_000_i64
+            .saturating_mul(86_400_i64)
+            .saturating_add(3_600_i64),
+    )?;
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.rate_deleted, 1_u64,
+        "exactly one counter must be deleted: {report:?}"
+    );
+    let todays = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "u:7".to_owned(),
+                day: 20_000_i64,
+            }],
+            limits: vec![1_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            todays,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(0))
+        ),
+        "today's counter must survive the sweep: {todays:?}"
+    );
+    let old_day = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "u:7".to_owned(),
+                day: 19_990_i64,
+            }],
+            limits: vec![1_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            old_day,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "the deleted counter must start over: {old_day:?}"
     );
     Ok(())
 }

@@ -343,4 +343,15 @@ pub struct MsgIdEntry {
 redact_debug!(MsgIdEntry);
 
 /// The rate counter value (§R8.6).
-pub type RateValue = u32;
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RateCounter {
+    /// The record schema version.
+    pub schema: u16,
+    /// The UTC day the count belongs to: the number of days since
+    /// 1970-01-01 UTC.
+    pub day: i64,
+    /// The number of messages counted for the scope on that day.
+    pub count: u32,
+}
+
+redact_debug!(RateCounter);
