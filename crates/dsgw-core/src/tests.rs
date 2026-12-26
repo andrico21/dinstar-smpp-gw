@@ -7072,6 +7072,73 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
     Ok(())
 }
 
+/// A failed delivery whose `Delivering -> Stored` failure mark could not be
+/// saved: the row is delivered again (2 deliveries) and ends `Delivered`,
+/// without a restart.
+#[tokio::test]
+async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    fixture.messenger.script(vec![
+        DeliverScript::Retryable("first".to_owned()),
+        DeliverScript::Ok(7),
+    ]);
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(|command| {
+        matches!(
+            command,
+            StoreCommand::MarkInbound {
+                from,
+                to,
+                id: _,
+                retry_at: _,
+                tg_ids: _,
+            } if matches!(from.as_slice(), [InboundState::Delivering])
+                && *to == InboundState::Stored
+        )
+    });
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker_on(scripted, cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    assert_deliver_count(&fixture, 1, "the first delivery fails").await;
+    let waiting = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Stored)
+    })
+    .await;
+    assert_eq!(waiting.len(), 1, "one row must exist");
+    assert!(
+        waiting[0].retry_at.is_some(),
+        "the lost failure mark carries a retry time"
+    );
+    advance(&fixture, 1);
+    let resent = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivering)
+    })
+    .await;
+    assert_eq!(
+        resent.len(),
+        1,
+        "the lost failure mark is resent: the row is Delivering again"
+    );
+    advance(&fixture, 2);
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    assert_deliver_count(&fixture, 2, "exactly two deliveries").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
 /// (k) A row left in `Delivering` (simulated crash): back to `Stored` at
 /// startup and delivered once more.
 #[tokio::test]

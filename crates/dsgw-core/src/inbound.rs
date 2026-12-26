@@ -1112,6 +1112,12 @@ enum PendingMark {
         /// Whether the body must be deleted (history not opted in).
         delete_body: bool,
     },
+    /// The row must go back to `Stored` carrying its retry time: the
+    /// failure mark of a failed delivery could not be saved.
+    Stored {
+        /// The retry time (the in-memory `not_before` value, or now).
+        retry_at: Timestamp,
+    },
 }
 
 /// The delivery worker (todo 28, §R6.6, §R5.7, §R6.3, §R7.3).
@@ -1607,20 +1613,32 @@ impl DeliveryWorker {
         };
         let mut failed: Vec<(Uuid, PendingMark)> = Vec::new();
         for (id, mark) in entries {
-            let PendingMark::Delivered {
-                message,
-                delete_body,
-            } = mark;
-            let mark_result = self
-                .store
-                .send(StoreCommand::MarkInbound {
-                    id,
-                    from: vec![InboundState::Delivering],
-                    to: InboundState::Delivered,
-                    retry_at: None,
-                    tg_ids: vec![message],
-                })
-                .await;
+            let (command, retry) = match mark {
+                PendingMark::Delivered {
+                    message,
+                    delete_body,
+                } => (
+                    StoreCommand::MarkInbound {
+                        id,
+                        from: vec![InboundState::Delivering],
+                        to: InboundState::Delivered,
+                        retry_at: None,
+                        tg_ids: vec![message],
+                    },
+                    Some((message, delete_body)),
+                ),
+                PendingMark::Stored { retry_at } => (
+                    StoreCommand::MarkInbound {
+                        id,
+                        from: vec![InboundState::Delivering],
+                        to: InboundState::Stored,
+                        retry_at: Some(retry_at),
+                        tg_ids: Vec::new(),
+                    },
+                    None,
+                ),
+            };
+            let mark_result = self.store.send(command).await;
             // `Conflict` counts as saved: the row was saved before.
             let mark_saved = matches!(
                 mark_result,
@@ -1629,17 +1647,13 @@ impl DeliveryWorker {
                 ))
             );
             if !mark_saved {
-                failed.push((
-                    id,
-                    PendingMark::Delivered {
-                        message,
-                        delete_body,
-                    },
-                ));
+                failed.push((id, mark));
                 // The store is down: the pass ends, the entry stays.
                 break;
             }
-            if delete_body {
+            if let Some((message, delete_body)) = retry
+                && delete_body
+            {
                 let delete_result = self
                     .store
                     .send(StoreCommand::DeleteInboundBody { id })
@@ -1714,7 +1728,7 @@ impl DeliveryWorker {
                 .unwrap_or_else(PoisonError::into_inner);
             let _previous: Option<Timestamp> = not_before.insert(id, retry_at);
         }
-        let _stored = self
+        let stored = self
             .store
             .send(StoreCommand::MarkInbound {
                 id,
@@ -1724,6 +1738,13 @@ impl DeliveryWorker {
                 tg_ids: Vec::new(),
             })
             .await;
+        // The failure mark failed with an error and the row may be
+        // Delivering: remember it, `save_pending_marks` resends it.
+        if stored.is_err() {
+            let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            let _previous: Option<PendingMark> =
+                unsaved.insert(id, PendingMark::Stored { retry_at });
+        }
     }
 
     /// The conversation owner of `(line, source)`.
