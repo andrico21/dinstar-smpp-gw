@@ -11,8 +11,7 @@
 //!
 //! The writer task owns the write half and the bounded queue (capacity 64)
 //! shared by requests and responses. It connects, writes every
-//! [`Outbound`] it receives, and exits when the stop watcher cancels its
-//! token (a graceful stop sends the final `unbind` first).
+//! [`Outbound`] it receives, and exits when the session cancels its token.
 //!
 //! # Reader task
 //!
@@ -20,6 +19,9 @@
 //! number to the oneshot of the pending request, answers inline PDUs
 //! (`enquire_link` -> `enquire_link_resp`, `unbind` -> `unbind_resp` then
 //! close) and emits `deliver_sm`/`data_sm` as [`SessionEvent::Deliver`].
+//! The task that owns the bound connection runs the graceful stop itself:
+//! it drains the in-flight submits, writes the final `unbind` and waits for
+//! the `unbind_resp`.
 //!
 //! # Policies
 //!
@@ -31,7 +33,7 @@
 use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 use std::{
@@ -236,8 +238,6 @@ struct SessionShared {
     events_rx: Mutex<Option<mpsc::Receiver<SessionEvent>>>,
     /// The per-request response timeout (plan §R4.8).
     response_timeout: Duration,
-    /// The graceful-stop grace (plan §R4.8).
-    shutdown_grace: Duration,
     /// The writer channel: requests and responses share it (capacity 64).
     writer_tx: mpsc::Sender<Outbound>,
     /// The throttle-pause deadline as an `Instant` (paused-time
@@ -247,8 +247,6 @@ struct SessionShared {
     metrics: Option<Arc<Metrics>>,
     /// The line id label.
     line: String,
-    /// Whether the session is stopping (graceful stop).
-    stopping: AtomicBool,
     /// The interface version of the next bind attempt (§R4.1): `auto`
     /// starts at 0x50 and falls back to 0x34 after a failed bind.
     auto_version: AtomicU32,
@@ -506,7 +504,6 @@ impl Session {
         let (events_tx, events_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
         let (submit_tx, submit_rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
         let (state_tx, _state_rx) = watch::channel(SessionState::Disconnected);
-        let (done_tx, done_rx) = watch::channel(false);
         let shared = Arc::new(SessionShared {
             pending: Mutex::new(HashMap::new()),
             sequence: AtomicU32::new(SequenceNumber::MIN),
@@ -514,12 +511,10 @@ impl Session {
             events: events_tx,
             events_rx: Mutex::new(Some(events_rx)),
             response_timeout: config.timers.response_timeout,
-            shutdown_grace: config.timers.shutdown_grace,
             writer_tx,
             throttle_until: Mutex::new(None),
             metrics: config.metrics.clone(),
             line: config.line.clone(),
-            stopping: AtomicBool::new(false),
             auto_version: AtomicU32::new(u32::from(config.interface_version)),
             connection: AtomicU64::new(0),
         });
@@ -531,20 +526,15 @@ impl Session {
             submit_tx,
         };
 
-        // The writer task: owns the write half and the bounded queue. The
-        // stop watcher holds the LAST `Sender` clone (the shared state's clone
-        // is dropped with it): dropping it closes the queue, so the writer's
-        // `recv()` returns `None` and it drains and exits (the graceful stop's
-        // final `unbind` is written before the exit; the token cancel is only
-        // a backstop).
+        // The writer task: owns the write half and the bounded queue. It
+        // exits when the session's cancel token fires (the graceful stop
+        // runs on the bound connection itself and writes the final `unbind`
+        // there).
         let writer_shared = Arc::clone(&shared);
         let writer_connector = Arc::clone(connector);
         let reader_connector = Arc::clone(connector);
         let writer_config = config.clone();
-        let writer_cancel = CancellationToken::new();
-        let stop_cancel = cancel.clone();
-        let stop_shared = Arc::clone(&shared);
-        let stop_writer_cancel = writer_cancel.clone();
+        let writer_cancel = cancel.clone();
         let _writer_task = tokio::spawn(async move {
             writer_loop(
                 writer_rx,
@@ -558,7 +548,6 @@ impl Session {
 
         // The reader task: FramedRead over the codec, dispatch by sequence.
         let reader_shared = Arc::clone(&shared);
-        let reader_done_rx = done_rx.clone();
         let _reader_task = tokio::spawn(async move {
             reader_loop(
                 reader_shared,
@@ -567,19 +556,9 @@ impl Session {
                 jitter,
                 window,
                 cancel,
-                reader_done_rx,
                 submit_rx,
             )
             .await;
-        });
-
-        // The stop watcher: the graceful stop sends `unbind` through the
-        // writer channel, then cancels the writer so it exits.
-        let _stop_task = tokio::spawn(async move {
-            stop_watcher(stop_cancel, stop_shared, done_tx, stop_writer_cancel).await;
-        });
-        let _done_task = tokio::spawn(async move {
-            let _stopped = stop_signal(done_rx).await;
         });
 
         handle
@@ -590,31 +569,25 @@ impl Session {
 /// responses share the bounded queue (capacity 64).
 ///
 /// The task connects, writes every [`Outbound`] it receives, and exits when
-/// the stop watcher cancels its token (a graceful stop sends the final
-/// `unbind` first).
+/// the session's cancel token fires.
 async fn writer_loop(
     mut writer_rx: mpsc::Receiver<Outbound>,
-    shared: Arc<SessionShared>,
+    _shared: Arc<SessionShared>,
     connector: Arc<dyn Connector>,
     _config: SessionConfig,
     cancel: CancellationToken,
 ) {
     let mut stream: Option<BoxedStream> = None;
     loop {
-        // The graceful stop: the stop watcher queues the final `unbind` and
-        // then cancels this task's token. The `select!` races the queue's
-        // `recv()` against the cancel, so a cancel that fires before the
-        // `recv()` would drop the queued `unbind` (the MC never sees it and
-        // the graceful stop hangs waiting for an `unbind_resp`). The cancel
-        // arm therefore drains the queue before exiting: every queued
-        // `Outbound` is written (the final `unbind` included) before the
-        // task exits.
+        // The graceful stop: the session cancels its token. The `select!`
+        // races the queue's `recv()` against the cancel, so a cancel that
+        // fires before the `recv()` would drop a queued `Outbound`. The
+        // cancel arm therefore drains the queue before exiting: every
+        // queued `Outbound` is written before the task exits.
         let received = tokio::select! {
             received = writer_rx.recv() => received,
             () = cancel.cancelled() => {
-                shared.stopping.store(true, Ordering::Relaxed);
-                // Drain the queue: write every queued frame (the final
-                // `unbind` included) before exiting.
+                // Drain the queue: write every queued frame before exiting.
                 while let Ok(queued) = writer_rx.try_recv() {
                     if stream.is_none() {
                         let Ok(connected) = connector.connect().await else {
@@ -632,7 +605,6 @@ async fn writer_loop(
         };
         let Some(outbound) = received else {
             // The queue closed: the session is stopping.
-            shared.stopping.store(true, Ordering::Relaxed);
             break;
         };
         if stream.is_none() {
@@ -729,37 +701,28 @@ enum ConnectionOutcome {
     InvalidLength,
 }
 
-/// The stop watcher (plan §R4.8): waits for the cancellation, then runs the
-/// graceful stop.
-///
-/// The `unbind` goes through the writer channel, the writer task drains and
-/// exits, and the session ends disconnected.
-async fn stop_watcher(
-    cancel: CancellationToken,
-    shared: Arc<SessionShared>,
-    done_tx: watch::Sender<bool>,
-    writer_cancel: CancellationToken,
-) {
-    cancel.cancelled().await;
-    stop_watcher_shutdown(shared, done_tx, writer_cancel).await;
-}
-
 /// The graceful stop (plan §R4.8): stop accepting submits, wait up to
 /// `shutdown_grace` for in-flight responses, send `unbind`, wait for
-/// `unbind_resp` up to 5 s, close.
-async fn stop_watcher_shutdown(
-    shared: Arc<SessionShared>,
-    done_tx: watch::Sender<bool>,
-    writer_cancel: CancellationToken,
+/// `unbind_resp` up to `UNBIND_RESP_TIMEOUT`, close.
+///
+/// The task that owns the bound connection runs this: the `unbind` is
+/// written on the bound connection itself, the in-flight submits are
+/// awaited during the grace, and the `unbind_resp` ends the stop.
+// cancel-safe: the stop is idempotent; a cancelled stop leaves the session
+// unbound and the writer task parked on its queue.
+async fn graceful_stop(
+    shared: &Arc<SessionShared>,
+    config: &SessionConfig,
+    framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
+    tlvs_allowed: bool,
 ) {
-    // cancel-safe: the stop is idempotent; a cancelled stop leaves the
-    // session unbound and the writer task parked on its queue.
-    let mut done_rx = done_tx.subscribe();
-    shared.stopping.store(true, Ordering::Relaxed);
     shared.set_state(SessionState::Unbinding);
-    // Wait up to `shutdown_grace` for in-flight responses.
-    let grace = sleep(shared.shutdown_grace);
-    tokio::pin!(grace);
+    // Phase 1: wait up to `shutdown_grace` for the in-flight responses
+    // (the pending map empties when every response lands; the map is
+    // checked before every turn).
+    let grace_end = Instant::now()
+        .checked_add(config.timers.shutdown_grace)
+        .unwrap_or_else(Instant::now);
     loop {
         let empty = {
             let pending = lock(&shared.pending);
@@ -769,18 +732,26 @@ async fn stop_watcher_shutdown(
             break;
         }
         tokio::select! {
-            () = &mut grace => break,
-            () = sleep(Duration::from_millis(50)) => {}
+            biased;
+            frame = framed.next() => {
+                let stop = match frame {
+                    Some(Ok(command)) => {
+                        dispatch(shared, config, framed, command, tlvs_allowed).await
+                    }
+                    Some(Err(_)) | None => true,
+                };
+                if stop {
+                    drain_pending(shared);
+                    return;
+                }
+            }
+            () = sleep_until(grace_end) => break,
         }
     }
     // Unanswered in-flight submits become Ambiguous (§R4.8).
-    {
-        let mut pending = lock(&shared.pending);
-        for request in pending.drain().map(|(_sequence, request)| request) {
-            drop(request.responder.send(SubmitOutcome::Ambiguous));
-        }
-    }
-    // Send unbind, wait for unbind_resp up to 5 s (§R4.8).
+    drain_pending(shared);
+    // Send the unbind on the bound connection, wait for `unbind_resp` up
+    // to `UNBIND_RESP_TIMEOUT` (§R4.8).
     let sequence = shared.next_sequence();
     let unbind = Command::new(
         Header::new(
@@ -791,49 +762,30 @@ async fn stop_watcher_shutdown(
         ),
         Pdu::Unbind,
     );
-    let unbind_send = shared.writer_tx.send(Outbound {
-        command: unbind,
-        tlvs_allowed: true,
-    });
-    drop(unbind_send.await);
-    // The writer task owns the write half: it must FLUSH the final unbind
-    // before it exits, or the frame stays in the codec's encoder buffer and
-    // the MC never sees the unbind (the graceful stop would hang waiting
-    // for an `unbind_resp` that never arrives). The writer exits on the
-    // queue close (its `recv()` returns `None`), so the token cancel is a
-    // backstop for a writer that never received the unbind.
-    writer_cancel.cancel();
-    // Close the queue: the writer's `recv()` returns `None` and it drains
-    // and exits (the final unbind is written before the exit). The stop
-    // watcher holds the LAST `Sender` clone (the shared state's clone is
-    // dropped with it), so the channel really closes.
-    drop(shared.writer_tx.clone());
+    let unbind_written = write_command(framed, &unbind, tlvs_allowed).await;
+    if unbind_written != Written::Yes {
+        return;
+    }
+    // Phase 2: wait for the `unbind_resp` (other commands go to
+    // `dispatch`); the peer closing ends the stop.
     let _wait = timeout(UNBIND_RESP_TIMEOUT, async {
-        loop {
-            if done_rx.changed().await.is_err() {
-                break;
-            }
-            if *done_rx.borrow() {
-                break;
+        while let Some(frame) = framed.next().await {
+            match frame {
+                Ok(command) => {
+                    if matches!(command.pdu, Pdu::UnbindResp) {
+                        break;
+                    }
+                    let _close = dispatch(shared, config, framed, command, tlvs_allowed).await;
+                }
+                Err(_) => break,
             }
         }
     })
     .await;
-    shared.set_state(SessionState::Disconnected);
-    shared
-        .emit(SessionEvent::Disconnected {
-            reason: DisconnectReason::Stopped,
-        })
-        .await;
-    let _send = done_tx.send(true);
 }
 
 /// The reader task (plan §R4.8): the connection lifecycle, bind
 /// negotiation, dispatch, timers and reconnect.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the reader task owns the connection lifecycle; the arguments are the shared state, the transport, the config, the jitter source, the window, the cancel token, the done receiver and the submit queue"
-)]
 async fn reader_loop(
     shared: Arc<SessionShared>,
     connector: Arc<dyn Connector>,
@@ -841,7 +793,6 @@ async fn reader_loop(
     jitter: Arc<dyn JitterSource>,
     window: Arc<Semaphore>,
     cancel: CancellationToken,
-    cancel_rx: watch::Receiver<bool>,
     mut submit_rx: mpsc::Receiver<SubmitRequest>,
 ) {
     let mut attempt: u32 = 0;
@@ -849,9 +800,13 @@ async fn reader_loop(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                // The stop watcher owns the graceful stop; the reader only
-                // waits for it to finish and then exits.
-                let _stopped = stop_signal(cancel_rx).await;
+                // The session is stopping: end disconnected.
+                shared.set_state(SessionState::Disconnected);
+                shared
+                    .emit(SessionEvent::Disconnected {
+                        reason: DisconnectReason::Stopped,
+                    })
+                    .await;
                 break;
             }
             () = reconnect_backoff(attempt, &config, jitter.as_ref()) => {
@@ -871,7 +826,16 @@ async fn reader_loop(
         let outcome =
             connection_loop(&shared, &config, stream, &window, &mut submit_rx, &cancel).await;
         match outcome {
-            ConnectionOutcome::Stopped => break,
+            ConnectionOutcome::Stopped => {
+                // The graceful stop completed: end disconnected.
+                shared.set_state(SessionState::Disconnected);
+                shared
+                    .emit(SessionEvent::Disconnected {
+                        reason: DisconnectReason::Stopped,
+                    })
+                    .await;
+                break;
+            }
             ConnectionOutcome::Dropped => {
                 shared.set_state(SessionState::Disconnected);
                 shared
@@ -888,18 +852,6 @@ async fn reader_loop(
                     })
                     .await;
             }
-        }
-    }
-}
-
-/// Waits for the stop watcher to finish (the `cancel_rx` signal).
-async fn stop_signal(mut cancel_rx: watch::Receiver<bool>) -> bool {
-    loop {
-        if cancel_rx.changed().await.is_err() {
-            return true;
-        }
-        if *cancel_rx.borrow() {
-            return true;
         }
     }
 }
@@ -992,6 +944,7 @@ async fn connection_loop(
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
+                graceful_stop(shared, config, &mut framed, negotiated.tlvs_allowed).await;
                 return ConnectionOutcome::Stopped;
             }
             frame = framed.next() => {

@@ -70,7 +70,7 @@ use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt, DuplexStream, duplex},
     sync::{Mutex, OwnedMutexGuard, mpsc},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt as tracing_fmt;
@@ -1599,6 +1599,142 @@ async fn scenario_11_cancel_unbinds() -> Result<(), Box<dyn Error>> {
         CommandId::Known(KnownCommand::Unbind),
         "the cancel sends an unbind: {received:?}"
     );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that the graceful stop waits for the in-flight submit's answer:
+/// the submit resolves `Ok` with `b"msg-1"` and the recorded PDUs are
+/// `bind_transceiver`, `submit_sm`, `unbind` in this order.
+#[tokio::test(start_paused = true)]
+async fn stop_waits_for_the_answer_of_a_submit() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.timers.shutdown_grace = Duration::from_secs(5);
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::from_secs(2),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    // The submit is in flight when the cancel fires: the stop waits for
+    // its answer (the fake answers after 2 s, within the 5 s shutdown
+    // grace), so the submit resolves `Ok` with `b"msg-1"`. The submit is
+    // spawned so the session sends it while the test waits for the records.
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    wait_received(&fake, 2).await?;
+    cancel.cancel();
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let Ok(Ok(crate::SubmitOk {
+        message_id,
+        status: _,
+    })) = result
+    else {
+        panic!("the submit resolves Ok: {result:?}");
+    };
+    assert_eq!(
+        message_id,
+        b"msg-1".to_vec(),
+        "the submit resolves with the fake's message id: {message_id:?}"
+    );
+    wait_received(&fake, 3).await?;
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert_eq!(
+        received.len(),
+        3,
+        "the fake recorded exactly 3 PDUs: {received:?}"
+    );
+    let bind = decode_frame(&received[0].raw)?;
+    assert_eq!(
+        bind.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "record 0 is the bind: {received:?}"
+    );
+    let submit_pdu = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        submit_pdu.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "record 1 is the submit: {received:?}"
+    );
+    let unbind = decode_frame(&received[2].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "record 2 is the unbind: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that the graceful stop gives up after `shutdown_grace`: the
+/// in-flight submit resolves `Ambiguous` at exactly 3 s (the fake answers
+/// it at 30 s, far past the grace).
+#[tokio::test(start_paused = true)]
+async fn stop_gives_up_after_the_grace() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.timers.shutdown_grace = Duration::from_secs(3);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::from_secs(30),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    // The submit is spawned so the session sends it while the test waits
+    // for the record; the stop then gives up after the 3 s grace (the fake
+    // answers at 30 s, far past it).
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    wait_received(&fake, 2).await?;
+    let before = Instant::now();
+    cancel.cancel();
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let elapsed = Instant::now().checked_duration_since(before);
+    assert!(
+        matches!(result, Ok(Err(crate::error::SubmitError::Ambiguous(_)))),
+        "the submit is ambiguous after the grace: {result:?}"
+    );
+    assert_eq!(
+        elapsed,
+        Some(Duration::from_secs(3)),
+        "the submit is ambiguous after exactly the 3 s grace: {elapsed:?}"
+    );
+    // The fake answers the submit at 30 s and then walks the `ExpectUnbind`
+    // and `DropConnection` steps: the script completes past the grace.
+    let done = timeout(Duration::from_secs(40), fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
     drop(handle);
     Ok(())
 }
