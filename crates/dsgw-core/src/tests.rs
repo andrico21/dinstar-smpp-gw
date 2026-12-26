@@ -4617,6 +4617,16 @@ impl PipelineFixture {
         Arc::new(StorePortAdapter(Arc::new(self.handle.clone())))
     }
 
+    /// A fixture whose gateway uses `long_message` (the outbound tests).
+    fn with_long_message(&self, long_message: crate::config::LongMessageMode) -> Self {
+        let mut config = self.config.clone();
+        config.gateway.long_message = long_message;
+        Self {
+            config,
+            ..Self::new()
+        }
+    }
+
     /// The shared time source (the pipeline and the ticker share one epoch).
     fn time_source(&self) -> TimeSource {
         self.time.clone()

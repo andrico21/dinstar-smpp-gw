@@ -29,7 +29,7 @@ use crate::{
     config::{Dc0Alphabet, GatewayConfig, LineId, LongMessageMode, ValidConfig},
     inbound::{StorePort, TimeSource},
     messenger::{Messenger, Reaction, RetryButton},
-    model::{Line, MsisdnE164, OutboundSms, SubmitError, SubmitReceipt, TransportState},
+    model::{Line, MsisdnE164, OutboundSms, SubmitError, TransportState},
     transport::DeviceTransport,
     wake::DlrWake,
 };
@@ -315,7 +315,7 @@ where
         let _inserted = pause.insert(line.to_owned(), until);
     }
 
-    /// Sends one segment of `record` (plan §R7.1).
+    /// Sends `record` as one or more segments (plan §R7.1).
     async fn send_message(self: Arc<Self>, record: OutboundRecord, cancel: CancellationToken) {
         let line_id = match record.line.parse::<LineId>() {
             Ok(line_id) => line_id,
@@ -346,20 +346,23 @@ where
                 return;
             }
         };
-        if transmissions > 1_u32 {
-            // the next step sends several segments
-            return;
-        }
+        let reference = match self.udh_reference().await {
+            Ok(reference) => reference,
+            Err(err) => {
+                tracing::error!(%err, "outbound: udh reference failed");
+                let now = self.time.now();
+                let until = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+                self.pause_line(record.line.as_str(), until);
+                return;
+            }
+        };
         if cancel.is_cancelled() {
             return;
         }
         let id = record.id;
         let answer = self
             .store
-            .send(StoreCommand::BeginSubmit {
-                id,
-                reference: None,
-            })
+            .send(StoreCommand::BeginSubmit { id, reference })
             .await;
         if !matches!(
             answer,
@@ -373,86 +376,153 @@ where
             }
             return;
         }
-        let sms = OutboundSms {
-            outbound_id: id,
-            line: line_id,
+        self.send_segments(
+            &record,
+            line_id,
             destination,
-            text: SmsText::new(record.text.clone()),
-            segment: 1_u32,
-            segments_total: 1_u32,
-            udh_ref: None,
-        };
-        let receipt = self.transport.submit(sms).await;
-        self.after_submit(&record, receipt).await;
+            transmissions,
+            reference,
+            cancel,
+        )
+        .await;
     }
 
-    /// Records the submit result of one segment and finishes the row
-    /// (plan §R7.1).
-    async fn after_submit(
+    /// Takes the next concatenation reference for the line (plan §R7.1):
+    /// `NextUdh8Ref` in [`ConcatMode::Udh8`], `NextUdh16Ref` in
+    /// [`ConcatMode::Udh16`] and [`ConcatMode::Sar`]; `None` in
+    /// [`ConcatMode::Payload`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn udh_reference(&self) -> Result<Option<u16>, StoreError> {
+        match outbound_concat(&self.config.gateway) {
+            ConcatMode::Udh8 => {
+                let answer = self.store.send(StoreCommand::NextUdh8Ref).await;
+                match answer {
+                    Ok(CommandResult::NextUdh8Ref(reference)) => Ok(Some(u16::from(reference))),
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            }
+            ConcatMode::Udh16 | ConcatMode::Sar => {
+                let answer = self.store.send(StoreCommand::NextUdh16Ref).await;
+                match answer {
+                    Ok(CommandResult::NextUdh16Ref(reference)) => Ok(Some(reference)),
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            }
+            ConcatMode::Payload | ConcatMode::None | _ => Ok(None),
+        }
+    }
+
+    /// Sends every segment of `record` in order with one reference
+    /// (plan §R7.1): no segment follows an unclear answer.
+    async fn send_segments(
         &self,
         record: &OutboundRecord,
-        answer: Result<SubmitReceipt, SubmitError>,
+        line_id: LineId,
+        destination: MsisdnE164,
+        total: u32,
+        reference: Option<u16>,
+        cancel: CancellationToken,
     ) {
         let id = record.id;
-        match answer {
-            Ok(receipt) => {
-                let recorded = self
-                    .store
-                    .send(StoreCommand::RecordMessageIds {
-                        id,
-                        segment: 1_u16,
-                        message_id: receipt.message_id,
-                    })
-                    .await;
-                if !matches!(recorded, Ok(CommandResult::RecordMessageIds)) {
-                    tracing::error!(%id, "outbound: record message ids failed");
+        let mut segment = 1_u32;
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let sms = OutboundSms {
+                outbound_id: id,
+                line: line_id.clone(),
+                destination: destination.clone(),
+                text: SmsText::new(record.text.clone()),
+                segment,
+                segments_total: total,
+                udh_ref: reference,
+            };
+            let receipt = self.transport.submit(sms).await;
+            match receipt {
+                Ok(accepted_receipt) => {
+                    let recorded = self
+                        .store
+                        .send(StoreCommand::RecordMessageIds {
+                            id,
+                            segment: u16::try_from(segment).unwrap_or(u16::MAX),
+                            message_id: accepted_receipt.message_id,
+                        })
+                        .await;
+                    if !matches!(recorded, Ok(CommandResult::RecordMessageIds)) {
+                        tracing::error!(%id, "outbound: record message ids failed");
+                        return;
+                    }
+                    if segment == total {
+                        self.submit_finished(record, total).await;
+                        return;
+                    }
+                    segment = segment.saturating_add(1_u32);
+                }
+                Err(SubmitError::Rejected(status)) => {
+                    let notice = if segment == 1_u32 {
+                        format!("Not sent: rejected by the gateway ({status:#010x})")
+                    } else {
+                        let accepted = segment.saturating_sub(1_u32);
+                        format!(
+                            "Partially sent: {accepted}/{total} segments accepted, then rejected ({status:#010x})"
+                        )
+                    };
+                    let verdict = Verdict {
+                        to: OutboundState::Rejected,
+                        outcome: SubmitOutcome::Rejected,
+                        accepted: segment.saturating_sub(1_u32),
+                        total,
+                        status: Some(status),
+                        notice: Some(notice),
+                    };
+                    let _result = self
+                        .finish(record, OutboundState::Submitting, verdict)
+                        .await;
                     return;
                 }
-                let verdict = Verdict {
-                    to: OutboundState::Submitted,
-                    outcome: SubmitOutcome::Submitted,
-                    accepted: 1_u32,
-                    total: 1_u32,
-                    status: None,
-                    notice: None,
-                };
-                let finished = self
-                    .finish(record, OutboundState::Submitting, verdict)
-                    .await;
-                match finished {
-                    Ok(true) => self.dlr_wake.notify_one(),
-                    Ok(false) => {}
-                    Err(err) => tracing::error!(%id, %err, "outbound: finish failed"),
+                Err(SubmitError::Ambiguous(_) | SubmitError::Throttled | SubmitError::NotBound) => {
+                    let accepted = segment.saturating_sub(1_u32);
+                    let verdict = Verdict {
+                        to: OutboundState::Unknown,
+                        outcome: SubmitOutcome::Unknown,
+                        accepted,
+                        total,
+                        status: None,
+                        notice: Some(UNKNOWN_NOTICE.to_owned()),
+                    };
+                    let _result = self
+                        .finish(record, OutboundState::Submitting, verdict)
+                        .await;
+                    return;
                 }
             }
-            Err(SubmitError::Rejected(status)) => {
-                let verdict = Verdict {
-                    to: OutboundState::Rejected,
-                    outcome: SubmitOutcome::Rejected,
-                    accepted: 0_u32,
-                    total: 1_u32,
-                    status: Some(status),
-                    notice: Some(format!(
-                        "Not sent: rejected by the gateway ({status:#010x})"
-                    )),
-                };
-                let _result = self
-                    .finish(record, OutboundState::Submitting, verdict)
-                    .await;
-            }
-            Err(SubmitError::Ambiguous(_) | SubmitError::Throttled | SubmitError::NotBound) => {
-                let verdict = Verdict {
-                    to: OutboundState::Unknown,
-                    outcome: SubmitOutcome::Unknown,
-                    accepted: 0_u32,
-                    total: 1_u32,
-                    status: None,
-                    notice: Some(UNKNOWN_NOTICE.to_owned()),
-                };
-                let _result = self
-                    .finish(record, OutboundState::Submitting, verdict)
-                    .await;
-            }
+        }
+    }
+
+    /// Finishes `record` as Submitted after its last segment (plan §R7.1).
+    async fn submit_finished(&self, record: &OutboundRecord, total: u32) {
+        let id = record.id;
+        let verdict = Verdict {
+            to: OutboundState::Submitted,
+            outcome: SubmitOutcome::Submitted,
+            accepted: total,
+            total,
+            status: None,
+            notice: None,
+        };
+        let finished = self
+            .finish(record, OutboundState::Submitting, verdict)
+            .await;
+        match finished {
+            Ok(true) => self.dlr_wake.notify_one(),
+            Ok(false) => {}
+            Err(err) => tracing::error!(%id, %err, "outbound: finish failed"),
         }
     }
 
