@@ -31,7 +31,7 @@
 use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 use std::{
@@ -252,6 +252,8 @@ struct SessionShared {
     /// The interface version of the next bind attempt (§R4.1): `auto`
     /// starts at 0x50 and falls back to 0x34 after a failed bind.
     auto_version: AtomicU32,
+    /// The number of the current connection, 0 before the first one.
+    connection: AtomicU64,
 }
 
 impl SessionShared {
@@ -519,6 +521,7 @@ impl Session {
             line: config.line.clone(),
             stopping: AtomicBool::new(false),
             auto_version: AtomicU32::new(u32::from(config.interface_version)),
+            connection: AtomicU64::new(0),
         });
         let window = Arc::new(Semaphore::new(
             usize::try_from(config.window).unwrap_or(1_usize),
@@ -889,6 +892,10 @@ async fn connection_loop(
     submit_rx: &mut mpsc::Receiver<SubmitRequest>,
     cancel: &CancellationToken,
 ) -> ConnectionOutcome {
+    let connection = shared
+        .connection
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
     let mut framed = Framed::new(&mut stream, SmppFrameCodec::new(config.max_pdu_len));
     // The bind: send bind_transceiver, wait for the bind_resp.
     shared.set_state(SessionState::Binding);
@@ -925,6 +932,7 @@ async fn connection_loop(
         .emit(SessionEvent::Bound {
             version: negotiated.version,
             tlvs_allowed: negotiated.tlvs_allowed,
+            connection,
         })
         .await;
 

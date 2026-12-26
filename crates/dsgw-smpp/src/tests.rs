@@ -75,7 +75,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt as tracing_fmt;
 
-use crate::{Connector, Session, SessionConfig, SessionHandle, SessionState, types::SessionEvent};
+use crate::{
+    Connector, Session, SessionConfig, SessionHandle, SessionState,
+    types::{Outbound, SessionEvent},
+};
 
 /// The hang guard of every real-time test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -685,6 +688,7 @@ async fn wait_bound_event(events: &mut mpsc::Receiver<SessionEvent>) -> Result<(
     let SessionEvent::Bound {
         version,
         tlvs_allowed,
+        connection: _,
     } = event
     else {
         panic!("the event is Bound: {event:?}");
@@ -807,6 +811,7 @@ async fn wait_bound_event_assert(
     let SessionEvent::Bound {
         version: event_version,
         tlvs_allowed: event_tlvs_allowed,
+        connection: _,
     } = event
     else {
         panic!("the event is Bound: {event:?}");
@@ -1627,5 +1632,135 @@ async fn probe_watch_visibility() -> Result<(), Box<dyn Error>> {
     .unwrap();
     let current = *rx.borrow();
     assert!(matches!(current, SessionState::Bound { .. }));
+    Ok(())
+}
+
+/// Pins that dropping a clone of an [`Acker`] sends nothing: the response
+/// goes out only through the original (`ok()` -> exactly one `ESME_ROK`),
+/// and dropping the original afterwards sends nothing more.
+#[tokio::test(start_paused = true)]
+async fn acker_dropped_clone_sends_nothing() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let clone = acker.clone();
+    drop(clone);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the dropped clone sends nothing"
+    );
+    acker.ok();
+    let outbound = writer_rx.try_recv()?;
+    let Pdu::DeliverSmResp(response) = outbound.command.pdu else {
+        panic!("the response is a deliver_sm_resp: {:?}", outbound.command);
+    };
+    assert!(
+        response.tlvs.is_empty(),
+        "the response carries no TLV: {response:?}"
+    );
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "ok() sends exactly one ESME_ROK"
+    );
+    drop(acker);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the drop of the original sends nothing more"
+    );
+    Ok(())
+}
+
+/// Pins that the first answer wins: `ok()` on one clone and `temp_error()`
+/// on the other produce exactly one response, the `ESME_ROK`.
+#[tokio::test(start_paused = true)]
+async fn acker_first_answer_wins() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let clone = acker.clone();
+    acker.ok();
+    clone.temp_error();
+    let outbound = writer_rx.try_recv()?;
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the first answer (ESME_ROK) wins"
+    );
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the second answer sends nothing"
+    );
+    drop(acker);
+    drop(clone);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the drops send nothing after an answer"
+    );
+    Ok(())
+}
+
+/// Pins that dropping both clones without an answer sends exactly one
+/// `ESME_RX_T_APPN` (0x64): only the drop of the LAST clone answers.
+#[tokio::test(start_paused = true)]
+async fn acker_last_drop_answers_appn() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false);
+    let clone = acker.clone();
+    drop(clone);
+    drop(acker);
+    let outbound = writer_rx.try_recv()?;
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRxTAppn),
+        "the last drop answers ESME_RX_T_APPN"
+    );
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "exactly one response is sent"
+    );
+    Ok(())
+}
+
+/// Pins that the `Bound` event carries the connection number: the first
+/// connection reports `connection` 1, the reconnect after `DropConnection`
+/// reports `connection` 2.
+#[tokio::test(start_paused = true)]
+async fn bound_event_counts_connections() -> Result<(), Box<dyn Error>> {
+    let (handle, _fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut connections = Vec::new();
+    while connections.len() < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if let SessionEvent::Bound { connection, .. } = event {
+            connections.push(connection);
+        }
+    }
+    assert_eq!(
+        connections,
+        vec![1_u64, 2_u64],
+        "the Bound events carry the connection numbers 1 and 2"
+    );
+    drop(handle);
     Ok(())
 }
