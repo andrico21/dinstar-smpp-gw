@@ -541,7 +541,6 @@ dependencies = [
  "config",
  "dsgw-core",
  "dsgw-harden",
- "dsgw-observe",
  "dsgw-smpp",
  "dsgw-smpp-codec",
  "dsgw-sms",
@@ -551,7 +550,6 @@ dependencies = [
  "dsgw-tls",
  "futures-util",
  "getrandom 0.4.4",
- "reqwest",
  "rustls",
  "secrecy",
  "serde",
@@ -562,7 +560,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "tracing",
 ]
 
 [[package]]
@@ -733,7 +730,6 @@ dependencies = [
  "axum",
  "bytes",
  "dsgw-smpp-codec",
- "futures-util",
  "rcgen",
  "serde",
  "serde_json",

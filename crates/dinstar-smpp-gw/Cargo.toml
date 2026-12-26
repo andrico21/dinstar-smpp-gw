@@ -252,7 +252,6 @@ clap = { version = "4.5.53", features = ["derive", "std", "wrap_help"] }
 config = { version = "0.15.19", default-features = false, features = ["toml"] }
 dsgw-core = { version = "0.1.0", path = "../dsgw-core" }
 dsgw-harden = { version = "0.1.0", path = "../dsgw-harden" }
-dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
 dsgw-sms = { version = "0.1.0", path = "../dsgw-sms" }
 dsgw-smpp = { version = "0.1.0", path = "../dsgw-smpp" }
 dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
@@ -261,7 +260,6 @@ dsgw-telegram = { version = "0.1.0", path = "../dsgw-telegram" }
 dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "json", "socks"] }
 rustls = { workspace = true }
 secrecy = { version = "0.10.3" }
 serde = { version = "1.0.230", features = ["derive", "std"] }
@@ -271,7 +269,6 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "
 tokio-rustls = { workspace = true }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
-tracing = { version = "0.1.45", features = ["std", "attributes"] }
 
 [dev-dependencies]
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
