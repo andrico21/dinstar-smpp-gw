@@ -2056,7 +2056,7 @@ async fn deliver_partial(
 // ---------------------------------------------------------------------------
 
 /// The quarantine notice to the line owner (todo 28, §R7.3):
-/// "An SMS could not be decoded (stored for diagnosis, id <uuid>)".
+/// `"An SMS could not be decoded (stored for diagnosis, id <uuid>)"`.
 ///
 /// # Errors
 ///

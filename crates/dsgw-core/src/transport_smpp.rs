@@ -455,7 +455,7 @@ impl DeviceTransport for SmppTransport {
     /// Submits one segment of an outbound SMS as a `submit_sm` (todo 29).
     ///
     /// The addressing (§R4.9), the encoding and the concatenation (§R5.4)
-    /// come from the config ([`build_submit`]); the session maps its outcome
+    /// come from the config (`build_submit`); the session maps its outcome
     /// onto [`SubmitError`] 1:1.
     #[inline]
     async fn submit(&self, sms: OutboundSms) -> Result<SubmitReceipt, SubmitError> {

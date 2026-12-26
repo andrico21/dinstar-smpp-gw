@@ -136,7 +136,7 @@ enum ConnectionOutcome {
 /// `Send*` steps write a PDU back, and `DropConnection` closes the
 /// connection. The session reconnects after every `DropConnection`, so the
 /// fake re-accepts the same script on every connection (up to
-/// [`MAX_CONNECTIONS`]). Every received PDU is recorded;
+/// `MAX_CONNECTIONS_U32`). Every received PDU is recorded;
 /// [`FakeSmsc::wait_for`] blocks until a predicate holds.
 ///
 /// # Example
@@ -316,7 +316,7 @@ impl FakeSmsc {
     /// or the client closes the connection. A fake whose script ends with a
     /// `DropConnection` serves the session's reconnects on the same
     /// transport: the task then stays alive until the connection bound
-    /// ([`MAX_CONNECTIONS`]) is reached or the client closes.
+    /// (`MAX_CONNECTIONS_U32`) is reached or the client closes.
     ///
     /// The outcome is resolved as soon as the script ends (before the
     /// reconnect loop), so a test that awaits `done()` while the fake keeps
