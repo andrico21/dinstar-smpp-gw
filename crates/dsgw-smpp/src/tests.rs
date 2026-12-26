@@ -59,12 +59,13 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use std::{io, sync::Arc};
+use std::{collections::VecDeque, io, sync::Arc};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    Command, CommandId, CommandStatus, Header, KnownCommand, KnownStatus, KnownTag, MessageFields,
-    Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag, decode_pdu,
+    BindResponse, Command, CommandId, CommandStatus, EncodeOptions, Header, KnownCommand,
+    KnownStatus, KnownTag, MessageFields, MessageResponse, Pdu, SubmitSm, SubmitSmSpecific, Tlv,
+    TlvTag, decode_pdu, encode_pdu_with_length,
 };
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
 use tokio::{
@@ -135,6 +136,12 @@ impl crate::jitter::JitterSource for RecordingJitter {
 /// Builds a `submit_sm` command.
 #[must_use]
 fn submit_sm() -> SubmitSm {
+    submit_sm_to(b"00000000000")
+}
+
+/// Builds a `submit_sm` command with `destination_addr` `destination`.
+#[must_use]
+fn submit_sm_to(destination: &'static [u8]) -> SubmitSm {
     let fields = MessageFields::new(
         Bytes::new(),
         1_u8,
@@ -142,7 +149,7 @@ fn submit_sm() -> SubmitSm {
         Bytes::from_static(b"56982337484"),
         1_u8,
         1_u8,
-        Bytes::from_static(b"00000000000"),
+        Bytes::from_static(destination),
         0_u8,
         0_u8,
         0_u8,
@@ -597,21 +604,21 @@ impl Connector for SharedDuplexConnector {
     }
 }
 
-/// A connector that counts every `connect` call and hands out the stream
-/// once: the second call fails with `io::Error::other`.
+/// A connector that counts every `connect` call and hands out the streams
+/// in order: when none is left, the call fails with `io::Error::other`.
 struct CountingConnector {
-    /// The stream the connector hands out (taken once).
-    stream: Arc<Mutex<Option<DuplexStream>>>,
+    /// The streams the connector hands out, first one first.
+    streams: Arc<Mutex<VecDeque<DuplexStream>>>,
     /// The number of `connect` calls.
     connects: AtomicUsize,
 }
 
 impl CountingConnector {
-    /// Builds a connector over `stream`.
+    /// Builds a connector over `streams`.
     #[must_use]
-    fn new(stream: DuplexStream) -> Self {
+    fn new(streams: Vec<DuplexStream>) -> Self {
         Self {
-            stream: Arc::new(Mutex::new(Some(stream))),
+            streams: Arc::new(Mutex::new(streams.into())),
             connects: AtomicUsize::new(0),
         }
     }
@@ -626,17 +633,17 @@ impl fmt::Debug for CountingConnector {
 }
 
 impl Connector for CountingConnector {
-    /// Hands out the stream once; every later call fails.
+    /// Hands out the first stream; when none is left, the call fails.
     fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
         let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
-        let stream = Arc::clone(&self.stream);
+        let streams = Arc::clone(&self.streams);
         Box::pin(async move {
             let taken = {
-                let mut stream = stream.lock().await;
-                stream.take()
+                let mut streams = streams.lock().await;
+                streams.pop_front()
             };
             let Some(stream) = taken else {
-                return Err(io::Error::other("the stream was already handed out"));
+                return Err(io::Error::other("no stream was left"));
             };
             let boxed: crate::BoxedStream = Box::new(stream);
             Ok(boxed)
@@ -802,6 +809,116 @@ async fn read_one_frame(stream: &Arc<Mutex<DuplexStream>>) -> Result<Bytes, Box<
         .get(..declared_usize)
         .ok_or("the frame carries its declared length")?;
     Ok(Bytes::copy_from_slice(frame))
+}
+
+/// A hand-driven SMSC server: the test plays the gateway itself over the
+/// server end of a duplex stream, so it can prove when the session writes
+/// a second submit (the window) and when it never writes one (the
+/// abandoned submit).
+struct HandServer {
+    /// The server end of the duplex stream.
+    stream: DuplexStream,
+}
+
+impl HandServer {
+    /// Reads one PDU frame: the 4-byte length, then the body.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O and decode errors.
+    async fn read(&mut self) -> Result<Command, Box<dyn Error>> {
+        let mut length = [0_u8; 4];
+        let _read: usize = self.stream.read_exact(&mut length).await?;
+        let declared = u32::from_be_bytes(length);
+        let total: usize = usize::try_from(declared)?;
+        let rest_len = total
+            .checked_sub(4_usize)
+            .ok_or("the frame carries its length")?;
+        let mut rest = vec![0_u8; rest_len];
+        let _read: usize = self.stream.read_exact(&mut rest).await?;
+        let mut frame = BytesMut::with_capacity(total);
+        frame.put_slice(&length);
+        frame.put_slice(&rest);
+        decode_frame(&frame)
+    }
+
+    /// Writes one PDU frame, encoded as the session does.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O errors.
+    async fn write(&mut self, command: &Command) -> Result<(), Box<dyn Error>> {
+        let mut frame = BytesMut::new();
+        encode_pdu_with_length(command, &mut frame, EncodeOptions::no_tlvs())?;
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Answers `request` with `status` and `pdu`: the response command id
+    /// is the request's with bit 31 set, the sequence number is echoed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O errors.
+    async fn answer(
+        &mut self,
+        request: &Command,
+        status: KnownStatus,
+        pdu: Pdu,
+    ) -> Result<(), Box<dyn Error>> {
+        let command_id = CommandId::from_raw(request.header.command_id.raw() | 0x8000_0000);
+        let response = Command::new(
+            Header::new(
+                0_u32,
+                command_id,
+                CommandStatus::Known(status),
+                request.header.sequence_number,
+            ),
+            pdu,
+        );
+        self.write(&response).await
+    }
+
+    /// Reads the bind request and answers it with `ESME_ROK`; returns the
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O and decode errors.
+    async fn accept_bind(&mut self) -> Result<Command, Box<dyn Error>> {
+        let request = self.read().await?;
+        self.answer(
+            &request,
+            KnownStatus::EsmeRok,
+            Pdu::BindTransceiverResp(BindResponse::new(Bytes::from_static(b"mc"), Vec::new())),
+        )
+        .await?;
+        Ok(request)
+    }
+}
+
+/// Spawns a session over a hand-driven server: the test holds the server
+/// end and reads and writes the session's bytes itself.
+#[must_use]
+fn spawn_hand_session(config: SessionConfig) -> (SessionHandle, HandServer, CancellationToken) {
+    let (client, server) = duplex(0x1_0000_usize);
+    let connector: Arc<dyn Connector> = Arc::new(CountingConnector::new(vec![client]));
+    let cancel = CancellationToken::new();
+    let handle =
+        Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel.clone());
+    (handle, HandServer { stream: server }, cancel)
+}
+
+/// Builds a session config for the hand-driven tests: window 1, response
+/// timeout 5 s, `enquire_link` interval 60 s.
+#[must_use]
+fn hand_config() -> SessionConfig {
+    let mut config = config();
+    config.window = 1_u32;
+    config.timers.response_timeout = Duration::from_secs(5);
+    config.timers.enquire_link_interval = Duration::from_secs(60);
+    config
 }
 
 /// Spawns a session with an injected jitter source (plan §R4.8 tests).
@@ -1163,63 +1280,248 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
 }
 
 /// Scenario 4: window=1 — a second submit is not written before the first
-/// response.
+/// response. The test reads the session's bytes itself: the second
+/// `submit_sm` only reaches the stream after the first response.
 #[tokio::test(start_paused = true)]
 async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> {
-    let (handle, fake) = spawn_session(
-        vec![
-            ScriptStep::ExpectBind {
-                version: 0x50_u8,
-                respond_status: KnownStatus::EsmeRok,
-                system_id: Bytes::from_static(b"mc"),
-                tlvs: Vec::new(),
-            },
-            ScriptStep::RespondSubmit {
-                status: KnownStatus::EsmeRok,
-                message_id: Bytes::from_static(b"msg-1"),
-                tlvs: Vec::new(),
-                delay: Duration::from_secs(1),
-            },
-            ScriptStep::RespondSubmit {
-                status: KnownStatus::EsmeRok,
-                message_id: Bytes::from_static(b"msg-2"),
-                tlvs: Vec::new(),
-                delay: Duration::ZERO,
-            },
-            ScriptStep::DropConnection,
-        ],
-        fast_config(),
-    );
+    let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
+    let _bind = server.accept_bind().await?;
     wait_bound_event(
         &mut handle
             .events()
             .ok_or_else(|| crate::error::SessionError::Stopped)?,
     )
     .await?;
-    let first = handle.submit(submit_sm());
-    let second = handle.submit(submit_sm());
-    let first_result = timeout(TEST_TIMEOUT, first).await?;
-    let second_result = timeout(TEST_TIMEOUT, second).await?;
-    wait_received(&fake, 3).await?;
-    timeout(TEST_TIMEOUT, fake.serve()).await??;
-    let received = fake.received();
-    assert!(
-        first_result.is_ok(),
-        "the first submit succeeds: {first_result:?}"
+    let first_handle = handle.clone();
+    let second_handle = handle.clone();
+    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
     );
+    // The window is 1: the second submit is not written while the first is
+    // in flight.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
     assert!(
-        second_result.is_ok(),
-        "the second submit succeeds: {second_result:?}"
+        blocked.is_err(),
+        "the second submit is not written: {blocked:?}"
     );
-    assert!(
-        received.len() >= 3,
-        "the fake recorded the bind and both submits: {received:?}"
-    );
-    let second_submit = decode_frame(&received[2].raw)?;
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let second_submit = timeout(TEST_TIMEOUT, server.read()).await??;
     assert_eq!(
         second_submit.header.command_id,
         CommandId::Known(KnownCommand::SubmitSm),
-        "the third PDU is the second submit"
+        "the second PDU is the second submit"
+    );
+    server
+        .answer(
+            &second_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let first_result = timeout(TEST_TIMEOUT, first).await?.unwrap();
+    let second_result = timeout(TEST_TIMEOUT, second).await?.unwrap();
+    let mut ids = [
+        first_result.unwrap().message_id,
+        second_result.unwrap().message_id,
+    ];
+    ids.sort();
+    assert_eq!(
+        ids,
+        [b"msg-1".to_vec(), b"msg-2".to_vec()],
+        "both submits succeed with their message ids"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that window 2 lets two submits out at once: the server reads two
+/// `submit_sm` before the third waits, and the third arrives after one
+/// answer frees a slot.
+#[tokio::test(start_paused = true)]
+async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
+    let mut config = hand_config();
+    config.window = 2_u32;
+    let (handle, mut server, _cancel) = spawn_hand_session(config);
+    let _bind = server.accept_bind().await?;
+    wait_bound_event(
+        &mut handle
+            .events()
+            .ok_or_else(|| crate::error::SessionError::Stopped)?,
+    )
+    .await?;
+    let first_handle = handle.clone();
+    let second_handle = handle.clone();
+    let third_handle = handle.clone();
+    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
+    let third = tokio::spawn(async move { third_handle.submit(submit_sm()).await });
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
+    );
+    let second_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        second_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the second PDU is the second submit"
+    );
+    // The window is 2: the third submit waits for an answer.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
+    assert!(
+        blocked.is_err(),
+        "the third submit is not written: {blocked:?}"
+    );
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        third_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the third PDU is the third submit"
+    );
+    server
+        .answer(
+            &third_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-3"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    server
+        .answer(
+            &second_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let first_result = timeout(TEST_TIMEOUT, first).await?.unwrap();
+    let second_result = timeout(TEST_TIMEOUT, second).await?.unwrap();
+    let third_result = timeout(TEST_TIMEOUT, third).await?.unwrap();
+    let mut ids = [
+        first_result.unwrap().message_id,
+        second_result.unwrap().message_id,
+        third_result.unwrap().message_id,
+    ];
+    ids.sort();
+    assert_eq!(
+        ids,
+        [b"msg-1".to_vec(), b"msg-2".to_vec(), b"msg-3".to_vec()],
+        "all three submits succeed with their message ids"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that an abandoned submit (its future dropped before the session
+/// writes it) is never sent: the session skips it and writes the next one.
+#[tokio::test(start_paused = true)]
+async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
+    let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
+    let _bind = server.accept_bind().await?;
+    wait_bound_event(
+        &mut handle
+            .events()
+            .ok_or_else(|| crate::error::SessionError::Stopped)?,
+    )
+    .await?;
+    let first_handle = handle.clone();
+    let _first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    // The server reads the first submit BEFORE the test goes on: a spawned
+    // task starts later than a future the test polls itself.
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
+    );
+    // The second submit is abandoned: its future is dropped before the
+    // session writes it, so the 100 ms timeout elapses.
+    let abandoned = timeout(
+        Duration::from_millis(100),
+        handle.submit(submit_sm_to(b"222")),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the abandoned submit is never written");
+    // The third submit is written after the first is answered.
+    let third_handle = handle.clone();
+    let third = tokio::spawn(async move { third_handle.submit(submit_sm_to(b"333")).await });
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        third_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the next PDU is the third submit"
+    );
+    let Pdu::SubmitSm(third_body) = &third_submit.pdu else {
+        panic!("the PDU is a submit_sm: {third_submit:?}");
+    };
+    assert_eq!(
+        third_body.fields.destination_addr,
+        Bytes::from_static(b"333"),
+        "the next submit carries destination b\"333\""
+    );
+    server
+        .answer(
+            &third_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-3"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_result = timeout(TEST_TIMEOUT, third).await?.unwrap();
+    assert_eq!(
+        third_result.unwrap().message_id,
+        b"msg-3".to_vec(),
+        "the third submit succeeds with message_id msg-3"
+    );
+    // The abandoned submit was never written: nothing else arrives.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
+    assert!(
+        blocked.is_err(),
+        "the abandoned submit is never sent: {blocked:?}"
     );
     drop(handle);
     Ok(())
@@ -2195,7 +2497,7 @@ async fn one_connection_carries_everything() -> Result<(), Box<dyn Error>> {
             ScriptStep::ExpectUnbind,
         ],
     );
-    let counting = Arc::new(CountingConnector::new(client));
+    let counting = Arc::new(CountingConnector::new(vec![client]));
     let boxed: Arc<CountingConnector> = Arc::clone(&counting);
     let connector: Arc<dyn Connector> = boxed;
     let cancel = CancellationToken::new();
