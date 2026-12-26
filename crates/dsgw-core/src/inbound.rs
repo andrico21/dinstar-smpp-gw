@@ -1144,6 +1144,9 @@ pub struct DeliveryWorker {
     /// in-memory retry time of `mark_stored_with_backoff` (in memory only,
     /// never persisted).
     not_before: Mutex<HashMap<Uuid, Timestamp>>,
+    /// The destination keys of the Held rows: a waiting row costs no store
+    /// transaction while it waits (in memory only, never persisted).
+    held: Mutex<HashMap<Uuid, DestinationKey>>,
     /// The last `due_inbound` failure that was logged (at most once per minute).
     last_store_error_log: Mutex<Option<Timestamp>>,
     /// Row changes that the store could not save after a successful
@@ -1180,6 +1183,7 @@ impl DeliveryWorker {
             time: TimeSource::new(clock),
             attempts: Arc::new(Mutex::new(HashMap::new())),
             not_before: Mutex::new(HashMap::new()),
+            held: Mutex::new(HashMap::new()),
             last_store_error_log: Mutex::new(None),
             unsaved: Mutex::new(HashMap::new()),
             last_save: Mutex::new(None),
@@ -1300,27 +1304,94 @@ impl DeliveryWorker {
             return;
         }
         if state == InboundState::Held {
-            // Held rows resume once the destination is unpaused.
-            if let Ok(line) = record.line.parse::<LineId>() {
-                let held_owner = self.owner_of(&record.line, &record.source).await;
-                if let Some(owner) = held_owner {
-                    let held_key = destination_key(&self.config, owner, &line);
-                    if let Some(key) = held_key {
-                        if !self.paused.is_paused(&key) {
-                            let _mark = self
-                                .store
-                                .send(StoreCommand::MarkInbound {
-                                    id,
-                                    from: vec![InboundState::Held],
-                                    to: InboundState::Stored,
-                                    retry_at: None,
-                                    tg_ids: Vec::new(),
-                                })
-                                .await;
-                        }
-                        return;
-                    }
+            // Held rows resume once the destination is unpaused. The
+            // destination key is remembered in memory while the row
+            // waits, so a waiting row costs no store transaction.
+            let held_key = {
+                let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                held.get(&id).cloned()
+            };
+            if let Some(key) = held_key {
+                if self.paused.is_paused(&key) {
+                    return;
                 }
+                // Unpaused: Held -> Stored, and the entry is removed
+                // only once the store confirms the transition.
+                let mark = self
+                    .store
+                    .send(StoreCommand::MarkInbound {
+                        id,
+                        from: vec![InboundState::Held],
+                        to: InboundState::Stored,
+                        retry_at: None,
+                        tg_ids: Vec::new(),
+                    })
+                    .await;
+                if matches!(
+                    mark,
+                    Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned))
+                ) {
+                    let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _removed: Option<DestinationKey> = held.remove(&id);
+                }
+                return;
+            }
+            // The entry is gone (a restart): resolve the conversation
+            // once, with the line owner as the default owner, and
+            // remember the key for the ticks to come.
+            let Ok(line) = record.line.parse::<LineId>() else {
+                return;
+            };
+            let default_owner = self
+                .config
+                .line(&line)
+                .map_or(0_i64, |line_config| line_config.owner.get());
+            let conversation = self
+                .store
+                .send(StoreCommand::ResolveConversation {
+                    line: record.line.clone(),
+                    remote: record.source.clone(),
+                    owner: default_owner,
+                })
+                .await;
+            let Ok(CommandResult::Conversation(resolved)) = &conversation else {
+                // The store could not resolve: one error, then a
+                // 60 s wait before the next try.
+                tracing::error!(%id, "inbound: held row: the conversation could not be resolved");
+                let now = self.time.now();
+                let retry_at = now
+                    .checked_add(SignedDuration::from_secs(60))
+                    .unwrap_or(now);
+                {
+                    let mut not_before = self
+                        .not_before
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let _previous: Option<Timestamp> = not_before.insert(id, retry_at);
+                }
+                return;
+            };
+            if let Some(key) = destination_key(&self.config, resolved.owner, &line) {
+                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                let _previous: Option<DestinationKey> = held.insert(id, key);
+            } else {
+                // The owner has no destination: one error, then
+                // the full backoff before the next try.
+                tracing::error!(
+                    %id,
+                    line = line.as_str(),
+                    "inbound: held row: the owner has no destination"
+                );
+                let now = self.time.now();
+                let backoff_secs = i64::try_from(MAX_BACKOFF.as_secs()).unwrap_or(600_i64);
+                let retry_at = now
+                    .checked_add(SignedDuration::from_secs(backoff_secs))
+                    .unwrap_or(now);
+                let mut not_before = self
+                    .not_before
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let _previous: Option<Timestamp> = not_before.insert(id, retry_at);
             }
             return;
         }
@@ -1392,9 +1463,11 @@ impl DeliveryWorker {
             self.mark_stored_with_backoff(id, &line, true).await;
             return;
         };
-        // Paused destination: hold the row (§R6.8).
+        // Paused destination: hold the row (§R6.8). The key is
+        // remembered in memory, so the Held branch costs no store
+        // transaction while the row waits.
         if self.paused.is_paused(&destination.key()) {
-            let _mark = self
+            let mark = self
                 .store
                 .send(StoreCommand::MarkInbound {
                     id,
@@ -1404,6 +1477,16 @@ impl DeliveryWorker {
                     tg_ids: Vec::new(),
                 })
                 .await;
+            match mark {
+                Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned)) => {
+                    let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _previous: Option<DestinationKey> = held.insert(id, destination.key());
+                }
+                Ok(CommandResult::MarkInbound(TransitionOutcome::Conflict)) => {}
+                _ => {
+                    self.mark_stored_with_backoff(id, &line, false).await;
+                }
+            }
             return;
         }
         // Render (§R6.6, §R5.7).
@@ -1744,45 +1827,6 @@ impl DeliveryWorker {
             let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
             let _previous: Option<PendingMark> =
                 unsaved.insert(id, PendingMark::Stored { retry_at });
-        }
-    }
-
-    /// The conversation owner of `(line, source)`.
-    async fn owner_of(&self, line: &str, source: &str) -> Option<i64> {
-        let conversation = self
-            .store
-            .send(StoreCommand::ResolveConversation {
-                line: line.to_owned(),
-                remote: source.to_owned(),
-                owner: 0_i64,
-            })
-            .await
-            .ok()?;
-        match conversation {
-            CommandResult::Conversation(resolved) => Some(resolved.owner),
-            CommandResult::ReassemblyGroup(_)
-            | CommandResult::ReassemblyGroups(_)
-            | CommandResult::IngestUpdate
-            | CommandResult::Transition(_)
-            | CommandResult::SegmentResult
-            | CommandResult::Deliver(_)
-            | CommandResult::ApplyReceipt(_)
-            | CommandResult::ExpirePendingDlr(_)
-            | CommandResult::MarkInbound(_)
-            | CommandResult::RecoverDelivering(_)
-            | CommandResult::RecordMessageIds
-            | CommandResult::MapTgMessage
-            | CommandResult::MapTgTopic
-            | CommandResult::AckTgOutbox
-            | CommandResult::CheckAndIncrement(_)
-            | CommandResult::NextUdh8Ref(_)
-            | CommandResult::NextUdh16Ref(_)
-            | CommandResult::RecordHistoryIfOptedIn
-            | CommandResult::Sweep(_)
-            | CommandResult::DeleteInboundBody
-            | CommandResult::OutboundRows(_)
-            | CommandResult::SubmittingRows(_)
-            | CommandResult::Shutdown => None,
         }
     }
 

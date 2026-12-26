@@ -4293,7 +4293,14 @@ fn esm_class_helpers_reexported() {
 // Todo 28: the inbound pipeline and the SMPP transport adapter.
 // ---------------------------------------------------------------------------
 
-use std::{pin::Pin, sync::PoisonError, time::Instant as StdInstant};
+use std::{
+    pin::Pin,
+    sync::{
+        PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant as StdInstant,
+};
 
 use dsgw_smpp::{Session, SessionConfig};
 use dsgw_store::{
@@ -4484,6 +4491,35 @@ impl StorePort for ScriptedStore {
             }
             inner.send(command).await
         })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
+/// A store port wrapper that counts every `send` call (the held-row tests).
+#[derive(Debug)]
+struct CountingStore {
+    /// The inner store.
+    inner: StoreHandle,
+    /// The number of `send` calls so far.
+    sends: AtomicUsize,
+}
+
+impl StorePort for CountingStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let _counted = self.sends.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { inner.send(command).await })
     }
 
     fn due_inbound(
@@ -7133,6 +7169,195 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
         "the row must be delivered"
     );
     assert_deliver_count(&fixture, 2, "exactly two deliveries").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// A Held row costs no store transaction while it waits: after the row is
+/// Held, 200 ms of worker ticks send nothing; on unpause the SMS is
+/// delivered exactly once and the row ends `Delivered`.
+#[tokio::test]
+async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let paused_key = DestinationKey {
+        user: owner_id(),
+        line: line_id(),
+        chat_id: OWNER,
+    };
+    fixture.paused.pause(paused_key.clone());
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let counting = Arc::new(CountingStore {
+        inner: fixture.handle.clone(),
+        sends: AtomicUsize::new(0),
+    });
+    let counting_port: Arc<dyn StorePort> = Arc::new(CountingStore {
+        inner: fixture.handle.clone(),
+        sends: AtomicUsize::new(0),
+    });
+    let worker = fixture.worker_on(counting_port, cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let held = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Held)
+    })
+    .await;
+    assert_eq!(held.len(), 1, "one row must exist");
+    assert_eq!(
+        held[0].state,
+        InboundState::Held,
+        "the row must be Held while the destination is paused"
+    );
+    let before = counting.sends.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let after = counting.sends.load(Ordering::SeqCst);
+    assert_eq!(
+        before, after,
+        "a waiting row must send no store command: {before} -> {after}"
+    );
+    fixture.paused.resume(&paused_key);
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered after the unpause"
+    );
+    assert_eq!(deliver_count(&fixture), 1, "exactly one delivery");
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// A Held row survives a restart: the new worker sends at most 2 commands
+/// (RecoverDelivering, ResolveConversation) while the destination stays
+/// paused; on unpause exactly 1 delivery reaches the conversation owner.
+#[tokio::test]
+async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let paused_key = DestinationKey {
+        user: owner_id(),
+        line: line_id(),
+        chat_id: OWNER,
+    };
+    fixture.paused.pause(paused_key.clone());
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let held = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Held)
+    })
+    .await;
+    assert_eq!(held.len(), 1, "one row must exist");
+    assert_eq!(
+        held[0].state,
+        InboundState::Held,
+        "the row must be Held while the destination is paused"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    // A new worker with the destination still paused: the held map is
+    // empty, so the row resolves its conversation once.
+    let counting = Arc::new(CountingStore {
+        inner: fixture.handle.clone(),
+        sends: AtomicUsize::new(0),
+    });
+    let restart_cancel = CancellationToken::new();
+    let counting_port: Arc<dyn StorePort> = Arc::new(CountingStore {
+        inner: fixture.handle.clone(),
+        sends: AtomicUsize::new(0),
+    });
+    let restart_worker = fixture.worker_on(counting_port, restart_cancel.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sends = counting.sends.load(Ordering::SeqCst);
+    assert!(
+        sends <= 2,
+        "the restarted worker must send at most 2 commands, got {sends}"
+    );
+    fixture.paused.resume(&paused_key);
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered after the unpause"
+    );
+    assert_eq!(deliver_count(&fixture), 1, "exactly one delivery");
+    let calls = fixture.messenger.calls();
+    let delivered_user = calls
+        .iter()
+        .find_map(|call| {
+            let MessengerCall::Deliver {
+                destination,
+                render: _,
+            } = call
+            else {
+                return None;
+            };
+            Some(destination.user.get())
+        })
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        delivered_user, OWNER,
+        "the delivery must reach the conversation owner"
+    );
+    restart_cancel.cancel();
+    drop(restart_worker);
+    Ok(())
+}
+
+/// A stored conversation carries the owner of the line, never 0: the
+/// worker resolves a conversation with the line owner as the default, so
+/// a new conversation is owned by the line owner, not by 0.
+#[tokio::test]
+async fn stored_conversation_owner_is_the_line_owner() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    assert_eq!(deliver_count(&fixture), 1, "exactly one delivery");
+    let calls = fixture.messenger.calls();
+    let delivered_user = calls
+        .iter()
+        .find_map(|call| {
+            let MessengerCall::Deliver {
+                destination,
+                render: _,
+            } = call
+            else {
+                return None;
+            };
+            Some(destination.user.get())
+        })
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        delivered_user, OWNER,
+        "the conversation must be owned by the line owner, never 0"
+    );
     cancel.cancel();
     drop(pipeline);
     drop(worker);
