@@ -1328,7 +1328,16 @@ async fn finish_with_a_zero_tg_message_logs_and_does_not_react()
     let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
     wait_state(&fixture, id, OutboundState::Submitted).await;
     assert_eq!(transport.calls().len(), 1, "exactly one call");
-    let logged = capture.text();
+    // The error is logged after the `Submitted` transition is committed,
+    // so waiting for the state is not enough: wait for the log line.
+    let mut logged = String::new();
+    for _ in 0..500 {
+        logged = capture.text();
+        if logged.contains("outbound: the Telegram message id does not fit") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: the Telegram message id does not fit"))
