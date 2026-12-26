@@ -150,6 +150,29 @@ async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
     panic!("the row must reach {state:?}, last state: {last}");
 }
 
+/// Advances the fake clock by `secs` and waits until the row reaches
+/// `state` (5 s limit), then panics with the last state. The outbound
+/// pipeline ticks on real time but reads `self.time.now()` from the injected
+/// clock, so a throttle pause only ends once the clock is advanced; the
+/// clock is advanced again when the row is still not there, so a resume that
+/// needs a fresh pass still fires.
+async fn advance_until_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState, secs: u64) {
+    for _ in 0..500 {
+        advance(fixture, secs);
+        if let Some(record) = row(fixture, id).await
+            && record.state == state
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = row(fixture, id).await.map_or_else(
+        || "missing".to_owned(),
+        |record| format!("{:?}", record.state),
+    );
+    panic!("the row must reach {state:?}, last state: {last}");
+}
+
 /// A `StorePort` wrapper that counts `ListOutbound` commands and waits until
 /// `n` MORE passes are done (never a sleep).
 struct PassCounter {
@@ -1662,6 +1685,504 @@ async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std:
         text.expose_for_delivery(),
         "Partially sent: 1/3 segments accepted, then rejected (0x0000000b)",
         "the reply must carry the partial-rejection notice"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (d) One segment, script [Throttled, Ok("m-1")]: after the first call 3
+/// passes the row is still Pending with exactly 1 call; `advance(9)` (the
+/// throttle pause is 10 s) still 1 call; `advance(2)` submits it: Submitted,
+/// exactly 2 calls, one ThumbsUp.
+#[tokio::test]
+async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Throttled,
+        SubmitScript::Ok("m-1".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    for _ in 0..500 {
+        if !transport.calls().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        transport.calls().len(),
+        1,
+        "exactly one call after the throttle"
+    );
+    counting.wait_passes(3).await;
+    let first_stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        first_stored.state,
+        OutboundState::Pending,
+        "the row is Pending after the throttle (state: {:?})",
+        first_stored.state
+    );
+    assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    advance(&fixture, 9);
+    counting.wait_passes(3).await;
+    let second_stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        second_stored.state,
+        OutboundState::Pending,
+        "the row is still Pending before the pause ends (state: {:?})",
+        second_stored.state
+    );
+    assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    advance(&fixture, 2);
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    assert_eq!(transport.calls().len(), 2, "exactly two calls");
+    let reacts = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::ThumbsUp,
+                }
+            )
+        })
+        .count();
+    assert_eq!(reacts, 1, "exactly one ThumbsUp reaction");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (i) 3 segments, script [Ok("a"), Throttled, Ok("b"), Ok("c")]: after the
+/// pause exactly 4 calls with the segments 1, 2, 2, 3, all with the same
+/// `udh_ref`, `message_ids` `["a", "b", "c"]`, Submitted; segment 1 is there
+/// exactly once.
+#[tokio::test]
+async fn throttled_multi_segment_resumes_at_the_same_segment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ok("a".to_owned()),
+        SubmitScript::Throttled,
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    advance_until_state(&fixture, id, OutboundState::Submitted, 11).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 4, "exactly four calls");
+    let segments: Vec<u32> = calls.iter().map(|call| call.sms.segment).collect();
+    assert_eq!(
+        segments,
+        vec![1_u32, 2_u32, 2_u32, 3_u32],
+        "segments 1, 2, 2, 3"
+    );
+    let udh_refs: Vec<Option<u16>> = calls_udh(&transport);
+    assert!(
+        udh_refs.iter().all(Option::is_some),
+        "the udh_ref is Some in every call"
+    );
+    assert!(
+        udh_refs.windows(2).all(|pair| {
+            assert!(pair.len() > 1);
+            pair[0] == pair[1]
+        }),
+        "every call carries the same udh_ref"
+    );
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.message_ids,
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+        "the message ids are recorded"
+    );
+    assert_eq!(
+        stored.state,
+        OutboundState::Submitted,
+        "the row is Submitted (state: {:?})",
+        stored.state
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (j) A Submitting row with `next_segment` 2, `concat_ref` 7, accepted
+/// `["a"]`, `not_before` in the past, transport Bound: the startup scan makes
+/// it Unknown with 0 calls and one Reply with the Retry button.
+#[tokio::test]
+async fn startup_scan_finishes_a_throttle_resume_row_as_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let mut record = outbound_row("hello", LINE_ID);
+    record.state = OutboundState::Submitting;
+    record.next_segment = Some(2_u16);
+    record.concat_ref = Some(7_u16);
+    record.accepted_ids = vec!["a".to_owned()];
+    record.not_before = Some(Timestamp::now());
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    assert_eq!(transport.calls().len(), 0, "no transport call");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let messenger_calls = fixture.messenger.calls();
+    let replies: Vec<&MessengerCall> = messenger_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        UNKNOWN_NOTICE,
+        "the reply must carry the Unknown notice"
+    );
+    let button = retry
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("the Retry button"));
+    assert_eq!(
+        button,
+        &RetryButton::for_outbound(id),
+        "the Retry button must target this row"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (m) Script [Ok("a"), Throttled], then `set_state(Disconnected)`;
+/// `advance(1801)` (the outbound TTL is 30 m): the row is Unknown with one
+/// Reply carrying the Retry button, not Expired; `set_state(Bound)`,
+/// `advance(60)`, 3 passes: still 2 calls.
+#[tokio::test]
+async fn throttle_watchdog_finishes_a_paused_row_as_unknown()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ok("a".to_owned()),
+        SubmitScript::Throttled,
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    for _ in 0..500 {
+        if transport.calls().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        transport.calls().len(),
+        2,
+        "two calls before the disconnect"
+    );
+    transport.set_state(TransportState::Disconnected);
+    advance(&fixture, 1801);
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Unknown,
+        "the row is Unknown, not Expired (state: {:?})",
+        stored.state
+    );
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    let messenger_calls = fixture.messenger.calls();
+    let replies: Vec<&MessengerCall> = messenger_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        UNKNOWN_NOTICE,
+        "the reply must carry the Unknown notice"
+    );
+    let button = retry
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("the Retry button"));
+    assert_eq!(
+        button,
+        &RetryButton::for_outbound(id),
+        "the Retry button must target this row"
+    );
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    advance(&fixture, 60);
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 2, "still exactly two calls");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// Not bound while sending, one segment, script [NotBound, Ok("x")]: the row
+/// is Pending again, after the pause Submitted, exactly 2 calls.
+#[tokio::test]
+async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::NotBound,
+        SubmitScript::Ok("x".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    for _ in 0..500 {
+        if !transport.calls().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        transport.calls().len(),
+        1,
+        "exactly one call after NotBound"
+    );
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Pending,
+        "the row is Pending after NotBound (state: {:?})",
+        stored.state
+    );
+    advance(&fixture, 11);
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    assert_eq!(transport.calls().len(), 2, "exactly two calls");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// Not bound while sending, 3 segments, script [Ok("a"), NotBound, Ok("b"),
+/// Ok("c")]: the segments 1, 2, 2, 3 with one reference, Submitted.
+#[tokio::test]
+async fn not_bound_multi_segment_resumes_at_the_same_segment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ok("a".to_owned()),
+        SubmitScript::NotBound,
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    advance_until_state(&fixture, id, OutboundState::Submitted, 11).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 4, "exactly four calls");
+    let segments: Vec<u32> = calls.iter().map(|call| call.sms.segment).collect();
+    assert_eq!(
+        segments,
+        vec![1_u32, 2_u32, 2_u32, 3_u32],
+        "segments 1, 2, 2, 3"
+    );
+    let udh_refs: Vec<Option<u16>> = calls_udh(&transport);
+    assert!(
+        udh_refs.iter().all(Option::is_some),
+        "the udh_ref is Some in every call"
+    );
+    assert!(
+        udh_refs.windows(2).all(|pair| {
+            assert!(pair.len() > 1);
+            pair[0] == pair[1]
+        }),
+        "every call carries the same udh_ref"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// The order in one line: two rows, script [Throttled, Ok("1"), Ok("2")],
+/// window 1: the calls belong to the rows first, first, second.
+#[tokio::test]
+async fn throttle_order_in_one_line_is_preserved() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new().with_window(1_u32);
+    let first = outbound_row("first", LINE_ID);
+    let first_id = first.id;
+    let _first = insert(&fixture, first).await;
+    let mut second = outbound_row("second", LINE_ID);
+    second.tg_message = 23;
+    let second_id = second.id;
+    let _second = insert(&fixture, second).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Throttled,
+        SubmitScript::Ok("1".to_owned()),
+        SubmitScript::Ok("2".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    advance_until_state(&fixture, first_id, OutboundState::Submitted, 11).await;
+    advance_until_state(&fixture, second_id, OutboundState::Submitted, 11).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 3, "exactly three calls");
+    let owners: Vec<Uuid> = calls.iter().map(|call| call.sms.outbound_id).collect();
+    assert_eq!(
+        owners,
+        vec![first_id, first_id, second_id],
+        "the calls belong to the rows first, first, second"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// A pause that is interrupted twice, script [Ok("a"), Throttled, Throttled,
+/// Ok("b"), Ok("c")]: the segments 1, 2, 2, 2, 3 and `message_ids`
+/// `["a", "b", "c"]`, Submitted.
+#[tokio::test]
+async fn throttle_paused_twice_resumes_at_the_same_segment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![
+        SubmitScript::Ok("a".to_owned()),
+        SubmitScript::Throttled,
+        SubmitScript::Throttled,
+        SubmitScript::Ok("b".to_owned()),
+        SubmitScript::Ok("c".to_owned()),
+    ]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    advance_until_state(&fixture, id, OutboundState::Submitted, 22).await;
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 5, "exactly five calls");
+    let segments: Vec<u32> = calls.iter().map(|call| call.sms.segment).collect();
+    assert_eq!(
+        segments,
+        vec![1_u32, 2_u32, 2_u32, 2_u32, 3_u32],
+        "segments 1, 2, 2, 2, 3"
+    );
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.message_ids,
+        vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+        "the message ids are recorded"
+    );
+    assert_eq!(
+        stored.state,
+        OutboundState::Submitted,
+        "the row is Submitted (state: {:?})",
+        stored.state
     );
     cancel.cancel();
     drop(pipeline);

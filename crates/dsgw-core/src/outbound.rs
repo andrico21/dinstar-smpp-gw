@@ -91,6 +91,17 @@ pub struct OutboundPipeline<T> {
     line_pause: Mutex<HashMap<String, Timestamp>>,
 }
 
+/// The parsed, validated context of one outbound row, shared by the fresh
+/// and the resumed send paths (plan §R7.1).
+struct SendContext {
+    /// The SIM line.
+    line_id: LineId,
+    /// The destination number.
+    destination: MsisdnE164,
+    /// The number of segments the text plans into.
+    total: u32,
+}
+
 /// Removes the row from [`OutboundPipeline::active`] when the send task ends.
 struct ActiveGuard<T> {
     /// The pipeline.
@@ -258,14 +269,12 @@ where
             self.transport.state(),
             TransportState::Bound { tlvs_allowed: _ }
         ) {
+            self.throttle_watchdog(cancel).await;
             return;
         }
         tracing::trace!(count = rows.len(), "outbound: pass");
         for record in rows {
             if expired.contains(&record.id) {
-                continue;
-            }
-            if record.next_segment.is_some() {
                 continue;
             }
             if !self.claim(&record) {
@@ -281,6 +290,52 @@ where
                 task.send_message(record, task_cancel).await;
                 drop(guard);
             });
+        }
+    }
+
+    /// The throttle watchdog (plan §R7.1): while the transport is NOT bound,
+    /// every Submitting row whose throttle pause started before
+    /// `now - outbound_pending_ttl` and that is not active becomes Unknown
+    /// with the Retry reply (never Expired).
+    async fn throttle_watchdog(&self, cancel: &CancellationToken) {
+        let now = self.time.now();
+        let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
+        let older_than = now.checked_sub(ttl).unwrap_or(now);
+        let listed = self
+            .store
+            .send(StoreCommand::ListThrottleResumeOlderThan { older_than })
+            .await;
+        let rows = match listed {
+            Ok(CommandResult::SubmittingRows(rows)) => rows,
+            Ok(_) => Vec::new(),
+            Err(err) => {
+                tracing::error!(%err, "outbound: throttle watchdog list failed");
+                return;
+            }
+        };
+        for record in rows {
+            if cancel.is_cancelled() {
+                return;
+            }
+            if self
+                .active
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&record.id)
+            {
+                continue;
+            }
+            let verdict = Verdict {
+                to: OutboundState::Unknown,
+                outcome: SubmitOutcome::Unknown,
+                accepted: u32::try_from(record.accepted_ids.len()).unwrap_or(u32::MAX),
+                total: u32::try_from(record.accepted_ids.len()).unwrap_or(u32::MAX),
+                status: None,
+                notice: Some(UNKNOWN_NOTICE.to_owned()),
+            };
+            let _result = self
+                .finish(&record, OutboundState::Submitting, verdict)
+                .await;
         }
     }
 
@@ -398,6 +453,16 @@ where
                 return;
             }
         };
+        let context = SendContext {
+            line_id,
+            destination,
+            total: transmissions,
+        };
+        if let Some(next_segment) = record.next_segment {
+            self.resume_message(&record, context, next_segment, cancel)
+                .await;
+            return;
+        }
         let reference = match self.udh_reference().await {
             Ok(reference) => reference,
             Err(err) => {
@@ -428,15 +493,57 @@ where
             }
             return;
         }
-        self.send_segments(
-            &record,
-            line_id,
-            destination,
-            transmissions,
-            reference,
-            cancel,
-        )
-        .await;
+        self.send_segments(&record, &context, reference, 1_u32, Vec::new(), cancel)
+            .await;
+    }
+
+    /// Resumes a throttled row at segment `next_segment` (plan §R7.1):
+    /// `ResumeSubmit`, then the same send loop with the row's reference and
+    /// accepted ids. `total` is recomputed; a `next_segment` of 0 or above
+    /// `total` finishes the row from Submitting to Unknown.
+    async fn resume_message(
+        self: Arc<Self>,
+        record: &OutboundRecord,
+        context: SendContext,
+        next_segment: u16,
+        cancel: CancellationToken,
+    ) {
+        let id = record.id;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let answer = self.store.send(StoreCommand::ResumeSubmit { id }).await;
+        if !matches!(
+            answer,
+            Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+        ) {
+            if let Err(err) = answer {
+                tracing::error!(%id, %err, "outbound: resume submit failed");
+                let now = self.time.now();
+                let until = now.checked_add(Duration::from_secs(5)).unwrap_or(now);
+                self.pause_line(record.line.as_str(), until);
+            }
+            return;
+        }
+        let start = u32::from(next_segment);
+        if start == 0_u32 || start > context.total {
+            let verdict = Verdict {
+                to: OutboundState::Unknown,
+                outcome: SubmitOutcome::Unknown,
+                accepted: u32::try_from(record.accepted_ids.len()).unwrap_or(u32::MAX),
+                total: context.total,
+                status: None,
+                notice: Some(UNKNOWN_NOTICE.to_owned()),
+            };
+            let _result = self
+                .finish(record, OutboundState::Submitting, verdict)
+                .await;
+            return;
+        }
+        let reference = record.concat_ref;
+        let accepted_ids = record.accepted_ids.clone();
+        self.send_segments(record, &context, reference, start, accepted_ids, cancel)
+            .await;
     }
 
     /// Takes the next concatenation reference for the line (plan §R7.1):
@@ -470,26 +577,29 @@ where
     }
 
     /// Sends every segment of `record` in order with one reference
-    /// (plan §R7.1): no segment follows an unclear answer.
+    /// (plan §R7.1): no segment follows an unclear answer. A definite
+    /// `Throttled` or `NotBound` answer pauses the row at the current
+    /// segment instead of finishing it.
     async fn send_segments(
         &self,
         record: &OutboundRecord,
-        line_id: LineId,
-        destination: MsisdnE164,
-        total: u32,
+        context: &SendContext,
         reference: Option<u16>,
+        start_segment: u32,
+        mut accepted_ids: Vec<String>,
         cancel: CancellationToken,
     ) {
         let id = record.id;
-        let mut segment = 1_u32;
+        let total = context.total;
+        let mut segment = start_segment;
         loop {
             if cancel.is_cancelled() {
                 return;
             }
             let sms = OutboundSms {
                 outbound_id: id,
-                line: line_id.clone(),
-                destination: destination.clone(),
+                line: context.line_id.clone(),
+                destination: context.destination.clone(),
                 text: SmsText::new(record.text.clone()),
                 segment,
                 segments_total: total,
@@ -498,18 +608,20 @@ where
             let receipt = self.transport.submit(sms).await;
             match receipt {
                 Ok(accepted_receipt) => {
+                    let message_id = accepted_receipt.message_id.clone();
                     let recorded = self
                         .store
                         .send(StoreCommand::RecordMessageIds {
                             id,
                             segment: u16::try_from(segment).unwrap_or(u16::MAX),
-                            message_id: accepted_receipt.message_id,
+                            message_id,
                         })
                         .await;
                     if !matches!(recorded, Ok(CommandResult::RecordMessageIds)) {
                         tracing::error!(%id, "outbound: record message ids failed");
                         return;
                     }
+                    accepted_ids.push(accepted_receipt.message_id);
                     if segment == total {
                         self.submit_finished(record, total).await;
                         return;
@@ -517,28 +629,23 @@ where
                     segment = segment.saturating_add(1_u32);
                 }
                 Err(SubmitError::Rejected(status)) => {
-                    let notice = if segment == 1_u32 {
-                        format!("Not sent: rejected by the gateway ({status:#010x})")
-                    } else {
-                        let accepted = segment.saturating_sub(1_u32);
-                        format!(
-                            "Partially sent: {accepted}/{total} segments accepted, then rejected ({status:#010x})"
-                        )
-                    };
-                    let verdict = Verdict {
-                        to: OutboundState::Rejected,
-                        outcome: SubmitOutcome::Rejected,
-                        accepted: segment.saturating_sub(1_u32),
-                        total,
-                        status: Some(status),
-                        notice: Some(notice),
-                    };
-                    let _result = self
-                        .finish(record, OutboundState::Submitting, verdict)
-                        .await;
+                    self.rejected_segment(record, segment, total, status).await;
                     return;
                 }
-                Err(SubmitError::Ambiguous(_) | SubmitError::Throttled | SubmitError::NotBound) => {
+                Err(SubmitError::Throttled | SubmitError::NotBound) => {
+                    let throttled = matches!(receipt, Err(SubmitError::Throttled));
+                    self.throttle_pause(
+                        record,
+                        reference,
+                        segment,
+                        &accepted_ids,
+                        total,
+                        throttled,
+                    )
+                    .await;
+                    return;
+                }
+                Err(SubmitError::Ambiguous(_)) => {
                     let accepted = segment.saturating_sub(1_u32);
                     let verdict = Verdict {
                         to: OutboundState::Unknown,
@@ -554,6 +661,99 @@ where
                     return;
                 }
             }
+        }
+    }
+
+    /// Finishes `record` as Rejected after a definite reject at `segment`
+    /// (plan §R7.1).
+    async fn rejected_segment(
+        &self,
+        record: &OutboundRecord,
+        segment: u32,
+        total: u32,
+        status: u32,
+    ) {
+        let notice = if segment == 1_u32 {
+            format!("Not sent: rejected by the gateway ({status:#010x})")
+        } else {
+            let accepted = segment.saturating_sub(1_u32);
+            format!(
+                "Partially sent: {accepted}/{total} segments accepted, then rejected ({status:#010x})"
+            )
+        };
+        let verdict = Verdict {
+            to: OutboundState::Rejected,
+            outcome: SubmitOutcome::Rejected,
+            accepted: segment.saturating_sub(1_u32),
+            total,
+            status: Some(status),
+            notice: Some(notice),
+        };
+        let _result = self
+            .finish(record, OutboundState::Submitting, verdict)
+            .await;
+    }
+
+    /// Pauses `record` at `segment` after a definite `Throttled` or
+    /// `NotBound` answer (plan §R7.1): the first segment goes back to
+    /// Pending with a backoff, a later segment persists a throttle resume.
+    async fn throttle_pause(
+        &self,
+        record: &OutboundRecord,
+        reference: Option<u16>,
+        segment: u32,
+        accepted_ids: &[String],
+        total: u32,
+        throttled: bool,
+    ) {
+        let id = record.id;
+        let now = self.time.now();
+        let until = now
+            .checked_add(Duration::from_secs(
+                self.config.gateway.throttle_pause.as_secs(),
+            ))
+            .unwrap_or(now);
+        if segment == 1_u32 {
+            let answer = self
+                .store
+                .send(StoreCommand::PendingBackoff {
+                    id,
+                    not_before: until,
+                })
+                .await;
+            if let Err(err) = answer {
+                tracing::error!(%id, %err, "outbound: pending backoff failed");
+            }
+        } else if let Some(pause_reference) = reference {
+            let next = u16::try_from(segment).unwrap_or(u16::MAX);
+            let answer = self
+                .store
+                .send(StoreCommand::PersistThrottleResume {
+                    id,
+                    accepted_ids: accepted_ids.to_vec(),
+                    next_segment: next,
+                    reference: pause_reference,
+                    pause_started_at: now,
+                    not_before: until,
+                })
+                .await;
+            if let Err(err) = answer {
+                tracing::error!(%id, %err, "outbound: persist throttle resume failed");
+            }
+        } else {
+            tracing::debug!(%id, "outbound: throttle pause without a reference");
+        }
+        self.pause_line(record.line.as_str(), until);
+        if throttled {
+            audit_submit_result(
+                id,
+                record.line.as_str(),
+                record.destination.as_str(),
+                SubmitOutcome::Throttled,
+                segment.saturating_sub(1_u32),
+                total,
+                None,
+            );
         }
     }
 
