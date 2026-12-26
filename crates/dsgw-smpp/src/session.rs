@@ -255,6 +255,12 @@ struct SessionShared {
     auto_version: AtomicU32,
     /// The number of the current connection, 0 before the first one.
     connection: AtomicU64,
+    /// The reconnect backoff counter (§R4.8): 0 connects at once (only
+    /// the very first time), 1 waits `reconnect_min`, and so on. A
+    /// successful bind stores 0; the connection loop raises it to at
+    /// least 1 before the next backoff, so a gateway that binds and
+    /// closes at once is not hit in a tight loop.
+    attempt: AtomicU32,
 }
 
 impl SessionShared {
@@ -539,6 +545,7 @@ impl Session {
             line: config.line.clone(),
             auto_version: AtomicU32::new(u32::from(config.interface_version)),
             connection: AtomicU64::new(0),
+            attempt: AtomicU32::new(0),
         });
         let handle = SessionHandle {
             shared: Arc::clone(&shared),
@@ -641,6 +648,64 @@ enum ConnectionOutcome {
     Dropped,
     /// A peer lied about `command_length` (§R4.5, S5 section 5.2.11).
     InvalidLength,
+}
+
+/// The outcome of one connect attempt (plan §R4.8).
+#[derive(Debug)]
+enum ConnectOutcome {
+    /// The connect produced a stream.
+    Stream(BoxedStream),
+    /// The session is stopping during the connect: end as during the
+    /// backoff.
+    Stopped,
+    /// The connect failed or timed out: like a failed connect.
+    IoError,
+}
+
+/// Connects with `bind_timeout` and the cancel token (plan §R4.8): a
+/// cancel stops as during the backoff, a timeout or a failed connect is
+/// an `IoError`.
+async fn connect_with_timeout(
+    shared: &SessionShared,
+    connector: &dyn Connector,
+    config: &SessionConfig,
+    cancel: &CancellationToken,
+) -> ConnectOutcome {
+    let connected = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            // The session is stopping during the connect: end as
+            // during the backoff (plan §R4.8).
+            shared.set_state(SessionState::Disconnected);
+            shared
+                .emit(SessionEvent::Disconnected {
+                    reason: DisconnectReason::Stopped,
+                })
+                .await;
+            return ConnectOutcome::Stopped;
+        }
+        connected = timeout(config.timers.bind_timeout, connector.connect()) => connected,
+    };
+    let Ok(stream) = connected else {
+        // The connect failed or timed out: like a failed connect.
+        shared.set_state(SessionState::Disconnected);
+        shared
+            .emit(SessionEvent::Disconnected {
+                reason: DisconnectReason::IoError,
+            })
+            .await;
+        return ConnectOutcome::IoError;
+    };
+    let Ok(streamed) = stream else {
+        shared.set_state(SessionState::Disconnected);
+        shared
+            .emit(SessionEvent::Disconnected {
+                reason: DisconnectReason::IoError,
+            })
+            .await;
+        return ConnectOutcome::IoError;
+    };
+    ConnectOutcome::Stream(streamed)
 }
 
 /// The graceful stop (plan §R4.8): stop accepting submits, wait up to
@@ -776,10 +841,16 @@ async fn reader_loop(
     mut submit_rx: mpsc::Receiver<SubmitRequest>,
     mut writer_rx: mpsc::Receiver<Outbound>,
 ) {
-    let mut attempt: u32 = 0;
     // The backoff future is pinned outside of the loop: during the backoff
-    // the queued submits are refused at once (plan §R4.8).
-    let mut backoff = Box::pin(reconnect_backoff(attempt, &config, jitter.as_ref()));
+    // the queued submits are refused at once (plan §R4.8). It is built
+    // from the shared counter: a successful bind resets it to 0 (§R4.8),
+    // so the future is created AFTER `connection_loop` returned, when the
+    // counter is known.
+    let mut backoff = Box::pin(reconnect_backoff(
+        shared.attempt.load(Ordering::Relaxed),
+        &config,
+        jitter.as_ref(),
+    ));
     // Whether the backoff arm was already polled: once the channel is
     // closed the arm is never polled again (it would spin).
     let mut backoff_done = false;
@@ -807,18 +878,25 @@ async fn reader_loop(
                 continue;
             }
             () = &mut backoff => {
-                attempt = attempt.saturating_add(1);
-                backoff = Box::pin(reconnect_backoff(attempt, &config, jitter.as_ref()));
+                // One more connection: the counter grows per connection
+                // (plan §R4.8). The backoff future is rebuilt AFTER
+                // `connection_loop` returned, when the counter is known.
+                let _previous = shared
+                    .attempt
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |attempt| {
+                        Some(attempt.saturating_add(1))
+                    });
             }
         }
         shared.set_state(SessionState::Connecting);
-        let Ok(stream) = connector.connect().await else {
-            shared.set_state(SessionState::Disconnected);
-            shared
-                .emit(SessionEvent::Disconnected {
-                    reason: DisconnectReason::IoError,
-                })
-                .await;
+        let connect_outcome =
+            connect_with_timeout(&shared, connector.as_ref(), &config, &cancel).await;
+        let ConnectOutcome::Stream(stream) = connect_outcome else {
+            match connect_outcome {
+                ConnectOutcome::Stopped => break,
+                ConnectOutcome::IoError => continue,
+                ConnectOutcome::Stream(_stream) => {}
+            }
             continue;
         };
         let outcome = connection_loop(
@@ -861,6 +939,18 @@ async fn reader_loop(
                     .await;
             }
         }
+        // The backoff counter is known only now (§R4.8): a successful
+        // bind stored 0, so the next reconnect waits `reconnect_min`
+        // (the first reconnect after a bound connection), and a second
+        // failure in a row waits twice that. The counter is at least 1
+        // before the next backoff: a gateway that binds and closes at
+        // once is not hit in a tight loop.
+        let _previous = shared.attempt.fetch_max(1, Ordering::Relaxed);
+        backoff = Box::pin(reconnect_backoff(
+            shared.attempt.load(Ordering::Relaxed),
+            &config,
+            jitter.as_ref(),
+        ));
     }
 }
 
@@ -912,13 +1002,27 @@ async fn connection_loop(
             return ConnectionOutcome::Dropped;
         }
     }
-    let bind_response = match framed.next().await {
-        Some(Ok(command)) => command,
-        Some(Err(_decode_error)) => {
+    // The bind response wait (§R4.1, §R4.8): a cancel stops without an
+    // unbind (nothing was bound), an elapsed timeout drops the connection.
+    let bind_wait = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return ConnectionOutcome::Stopped,
+        response = timeout(config.timers.bind_timeout, framed.next()) => response,
+    };
+    let bind_response = match bind_wait {
+        Ok(Some(Ok(command))) => command,
+        Ok(Some(Err(_decode_error))) => {
             // The peer lied about lengths: close and reconnect (§R4.5).
             return ConnectionOutcome::InvalidLength;
         }
-        None => {
+        Ok(None) => {
+            // The connection closed before the bind response: the auto
+            // mode falls back to 0x34 too (§R4.1).
+            remember_fallback(shared, config, bind_version);
+            return ConnectionOutcome::Dropped;
+        }
+        Err(_elapsed) => {
+            // The bind response did not arrive within `bind_timeout`.
             return ConnectionOutcome::Dropped;
         }
     };
@@ -926,6 +1030,8 @@ async fn connection_loop(
         // The bind failed: close, back off, rebind with the fallback.
         return ConnectionOutcome::Dropped;
     };
+    // The backoff counter starts again after a successful bind (§R4.8).
+    shared.attempt.store(0, Ordering::Relaxed);
     refuse_queued(submit_rx);
     shared.set_state(SessionState::Bound {
         tlvs_allowed: negotiated.tlvs_allowed,
@@ -1183,11 +1289,7 @@ fn negotiate_bind(
     let status = response.header.command_status;
     if status != CommandStatus::Known(KnownStatus::EsmeRok) {
         // A non-ESME_ROK status: the auto mode rebinds with 0x34 (§R4.1).
-        if config.auto_version && bind_version == AUTO_VERSION {
-            shared
-                .auto_version
-                .store(u32::from(AUTO_FALLBACK_VERSION), Ordering::Relaxed);
-        }
+        remember_fallback(shared, config, bind_version);
         return None;
     }
     // The bind response carries a `BindResponse` body whatever the bind
@@ -1211,6 +1313,17 @@ fn negotiate_bind(
         version: negotiated_version,
         tlvs_allowed,
     })
+}
+
+/// Remembers the §R4.1 fallback: an auto bind that failed (a non-`ESME_ROK`
+/// status or a connection close before the bind response) rebinds with
+/// 0x34 for the process lifetime.
+fn remember_fallback(shared: &SessionShared, config: &SessionConfig, bind_version: u8) {
+    if config.auto_version && bind_version == AUTO_VERSION {
+        shared
+            .auto_version
+            .store(u32::from(AUTO_FALLBACK_VERSION), Ordering::Relaxed);
+    }
 }
 
 /// Dispatches one inbound PDU (plan §R4.8).

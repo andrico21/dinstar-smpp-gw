@@ -1208,9 +1208,14 @@ async fn submit_with_tlv_without_negotiation_is_refused() -> Result<(), Box<dyn 
 }
 
 /// Scenario 3: idle 30 s -> `enquire_link` sent; the connection drops ->
-/// reconnect with the equal-jitter backoff: with a `JitterSource` fixed at
-/// its maximum the first reconnect happens exactly 500 ms later and the
-/// second exactly 1 s later (paused time, `reconnect_min` 500 ms,
+/// reconnect with the equal-jitter backoff (§R4.8): the backoff counter
+/// resets after a successful bind, so the first reconnect after a bound
+/// connection waits `reconnect_min` (500 ms, half 250 ms), a second
+/// consecutive bind failure waits twice that (1 s, half 500 ms), a third
+/// waits 2 s (half 1000 ms), and a fourth reconnect after another bound
+/// connection waits `reconnect_min` again (half 250 ms). With a
+/// `JitterSource` fixed at its maximum the recorded halves are exactly
+/// [250, 500, 1000, 250] (paused time, `reconnect_min` 500 ms,
 /// `reconnect_max` 10 s).
 #[tokio::test(start_paused = true)]
 async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>> {
@@ -1228,13 +1233,27 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
             ScriptStep::DropConnection,
             ScriptStep::ExpectBind {
                 version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
                 respond_status: KnownStatus::EsmeRok,
                 system_id: Bytes::from_static(b"mc"),
                 tlvs: Vec::new(),
             },
             ScriptStep::DropConnection,
             ScriptStep::ExpectBind {
-                version: 0x50_u8,
+                version: 0x34_u8,
                 respond_status: KnownStatus::EsmeRok,
                 system_id: Bytes::from_static(b"mc"),
                 tlvs: Vec::new(),
@@ -1246,19 +1265,19 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
     );
     // The jitter assertion runs BEFORE `serve()`: serving advances the
     // paused time, the session keeps reconnecting and more jitter calls
-    // land. The first two reconnects wait 500 ms (half 250 ms) and 1 s
-    // (half 500 ms) (plan §R4.8, equal jitter). The 3rd connection's bind
-    // is the 4th PDU; waiting for it makes the jitter assertion
-    // deterministic: the 3rd reconnect's jitter call (1000) lands before
-    // the 3rd bind, so the recorded calls are exactly [250, 500, 1000].
-    wait_received(&fake, 4).await?;
+    // land. The 5th connection's bind is the 6th PDU; waiting for it
+    // makes the jitter assertion deterministic: the 4th reconnect's
+    // jitter call (250) lands before the 5th bind, so the recorded calls
+    // START with [250, 500, 1000, 250] (plan §R4.8, equal jitter, the
+    // counter resets after a successful bind). A later reconnect of the
+    // 5th connection may append more calls.
+    wait_received(&fake, 6).await?;
     let calls = jitter.calls.try_lock().unwrap_or_else(|_poison| {
         panic!("the jitter calls are readable");
     });
-    assert_eq!(
-        calls.as_slice(),
-        &[250_u64, 500_u64, 1000_u64],
-        "the backoff halves are 250 ms, 500 ms then 1000 ms: {calls:?}"
+    assert!(
+        calls.starts_with(&[250_u64, 500_u64, 1000_u64, 250_u64]),
+        "the backoff halves start with 250 ms, 500 ms, 1000 ms then 250 ms: {calls:?}"
     );
     drop(calls);
     // Drop the handle so the fake's task terminates: the connector's
@@ -1276,6 +1295,215 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
         CommandId::Known(KnownCommand::EnquireLink),
         "the second PDU is an enquire_link"
     );
+    Ok(())
+}
+
+/// Pins the bind timeout (plan §R4.8): the server half of the first
+/// connection stays alive and never answers the bind; the session's
+/// `bind_timeout` (2 s) drops the connection and the reconnect binds on
+/// the second stream, whose `Bound` event arrives exactly 2500 ms after
+/// the spawn (paused time, `reconnect_min` 500 ms, `MaxJitter`).
+#[tokio::test(start_paused = true)]
+async fn bind_timeout_reconnects() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = fast_config();
+    config.timers.bind_timeout = Duration::from_secs(2);
+    config.timers.reconnect_min = Duration::from_millis(500);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The first server half stays alive and never serves the bind: the
+    // session's `bind_timeout` (2 s) drops the connection.
+    let mut server1 = HandServer { stream: server1 };
+    // The second connection binds: the `Bound` event arrives exactly 2500
+    // ms after the spawn (2 s bind timeout + 500 ms reconnect backoff).
+    let spawned = Instant::now();
+    // The first server reads the bind and never answers it: the session's
+    // `bind_timeout` (2 s) drops the connection.
+    let bind = server1.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the second bind carries 0x50"
+    );
+    // The first server half stays alive and never answers: the session's
+    // `bind_timeout` (2 s) drops the connection and the reconnect binds on
+    // the second stream. The `Bound` event arrives exactly 2500 ms after
+    // the spawn (2 s bind timeout + 500 ms reconnect backoff).
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let elapsed = Instant::now()
+        .checked_duration_since(spawned)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        elapsed,
+        Duration::from_millis(2500),
+        "the Bound event arrives exactly 2500 ms after the spawn: {elapsed:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins the §R4.1 fallback after a close before the bind response: the
+/// first server reads the bind (its version is 0x50) and is dropped
+/// without answering; the second connection's bind carries 0x34 and the
+/// `Bound` event has version 0x34.
+#[tokio::test(start_paused = true)]
+async fn close_before_bind_resp_falls_back() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(fast_config(), &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The first server reads the bind and is dropped: the connection
+    // closes before the bind response.
+    let mut server1 = HandServer { stream: server1 };
+    let first = server1.read().await?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    drop(server1);
+    // The second connection's bind carries 0x34 (the fallback).
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x34_u8,
+        "the second bind carries 0x34"
+    );
+    // The first connection's `Disconnected { Closed }` event arrives
+    // before the second connection's `Bound` event: skip it.
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x34_u8, "the negotiated version is 0x34");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins the cancel during the bind (plan §R4.8): the server reads the bind
+/// and does not answer; the cancel stops the session with
+/// `Disconnected { reason: Stopped }` (no unbind: nothing was bound), the
+/// event channel then gives nothing within 60 s or closes, and exactly 1
+/// connect was counted.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_bind_stops() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The server reads the bind and does not answer: the session waits for
+    // the bind response.
+    let mut server = HandServer { stream: server };
+    let bind = server.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    // The cancel: the session stops without an unbind (nothing was bound).
+    cancel.cancel();
+    let event = timeout(TEST_TIMEOUT, events.recv())
+        .await?
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let SessionEvent::Disconnected { reason } = event else {
+        panic!("the event is Disconnected: {event:?}");
+    };
+    assert_eq!(
+        reason,
+        crate::types::DisconnectReason::Stopped,
+        "the cancel stops the session"
+    );
+    // The event channel gives nothing within 60 s or is closed: the
+    // session is done.
+    let quiet = timeout(Duration::from_secs(60), events.recv()).await;
+    assert!(
+        matches!(quiet, Ok(None) | Err(_)),
+        "the event channel is quiet or closed: {quiet:?}"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "exactly 1 connect was counted"
+    );
+    drop(handle);
     Ok(())
 }
 
