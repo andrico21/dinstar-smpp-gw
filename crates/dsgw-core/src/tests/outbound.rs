@@ -1,5 +1,6 @@
 //! Outbound pipeline tests (todo 29): the startup scan finishes Submitting
-//! rows as Unknown with one owner message, and nothing is submitted yet.
+//! rows as Unknown with one owner message, and one segment is submitted only
+//! after a Transitioned `BeginSubmit`.
 
 use std::{
     pin::Pin,
@@ -16,15 +17,17 @@ use dsgw_store::{
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _};
-use tokio::task::JoinHandle;
+use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture};
 use crate::{
-    fakes::{FakeMessenger, FakeTransport, MessengerCall},
+    config::LineId,
+    fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::StorePort,
     messenger::{Reaction, RetryButton},
+    model::{MsisdnE164, OutboundSms, TransportState},
     outbound::OutboundPipeline,
 };
 
@@ -117,11 +120,14 @@ fn start(
 ) -> JoinHandle<()> {
     let config = Arc::new(fixture.config.clone());
     let messenger: Arc<FakeMessenger> = Arc::clone(&fixture.messenger);
+    let dlr_wake: crate::wake::DlrWake = (*fixture.dlr_wake).clone();
     let clock = Arc::clone(&fixture.clock);
     let dyn_clock: Arc<dyn dsgw_telegram::Clock> = clock;
     tokio::spawn(async move {
-        let _result =
-            OutboundPipeline::run(store, transport, messenger, config, dyn_clock, cancel).await;
+        let _result = OutboundPipeline::run(
+            store, transport, messenger, config, dlr_wake, dyn_clock, cancel,
+        )
+        .await;
     })
 }
 
@@ -216,7 +222,7 @@ impl StorePort for PassCounter {
 /// (c) A Submitting row in the store becomes Unknown with one React Thinking
 /// and one Reply with the Unknown notice and a Retry button for this id;
 /// 3 passes later still exactly one Reply and no transport call.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut record = outbound_row("hello", LINE_ID);
@@ -299,7 +305,7 @@ async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std
 
 /// (c2) Two Submitting rows, one with `next_segment = Some(2)`: both become
 /// Unknown with one Reply each, no transport call.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn startup_scan_finishes_every_submitting_row() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut first = outbound_row("first", LINE_ID);
@@ -344,7 +350,7 @@ async fn startup_scan_finishes_every_submitting_row() -> Result<(), Box<dyn std:
 }
 
 /// A Pending row stays Pending for 3 passes and no transport call is made.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("pending", LINE_ID);
@@ -365,6 +371,161 @@ async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>
         "a Pending row stays Pending"
     );
     assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a) One segment, Bound, script Ok("m-1"): the row becomes Submitted with
+/// `message_ids` `["m-1"]`, exactly one call with segment 1 of 1 and
+/// `udh_ref` None, one ThumbsUp reaction and no Reply; the DLR wake fires
+/// once and 3 more passes still leave exactly one call.
+#[tokio::test]
+async fn one_segment_is_submitted_once() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ok("m-1".to_owned())]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.message_ids,
+        vec!["m-1".to_owned()],
+        "the message id is recorded"
+    );
+    let calls = transport.calls();
+    assert_eq!(calls.len(), 1, "exactly one submit");
+    let expected = OutboundSms {
+        outbound_id: id,
+        line: LINE_ID
+            .parse::<LineId>()
+            .unwrap_or_else(|_err| unreachable!()),
+        destination: MsisdnE164::parse(DEST_NUMBER).unwrap_or_else(|_err| unreachable!()),
+        text: dsgw_sms::SmsText::new("hello"),
+        segment: 1_u32,
+        segments_total: 1_u32,
+        udh_ref: None,
+    };
+    let first = calls.first().unwrap_or_else(|| unreachable!("the call"));
+    assert_eq!(first.sms, expected, "the submitted segment");
+    let reacts = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::ThumbsUp,
+                }
+            )
+        })
+        .count();
+    assert_eq!(reacts, 1, "exactly one ThumbsUp reaction");
+    let replies = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .count();
+    assert_eq!(replies, 0, "no Reply");
+    timeout(Duration::from_secs(1), fixture.dlr_wake.notified()).await?;
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (a4) A row with the line "gone": Rejected, 0 calls and one Reply
+/// "Not sent: this line is not configured any more".
+#[tokio::test]
+async fn missing_line_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", "gone");
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Rejected).await;
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    let calls = fixture.messenger.calls();
+    let replies = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .count();
+    assert_eq!(replies, 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry: _,
+    } = calls
+        .iter()
+        .find(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .unwrap_or_else(|| unreachable!("the call is a Reply"))
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        "Not sent: this line is not configured any more",
+        "the reply must carry the refusal notice"
+    );
     cancel.cancel();
     drop(pipeline);
     Ok(())

@@ -5,7 +5,10 @@
 
 use alloc::sync::Arc;
 use core::{fmt, time::Duration};
-use std::sync::{Mutex, PoisonError};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, PoisonError},
+};
 
 use dsgw_sms::{ConcatMode, ConcatRef, Encoding, Segment, SegmentError, SmsText, plan_segments};
 use dsgw_store::{
@@ -14,16 +17,21 @@ use dsgw_store::{
 };
 use dsgw_telegram::Clock;
 use jiff::Timestamp;
-use tokio::time::sleep;
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::{
     audit::{SubmitOutcome, audit_submit_result},
-    config::{Dc0Alphabet, GatewayConfig, LongMessageMode, ValidConfig},
+    config::{Dc0Alphabet, GatewayConfig, LineId, LongMessageMode, ValidConfig},
     inbound::{StorePort, TimeSource},
     messenger::{Messenger, Reaction, RetryButton},
-    model::{Line, MsisdnE164, TransportState},
+    model::{Line, MsisdnE164, OutboundSms, SubmitError, SubmitReceipt, TransportState},
     transport::DeviceTransport,
+    wake::DlrWake,
 };
 
 /// The outbound pipeline errors (plan §R7.1).
@@ -37,6 +45,9 @@ pub enum OutboundError {
 
 /// The outbound pipeline tick interval (§R7.1).
 const OUTBOUND_TICK: Duration = Duration::from_millis(100);
+
+/// The notice of an Unknown row (plan §R7.1).
+const UNKNOWN_NOTICE: &str = "Outcome unknown: the gateway connection was lost before it confirmed. The recipient may already have received it.";
 
 /// The outcome of one outbound submit, carried from the submit to the
 /// finish (plan §R7.1).
@@ -64,15 +75,34 @@ pub struct OutboundPipeline<T> {
     /// The messenger.
     messenger: Arc<dyn Messenger>,
     /// The validated configuration.
-    #[expect(
-        dead_code,
-        reason = "the submit body lands in todo 30; the field is read there"
-    )]
     config: Arc<ValidConfig>,
+    /// The DLR wake-up (plan §R19).
+    dlr_wake: DlrWake,
     /// The shared time source.
     time: TimeSource,
     /// The last `ListOutbound` failure that was logged (at most once per minute).
     last_store_error_log: Mutex<Option<Timestamp>>,
+    /// The rows a send task works on, mapped to their line.
+    active: Mutex<HashMap<Uuid, String>>,
+}
+
+/// Removes the row from [`OutboundPipeline::active`] when the send task ends.
+struct ActiveGuard<T> {
+    /// The pipeline.
+    pipeline: Arc<OutboundPipeline<T>>,
+    /// The row id.
+    id: Uuid,
+}
+
+impl<T> Drop for ActiveGuard<T> {
+    fn drop(&mut self) {
+        let mut active = self
+            .pipeline
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _removed = active.remove(&self.id);
+    }
 }
 
 impl<T> fmt::Debug for OutboundPipeline<T> {
@@ -97,17 +127,20 @@ where
         transport: Arc<T>,
         messenger: Arc<dyn Messenger>,
         config: Arc<ValidConfig>,
+        dlr_wake: DlrWake,
         clock: Arc<dyn Clock>,
         cancel: CancellationToken,
     ) -> Result<(), OutboundError> {
-        let pipeline = Self {
+        let pipeline = Arc::new(Self {
             store,
             transport,
             messenger,
             config,
+            dlr_wake,
             time: TimeSource::new(clock),
             last_store_error_log: Mutex::new(None),
-        };
+            active: Mutex::new(HashMap::new()),
+        });
         let _scanned = pipeline.startup_scan(cancel.clone()).await;
         pipeline.run_loop(cancel).await
     }
@@ -142,10 +175,7 @@ where
                     accepted: u32::try_from(record.message_ids.len()).unwrap_or(u32::MAX),
                     total: u32::try_from(record.message_ids.len()).unwrap_or(u32::MAX),
                     status: None,
-                    notice: Some(
-                        "Outcome unknown: the gateway connection was lost before it confirmed. The recipient may already have received it."
-                            .to_owned(),
-                    ),
+                    notice: Some(UNKNOWN_NOTICE.to_owned()),
                 };
                 let finished = self
                     .finish(&record, OutboundState::Submitting, verdict)
@@ -171,20 +201,25 @@ where
     /// # Errors
     ///
     /// Propagates the store errors.
-    async fn run_loop(&self, cancel: CancellationToken) -> Result<(), OutboundError> {
+    async fn run_loop(self: &Arc<Self>, cancel: CancellationToken) -> Result<(), OutboundError> {
+        let mut tasks: JoinSet<()> = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 () = sleep(OUTBOUND_TICK) => {}
             }
-            self.pass().await;
+            self.pass(&mut tasks, &cancel).await;
         }
+        let grace = Duration::from_secs(self.config.gateway.shutdown_grace.as_secs());
+        let _grace = timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+        tasks.abort_all();
         Ok(())
     }
 
     /// One outbound pass (plan §R7.1).
-    async fn pass(&self) {
+    async fn pass(self: &Arc<Self>, tasks: &mut JoinSet<()>, cancel: &CancellationToken) {
+        while tasks.try_join_next().is_some() {}
         let now = self.time.now();
         let listed = self.store.send(StoreCommand::ListOutbound { now }).await;
         let rows = match listed {
@@ -219,6 +254,194 @@ where
             return;
         }
         tracing::trace!(count = rows.len(), "outbound: pass");
+        for record in rows {
+            if record.next_segment.is_some() {
+                continue;
+            }
+            if !self.claim(&record) {
+                continue;
+            }
+            let guard = ActiveGuard {
+                pipeline: Arc::clone(self),
+                id: record.id,
+            };
+            let task = Arc::clone(self);
+            let task_cancel = cancel.clone();
+            let _handle = tasks.spawn(async move {
+                task.send_message(record, task_cancel).await;
+                drop(guard);
+            });
+        }
+    }
+
+    /// Claims `record` for a send task: `false` when the row is already
+    /// active or its line already fills the window.
+    fn claim(&self, record: &OutboundRecord) -> bool {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.contains_key(&record.id) {
+            return false;
+        }
+        let window = self.config.gateway.window.max(1_u32);
+        let on_line = active
+            .values()
+            .filter(|line| line.as_str() == record.line)
+            .count();
+        if u32::try_from(on_line).unwrap_or(u32::MAX) >= window {
+            return false;
+        }
+        let _inserted = active.insert(record.id, record.line.clone());
+        true
+    }
+
+    /// Sends one segment of `record` (plan §R7.1).
+    async fn send_message(self: Arc<Self>, record: OutboundRecord, cancel: CancellationToken) {
+        let line_id = match record.line.parse::<LineId>() {
+            Ok(line_id) => line_id,
+            Err(_parse_error) => {
+                self.refuse(&record, "Not sent: this line is not configured any more")
+                    .await;
+                return;
+            }
+        };
+        if self.config.line(&line_id).is_none() {
+            self.refuse(&record, "Not sent: this line is not configured any more")
+                .await;
+            return;
+        }
+        let destination = match MsisdnE164::parse(record.destination.as_str()) {
+            Ok(destination) => destination,
+            Err(_parse_error) => {
+                self.refuse(&record, "Not sent: the number is not valid")
+                    .await;
+                return;
+            }
+        };
+        let transmissions = match transmission_count(&self.config, record.text.as_str()) {
+            Ok(transmissions) => transmissions,
+            Err(_segment_error) => {
+                self.refuse(&record, "Not sent: the text cannot be sent as an SMS")
+                    .await;
+                return;
+            }
+        };
+        if transmissions > 1_u32 {
+            // the next step sends several segments
+            return;
+        }
+        if cancel.is_cancelled() {
+            return;
+        }
+        let id = record.id;
+        let answer = self
+            .store
+            .send(StoreCommand::BeginSubmit {
+                id,
+                reference: None,
+            })
+            .await;
+        if !matches!(
+            answer,
+            Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+        ) {
+            if let Err(err) = answer {
+                tracing::error!(%id, %err, "outbound: begin submit failed");
+            }
+            return;
+        }
+        let sms = OutboundSms {
+            outbound_id: id,
+            line: line_id,
+            destination,
+            text: SmsText::new(record.text.clone()),
+            segment: 1_u32,
+            segments_total: 1_u32,
+            udh_ref: None,
+        };
+        let receipt = self.transport.submit(sms).await;
+        self.after_submit(&record, receipt).await;
+    }
+
+    /// Records the submit result of one segment and finishes the row
+    /// (plan §R7.1).
+    async fn after_submit(
+        &self,
+        record: &OutboundRecord,
+        answer: Result<SubmitReceipt, SubmitError>,
+    ) {
+        let id = record.id;
+        match answer {
+            Ok(receipt) => {
+                let recorded = self
+                    .store
+                    .send(StoreCommand::RecordMessageIds {
+                        id,
+                        segment: 1_u16,
+                        message_id: receipt.message_id,
+                    })
+                    .await;
+                if !matches!(recorded, Ok(CommandResult::RecordMessageIds)) {
+                    tracing::error!(%id, "outbound: record message ids failed");
+                    return;
+                }
+                let verdict = Verdict {
+                    to: OutboundState::Submitted,
+                    outcome: SubmitOutcome::Submitted,
+                    accepted: 1_u32,
+                    total: 1_u32,
+                    status: None,
+                    notice: None,
+                };
+                let finished = self
+                    .finish(record, OutboundState::Submitting, verdict)
+                    .await;
+                match finished {
+                    Ok(true) => self.dlr_wake.notify_one(),
+                    Ok(false) => {}
+                    Err(err) => tracing::error!(%id, %err, "outbound: finish failed"),
+                }
+            }
+            Err(SubmitError::Rejected(status)) => {
+                let verdict = Verdict {
+                    to: OutboundState::Rejected,
+                    outcome: SubmitOutcome::Rejected,
+                    accepted: 0_u32,
+                    total: 1_u32,
+                    status: Some(status),
+                    notice: Some(format!(
+                        "Not sent: rejected by the gateway ({status:#010x})"
+                    )),
+                };
+                let _result = self
+                    .finish(record, OutboundState::Submitting, verdict)
+                    .await;
+            }
+            Err(SubmitError::Ambiguous(_) | SubmitError::Throttled | SubmitError::NotBound) => {
+                let verdict = Verdict {
+                    to: OutboundState::Unknown,
+                    outcome: SubmitOutcome::Unknown,
+                    accepted: 0_u32,
+                    total: 1_u32,
+                    status: None,
+                    notice: Some(UNKNOWN_NOTICE.to_owned()),
+                };
+                let _result = self
+                    .finish(record, OutboundState::Submitting, verdict)
+                    .await;
+            }
+        }
+    }
+
+    /// Refuses `record` from Pending with `notice` (plan §R7.1).
+    async fn refuse(&self, record: &OutboundRecord, notice: &str) {
+        let verdict = Verdict {
+            to: OutboundState::Rejected,
+            outcome: SubmitOutcome::Rejected,
+            accepted: 0_u32,
+            total: 1_u32,
+            status: None,
+            notice: Some(notice.to_owned()),
+        };
+        let _result = self.finish(record, OutboundState::Pending, verdict).await;
     }
 
     /// Finishes one outbound row: transitions it and answers the owner
@@ -410,16 +633,12 @@ pub(crate) fn transmission_count(config: &ValidConfig, text: &str) -> Result<u32
 #[must_use]
 #[inline]
 #[expect(
-    clippy::absolute_paths,
-    reason = "test helpers keep fully-qualified paths for readability"
-)]
-#[expect(
     clippy::unreachable,
     reason = "test helpers reach an always-failing fallback; the macro is the panic"
 )]
-fn test_line_id() -> crate::config::LineId {
+fn test_line_id() -> LineId {
     "personal"
-        .parse::<crate::config::LineId>()
+        .parse::<LineId>()
         .unwrap_or_else(|_err| unreachable!())
 }
 
