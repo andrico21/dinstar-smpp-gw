@@ -5937,7 +5937,7 @@ type RowSummary<'row> = (&'row str, &'row str, InboundState, Option<(u32, u32)>)
 
 /// Pins the §R6.6 forum-mode header of a partial: `Received: <time>`, the
 /// `[segments missing: k/n]` line, an empty line and the joined text.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn pipeline_forum_partial_text_is_exact() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -5963,18 +5963,11 @@ async fn pipeline_forum_partial_text_is_exact() {
             .unwrap_or_else(|_| unreachable!());
     }
     let mut parts = Vec::new();
-    for _ in 0..100 {
+    for _ in 0..300 {
         parts = fixture.reassembly_parts().await;
         if parts.len() == 2 {
             break;
         }
-        // The pipeline and the store writer thread run in real time while
-        // the test clock is paused: a purely virtual sleep can complete
-        // before the parts are committed. Give them real time.
-        let _grace = tokio::task::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_millis(20));
-        })
-        .await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
@@ -5994,19 +5987,19 @@ async fn pipeline_forum_partial_text_is_exact() {
             ticker_port,
             ticker_time,
             Duration::from_secs(600),
-            Duration::from_secs(1),
+            Duration::from_millis(10),
             ticker_config,
             ticker_cancel_inner,
         )
         .await;
     });
     let mut rows = Vec::new();
-    for _ in 0..50 {
+    for _ in 0..300 {
         rows = fixture.inbound_rows().await;
         if rows.iter().any(|row| row.segments_missing.is_some()) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let partial_row = rows
         .iter()
@@ -6022,7 +6015,7 @@ async fn pipeline_forum_partial_text_is_exact() {
         "the missing marker must be 1/3"
     );
     let mut delivered = fixture.messenger.calls();
-    for _ in 0..100 {
+    for _ in 0..300 {
         if delivered.iter().any(|call| {
             matches!(
                 call,
@@ -6034,16 +6027,7 @@ async fn pipeline_forum_partial_text_is_exact() {
         }) {
             break;
         }
-        // The writer thread and the store's `spawn_blocking` reads run in
-        // real time while the test clock is paused: a purely virtual wait
-        // can complete before the worker's real store round-trips finish.
-        // Give them real time, and advance the virtual clock so the worker
-        // keeps ticking.
-        let _grace = tokio::task::spawn_blocking(|| {
-            std::thread::sleep(Duration::from_millis(20));
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
         delivered = fixture.messenger.calls();
     }
     let time = format_received(partial.created_at, &fixture.config.display_time_zone);
@@ -7307,11 +7291,9 @@ async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::
         inner: fixture.handle.clone(),
         sends: AtomicUsize::new(0),
     });
-    let counting_port: Arc<dyn StorePort> = Arc::new(CountingStore {
-        inner: fixture.handle.clone(),
-        sends: AtomicUsize::new(0),
-    });
-    let worker = fixture.worker_on(counting_port, cancel.clone());
+    let shared: Arc<CountingStore> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let worker = fixture.worker_on(port, cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     let held = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Held)
@@ -7324,6 +7306,7 @@ async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::
         "the row must be Held while the destination is paused"
     );
     let before = counting.sends.load(Ordering::SeqCst);
+    assert!(before >= 1, "the counter must see the worker: {before}");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after = counting.sends.load(Ordering::SeqCst);
     assert_eq!(
@@ -7384,17 +7367,15 @@ async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>
         inner: fixture.handle.clone(),
         sends: AtomicUsize::new(0),
     });
+    let shared: Arc<CountingStore> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
     let restart_cancel = CancellationToken::new();
-    let counting_port: Arc<dyn StorePort> = Arc::new(CountingStore {
-        inner: fixture.handle.clone(),
-        sends: AtomicUsize::new(0),
-    });
-    let restart_worker = fixture.worker_on(counting_port, restart_cancel.clone());
+    let restart_worker = fixture.worker_on(port, restart_cancel.clone());
     tokio::time::sleep(Duration::from_millis(200)).await;
     let sends = counting.sends.load(Ordering::SeqCst);
-    assert!(
-        sends <= 2,
-        "the restarted worker must send at most 2 commands, got {sends}"
+    assert_eq!(
+        sends, 2,
+        "the restarted worker must send exactly 2 commands (RecoverDelivering, ResolveConversation), got {sends}"
     );
     fixture.paused.resume(&paused_key);
     let rows = wait_rows(&fixture, |rows| {
@@ -7425,6 +7406,21 @@ async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>
     assert_eq!(
         delivered_user, OWNER,
         "the delivery must reach the conversation owner"
+    );
+    let answer = fixture
+        .handle
+        .send(StoreCommand::ResolveConversation {
+            line: LINE_ID.to_owned(),
+            remote: "56982337484".to_owned(),
+            owner: 999,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = answer else {
+        unreachable!("the answer must be a Conversation");
+    };
+    assert_eq!(
+        resolved.owner, OWNER,
+        "the stored conversation must be owned by the line owner"
     );
     restart_cancel.cancel();
     drop(restart_worker);
@@ -7470,6 +7466,21 @@ async fn stored_conversation_owner_is_the_line_owner() -> Result<(), Box<dyn cor
     assert_eq!(
         delivered_user, OWNER,
         "the conversation must be owned by the line owner, never 0"
+    );
+    let answer = fixture
+        .handle
+        .send(StoreCommand::ResolveConversation {
+            line: LINE_ID.to_owned(),
+            remote: "56982337484".to_owned(),
+            owner: 999,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = answer else {
+        unreachable!("the answer must be a Conversation");
+    };
+    assert_eq!(
+        resolved.owner, OWNER,
+        "the stored conversation must be owned by the line owner"
     );
     cancel.cancel();
     drop(pipeline);
