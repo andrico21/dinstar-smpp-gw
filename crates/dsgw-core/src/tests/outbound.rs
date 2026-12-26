@@ -74,7 +74,7 @@ fn outbound_row(text: &str, line: &str) -> OutboundRecord {
 
 /// Inserts one outbound row through `IngestUpdate` with `NewOutbound`; the
 /// `tg_message` blind index is unique per row (derived from the row id).
-async fn insert(fixture: &PipelineFixture, mut record: OutboundRecord) -> Uuid {
+pub(super) async fn insert(fixture: &PipelineFixture, mut record: OutboundRecord) -> Uuid {
     let id = record.id;
     let offset = i32::from_le_bytes(id.as_bytes()[..4].try_into().unwrap_or([0_u8; 4]));
     let tg_message = record
@@ -98,7 +98,7 @@ async fn insert(fixture: &PipelineFixture, mut record: OutboundRecord) -> Uuid {
 }
 
 /// Reads one outbound row from `OUTBOUND_TABLE` (like `inbound_rows`).
-async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundRecord> {
+pub(super) async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundRecord> {
     let db = Arc::clone(fixture.handle.db());
     let keyring = Arc::clone(fixture.handle.keyring());
     tokio::task::spawn_blocking(move || {

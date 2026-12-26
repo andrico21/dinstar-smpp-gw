@@ -16,6 +16,7 @@ pub use crate::{
         ValidConfig, api_base_url_is_https, dest_prefix_valid, forbidden_keys_in, is_forbidden_key,
         listen_port, validate,
     },
+    dlr::{DlrError, DlrProcessor},
     inbound::{
         Decoded, DeliveryWorker, InboundError, InboundPipeline, QuarantineReason, Routing,
         StorePort, TimeSource, backoff_duration, decode_user_data, quarantine_notice,

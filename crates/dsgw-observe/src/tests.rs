@@ -562,6 +562,7 @@ fn metrics_encode_every_family() -> Result<(), Box<dyn Error>> {
         "dsgw_destination_paused",
         "dsgw_inbound_backlog",
         "dsgw_inbound_backlog_full_total",
+        "dsgw_dlr_unmatched_total",
         "dsgw_tls_kx_completed_total",
         "dsgw_tls_pq_fallback_total",
         "dsgw_syslog_dropped_total",

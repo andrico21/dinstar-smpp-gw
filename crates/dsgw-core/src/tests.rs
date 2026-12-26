@@ -95,6 +95,7 @@ use crate::{
     wake::DlrWake,
 };
 
+mod dlr;
 mod outbound;
 
 /// The canonical example config path (plan §R12).

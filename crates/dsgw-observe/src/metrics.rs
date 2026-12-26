@@ -468,6 +468,8 @@ pub struct Metrics {
     inbound_backlog: Gauge<i64>,
     /// `dsgw_inbound_backlog_full_total`.
     inbound_backlog_full: Counter<u64>,
+    /// `dsgw_dlr_unmatched_total`.
+    dlr_unmatched: Counter<u64>,
     /// `dsgw_tls_kx_completed_total{endpoint,group}`.
     tls_kx_completed: Family<KxLabels, Counter<u64>>,
     /// `dsgw_tls_pq_fallback_total{endpoint}`.
@@ -495,6 +497,13 @@ where
     let family = Family::<S, Counter<u64>>::default();
     registry.register(name, help, family.clone());
     family
+}
+
+/// Registers one plain counter and returns its handle.
+fn register_counter(registry: &mut Registry, name: &str, help: &str) -> Counter<u64> {
+    let counter = Counter::<u64>::default();
+    registry.register(name, help, counter.clone());
+    counter
 }
 
 /// Registers one gauge family and returns its handle.
@@ -562,11 +571,15 @@ impl Metrics {
             "Current inbound backlog depth",
             inbound_backlog.clone(),
         );
-        let inbound_backlog_full = Counter::<u64>::default();
-        registry.register(
+        let inbound_backlog_full = register_counter(
+            &mut registry,
             "dsgw_inbound_backlog_full",
             "Inbound deliveries dropped because the backlog is full",
-            inbound_backlog_full.clone(),
+        );
+        let dlr_unmatched = register_counter(
+            &mut registry,
+            "dsgw_dlr_unmatched",
+            "Delivery receipts expired without a matching message",
         );
         let tls_kx_completed = register_counter_family(
             &mut registry,
@@ -578,11 +591,10 @@ impl Metrics {
             "dsgw_tls_pq_fallback",
             "TLS handshakes that fell back to the PQ-only policy, by endpoint",
         );
-        let syslog_dropped = Counter::<u64>::default();
-        registry.register(
+        let syslog_dropped = register_counter(
+            &mut registry,
             "dsgw_syslog_dropped",
             "Syslog messages dropped because the sender channel is full",
-            syslog_dropped.clone(),
         );
         let store_errors = register_counter_family(
             &mut registry,
@@ -608,6 +620,7 @@ impl Metrics {
             destination_paused,
             inbound_backlog,
             inbound_backlog_full,
+            dlr_unmatched,
             tls_kx_completed,
             tls_pq_fallback,
             syslog_dropped,
@@ -721,6 +734,12 @@ impl Metrics {
     #[inline]
     pub fn record_backlog_full(&self) {
         let _: u64 = self.inbound_backlog_full.inc();
+    }
+
+    /// Increments `dsgw_dlr_unmatched_total` by `count`.
+    #[inline]
+    pub fn record_dlr_unmatched(&self, count: u64) {
+        let _incremented: u64 = self.dlr_unmatched.inc_by(count);
     }
 
     /// Increments `dsgw_tls_kx_completed_total` for one endpoint.
