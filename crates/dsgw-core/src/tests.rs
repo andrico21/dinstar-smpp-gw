@@ -5948,6 +5948,13 @@ async fn pipeline_forum_partial_text_is_exact() {
         if parts.len() == 2 {
             break;
         }
+        // The pipeline and the store writer thread run in real time while
+        // the test clock is paused: a purely virtual sleep can complete
+        // before the parts are committed. Give them real time.
+        let _grace = tokio::task::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(20));
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
