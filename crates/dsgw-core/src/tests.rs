@@ -4650,13 +4650,13 @@ impl PipelineFixture {
         self.worker_on(store, cancel)
     }
 
-    /// Runs the inbound pipeline until `cancel`.
-    fn pipeline(
+    /// Runs the inbound pipeline on `store` until `cancel`.
+    fn pipeline_on(
         &self,
         events: mpsc::Receiver<TransportEvent>,
+        store: Arc<dyn StorePort>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        let store = self.port();
         let config = Arc::new(self.config.clone());
         let messenger = Arc::clone(&self.messenger);
         let paused: PausedDestinations = (*self.paused).clone();
@@ -4677,6 +4677,16 @@ impl PipelineFixture {
             )
             .await;
         })
+    }
+
+    /// Runs the inbound pipeline until `cancel`.
+    fn pipeline(
+        &self,
+        events: mpsc::Receiver<TransportEvent>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let store = self.port();
+        self.pipeline_on(events, store, cancel)
     }
 
     /// Reads every quarantine row.
@@ -6054,6 +6064,169 @@ async fn pipeline_concatenated_out_of_order() {
         rendered.contains("part1part2part3"),
         "the complete text must be delivered: {rendered}"
     );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// Pins that a repeated last part completes its group exactly once: the
+/// first `CommitReassembly` fails (no row, no delivery), the repeated part
+/// is a Duplicate and completes the group, and a third part changes
+/// nothing (one row, one delivery).
+#[tokio::test]
+async fn pipeline_repeated_last_part_completes_the_group() {
+    let fixture = PipelineFixture::new();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(|command| {
+        matches!(
+            command,
+            StoreCommand::CommitReassembly {
+                reference: _,
+                total: _,
+                expected_parts: _,
+                delivery: _,
+            }
+        )
+    });
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline_store = Arc::clone(&scripted);
+    let worker_store = Arc::clone(&scripted);
+    let pipeline = fixture.pipeline_on(events_rx, pipeline_store, cancel.clone());
+    let worker = fixture.worker_on(worker_store, cancel.clone());
+
+    // Part 1 of 2: stored as pending, no commit happens.
+    let mut first_part = udh8(0x2A_u8, 2_u8, 1_u8);
+    first_part.extend_from_slice(&gsm7("part1"));
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            &first_part,
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    // Part 2 of 2: the group is complete, the commit fails by the
+    // predicate, so no row and no delivery exist yet.
+    let mut last_part = udh8(0x2A_u8, 2_u8, 2_u8);
+    last_part.extend_from_slice(&gsm7("part2"));
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            &last_part,
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, <[InboundRecord]>::is_empty).await;
+    assert!(rows.is_empty(), "the failed commit leaves no row");
+    for _ in 0..1000 {
+        if scripted.failures_left() == 0_usize {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        scripted.failures_left(),
+        0_usize,
+        "the injected commit failure was used"
+    );
+    assert_eq!(deliver_count(&fixture), 0_usize, "no delivery yet");
+
+    // Part 2 again, unchanged: a Duplicate completes the group now.
+    events_tx
+        .send(deliver_event(deliver_command(
+            3_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            &last_part,
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let completed = wait_rows(&fixture, |inbound| {
+        inbound
+            .iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(completed.len(), 1, "one row must exist");
+    let calls = fixture.messenger.calls();
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    assert_eq!(delivers.len(), 1, "one delivery");
+    let MessengerCall::Deliver {
+        render,
+        destination: _,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    let rendered = render.text.expose_for_delivery();
+    assert!(
+        rendered.contains("part1part2"),
+        "the complete text must be delivered: {rendered}"
+    );
+
+    // Part 2 a third time: still one row and one delivery.
+    events_tx
+        .send(deliver_event(deliver_command(
+            4_u32,
+            b"56982337484",
+            b"00000000000",
+            0x40_u8,
+            0_u8,
+            &last_part,
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let still_one = wait_rows(&fixture, |inbound| {
+        inbound
+            .iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 1
+    })
+    .await;
+    assert_eq!(still_one.len(), 1, "still one row");
+    let third_calls = fixture.messenger.calls();
+    let still_delivers = third_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .count();
+    assert_eq!(still_delivers, 1, "still one delivery");
     cancel.cancel();
     drop(pipeline);
     drop(worker);

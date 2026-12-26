@@ -788,12 +788,12 @@ impl StoreWriter {
                     Err(err) => {
                         // A part that cannot be opened is skipped, not
                         // fatal: log it once per key, never on every call.
-                        let already_reported = self
+                        let first_report = self
                             .reported_parts
                             .lock()
                             .unwrap_or_else(|error| error.into_inner())
                             .insert(key.value().to_vec());
-                        if !already_reported {
+                        if first_report {
                             tracing::error!(%err, "store: reassembly skipped an unreadable part");
                         }
                         continue;

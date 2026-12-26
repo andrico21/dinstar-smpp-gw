@@ -689,6 +689,13 @@ impl InboundPipeline {
                     "inbound: duplicate within the dedup TTL",
                 );
                 ack.ok();
+                // A repeated last part whose group commit failed before is
+                // a Duplicate: finish the group here instead of waiting for
+                // the timeout ticker. `complete_reassembly` returns at once
+                // for a message without parts and for a group that is gone
+                // or incomplete, so a normal duplicate stays a duplicate.
+                self.complete_reassembly(&raw, line.as_ref(), received_at)
+                    .await;
             }
             Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
                 tracing::error!(
