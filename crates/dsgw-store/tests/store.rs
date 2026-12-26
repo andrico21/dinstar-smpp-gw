@@ -2844,12 +2844,11 @@ async fn lookup_finds_the_conversation() -> Result<(), Box<dyn Error>> {
     let mut record = fixture_outbound(second, OutboundState::Pending);
     record.destination = "380679999999".to_owned();
     ingest_outbound(&handle, record, 11_i64, 23_i64).await?;
-    let keyring = Arc::clone(handle.keyring());
     let conv_key = |line: &str, remote: &str| {
         let mut key = line.as_bytes().to_vec();
         key.push(0_u8);
         key.extend_from_slice(remote.as_bytes());
-        keyring.blind(b"conv", &key).to_vec()
+        key
     };
     map_message(&handle, 11_i64, 22_i64, conv_key("line-a", "380671234567")).await?;
     map_message(&handle, 11_i64, 23_i64, conv_key("line-a", "380679999999")).await?;

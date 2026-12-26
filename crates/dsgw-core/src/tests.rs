@@ -2823,12 +2823,13 @@ async fn fake_messenger_records_and_scripts() {
     let render = InboundRender {
         text: SmsText::new("hello"),
         topic_name: "test".to_owned(),
+        topic_id: None,
         segments_missing: None,
     };
     let result = messenger.deliver(destination, render).await;
     assert!(result.is_ok(), "deliver must succeed");
     let ids = result.unwrap_or_else(|_| unreachable!());
-    assert_eq!(ids.message_id, 7, "message id mismatch");
+    assert_eq!(ids.message_ids, vec![7], "message id mismatch");
     assert_eq!(messenger.calls().len(), 1, "one call must be recorded");
 }
 
@@ -5195,31 +5196,6 @@ impl PipelineFixture {
         .await
         .unwrap_or_else(|_| unreachable!())
     }
-
-    /// Whether a `MapTgTopic` mapped a topic onto the conversation.
-    async fn topic_mapped(&self, chat: i64, topic_id: i32) -> bool {
-        let db = Arc::clone(self.handle.db());
-        let keyring = Arc::clone(self.handle.keyring());
-        tokio::task::spawn_blocking(move || {
-            let txn = db
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .begin_read()
-                .unwrap_or_else(|_| unreachable!());
-            let table = txn
-                .open_table(dsgw_store::TG_TOPIC_MAP_TABLE)
-                .unwrap_or_else(|_| unreachable!());
-            let mut key = chat.to_le_bytes().to_vec();
-            key.extend_from_slice(&topic_id.to_le_bytes());
-            let blind = keyring.blind(b"tgtopic", &key);
-            table
-                .get(&blind[..])
-                .unwrap_or_else(|_| unreachable!())
-                .is_some()
-        })
-        .await
-        .unwrap_or_else(|_| unreachable!())
-    }
 }
 
 /// The `StorePort` adapter over a `StoreHandle`.
@@ -5328,6 +5304,11 @@ fn udh16(reference: u16, total: u8, sequence: u8) -> Vec<u8> {
 
 /// Builds a `TransportEvent::Deliver` from a `deliver_sm` command.
 fn deliver_event(command: Command) -> TransportEvent {
+    deliver_event_on(&line_id(), command)
+}
+
+/// Builds a `TransportEvent::Deliver` on `line` from a `deliver_sm` command.
+fn deliver_event_on(line: &LineId, command: Command) -> TransportEvent {
     let (status_tx, _status_rx) = mpsc::channel(4);
     let Pdu::DeliverSm(pdu) = command.pdu else {
         unreachable!("the command is a deliver_sm")
@@ -5335,7 +5316,7 @@ fn deliver_event(command: Command) -> TransportEvent {
     TransportEvent::Deliver {
         raw: Box::new(RawDeliver {
             pdu,
-            line: line_id(),
+            line: line.clone(),
         }),
         ack: AckHandle::new(status_tx),
     }
@@ -6057,11 +6038,23 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
         unreachable!("the call is an EnsureTopic");
     };
     assert_eq!(*chat, -100, "ensure_topic must use the forum chat");
-    // The topic is mapped onto the conversation.
-    let mapped = fixture.topic_mapped(-100, 0).await;
-    assert!(
-        mapped,
-        "MapTgTopic must map the topic onto the conversation"
+    // The topic is saved onto the conversation (`SetConversationTopic`).
+    let answer = fixture
+        .handle
+        .send(StoreCommand::ResolveConversation {
+            line: LINE_ID.to_owned(),
+            remote: "+56982337484".to_owned(),
+            owner: OWNER,
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let CommandResult::Conversation(resolved) = answer else {
+        unreachable!("the answer must be a Conversation");
+    };
+    assert_eq!(
+        resolved.topic_id,
+        Some(500),
+        "the conversation must carry the created topic"
     );
     cancel.cancel();
     drop(pipeline);
@@ -6184,6 +6177,264 @@ async fn pipeline_conversation_key_is_line_and_sender_forum() {
     cancel.cancel();
     drop(pipeline);
     drop(worker);
+}
+
+/// One forum topic per conversation: two SMS from number A and one from
+/// number B cause exactly two `ensure_topic` calls, and the renders carry
+/// the topics 500, 500 and 501.
+#[tokio::test]
+async fn one_topic_per_number() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello A1").await;
+    send_sms(&events_tx, 2_u32, "Hello A2").await;
+    send_sms_to(&events_tx, 3_u32, b"56982337499", b"00000000000", "Hello B").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 3
+    })
+    .await;
+    assert_eq!(rows.len(), 3, "three rows must exist");
+    assert_ensure_topic_count(&fixture, 2, "exactly two topics are created").await;
+    assert_eq!(
+        delivered_topic_ids(&fixture),
+        vec![Some(500), Some(500), Some(501)],
+        "the renders carry the conversation topics"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// The same sender on two lines of one owner in one shared forum chat:
+/// the conversations are (line, sender), so two topics are created.
+#[tokio::test]
+async fn two_lines_do_not_share_a_topic() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
+    fixture.config.lines.push(Line {
+        id: work_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: Some("79997654321".to_owned()),
+        routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
+        owner: owner_id(),
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+    });
+    fixture.config.destinations.push(Destination {
+        user: owner_id(),
+        line: work_line.clone(),
+        chat_id: -100,
+        mode: ChatMode::Forum,
+        default_for_chat: true,
+        allow_shared_chat: true,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    fixture.config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    fixture.config.lines[0].msisdn = Some("79991234567".to_owned());
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms_to(
+        &events_tx,
+        1_u32,
+        b"56982337484",
+        b"79991234567",
+        "on line A",
+    )
+    .await;
+    send_sms_to(
+        &events_tx,
+        2_u32,
+        b"56982337484",
+        b"79997654321",
+        "on line B",
+    )
+    .await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "two rows must exist");
+    assert_ensure_topic_count(&fixture, 2, "each line gets its own topic").await;
+    assert_eq!(
+        delivered_topic_ids(&fixture),
+        vec![Some(500), Some(501)],
+        "the two lines deliver into two topics"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// A conversation keeps its topic across a restart: a new worker on the
+/// same store delivers a further SMS from A without any `ensure_topic`.
+#[tokio::test]
+async fn topic_survives_a_restart() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_ensure_topic_count(&fixture, 1, "the first SMS creates the topic").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    // A new pipeline and worker on the same store: the conversation
+    // carries the topic.
+    let (restart_tx, restart_rx) = mpsc::channel(16);
+    let restart_cancel = CancellationToken::new();
+    let restart_pipeline = fixture.pipeline(restart_rx, restart_cancel.clone());
+    let restart_worker = fixture.worker(restart_cancel.clone());
+    send_sms_to(
+        &restart_tx,
+        2_u32,
+        b"56982337484",
+        b"00000000000",
+        "Hello again 2",
+    )
+    .await;
+    let delivered = wait_rows(&fixture, |found| {
+        found
+            .iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(delivered.len(), 2, "two rows must exist");
+    assert_ensure_topic_count(&fixture, 1, "the restarted worker creates no topic").await;
+    assert_eq!(
+        delivered_topic_ids(&fixture),
+        vec![Some(500), Some(500)],
+        "the further SMS goes into the stored topic"
+    );
+    restart_cancel.cancel();
+    drop(restart_pipeline);
+    drop(restart_worker);
+}
+
+/// A deleted forum topic is created again: the first delivery fails with
+/// `TopicGone`, the conversation forgets the topic, and after the backoff
+/// the SMS is delivered into a new topic (501). One more SMS from A goes
+/// into 501 without another `ensure_topic`.
+#[tokio::test]
+async fn deleted_topic_is_created_again() {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.destinations[0].mode = ChatMode::Forum;
+    fixture.config.destinations[0].chat_id = -100;
+    fixture
+        .messenger
+        .script(vec![DeliverScript::TopicGone, DeliverScript::Ok(7)]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    assert_deliver_count(&fixture, 1, "the first delivery fails").await;
+    wait_for_retry_time(&fixture).await;
+    advance(&fixture, 2);
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the SMS is delivered after the backoff"
+    );
+    assert_ensure_topic_count(&fixture, 2, "the topic is created twice").await;
+    // The second SMS from A goes into the new topic without another call.
+    send_sms(&events_tx, 2_u32, "Hello again").await;
+    let delivered = wait_rows(&fixture, |found| {
+        found
+            .iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(delivered.len(), 2, "two rows must exist");
+    assert_ensure_topic_count(&fixture, 2, "no further topic is created").await;
+    assert_eq!(
+        delivered_topic_ids(&fixture),
+        vec![Some(500), Some(501), Some(501)],
+        "the SMS is delivered into the new topic 501"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// Every Telegram message of an SMS is mapped: `OkMany([11, 12, 13])`
+/// makes `LookupTgMessage` find the conversation for 11, 12 and 13.
+#[tokio::test]
+async fn every_chunk_is_mapped() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    fixture
+        .messenger
+        .script(vec![DeliverScript::OkMany(vec![11, 12, 13])]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].tg_ids,
+        vec![11_i64, 12_i64, 13_i64],
+        "every message id is stored on the row"
+    );
+    for msg_id in [11_i64, 12_i64, 13_i64] {
+        let answer = fixture
+            .handle
+            .send(StoreCommand::LookupTgMessage { chat: 0, msg_id })
+            .await?;
+        let CommandResult::Lookup(found) = answer else {
+            unreachable!("the answer must be a Lookup");
+        };
+        let record = found.ok_or("every message id must map the conversation")?;
+        assert_eq!(
+            record.remote, "+56982337484",
+            "message {msg_id} must lead back to the number"
+        );
+        assert_eq!(
+            record.line, LINE_ID,
+            "message {msg_id} must lead back to the line"
+        );
+    }
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
 }
 
 /// A long message arrives with `sm_length = 0` and the body in a
@@ -7420,6 +7671,48 @@ async fn assert_deliver_count(fixture: &PipelineFixture, count: usize, reason: &
     assert_eq!(deliver_count(fixture), count, "{reason}");
 }
 
+/// The number of `ensure_topic` calls so far.
+fn ensure_topic_count(fixture: &PipelineFixture) -> usize {
+    fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, MessengerCall::EnsureTopic { chat: _, name: _ }))
+        .count()
+}
+
+/// Waits for `count` `ensure_topic` calls, then lets the worker run some
+/// more passes, so an early or extra call is caught too.
+async fn assert_ensure_topic_count(fixture: &PipelineFixture, count: usize, reason: &str) {
+    for _ in 0..1000 {
+        if ensure_topic_count(fixture) >= count {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(ensure_topic_count(fixture), count, "{reason}");
+}
+
+/// The `topic_id` of every `deliver` call, in call order.
+fn delivered_topic_ids(fixture: &PipelineFixture) -> Vec<Option<i32>> {
+    fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter_map(|call| {
+            let MessengerCall::Deliver {
+                destination: _,
+                render,
+            } = call
+            else {
+                return None;
+            };
+            Some(render.topic_id)
+        })
+        .collect()
+}
+
 /// Moves the fake clock forward.
 fn advance(fixture: &PipelineFixture, secs: u64) {
     let now = fixture.clock.now();
@@ -7454,6 +7747,28 @@ async fn send_sms(events_tx: &mpsc::Sender<TransportEvent>, sequence: u32, text:
             sequence,
             b"56982337484",
             b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7(text).as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+}
+
+/// Sends one GSM 7-bit SMS from `source` to `destination` into the pipeline.
+async fn send_sms_to(
+    events_tx: &mpsc::Sender<TransportEvent>,
+    sequence: u32,
+    source: &[u8],
+    destination: &[u8],
+    text: &str,
+) {
+    events_tx
+        .send(deliver_event(deliver_command(
+            sequence,
+            source,
+            destination,
             0_u8,
             0_u8,
             gsm7(text).as_slice(),

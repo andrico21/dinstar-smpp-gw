@@ -1485,12 +1485,9 @@ impl StoreWriter {
         conversation: &[u8],
     ) -> Result<CommandResult, StoreError> {
         let conversations = txn.open_table(CONVERSATIONS_TABLE)?;
-        let record = read_blind_record::<ConversationRecord>(
-            self,
-            &conversations,
-            "conversations",
-            conversation,
-        )?;
+        let blind = self.keyring.blind(DOMAIN_CONV, conversation);
+        let record =
+            read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?;
         Ok(CommandResult::Lookup(record))
     }
 

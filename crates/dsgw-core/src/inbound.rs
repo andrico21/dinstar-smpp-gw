@@ -1210,8 +1210,8 @@ fn encode_deliver_frame(pdu: &DeliverSm) -> Vec<u8> {
 enum PendingMark {
     /// The row must be marked `Delivered` and its body deleted.
     Delivered {
-        /// The Telegram message id.
-        message: i64,
+        /// The Telegram message ids.
+        messages: Vec<i64>,
         /// Whether the body must be deleted (history not opted in).
         delete_body: bool,
     },
@@ -1376,10 +1376,6 @@ impl DeliveryWorker {
 
     /// Delivers one inbound row.
     #[inline]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the row state machine is one straight-line sequence per state"
-    )]
     async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
         // A row whose delivered state the store could not save: the
         // message was answered already, `save_pending_marks` resends the
@@ -1406,6 +1402,17 @@ impl DeliveryWorker {
             }
         }
         let state = record.state;
+        self.deliver_row_state(id, record, state).await;
+    }
+
+    /// The row state machine of `deliver_row` (the `Delivered` and `Held`
+    /// rows, the retry backoff, the conversation, the forum topic and the
+    /// delivery).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the row state machine is one straight-line sequence per state"
+    )]
+    async fn deliver_row_state(&self, id: Uuid, record: &InboundRecord, state: InboundState) {
         if state == InboundState::Delivered {
             return;
         }
@@ -1552,6 +1559,7 @@ impl DeliveryWorker {
         };
         let owner = resolved.owner;
         let history_opt_in = resolved.history_opt_in;
+        let topic_id = resolved.topic_id;
         let Routing::Deliver {
             destination,
             owner: _owner,
@@ -1599,14 +1607,22 @@ impl DeliveryWorker {
             return;
         }
         // Render (§R6.6, §R5.7).
-        let render = self.render(record, &line, destination.mode);
-        // Forum: ensure the topic first (§R6.6).
-        if destination.mode == ChatMode::Forum
-            && !self
-                .ensure_forum_topic(id, &line, &destination, &render, record)
-                .await
-        {
-            return;
+        let mut render = self.render(record, &line, destination.mode);
+        // Forum: one topic per conversation (§R6.6). The conversation
+        // record carries the topic; `None` means the topic must be
+        // created and saved onto the conversation before the delivery.
+        if destination.mode == ChatMode::Forum {
+            let topic = match topic_id {
+                Some(existing) => Some(existing),
+                None => {
+                    self.ensure_forum_topic(id, &line, &destination, &render, record)
+                        .await
+                }
+            };
+            match topic {
+                Some(created) => render.topic_id = Some(created),
+                None => return,
+            }
         }
         // Deliver only after the store has confirmed `Delivering`: a
         // `Conflict` means another worker owns the row, an error means the
@@ -1634,8 +1650,11 @@ impl DeliveryWorker {
             .await;
     }
 
-    /// Ensures the forum topic of `destination` (§R6.6). Returns `false`
-    /// when the topic could not be created (the row is retried).
+    /// Ensures the forum topic of `destination` (§R6.6): creates the topic
+    /// and saves it onto the conversation in one store command. Returns
+    /// the topic id, or `None` when the topic could not be created or the
+    /// conversation could not be saved (the row is retried; the next try
+    /// creates one more topic, but the SMS is not lost in an unknown one).
     async fn ensure_forum_topic(
         &self,
         id: Uuid,
@@ -1643,22 +1662,28 @@ impl DeliveryWorker {
         destination: &Destination,
         render: &InboundRender,
         record: &InboundRecord,
-    ) -> bool {
+    ) -> Option<i32> {
         match self
             .messenger
             .ensure_topic(destination.chat_id, render.topic_name.clone())
             .await
         {
             Ok(topic) => {
-                let _map = self
+                let set = self
                     .store
-                    .send(StoreCommand::MapTgTopic {
+                    .send(StoreCommand::SetConversationTopic {
+                        line: record.line.clone(),
+                        remote: record.source.clone(),
                         chat: destination.chat_id,
-                        topic_id: topic.get(),
-                        conversation: conversation_key(&record.line, &record.source),
+                        topic_id: Some(topic.get()),
                     })
                     .await;
-                true
+                if set.is_err() {
+                    tracing::error!(%id, "inbound: the conversation topic could not be saved");
+                    self.mark_stored_with_backoff(id, line, false).await;
+                    return None;
+                }
+                Some(topic.get())
             }
             Err(err) => {
                 let permanent = matches!(err, DeliverError::Permanent(_));
@@ -1669,7 +1694,7 @@ impl DeliveryWorker {
                     "inbound: ensure_topic failed, will retry",
                 );
                 self.mark_stored_with_backoff(id, line, permanent).await;
-                false
+                None
             }
         }
     }
@@ -1690,23 +1715,30 @@ impl DeliveryWorker {
             .await
         {
             Ok(ids) => {
-                // The mapping is stored BEFORE the row is Delivered: a crash
-                // in between would lose the mapping, so a reply could never
-                // find its number. If the map fails, log it (id only) and
-                // still mark the row Delivered, or the SMS would be
-                // delivered twice.
-                let map_result = self
-                    .store
-                    .send(StoreCommand::MapTgMessage {
-                        chat: ids.chat_id,
-                        msg_id: i64::from(ids.message_id),
-                        conversation: conversation_key(&record.line, &record.source),
-                    })
-                    .await;
-                if map_result.is_err() {
-                    tracing::error!(%id, "inbound: tg message map failed");
+                // Every Telegram message of the SMS is mapped BEFORE the
+                // row is Delivered: a crash in between would lose the
+                // mapping, so a reply could never find its number. If a
+                // map fails, log it (id only) and still mark the row
+                // Delivered, or the SMS would be delivered twice.
+                let conversation = conversation_key(&record.line, &record.source);
+                for message_id in &ids.message_ids {
+                    let map_result = self
+                        .store
+                        .send(StoreCommand::MapTgMessage {
+                            chat: ids.chat_id,
+                            msg_id: i64::from(*message_id),
+                            conversation: conversation.clone(),
+                        })
+                        .await;
+                    if map_result.is_err() {
+                        tracing::error!(%id, "inbound: tg message map failed");
+                    }
                 }
-                let message = i64::from(ids.message_id);
+                let messages: Vec<i64> = ids
+                    .message_ids
+                    .iter()
+                    .map(|message_id| i64::from(*message_id))
+                    .collect();
                 let delete_body = !history_opt_in;
                 let mark_result = self
                     .store
@@ -1715,7 +1747,7 @@ impl DeliveryWorker {
                         from: vec![InboundState::Delivering],
                         to: InboundState::Delivered,
                         retry_at: None,
-                        tg_ids: vec![message],
+                        tg_ids: messages.clone(),
                         delete_body,
                     })
                     .await;
@@ -1733,7 +1765,7 @@ impl DeliveryWorker {
                     // The store could not save the delivered state.
                     _ => {
                         unsaved = Some(PendingMark::Delivered {
-                            message,
+                            messages,
                             delete_body,
                         });
                     }
@@ -1753,6 +1785,19 @@ impl DeliveryWorker {
                     .remove(&id);
             }
             Err(err) => {
+                // The forum topic was deleted: forget it on the
+                // conversation, the next try creates a new one.
+                if err == DeliverError::TopicGone {
+                    let _set = self
+                        .store
+                        .send(StoreCommand::SetConversationTopic {
+                            line: record.line.clone(),
+                            remote: record.source.clone(),
+                            chat: destination.chat_id,
+                            topic_id: None,
+                        })
+                        .await;
+                }
                 // Never wait here: the row carries its retry time, and the
                 // loop goes on with the other rows (§R7.3, test (h)). The
                 // error detail is not logged: it may carry a request URL.
@@ -1821,14 +1866,14 @@ impl DeliveryWorker {
         for (id, mark) in entries {
             let command = match mark {
                 PendingMark::Delivered {
-                    message,
+                    messages,
                     delete_body,
                 } => StoreCommand::MarkInbound {
                     id,
                     from: vec![InboundState::Delivering],
                     to: InboundState::Delivered,
                     retry_at: None,
-                    tg_ids: vec![message],
+                    tg_ids: messages,
                     delete_body,
                 },
                 PendingMark::Stored { retry_at } => StoreCommand::MarkInbound {
@@ -1953,6 +1998,7 @@ impl DeliveryWorker {
         InboundRender {
             text: SmsText::new(text),
             topic_name,
+            topic_id: None,
             segments_missing: record.segments_missing,
         }
     }

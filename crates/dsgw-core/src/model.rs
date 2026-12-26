@@ -142,18 +142,20 @@ pub struct InboundRender {
     pub text: SmsText,
     /// The forum topic name (`<full number or sender>`, at most 128 chars).
     pub topic_name: String,
+    /// The forum topic id the message is delivered into (§R6.6).
+    pub topic_id: Option<i32>,
     /// The number of missing segments, when the message is partial.
     pub segments_missing: Option<(u32, u32)>,
 }
 
 /// The Telegram message ids returned for a delivered inbound SMS.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DeliveryIds {
     /// The chat the message was delivered to.
     pub chat_id: i64,
-    /// The delivered message id.
-    pub message_id: i32,
+    /// The delivered message ids.
+    pub message_ids: Vec<i32>,
 }
 
 /// An outbound SMS request handed to a [`crate::transport::DeviceTransport`].
@@ -308,6 +310,9 @@ pub enum DeliverError {
     /// A permanent Telegram error.
     #[error("permanent Telegram error: {0}")]
     Permanent(String),
+    /// The forum topic does not exist any more.
+    #[error("the forum topic does not exist any more")]
+    TopicGone,
 }
 
 /// The E.164 destination of an outbound SMS (plan §R6.4).

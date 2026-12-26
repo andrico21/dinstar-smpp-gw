@@ -98,10 +98,14 @@ pub enum SubmitScript {
 pub enum DeliverScript {
     /// Deliver with `message_id`.
     Ok(i32),
+    /// Deliver with every id of `message_ids`.
+    OkMany(Vec<i32>),
     /// A retryable error.
     Retryable(String),
     /// A permanent error.
     Permanent(String),
+    /// The forum topic does not exist any more.
+    TopicGone,
     /// Stay in flight until the test releases it (deferred).
     Deferred,
 }
@@ -384,6 +388,8 @@ pub struct FakeMessenger {
     deferred: Mutex<Vec<oneshot::Sender<Result<DeliveryIds, DeliverError>>>>,
     /// The next topic id handed out by `ensure_topic`.
     topics: Mutex<i32>,
+    /// The scripted topic ids (FIFO; the last repeats).
+    topic_scripts: Mutex<Vec<i32>>,
 }
 
 impl FakeMessenger {
@@ -395,8 +401,16 @@ impl FakeMessenger {
             calls: Mutex::new(Vec::new()),
             scripts: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
-            topics: Mutex::new(0),
+            topics: Mutex::new(500),
+            topic_scripts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Scripts the topic ids handed out by `ensure_topic` (FIFO; the last
+    /// script repeats).
+    #[inline]
+    pub fn script_topics(&self, scripts: Vec<i32>) {
+        lock(&self.topic_scripts).extend(scripts);
     }
 
     /// Scripts the next `deliver` responses (FIFO; the last script repeats).
@@ -454,10 +468,15 @@ impl Messenger for FakeMessenger {
             match script {
                 DeliverScript::Ok(message_id) => Ok(DeliveryIds {
                     chat_id: 0,
-                    message_id,
+                    message_ids: vec![message_id],
+                }),
+                DeliverScript::OkMany(message_ids) => Ok(DeliveryIds {
+                    chat_id: 0,
+                    message_ids,
                 }),
                 DeliverScript::Retryable(detail) => Err(DeliverError::Retryable(detail)),
                 DeliverScript::Permanent(detail) => Err(DeliverError::Permanent(detail)),
+                DeliverScript::TopicGone => Err(DeliverError::TopicGone),
                 DeliverScript::Deferred => {
                     let (sender, receiver) = oneshot::channel();
                     lock(&messenger.deferred).push(sender);
@@ -517,10 +536,21 @@ impl Messenger for FakeMessenger {
         name: String,
     ) -> Pin<Box<dyn Future<Output = Result<TopicId, DeliverError>> + Send + '_>> {
         lock(&self.calls).push(MessengerCall::EnsureTopic { chat, name });
-        let mut topics = lock(&self.topics);
-        let taken = *topics;
-        *topics = taken.saturating_add(1);
-        drop(topics);
+        let taken = {
+            let mut scripts = lock(&self.topic_scripts);
+            if scripts.len() > 1 {
+                scripts.remove(0)
+            } else {
+                let scripted = scripts.first().copied();
+                drop(scripts);
+                scripted.unwrap_or_else(|| {
+                    let mut topics = lock(&self.topics);
+                    let taken = *topics;
+                    *topics = taken.saturating_add(1);
+                    taken
+                })
+            }
+        };
         Box::pin(async move { Ok(TopicId::new(taken)) })
     }
 
