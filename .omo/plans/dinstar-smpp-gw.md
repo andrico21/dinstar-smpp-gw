@@ -1812,7 +1812,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): durable inbound pipeline with dedup, reassembly and isolated delivery
   Recommended task executor category: unspecified-high.
 
-- [ ] 29. Outbound pipeline with at-most-once semantics (`dsgw-core/src/outbound.rs`)
+- [x] 29. Outbound pipeline with at-most-once semantics (`dsgw-core/src/outbound.rs`)
   What to do / Must NOT do:
   - TDD. `OutboundPipeline::run(store, transport, messenger, config_view, dlr_wake: DlrWake, clock, cancel)`:
     - **Startup:** `startup_scan_submitting()` -> each row to Unknown, plus a reaction and the Retry reply (§R6.7).
