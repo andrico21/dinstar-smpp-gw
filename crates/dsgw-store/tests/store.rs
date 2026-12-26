@@ -67,13 +67,13 @@ extern crate alloc;
 
 use dsgw_smpp_codec::decode_pdu;
 use dsgw_store::{
-    ApplyOutcome, Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
-    HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
-    InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
-    OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE,
-    RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION,
-    SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
-    TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome, open_envelope_for_test,
+    ApplyOutcome, Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome,
+    DeliverRequest, Envelope, HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE,
+    INBOUND_TABLE, InboundRecord, InboundState, IngestAction, IngestOutcome, KeyRing, META_TABLE,
+    NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE,
+    REASSEMBLY_TABLE, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest,
+    SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy,
+    SweepReport, TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -444,7 +444,10 @@ async fn rotation_keeps_old_rows_readable() -> Result<(), Box<dyn Error>> {
             tg_replies: Vec::new(),
         })
         .await?;
-    assert!(matches!(result, CommandResult::IngestUpdate));
+    assert!(
+        matches!(result, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {result:?}"
+    );
     drop(handle);
     drop(store);
     let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid2_first)?))?;
@@ -478,7 +481,13 @@ async fn ingest_update_dedups_and_advances_offset() -> Result<(), Box<dyn Error>
                 tg_replies: Vec::new(),
             })
             .await?;
-        assert!(matches!(result, CommandResult::IngestUpdate));
+        assert!(
+            matches!(
+                result,
+                CommandResult::IngestUpdate(IngestOutcome::Inserted | IngestOutcome::Duplicate)
+            ),
+            "got {result:?}"
+        );
     }
     let rows = count_rows(&handle, "outbound").await?;
     assert_eq!(rows, 1_u64, "the blind index must dedup the row");
@@ -504,7 +513,10 @@ async fn retry_cas_transitions_once() -> Result<(), Box<dyn Error>> {
             tg_replies: Vec::new(),
         })
         .await?;
-    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {ingest:?}"
+    );
     let (first, second) = tokio::join!(
         handle.send(StoreCommand::Transition {
             id,
@@ -836,7 +848,10 @@ async fn raw_scan_finds_no_plaintext() -> Result<(), Box<dyn Error>> {
             tg_replies: Vec::new(),
         })
         .await?;
-    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {ingest:?}"
+    );
     let delivery = fixture_delivery(Timestamp::from_second(1_700_000_000_i64)?)?;
     let deliver = handle
         .send(StoreCommand::RecordDeliver { delivery })
@@ -896,7 +911,10 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
             tg_replies: Vec::new(),
         })
         .await?;
-    assert!(matches!(ingest, CommandResult::IngestUpdate));
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {ingest:?}"
+    );
     // An old receipt in pending_dlr (TTL 3600 s).
     let receipt = ReceiptRecord {
         schema: SCHEMA_VERSION,
@@ -1986,7 +2004,13 @@ async fn retry_starts_from_scratch() -> Result<(), Box<dyn Error>> {
         })
     };
     let foreign = retry(8_i64).await?;
-    assert!(matches!(foreign, CommandResult::IngestUpdate));
+    assert!(
+        matches!(
+            foreign,
+            CommandResult::IngestUpdate(IngestOutcome::RetryRefused)
+        ),
+        "got {foreign:?}"
+    );
     let untouched = read_outbound(&handle, id)
         .await?
         .unwrap_or_else(|| panic!("outbound row {id} must exist"));
@@ -1995,7 +2019,10 @@ async fn retry_starts_from_scratch() -> Result<(), Box<dyn Error>> {
     assert_eq!(untouched.concat_ref, Some(7_u16));
 
     let owner = retry(7_i64).await?;
-    assert!(matches!(owner, CommandResult::IngestUpdate));
+    assert!(
+        matches!(owner, CommandResult::IngestUpdate(IngestOutcome::Retried)),
+        "got {owner:?}"
+    );
     let retried = read_outbound(&handle, id)
         .await?
         .unwrap_or_else(|| panic!("outbound row {id} must exist"));
@@ -2011,7 +2038,13 @@ async fn retry_starts_from_scratch() -> Result<(), Box<dyn Error>> {
     assert_eq!(retried.message_ids, Vec::<String>::new());
 
     let again = retry(7_i64).await?;
-    assert!(matches!(again, CommandResult::IngestUpdate));
+    assert!(
+        matches!(
+            again,
+            CommandResult::IngestUpdate(IngestOutcome::RetryRefused)
+        ),
+        "got {again:?}"
+    );
     let second = read_outbound(&handle, id)
         .await?
         .unwrap_or_else(|| panic!("outbound row {id} must exist"));
@@ -2040,7 +2073,7 @@ async fn ingest_outbound(
         })
         .await?;
     assert!(
-        matches!(ingest, CommandResult::IngestUpdate),
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
         "got {ingest:?}"
     );
     Ok(())
@@ -2475,7 +2508,10 @@ async fn receipt_of_an_old_attempt_is_ignored() -> Result<(), Box<dyn Error>> {
             tg_replies: Vec::new(),
         })
         .await?;
-    assert!(matches!(retry, CommandResult::IngestUpdate));
+    assert!(
+        matches!(retry, CommandResult::IngestUpdate(IngestOutcome::Retried)),
+        "got {retry:?}"
+    );
     let begin = handle
         .send(StoreCommand::BeginSubmit {
             id,
@@ -2790,6 +2826,340 @@ async fn segment_numbers_start_at_one() -> Result<(), Box<dyn Error>> {
         receipt.is_none(),
         "the receipt must be removed: {receipt:?}"
     );
+    Ok(())
+}
+
+/// Pins that `LookupTgMessage` and `LookupTgTopic` find their own
+/// conversation: two remotes on one line, two messages and two topics;
+/// another chat with the same message id finds None.
+#[tokio::test]
+async fn lookup_finds_the_conversation() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let first = Uuid::now_v7();
+    let mut record = fixture_outbound(first, OutboundState::Pending);
+    record.destination = "380671234567".to_owned();
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    let second = Uuid::now_v7();
+    let mut record = fixture_outbound(second, OutboundState::Pending);
+    record.destination = "380679999999".to_owned();
+    ingest_outbound(&handle, record, 11_i64, 23_i64).await?;
+    let keyring = Arc::clone(handle.keyring());
+    let conv_key = |line: &str, remote: &str| {
+        let mut key = line.as_bytes().to_vec();
+        key.push(0_u8);
+        key.extend_from_slice(remote.as_bytes());
+        keyring.blind(b"conv", &key).to_vec()
+    };
+    map_message(&handle, 11_i64, 22_i64, conv_key("line-a", "380671234567")).await?;
+    map_message(&handle, 11_i64, 23_i64, conv_key("line-a", "380679999999")).await?;
+    map_topic(&handle, 11_i64, 1_i32, conv_key("line-a", "380671234567")).await?;
+    map_topic(&handle, 11_i64, 2_i32, conv_key("line-a", "380679999999")).await?;
+    let found = lookup_message(&handle, 11_i64, 22_i64).await?;
+    assert_eq!(found.line, "line-a");
+    assert_eq!(found.remote, "380671234567");
+    let found = lookup_message(&handle, 11_i64, 23_i64).await?;
+    assert_eq!(found.remote, "380679999999");
+    let found = lookup_topic(&handle, 11_i64, 1_i32).await?;
+    assert_eq!(found.remote, "380671234567");
+    let found = lookup_topic(&handle, 11_i64, 2_i32).await?;
+    assert_eq!(found.remote, "380679999999");
+    let found = handle
+        .send(StoreCommand::LookupTgMessage {
+            chat: 12_i64,
+            msg_id: 22_i64,
+        })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    assert!(found.is_none(), "another chat must find None: {found:?}");
+    Ok(())
+}
+
+/// Maps one Telegram message to a conversation.
+async fn map_message(
+    handle: &StoreHandle,
+    chat: i64,
+    msg_id: i64,
+    conversation: Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let mapped = handle
+        .send(StoreCommand::MapTgMessage {
+            chat,
+            msg_id,
+            conversation,
+        })
+        .await?;
+    assert!(
+        matches!(mapped, CommandResult::MapTgMessage),
+        "got {mapped:?}"
+    );
+    Ok(())
+}
+
+/// Maps one Telegram topic to a conversation.
+async fn map_topic(
+    handle: &StoreHandle,
+    chat: i64,
+    topic_id: i32,
+    conversation: Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let mapped = handle
+        .send(StoreCommand::MapTgTopic {
+            chat,
+            topic_id,
+            conversation,
+        })
+        .await?;
+    assert!(
+        matches!(mapped, CommandResult::MapTgTopic),
+        "got {mapped:?}"
+    );
+    Ok(())
+}
+
+/// Looks up the conversation of one Telegram message.
+async fn lookup_message(
+    handle: &StoreHandle,
+    chat: i64,
+    msg_id: i64,
+) -> Result<ConversationRecord, Box<dyn Error>> {
+    let found = handle
+        .send(StoreCommand::LookupTgMessage { chat, msg_id })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    found.ok_or_else(|| "the conversation must exist".into())
+}
+
+/// Looks up the conversation of one Telegram topic.
+async fn lookup_topic(
+    handle: &StoreHandle,
+    chat: i64,
+    topic_id: i32,
+) -> Result<ConversationRecord, Box<dyn Error>> {
+    let found = handle
+        .send(StoreCommand::LookupTgTopic { chat, topic_id })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    found.ok_or_else(|| "the conversation must exist".into())
+}
+
+/// Pins that a new SMS creates its conversation with owner = the user, and
+/// that a later `ResolveConversation` with another owner still returns the
+/// first one.
+#[tokio::test]
+async fn new_sms_creates_the_conversation() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let record = fixture_outbound(id, OutboundState::Pending);
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {ingest:?}"
+    );
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 8_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    assert_eq!(resolved.owner, 7_i64, "the owner is the user");
+    assert_eq!(resolved.line, "line-a");
+    assert_eq!(resolved.remote, FIXTURE_NUMBER);
+    Ok(())
+}
+
+/// Pins that an owner mismatch writes nothing: the offset is unchanged, no
+/// outbound row and no reply in the outbox.
+#[tokio::test]
+async fn owner_mismatch_writes_nothing() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let first = Uuid::now_v7();
+    let mut record = fixture_outbound(first, OutboundState::Pending);
+    record.user = 7_i64;
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {ingest:?}"
+    );
+    let second = Uuid::now_v7();
+    let mut record = fixture_outbound(second, OutboundState::Pending);
+    record.user = 8_i64;
+    let reply = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        chat: 11_i64,
+        thread: None,
+        text: "refused".to_owned(),
+        reply_to: Some(22_i64),
+        keyboard: None,
+    };
+    let mismatch = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 2_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: 11_i64,
+                tg_message: 23_i64,
+            })),
+            tg_replies: vec![reply],
+        })
+        .await?;
+    assert!(
+        matches!(
+            mismatch,
+            CommandResult::IngestUpdate(IngestOutcome::OwnerMismatch)
+        ),
+        "got {mismatch:?}"
+    );
+    let offset = read_meta_i64(&handle, "tg_offset").await?;
+    assert_eq!(offset, Some(1_i64), "the offset must be unchanged");
+    let rows = count_rows(&handle, "outbound").await?;
+    assert_eq!(rows, 1_u64, "no row may be written: {rows}");
+    let queued = read_tg_outbox(&handle).await?;
+    assert!(queued.is_empty(), "no reply may be queued: {queued:?}");
+    Ok(())
+}
+
+/// Pins that the same Telegram message is inserted once: `Inserted`, then
+/// `Duplicate`, with exactly one row.
+#[tokio::test]
+async fn same_telegram_message_is_inserted_once() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let first = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record: fixture_outbound(id, OutboundState::Pending),
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(first, CommandResult::IngestUpdate(IngestOutcome::Inserted)),
+        "got {first:?}"
+    );
+    let second = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 2_i64,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record: fixture_outbound(id, OutboundState::Pending),
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::IngestUpdate(IngestOutcome::Duplicate)
+        ),
+        "got {second:?}"
+    );
+    let rows = count_rows(&handle, "outbound").await?;
+    assert_eq!(rows, 1_u64, "exactly one row: {rows}");
+    Ok(())
+}
+
+/// Pins the Telegram outbox round trip: queued by both commands, listed in
+/// id order, and `AckTgOutbox` removes one.
+#[tokio::test]
+async fn outbox_round_trip() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let queued = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id,
+        chat: 11_i64,
+        thread: Some(3_i32),
+        text: "queued".to_owned(),
+        reply_to: Some(22_i64),
+        keyboard: None,
+    };
+    let queued = handle
+        .send(StoreCommand::QueueTgOutbox { record: queued })
+        .await?;
+    assert!(
+        matches!(queued, CommandResult::AckTgOutbox),
+        "got {queued:?}"
+    );
+    let other = Uuid::now_v7();
+    let other = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: other,
+        chat: 12_i64,
+        thread: None,
+        text: "other".to_owned(),
+        reply_to: None,
+        keyboard: None,
+    };
+    let other_id = other.id;
+    let ingest = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::None,
+            tg_replies: vec![other],
+        })
+        .await?;
+    assert!(
+        matches!(ingest, CommandResult::IngestUpdate(IngestOutcome::Done)),
+        "got {ingest:?}"
+    );
+    let listed = handle.send(StoreCommand::ListTgOutbox).await?;
+    let CommandResult::TgOutbox(listed) = listed else {
+        panic!("expected a list, got {listed:?}");
+    };
+    assert_eq!(listed.len(), 2_usize, "both rows must be listed");
+    assert_eq!(listed.first().map(|row| row.id), Some(id));
+    assert_eq!(listed.get(1).map(|row| row.id), Some(other_id));
+    let removed = handle.send(StoreCommand::AckTgOutbox { id }).await?;
+    assert!(
+        matches!(removed, CommandResult::AckTgOutbox),
+        "got {removed:?}"
+    );
+    let listed = handle.send(StoreCommand::ListTgOutbox).await?;
+    let CommandResult::TgOutbox(listed) = listed else {
+        panic!("expected a list, got {listed:?}");
+    };
+    assert_eq!(listed.len(), 1_usize, "one row must remain");
+    assert_eq!(listed.first().map(|row| row.id), Some(other_id));
     Ok(())
 }
 

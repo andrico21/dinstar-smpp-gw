@@ -413,7 +413,7 @@ async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error
         .unwrap_or_else(|_err| unreachable!());
     let listed_rows = match listed {
         CommandResult::OutboundRows(listed_rows) => listed_rows,
-        CommandResult::IngestUpdate
+        CommandResult::IngestUpdate(_)
         | CommandResult::Transition(_)
         | CommandResult::SegmentResult
         | CommandResult::Deliver(_)
@@ -435,6 +435,10 @@ async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error
         | CommandResult::RecordHistoryIfOptedIn
         | CommandResult::Sweep(_)
         | CommandResult::Conversation(_)
+        | CommandResult::TgOffset(_)
+        | CommandResult::Lookup(_)
+        | CommandResult::Outbound(_)
+        | CommandResult::TgOutbox(_)
         | CommandResult::DeleteInboundBody
         | CommandResult::SubmittingRows(_)
         | CommandResult::Shutdown => Vec::new(),

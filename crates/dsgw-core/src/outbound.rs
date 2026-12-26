@@ -838,7 +838,7 @@ where
             Ok(CommandResult::Transition(TransitionOutcome::Transitioned)) => true,
             Ok(
                 CommandResult::Transition(TransitionOutcome::Conflict)
-                | CommandResult::IngestUpdate
+                | CommandResult::IngestUpdate(_)
                 | CommandResult::SegmentResult
                 | CommandResult::Deliver(_)
                 | CommandResult::ApplyReceipt(_)
@@ -859,6 +859,10 @@ where
                 | CommandResult::RecordHistoryIfOptedIn
                 | CommandResult::Sweep(_)
                 | CommandResult::Conversation(_)
+                | CommandResult::TgOffset(_)
+                | CommandResult::Lookup(_)
+                | CommandResult::Outbound(_)
+                | CommandResult::TgOutbox(_)
                 | CommandResult::DeleteInboundBody
                 | CommandResult::OutboundRows(_)
                 | CommandResult::SubmittingRows(_)

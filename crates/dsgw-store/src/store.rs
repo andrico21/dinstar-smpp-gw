@@ -200,6 +200,46 @@ pub enum Command {
         /// The conversation blind key.
         conversation: Vec<u8>,
     },
+    /// Read the stored Telegram offset, read-only.
+    TgOffset,
+    /// Look up the conversation of one Telegram message, read-only.
+    LookupTgMessage {
+        /// The chat id.
+        chat: i64,
+        /// The message id.
+        msg_id: i64,
+    },
+    /// Look up the conversation of one Telegram topic, read-only.
+    LookupTgTopic {
+        /// The chat id.
+        chat: i64,
+        /// The topic id.
+        topic_id: i32,
+    },
+    /// Read one outbound row by id, read-only.
+    GetOutbound {
+        /// The outbound row id.
+        id: Uuid,
+    },
+    /// List every Telegram outbox row sorted by id, read-only.
+    ListTgOutbox,
+    /// Sets the forum topic of one conversation and, for `Some`, writes
+    /// `tg_topic_map`, in one transaction.
+    SetConversationTopic {
+        /// The SIM line.
+        line: String,
+        /// The correspondent address.
+        remote: String,
+        /// The chat id.
+        chat: i64,
+        /// The forum topic id, when forum mode.
+        topic_id: Option<i32>,
+    },
+    /// Queues one Telegram outbox row.
+    QueueTgOutbox {
+        /// The outbox row.
+        record: crate::records::TgOutboxRecord,
+    },
     /// Map a Telegram topic to a conversation.
     MapTgTopic {
         /// The chat id.
@@ -488,11 +528,28 @@ pub enum DeliverOutcome {
     Acknowledged,
 }
 
+/// The ingest outcome (§R6.4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IngestOutcome {
+    /// The offset was stored and no action ran.
+    Done,
+    /// A new outbound row was inserted.
+    Inserted,
+    /// The `(chat, tg_message)` pair already existed.
+    Duplicate,
+    /// The conversation exists with another owner: nothing was written.
+    OwnerMismatch,
+    /// The Retry CAS transitioned the row.
+    Retried,
+    /// The Retry CAS did not match.
+    RetryRefused,
+}
+
 /// The command result (the writer actor's output).
 #[derive(Debug)]
 pub enum CommandResult {
     /// The ingest result.
-    IngestUpdate,
+    IngestUpdate(IngestOutcome),
     /// The transition result.
     Transition(TransitionOutcome),
     /// The segment result.
@@ -535,6 +592,14 @@ pub enum CommandResult {
     Sweep(SweepReport),
     /// The resolved conversation (§R6.3).
     Conversation(ConversationRecord),
+    /// The stored Telegram offset.
+    TgOffset(Option<i64>),
+    /// The looked-up conversation.
+    Lookup(Option<ConversationRecord>),
+    /// One outbound row by id.
+    Outbound(Option<Box<OutboundRecord>>),
+    /// Every Telegram outbox row, sorted by id.
+    TgOutbox(Vec<crate::records::TgOutboxRecord>),
     /// The inbound body deletion ack (§R7.3).
     DeleteInboundBody,
     /// The due outbound rows, sorted by `(created_at, id)` (§R7.1).

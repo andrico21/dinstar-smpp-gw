@@ -285,6 +285,8 @@ pub struct TgOutboxRecord {
     pub id: Uuid,
     /// The target chat.
     pub chat: i64,
+    /// The forum topic of the chat, when the chat is a forum.
+    pub thread: Option<i32>,
     /// The reply text.
     pub text: String,
     /// The reply-to message id, when a reply.

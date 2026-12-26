@@ -24,8 +24,8 @@ use crate::{
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
-        IngestAction, NewOutboundRequest, PendingReceipt, RateCheckOutcome, RateScope,
-        ReassemblyGroup, RetryCasRequest, SweepPolicy, SweepReport, TransitionOutcome,
+        IngestAction, IngestOutcome, NewOutboundRequest, PendingReceipt, RateCheckOutcome,
+        RateScope, ReassemblyGroup, RetryCasRequest, SweepPolicy, SweepReport, TransitionOutcome,
         WriterCommand,
     },
     tables::{
@@ -167,6 +167,18 @@ impl StoreWriter {
                 msg_id,
                 conversation,
             } => self.map_tg_message(txn, chat, msg_id, &conversation),
+            Command::TgOffset => self.tg_offset(txn),
+            Command::LookupTgMessage { chat, msg_id } => self.lookup_tg_message(txn, chat, msg_id),
+            Command::LookupTgTopic { chat, topic_id } => self.lookup_tg_topic(txn, chat, topic_id),
+            Command::GetOutbound { id } => self.get_outbound(txn, id),
+            Command::ListTgOutbox => self.list_tg_outbox(txn),
+            Command::SetConversationTopic {
+                line,
+                remote,
+                chat,
+                topic_id,
+            } => self.set_conversation_topic(txn, &line, &remote, chat, topic_id),
+            Command::QueueTgOutbox { record } => self.queue_tg_outbox(txn, &record),
             Command::MapTgTopic {
                 chat,
                 topic_id,
@@ -211,6 +223,7 @@ impl StoreWriter {
             schema: SCHEMA_VERSION,
             id: reply.id,
             chat: reply.chat,
+            thread: reply.thread,
             text: reply.text.clone(),
             reply_to: reply.reply_to,
             keyboard: reply.keyboard.clone(),
@@ -228,39 +241,74 @@ impl StoreWriter {
         action: IngestAction,
         tg_replies: Vec<TgOutboxRecord>,
     ) -> Result<CommandResult, StoreError> {
+        let outcome = match action {
+            IngestAction::None => IngestOutcome::Done,
+            IngestAction::NewOutbound(request) => self.ingest_new_outbound(txn, &request)?,
+            IngestAction::RetryCas(request) => self.retry_cas(txn, &request)?,
+        };
+        if outcome == IngestOutcome::OwnerMismatch {
+            return Ok(CommandResult::IngestUpdate(outcome));
+        }
         let mut meta = txn.open_table(META_TABLE)?;
         drop(meta.insert(META_TG_OFFSET, offset.to_le_bytes().as_slice())?);
         drop(meta);
-        match action {
-            IngestAction::None => {}
-            IngestAction::NewOutbound(request) => {
-                self.insert_outbound(txn, &request)?;
-            }
-            IngestAction::RetryCas(request) => {
-                self.retry_cas(txn, &request)?;
-            }
-        }
         for reply in tg_replies {
             self.insert_tg_outbox(txn, &reply)?;
         }
-        Ok(CommandResult::IngestUpdate)
+        Ok(CommandResult::IngestUpdate(outcome))
     }
 
-    /// Inserts one outbound row plus its blind index (§R6.4).
-    fn insert_outbound(
+    /// Inserts one outbound row plus its blind index and its conversation
+    /// (§R6.4): the pair (chat, tg_message) dedups; the conversation
+    /// `(line, remote)` is created with owner `record.user`, and a foreign
+    /// owner refuses the whole command.
+    fn ingest_new_outbound(
         &self,
         txn: &WriteTransaction,
         request: &NewOutboundRequest,
-    ) -> Result<(), StoreError> {
-        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
-        let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
+    ) -> Result<IngestOutcome, StoreError> {
+        let outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
         let blind = self.keyring.blind(
             DOMAIN_OUTBOUND_BY_TG,
             &tg_key_bytes(request.chat, request.tg_message).as_slice(),
         );
         if outbound_by_tg.get(blind.as_slice())?.is_some() {
-            return Ok(());
+            return Ok(IngestOutcome::Duplicate);
         }
+        drop(outbound_by_tg);
+        let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+        let mut key = request.record.line.as_bytes().to_vec();
+        key.push(0_u8);
+        key.extend_from_slice(request.record.destination.as_bytes());
+        let conv_blind = self.keyring.blind(DOMAIN_CONV, &key);
+        let conversation = read_blind_record::<ConversationRecord>(
+            self,
+            &conversations,
+            "conversations",
+            &conv_blind,
+        )?;
+        match conversation {
+            Some(existing) if existing.owner != request.record.user => {
+                return Ok(IngestOutcome::OwnerMismatch);
+            }
+            Some(_) => {}
+            None => {
+                let record = ConversationRecord {
+                    schema: SCHEMA_VERSION,
+                    line: request.record.line.clone(),
+                    remote: request.record.destination.clone(),
+                    owner: request.record.user,
+                    topic_id: None,
+                    last_activity: jiff::Timestamp::now(),
+                    history_opt_in: false,
+                };
+                let sealed = seal(self, "conversations", &conv_blind, &record)?;
+                drop(conversations.insert(conv_blind.as_slice(), sealed.as_slice())?);
+            }
+        }
+        drop(conversations);
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
         let sealed = seal(
             self,
             "outbound",
@@ -269,7 +317,7 @@ impl StoreWriter {
         )?;
         drop(outbound.insert(request.record.id, sealed.as_slice())?);
         drop(outbound_by_tg.insert(blind.as_slice(), request.record.id.as_bytes().as_slice())?);
-        Ok(())
+        Ok(IngestOutcome::Inserted)
     }
 
     /// The Retry compare-and-set `Unknown -> Pending` (§R6.7).
@@ -277,7 +325,7 @@ impl StoreWriter {
         &self,
         txn: &WriteTransaction,
         request: &RetryCasRequest,
-    ) -> Result<(), StoreError> {
+    ) -> Result<IngestOutcome, StoreError> {
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let Some(existing) = read_record::<OutboundRecord>(
             self,
@@ -286,10 +334,10 @@ impl StoreWriter {
             request.outbound_id.as_bytes(),
         )?
         else {
-            return Ok(());
+            return Ok(IngestOutcome::RetryRefused);
         };
         if existing.state != OutboundState::Unknown || existing.user != request.user {
-            return Ok(());
+            return Ok(IngestOutcome::RetryRefused);
         }
         let mut record = existing;
         record.state = OutboundState::Pending;
@@ -305,7 +353,7 @@ impl StoreWriter {
         record.receipts = Vec::new();
         let sealed = seal(self, "outbound", request.outbound_id.as_bytes(), &record)?;
         drop(outbound.insert(request.outbound_id, sealed.as_slice())?);
-        Ok(())
+        Ok(IngestOutcome::Retried)
     }
 
     /// Transitions one outbound row (§R7.1).
@@ -356,6 +404,7 @@ impl StoreWriter {
                 schema: SCHEMA_VERSION,
                 id: Uuid::now_v7(),
                 chat: record.chat,
+                thread: None,
                 text: reply.text.clone(),
                 reply_to: Some(record.tg_message),
                 keyboard: reply.keyboard.clone(),
@@ -1379,6 +1428,144 @@ impl StoreWriter {
     fn ack_tg_outbox(&self, txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
         let mut tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
         drop(tg_outbox.remove(id)?);
+        Ok(CommandResult::AckTgOutbox)
+    }
+
+    /// Reads the stored Telegram offset, read-only.
+    fn tg_offset(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let meta = txn.open_table(META_TABLE)?;
+        let offset = meta.get(META_TG_OFFSET)?.map(|guard| {
+            i64::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+        });
+        Ok(CommandResult::TgOffset(offset))
+    }
+
+    /// Looks up the conversation of one Telegram message, read-only.
+    fn lookup_tg_message(
+        &self,
+        txn: &WriteTransaction,
+        chat: i64,
+        msg_id: i64,
+    ) -> Result<CommandResult, StoreError> {
+        let tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
+        let blind = self
+            .keyring
+            .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
+        let Some(conversation) =
+            read_blind_record::<Vec<u8>>(self, &tg_msg_map, "tg_msg_map", &blind)?
+        else {
+            return Ok(CommandResult::Lookup(None));
+        };
+        self.lookup_conversation(txn, &conversation)
+    }
+
+    /// Looks up the conversation of one Telegram topic, read-only.
+    fn lookup_tg_topic(
+        &self,
+        txn: &WriteTransaction,
+        chat: i64,
+        topic_id: i32,
+    ) -> Result<CommandResult, StoreError> {
+        let tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+        let mut bytes = chat.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&topic_id.to_le_bytes());
+        let blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
+        let Some(conversation) =
+            read_blind_record::<Vec<u8>>(self, &tg_topic_map, "tg_topic_map", &blind)?
+        else {
+            return Ok(CommandResult::Lookup(None));
+        };
+        self.lookup_conversation(txn, &conversation)
+    }
+
+    /// Reads the conversation row of one blind key, read-only.
+    fn lookup_conversation(
+        &self,
+        txn: &WriteTransaction,
+        conversation: &[u8],
+    ) -> Result<CommandResult, StoreError> {
+        let conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+        let record = read_blind_record::<ConversationRecord>(
+            self,
+            &conversations,
+            "conversations",
+            conversation,
+        )?;
+        Ok(CommandResult::Lookup(record))
+    }
+
+    /// Reads one outbound row by id, read-only.
+    fn get_outbound(&self, txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
+        let outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let record = read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?;
+        Ok(CommandResult::Outbound(record.map(Box::new)))
+    }
+
+    /// Lists every Telegram outbox row sorted by id, read-only; an
+    /// unreadable row is skipped.
+    fn list_tg_outbox(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+        let tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
+        let mut records: Vec<TgOutboxRecord> = tg_outbox
+            .range(..)?
+            .filter_map(|entry| {
+                let (key, value) = entry.ok()?;
+                open_record::<TgOutboxRecord>(
+                    self,
+                    "tg_outbox",
+                    key.value().as_ref(),
+                    value.value(),
+                )
+                .ok()
+            })
+            .collect();
+        records.sort_by_key(|record| record.id);
+        Ok(CommandResult::TgOutbox(records))
+    }
+
+    /// Sets the forum topic of one conversation and, for `Some`, writes
+    /// `tg_topic_map`, in one transaction. A missing conversation changes
+    /// nothing.
+    fn set_conversation_topic(
+        &self,
+        txn: &WriteTransaction,
+        line: &str,
+        remote: &str,
+        chat: i64,
+        topic_id: Option<i32>,
+    ) -> Result<CommandResult, StoreError> {
+        let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+        let mut key = line.as_bytes().to_vec();
+        key.push(0_u8);
+        key.extend_from_slice(remote.as_bytes());
+        let blind = self.keyring.blind(DOMAIN_CONV, &key);
+        let Some(existing) =
+            read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?
+        else {
+            return Ok(CommandResult::AckTgOutbox);
+        };
+        let mut record = existing;
+        record.topic_id = topic_id;
+        let sealed = seal(self, "conversations", &blind, &record)?;
+        drop(conversations.insert(blind.as_slice(), sealed.as_slice())?);
+        drop(conversations);
+        if let Some(topic_id) = topic_id {
+            let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+            let mut bytes = chat.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&topic_id.to_le_bytes());
+            let map_blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
+            let sealed = seal(self, "tg_topic_map", &map_blind, &key)?;
+            drop(tg_topic_map.insert(map_blind.as_slice(), sealed.as_slice())?);
+        }
+        Ok(CommandResult::AckTgOutbox)
+    }
+
+    /// Queues one Telegram outbox row.
+    fn queue_tg_outbox(
+        &self,
+        txn: &WriteTransaction,
+        record: &TgOutboxRecord,
+    ) -> Result<CommandResult, StoreError> {
+        self.insert_tg_outbox(txn, record)?;
         Ok(CommandResult::AckTgOutbox)
     }
 
