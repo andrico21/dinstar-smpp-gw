@@ -33,13 +33,6 @@
 //! - No teloxide/frankenstein.
 //! - Every send omits `parse_mode` (plain text only, D3).
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 #![cfg_attr(
     test,

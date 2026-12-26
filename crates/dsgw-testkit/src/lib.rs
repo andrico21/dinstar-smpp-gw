@@ -25,13 +25,6 @@
 //! not depend on `dsgw-telegram`, so no dev-dependency cycle exists.
 
 #![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
-#![cfg_attr(
     not(test),
     expect(
         dead_code,
