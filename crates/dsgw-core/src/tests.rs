@@ -95,6 +95,8 @@ use crate::{
     wake::DlrWake,
 };
 
+mod outbound;
+
 /// The canonical example config path (plan §R12).
 const EXAMPLE_CONFIG: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

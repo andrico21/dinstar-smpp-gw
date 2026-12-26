@@ -4,15 +4,26 @@
 //! Module doc only in todo 22; filled by todo 29.
 
 use alloc::sync::Arc;
-use core::fmt;
+use core::{fmt, time::Duration};
+use std::sync::{Mutex, PoisonError};
 
-use dsgw_sms::{ConcatMode, ConcatRef, Encoding, Segment, SegmentError, plan_segments};
-use dsgw_store::StoreError;
+use dsgw_sms::{ConcatMode, ConcatRef, Encoding, Segment, SegmentError, SmsText, plan_segments};
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, OutboundRecord, OutboundState, StoreError,
+    TransitionOutcome,
+};
+use dsgw_telegram::Clock;
+use jiff::Timestamp;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    audit::{SubmitOutcome, audit_submit_result},
     config::{Dc0Alphabet, GatewayConfig, LongMessageMode, ValidConfig},
-    inbound::StorePort,
-    model::{Line, MsisdnE164},
+    inbound::{StorePort, TimeSource},
+    messenger::{Messenger, Reaction, RetryButton},
+    model::{Line, MsisdnE164, TransportState},
+    transport::DeviceTransport,
 };
 
 /// The outbound pipeline errors (plan §R7.1).
@@ -24,35 +35,272 @@ pub enum OutboundError {
     Store(StoreError),
 }
 
+/// The outbound pipeline tick interval (§R7.1).
+const OUTBOUND_TICK: Duration = Duration::from_millis(100);
+
+/// The outcome of one outbound submit, carried from the submit to the
+/// finish (plan §R7.1).
+struct Verdict {
+    /// The state the row ends in.
+    to: OutboundState,
+    /// The submit outcome for the audit event.
+    outcome: SubmitOutcome,
+    /// The number of accepted segments.
+    accepted: u32,
+    /// The total number of segments.
+    total: u32,
+    /// The SMPP command status, when rejected.
+    status: Option<u32>,
+    /// The notice to the owner, when the row is not Submitted.
+    notice: Option<String>,
+}
+
 /// The outbound pipeline (plan §R7.1).
-pub struct OutboundPipeline {
+pub struct OutboundPipeline<T> {
     /// The store port.
-    #[expect(
-        dead_code,
-        reason = "the pipeline body lands in todo 30; the fields are read there"
-    )]
     store: Arc<dyn StorePort>,
+    /// The device transport.
+    transport: Arc<T>,
+    /// The messenger.
+    messenger: Arc<dyn Messenger>,
     /// The validated configuration.
     #[expect(
         dead_code,
-        reason = "the pipeline body lands in todo 30; the fields are read there"
+        reason = "the submit body lands in todo 30; the field is read there"
     )]
     config: Arc<ValidConfig>,
+    /// The shared time source.
+    time: TimeSource,
+    /// The last `ListOutbound` failure that was logged (at most once per minute).
+    last_store_error_log: Mutex<Option<Timestamp>>,
 }
 
-impl fmt::Debug for OutboundPipeline {
+impl<T> fmt::Debug for OutboundPipeline<T> {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("OutboundPipeline")
     }
 }
 
-impl OutboundPipeline {
-    /// Builds the pipeline over `store` and `config`.
-    #[must_use]
+impl<T> OutboundPipeline<T>
+where
+    T: DeviceTransport + Send + Sync + 'static,
+{
+    /// Builds the pipeline and runs it until `cancel` (plan §R7.1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
     #[inline]
-    pub const fn new(store: Arc<dyn StorePort>, config: Arc<ValidConfig>) -> Self {
-        Self { store, config }
+    pub async fn run(
+        store: Arc<dyn StorePort>,
+        transport: Arc<T>,
+        messenger: Arc<dyn Messenger>,
+        config: Arc<ValidConfig>,
+        clock: Arc<dyn Clock>,
+        cancel: CancellationToken,
+    ) -> Result<(), OutboundError> {
+        let pipeline = Self {
+            store,
+            transport,
+            messenger,
+            config,
+            time: TimeSource::new(clock),
+            last_store_error_log: Mutex::new(None),
+        };
+        let _scanned = pipeline.startup_scan(cancel.clone()).await;
+        pipeline.run_loop(cancel).await
+    }
+
+    /// The startup scan: every Submitting row becomes Unknown (plan §R7.1).
+    ///
+    /// Returns `false` when cancelled.
+    async fn startup_scan(&self, cancel: CancellationToken) -> bool {
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let listed = self.store.send(StoreCommand::ListSubmitting).await;
+            let rows = match listed {
+                Ok(CommandResult::SubmittingRows(rows)) => rows,
+                Ok(_) => Vec::new(),
+                Err(err) => {
+                    tracing::error!(%err, "outbound: startup scan: list submitting failed");
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return false,
+                        () = sleep(OUTBOUND_TICK) => {}
+                    }
+                    continue;
+                }
+            };
+            let mut repeat = false;
+            for record in rows {
+                let verdict = Verdict {
+                    to: OutboundState::Unknown,
+                    outcome: SubmitOutcome::Unknown,
+                    accepted: u32::try_from(record.message_ids.len()).unwrap_or(u32::MAX),
+                    total: u32::try_from(record.message_ids.len()).unwrap_or(u32::MAX),
+                    status: None,
+                    notice: Some(
+                        "Outcome unknown: the gateway connection was lost before it confirmed. The recipient may already have received it."
+                            .to_owned(),
+                    ),
+                };
+                let finished = self
+                    .finish(&record, OutboundState::Submitting, verdict)
+                    .await;
+                if finished.is_err() {
+                    repeat = true;
+                }
+            }
+            if repeat {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return false,
+                    () = sleep(OUTBOUND_TICK) => {}
+                }
+                continue;
+            }
+            return true;
+        }
+    }
+
+    /// The pipeline loop (plan §R7.1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn run_loop(&self, cancel: CancellationToken) -> Result<(), OutboundError> {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                () = sleep(OUTBOUND_TICK) => {}
+            }
+            self.pass().await;
+        }
+        Ok(())
+    }
+
+    /// One outbound pass (plan §R7.1).
+    async fn pass(&self) {
+        let now = self.time.now();
+        let listed = self.store.send(StoreCommand::ListOutbound { now }).await;
+        let rows = match listed {
+            Ok(CommandResult::OutboundRows(rows)) => rows,
+            Ok(_) => return,
+            Err(err) => {
+                let log_now = self.time.now();
+                let mut last = self
+                    .last_store_error_log
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let due = last.is_none_or(|previous| {
+                    log_now
+                        .as_second()
+                        .checked_sub(previous.as_second())
+                        .is_some_and(|seconds| seconds >= 60)
+                });
+                if due {
+                    *last = Some(log_now);
+                }
+                drop(last);
+                if due {
+                    tracing::error!(%err, "outbound: list outbound failed");
+                }
+                return;
+            }
+        };
+        if !matches!(
+            self.transport.state(),
+            TransportState::Bound { tlvs_allowed: _ }
+        ) {
+            return;
+        }
+        tracing::trace!(count = rows.len(), "outbound: pass");
+    }
+
+    /// Finishes one outbound row: transitions it and answers the owner
+    /// (plan §R7.1).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn finish(
+        &self,
+        record: &OutboundRecord,
+        from: OutboundState,
+        verdict: Verdict,
+    ) -> Result<bool, StoreError> {
+        let id = record.id;
+        let transition = self
+            .store
+            .send(StoreCommand::Transition {
+                id,
+                from: vec![from],
+                to: verdict.to,
+            })
+            .await;
+        let outcome = match transition {
+            Ok(CommandResult::Transition(TransitionOutcome::Transitioned)) => true,
+            Ok(
+                CommandResult::Transition(TransitionOutcome::Conflict)
+                | CommandResult::IngestUpdate
+                | CommandResult::SegmentResult
+                | CommandResult::Deliver(_)
+                | CommandResult::ApplyReceipt(_)
+                | CommandResult::ExpirePendingDlr(_)
+                | CommandResult::MarkInbound(_)
+                | CommandResult::RecoverDelivering(_)
+                | CommandResult::ReassemblyGroup(_)
+                | CommandResult::ReassemblyGroups(_)
+                | CommandResult::RecordMessageIds
+                | CommandResult::MapTgMessage
+                | CommandResult::MapTgTopic
+                | CommandResult::AckTgOutbox
+                | CommandResult::CheckAndIncrement(_)
+                | CommandResult::NextUdh8Ref(_)
+                | CommandResult::NextUdh16Ref(_)
+                | CommandResult::RecordHistoryIfOptedIn
+                | CommandResult::Sweep(_)
+                | CommandResult::Conversation(_)
+                | CommandResult::DeleteInboundBody
+                | CommandResult::OutboundRows(_)
+                | CommandResult::SubmittingRows(_)
+                | CommandResult::Shutdown,
+            ) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        audit_submit_result(
+            id,
+            record.line.as_str(),
+            record.destination.as_str(),
+            verdict.outcome,
+            verdict.accepted,
+            verdict.total,
+            verdict.status,
+        );
+        let reaction = match verdict.outcome {
+            SubmitOutcome::Submitted => Reaction::ThumbsUp,
+            SubmitOutcome::Rejected | SubmitOutcome::Expired => Reaction::ThumbsDown,
+            SubmitOutcome::Unknown => Reaction::Thinking,
+            SubmitOutcome::Throttled => Reaction::None,
+        };
+        let tg_message = i32::try_from(record.tg_message);
+        let message_id = tg_message.unwrap_or(0_i32);
+        if tg_message.is_err() || message_id == 0_i32 {
+            tracing::error!(%id, "outbound: the Telegram message id does not fit");
+        } else {
+            self.messenger.react(record.chat, message_id, reaction);
+            if let Some(notice) = verdict.notice {
+                let retry = matches!(verdict.to, OutboundState::Unknown)
+                    .then(|| RetryButton::for_outbound(id));
+                self.messenger
+                    .reply(record.chat, message_id, SmsText::new(notice), retry);
+            }
+        }
+        Ok(outcome)
     }
 }
 

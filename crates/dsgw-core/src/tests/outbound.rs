@@ -1,0 +1,371 @@
+//! Outbound pipeline tests (todo 29): the startup scan finishes Submitting
+//! rows as Unknown with one owner message, and nothing is submitted yet.
+
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OUTBOUND_TABLE,
+    OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, open_envelope_for_test,
+};
+use jiff::Timestamp;
+use redb::{ReadableDatabase as _, ReadableTable as _};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{DEST_NUMBER, LINE_ID, OWNER, PipelineFixture};
+use crate::{
+    fakes::{FakeMessenger, FakeTransport, MessengerCall},
+    inbound::StorePort,
+    messenger::{Reaction, RetryButton},
+    outbound::OutboundPipeline,
+};
+
+/// The notice text of an Unknown row (plan §R7.1).
+const UNKNOWN_NOTICE: &str = "Outcome unknown: the gateway connection was lost before it confirmed. The recipient may already have received it.";
+
+/// Builds an outbound row: Pending, the base line and owner, `tg_message` 22,
+/// [`DEST_NUMBER`], created and pending at `fixture.time.now()`.
+fn outbound_row(text: &str, line: &str) -> OutboundRecord {
+    OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        line: line.to_owned(),
+        user: OWNER,
+        chat: OWNER,
+        tg_message: 22,
+        destination: DEST_NUMBER.to_owned(),
+        text: text.to_owned(),
+        state: OutboundState::Pending,
+        created_at: Timestamp::now(),
+        pending_since: Timestamp::now(),
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    }
+}
+
+/// Inserts one outbound row through `IngestUpdate` with `NewOutbound`; the
+/// `tg_message` blind index is unique per row (derived from the row id).
+async fn insert(fixture: &PipelineFixture, mut record: OutboundRecord) -> Uuid {
+    let id = record.id;
+    let offset = i32::from_le_bytes(id.as_bytes()[..4].try_into().unwrap_or([0_u8; 4]));
+    let tg_message = record
+        .tg_message
+        .checked_add(i64::from(offset))
+        .unwrap_or(record.tg_message);
+    record.tg_message = tg_message;
+    let _result = fixture
+        .handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 0,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: OWNER,
+                tg_message,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await;
+    id
+}
+
+/// Reads one outbound row from `OUTBOUND_TABLE` (like `inbound_rows`).
+async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundRecord> {
+    let db = Arc::clone(fixture.handle.db());
+    let keyring = Arc::clone(fixture.handle.keyring());
+    tokio::task::spawn_blocking(move || {
+        let txn = db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .begin_read()
+            .unwrap_or_else(|_| unreachable!());
+        let table = txn
+            .open_table(OUTBOUND_TABLE)
+            .unwrap_or_else(|_| unreachable!());
+        let entry = table
+            .get(id)
+            .unwrap_or_else(|_| unreachable!())
+            .map(|guard| guard.value().to_vec());
+        let bytes = entry?;
+        let plaintext: Vec<u8> =
+            open_envelope_for_test(&keyring, "outbound", id.as_bytes(), &bytes)
+                .unwrap_or_else(|_| unreachable!());
+        postcard::from_bytes::<OutboundRecord>(&plaintext).ok()
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!())
+}
+
+/// Starts the outbound pipeline on `store` until `cancel`.
+fn start(
+    fixture: &PipelineFixture,
+    store: Arc<dyn StorePort>,
+    transport: Arc<FakeTransport>,
+    cancel: CancellationToken,
+) -> JoinHandle<()> {
+    let config = Arc::new(fixture.config.clone());
+    let messenger: Arc<FakeMessenger> = Arc::clone(&fixture.messenger);
+    let clock = Arc::clone(&fixture.clock);
+    let dyn_clock: Arc<dyn dsgw_telegram::Clock> = clock;
+    tokio::spawn(async move {
+        let _result =
+            OutboundPipeline::run(store, transport, messenger, config, dyn_clock, cancel).await;
+    })
+}
+
+/// Waits until the row reaches `state` (5 s limit), then panics with the
+/// last state.
+async fn wait_state(fixture: &PipelineFixture, id: Uuid, state: OutboundState) {
+    for _ in 0..500 {
+        if let Some(record) = row(fixture, id).await
+            && record.state == state
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last = row(fixture, id).await.map_or_else(
+        || "missing".to_owned(),
+        |record| format!("{:?}", record.state),
+    );
+    panic!("the row must reach {state:?}, last state: {last}");
+}
+
+/// A `StorePort` wrapper that counts `ListOutbound` commands and waits until
+/// `n` MORE passes are done (never a sleep).
+struct PassCounter {
+    /// The inner store.
+    inner: Arc<dyn StorePort>,
+    /// The number of `ListOutbound` commands seen.
+    passes: AtomicUsize,
+}
+
+impl PassCounter {
+    /// Wraps `inner`.
+    fn new(inner: Arc<dyn StorePort>) -> Self {
+        Self {
+            inner,
+            passes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Waits until `n` MORE `ListOutbound` passes are done.
+    async fn wait_passes(&self, n: usize) {
+        let target = self
+            .passes
+            .load(Ordering::SeqCst)
+            .checked_add(n)
+            .unwrap_or(n);
+        for _ in 0..500 {
+            if self.passes.load(Ordering::SeqCst) >= target {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl std::fmt::Debug for PassCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PassCounter")
+    }
+}
+
+impl StorePort for PassCounter {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let passes = &self.passes;
+        Box::pin(async move {
+            if matches!(command, StoreCommand::ListOutbound { now: _ }) {
+                let _counted = passes.fetch_add(1, Ordering::SeqCst);
+            }
+            inner.send(command).await
+        })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<(Uuid, dsgw_store::InboundRecord)>, StoreError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
+/// (c) A Submitting row in the store becomes Unknown with one React Thinking
+/// and one Reply with the Unknown notice and a Retry button for this id;
+/// 3 passes later still exactly one Reply and no transport call.
+#[tokio::test(start_paused = true)]
+async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let mut record = outbound_row("hello", LINE_ID);
+    record.state = OutboundState::Submitting;
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    counting.wait_passes(3).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0);
+    let calls = fixture.messenger.calls();
+    let reacts = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::React {
+                    chat: _,
+                    message_id: _,
+                    reaction: Reaction::Thinking,
+                }
+            )
+        })
+        .count();
+    let replies: Vec<&MessengerCall> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .collect();
+    assert_eq!(reacts, 1, "exactly one Thinking reaction");
+    assert_eq!(replies.len(), 1, "exactly one Reply");
+    let MessengerCall::Reply {
+        chat,
+        message_id,
+        text,
+        retry,
+    } = replies[0]
+    else {
+        unreachable!("the call is a Reply");
+    };
+    assert_eq!(*chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        *message_id, expected_tg,
+        "the reply must target the Telegram message"
+    );
+    assert_eq!(
+        text.expose_for_delivery(),
+        UNKNOWN_NOTICE,
+        "the reply must carry the Unknown notice"
+    );
+    let button = retry
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("the Retry button"));
+    assert_eq!(
+        button,
+        &RetryButton::for_outbound(id),
+        "the Retry button must target this row"
+    );
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// (c2) Two Submitting rows, one with `next_segment = Some(2)`: both become
+/// Unknown with one Reply each, no transport call.
+#[tokio::test(start_paused = true)]
+async fn startup_scan_finishes_every_submitting_row() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let mut first = outbound_row("first", LINE_ID);
+    first.state = OutboundState::Submitting;
+    let first_id = insert(&fixture, first).await;
+    let mut second = outbound_row("second", LINE_ID);
+    second.state = OutboundState::Submitting;
+    second.next_segment = Some(2);
+    second.tg_message = 23;
+    let second_id = insert(&fixture, second).await;
+    let before = row(&fixture, second_id).await;
+    assert!(before.is_some(), "the second row must be inserted");
+    let transport = Arc::new(FakeTransport::new());
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, first_id, OutboundState::Unknown).await;
+    wait_state(&fixture, second_id, OutboundState::Unknown).await;
+    counting.wait_passes(3).await;
+    let calls = fixture.messenger.calls();
+    let replies = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _,
+                }
+            )
+        })
+        .count();
+    assert_eq!(replies, 2, "one Reply per row");
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// A Pending row stays Pending for 3 passes and no transport call is made.
+#[tokio::test(start_paused = true)]
+async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("pending", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    counting.wait_passes(3).await;
+    let stored = row(&fixture, id)
+        .await
+        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Pending,
+        "a Pending row stays Pending"
+    );
+    assert_eq!(transport.calls().len(), 0, "nothing is submitted");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
