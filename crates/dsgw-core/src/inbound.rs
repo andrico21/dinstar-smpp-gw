@@ -41,7 +41,7 @@ use dsgw_sms::{
 };
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
-    InboundState, ReceiptRecord, ReceiptState, StoreError, StoreHandle,
+    InboundState, ReceiptRecord, ReceiptState, StoreError, StoreHandle, TransitionOutcome,
 };
 use dsgw_telegram::Clock;
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
@@ -1347,7 +1347,10 @@ impl DeliveryWorker {
         {
             return;
         }
-        let _mark = self
+        // Deliver only after the store has confirmed `Delivering`: a
+        // `Conflict` means another worker owns the row, an error means the
+        // row keeps its retry backoff (§R7.3).
+        let mark = self
             .store
             .send(StoreCommand::MarkInbound {
                 id,
@@ -1357,6 +1360,14 @@ impl DeliveryWorker {
                 tg_ids: Vec::new(),
             })
             .await;
+        match mark {
+            Ok(CommandResult::MarkInbound(TransitionOutcome::Transitioned)) => {}
+            Ok(CommandResult::MarkInbound(TransitionOutcome::Conflict)) => return,
+            _ => {
+                self.mark_stored_with_backoff(id, &line, false).await;
+                return;
+            }
+        }
         self.deliver_and_record(id, &line, &destination, &render, history_opt_in, record)
             .await;
     }

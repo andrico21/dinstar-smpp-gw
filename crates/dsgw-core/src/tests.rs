@@ -4425,6 +4425,77 @@ impl StorePort for FailingStore {
     }
 }
 
+/// A store port that fails scripted commands: for each command it takes the
+/// first predicate in `fail` that matches, removes it and answers
+/// `Err(StoreError::Writer("injected"))` WITHOUT calling the store; every
+/// other command is forwarded to the inner store. `due_inbound` forwards.
+#[derive(Debug)]
+struct ScriptedStore {
+    /// The inner store.
+    inner: StoreHandle,
+    /// The pending failure predicates, in order.
+    fail: Mutex<Vec<FailPredicate>>,
+}
+
+/// One failure predicate: `true` fails the command.
+type FailPredicate = fn(&StoreCommand) -> bool;
+
+impl ScriptedStore {
+    /// A scripted store over `inner`.
+    fn new(inner: StoreHandle) -> Self {
+        Self {
+            inner,
+            fail: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Adds one failure predicate while the worker runs.
+    fn add_fail(&self, predicate: fn(&StoreCommand) -> bool) {
+        self.fail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(predicate);
+    }
+}
+
+impl StorePort for ScriptedStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let fail = &self.fail;
+        Box::pin(async move {
+            let matched = {
+                let index = fail
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .position(|predicate| predicate(&command));
+                let matched = index.is_some();
+                if matched {
+                    let mut guard = fail.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _removed = guard.remove(index.unwrap_or_default());
+                }
+                matched
+            };
+            if matched {
+                return Err(StoreError::Writer("injected".to_owned()));
+            }
+            inner.send(command).await
+        })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
 /// The pipeline test fixture: a temp store, a fake clock, the base config.
 struct PipelineFixture {
     /// The temp dir (kept alive).
@@ -4499,9 +4570,12 @@ impl PipelineFixture {
         })
     }
 
-    /// Runs the delivery worker until `cancel`.
-    fn worker(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
-        let store = self.port();
+    /// Runs the delivery worker on `store` until `cancel`.
+    fn worker_on(
+        &self,
+        store: Arc<dyn StorePort>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let config = Arc::new(self.config.clone());
         let messenger = Arc::clone(&self.messenger);
         let paused: PausedDestinations = (*self.paused).clone();
@@ -4512,6 +4586,12 @@ impl PipelineFixture {
             let _result =
                 DeliveryWorker::run(store, config, dyn_messenger, paused, dyn_clock, cancel).await;
         })
+    }
+
+    /// Runs the delivery worker until `cancel`.
+    fn worker(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+        let store = self.port();
+        self.worker_on(store, cancel)
     }
 
     /// Runs the inbound pipeline until `cancel`.
@@ -6478,6 +6558,52 @@ async fn pipeline_backoff_does_not_block_other_rows() {
     cancel.cancel();
     drop(pipeline);
     drop(worker);
+}
+
+/// The delivery worker delivers only after the store has confirmed
+/// `Delivering`: the first `Stored -> Delivering` mark fails, so no delivery
+/// starts; after the retry backoff the mark succeeds and the row is
+/// delivered exactly once.
+#[tokio::test]
+async fn worker_delivers_only_after_the_mark() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(|command| {
+        matches!(
+            command,
+            StoreCommand::MarkInbound {
+                from,
+                to,
+                id: _,
+                retry_at: _,
+                tg_ids: _,
+            } if matches!(from.as_slice(), [InboundState::Stored])
+                && *to == InboundState::Delivering
+        )
+    });
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker_on(scripted, cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    let _rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    assert_deliver_count(&fixture, 0, "no delivery before the mark is confirmed").await;
+    advance(&fixture, 2);
+    assert_deliver_count(&fixture, 1, "one delivery after the retry backoff").await;
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "one row must exist");
+    assert_eq!(
+        rows[0].state,
+        InboundState::Delivered,
+        "the row must be delivered"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
 }
 
 /// (h3) A permanent error keeps the SMS and tries again after 10 minutes.
