@@ -4489,6 +4489,91 @@ impl ScriptedStore {
     }
 }
 
+/// Waits until exactly `left` failure predicates are unused, in rounds of
+/// 10 ms of real time, at most 500 rounds; panics with the number that is
+/// left.
+async fn wait_failures_left(scripted: &ScriptedStore, left: usize) {
+    for _ in 0..500 {
+        if scripted.failures_left() == left {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the injected failures must settle at {left}, {} left",
+        scripted.failures_left()
+    );
+}
+
+/// A `StorePort` wrapper that counts `ReassemblyGroups` commands and waits
+/// until `n` MORE of them are done (never a sleep).
+struct TickerStore {
+    /// The inner store.
+    inner: Arc<dyn StorePort>,
+    /// The number of `ReassemblyGroups` commands seen.
+    polls: AtomicUsize,
+}
+
+impl TickerStore {
+    /// Wraps `inner`.
+    fn new(inner: Arc<dyn StorePort>) -> Self {
+        Self {
+            inner,
+            polls: AtomicUsize::new(0),
+        }
+    }
+
+    /// Waits until `n` MORE `ReassemblyGroups` polls are done.
+    async fn wait_polls(&self, n: usize) {
+        let target = self
+            .polls
+            .load(Ordering::SeqCst)
+            .checked_add(n)
+            .unwrap_or(n);
+        for _ in 0..500 {
+            if self.polls.load(Ordering::SeqCst) >= target {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "the ticker must poll {n} more times, {done} done",
+            done = self.polls.load(Ordering::SeqCst)
+        );
+    }
+}
+
+impl std::fmt::Debug for TickerStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TickerStore")
+    }
+}
+
+impl StorePort for TickerStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let polls = &self.polls;
+        Box::pin(async move {
+            if matches!(command, StoreCommand::ReassemblyGroups { older_than: _ }) {
+                let _counted = polls.fetch_add(1, Ordering::SeqCst);
+            }
+            inner.send(command).await
+        })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
 impl StorePort for ScriptedStore {
     fn send(
         &self,
@@ -4980,7 +5065,8 @@ fn deliver_event(command: Command) -> TransportEvent {
     }
 }
 
-/// Waits until the predicate holds over the inbound rows.
+/// Waits until the predicate holds over the inbound rows; panics with the
+/// states of the rows when it does not.
 async fn wait_rows(
     fixture: &PipelineFixture,
     predicate: impl Fn(&[InboundRecord]) -> bool,
@@ -4992,7 +5078,12 @@ async fn wait_rows(
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    fixture.inbound_rows().await
+    let rows = fixture.inbound_rows().await;
+    let states: Vec<String> = rows.iter().map(|row| format!("{:?}", row.state)).collect();
+    panic!(
+        "the rows must satisfy the predicate, {} rows, states: {states:?}",
+        rows.len()
+    );
 }
 
 /// The conversation key bytes of `(line, source)`: `line ++ [0x00] ++ source`.
@@ -6196,17 +6287,7 @@ async fn pipeline_repeated_last_part_completes_the_group() {
         .unwrap_or_else(|_| unreachable!());
     let rows = wait_rows(&fixture, <[InboundRecord]>::is_empty).await;
     assert!(rows.is_empty(), "the failed commit leaves no row");
-    for _ in 0..1000 {
-        if scripted.failures_left() == 0_usize {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(
-        scripted.failures_left(),
-        0_usize,
-        "the injected commit failure was used"
-    );
+    wait_failures_left(&scripted, 0).await;
     assert_eq!(deliver_count(&fixture), 0_usize, "no delivery yet");
 
     // Part 2 again, unchanged: a Duplicate completes the group now.
@@ -6340,8 +6421,7 @@ async fn pipeline_reassembly_timeout_partial() {
         "both parts must be stored before the timeout"
     );
     // Advance the clock past the reassembly timeout (10 min).
-    let deadline = fixture.clock.now() + Duration::from_secs(601);
-    fixture.clock.sleep(deadline);
+    advance(&fixture, 601);
     let ticker_cancel = CancellationToken::new();
     let ticker_port = fixture.port();
     let ticker_time = fixture.time_source();
@@ -6351,21 +6431,17 @@ async fn pipeline_reassembly_timeout_partial() {
         let _result = reassembly_timeout_ticker_with(
             ticker_port,
             ticker_time,
-            Duration::from_secs(1),
+            Duration::from_millis(10),
             ticker_config,
             ticker_cancel_inner,
         )
         .await;
     });
-    // The ticker ticks every 1s of paused time; give it several ticks.
-    let mut rows = Vec::new();
-    for _ in 0..50 {
-        rows = fixture.inbound_rows().await;
-        if rows.iter().any(|row| row.segments_missing.is_some()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // The ticker ticks every 10 ms of real time: wait for the partial.
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.segments_missing.is_some())
+    })
+    .await;
     let partial_row = rows
         .iter()
         .find(|row| row.segments_missing.is_some())
@@ -7310,7 +7386,7 @@ async fn pipeline_unknown_line_quarantines() {
         )))
         .await
         .unwrap_or_else(|_| unreachable!());
-    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
+    let rows = fixture.inbound_rows().await;
     // The unknown line quarantines: no inbound row, no delivery.
     let calls = fixture.messenger.calls();
     let delivers = calls
@@ -7676,11 +7752,7 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
         "the row must be Delivering while the mark is unsaved"
     );
     assert_deliver_count(&fixture, 1, "the first delivery").await;
-    assert_eq!(
-        scripted.failures_left(),
-        0,
-        "the injected failure must be used"
-    );
+    wait_failures_left(&scripted, 0).await;
     advance(&fixture, 1);
     // The resent mark deletes the body in the same write: wait for the
     // row `Delivered` before reading.
@@ -7745,11 +7817,7 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
     let worker = fixture.worker_on(dyn_scripted, cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "the first delivery fails").await;
-    assert_eq!(
-        scripted.failures_left(),
-        0,
-        "the injected failure must be used"
-    );
+    wait_failures_left(&scripted, 0).await;
     let delivering = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Delivering)
     })
@@ -7819,25 +7887,13 @@ async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::erro
     let worker = fixture.worker_on(dyn_scripted, cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "the first delivery").await;
-    assert_eq!(
-        scripted.failures_left(),
-        2,
-        "the first injected failure must be used, the other two wait"
-    );
+    wait_failures_left(&scripted, 2).await;
     advance(&fixture, 1);
     assert_deliver_count(&fixture, 1, "the first resend fails").await;
-    assert_eq!(
-        scripted.failures_left(),
-        1,
-        "the second injected failure must be used"
-    );
+    wait_failures_left(&scripted, 1).await;
     advance(&fixture, 1);
     assert_deliver_count(&fixture, 1, "the second resend fails").await;
-    assert_eq!(
-        scripted.failures_left(),
-        0,
-        "the third injected failure must be used"
-    );
+    wait_failures_left(&scripted, 0).await;
     let delivering = fixture.inbound_rows().await;
     assert_eq!(delivering.len(), 1, "one row must exist");
     assert_eq!(
@@ -9143,7 +9199,7 @@ async fn pipeline_quarantine_notice_posts() {
 
 /// `reassembly_timeout_ticker` stops on cancel and returns `Ok(())`
 /// (todo 28, §R5.5).
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reassembly_ticker_stops_on_cancel() {
     let fixture = PipelineFixture::new();
     let cancel = CancellationToken::new();
@@ -9214,13 +9270,34 @@ async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn c
         )
         .await;
     });
-    // 119 s: inside the 2-minute limit, no row may exist yet.
+    // 119 s: inside the 2-minute limit, no row may exist yet. The ticker
+    // polls every 10 ms of real time: wait until it has really looked
+    // again after the advance.
     advance(&fixture, 119);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let counting = Arc::new(TickerStore::new(fixture.port()));
+    let shared: Arc<TickerStore> = Arc::clone(&counting);
+    let counting_port: Arc<TickerStore> = Arc::clone(&shared);
+    let counting_time = fixture.time_source();
+    let counting_config = Arc::new(fixture.config.clone());
+    let counting_cancel = CancellationToken::new();
+    let counting_cancel_inner = counting_cancel.clone();
+    let counter = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            counting_port,
+            counting_time,
+            Duration::from_millis(10),
+            counting_config,
+            counting_cancel_inner,
+        )
+        .await;
+    });
+    shared.wait_polls(3).await;
     assert!(
         fixture.inbound_rows().await.is_empty(),
         "the partial must not arrive before the configured timeout"
     );
+    counting_cancel.cancel();
+    drop(counter);
     // 121 s: past the limit, the partial must arrive with the marker.
     advance(&fixture, 2);
     let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
@@ -9337,12 +9414,11 @@ async fn commit_parts(
 
 /// A timed-out group is delivered once: the parts are gone, and 5 more
 /// minutes of ticks still leave exactly one inbound row (§R5.5).
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reassembly_commit_timeout_leaves_one_row() {
     let fixture = PipelineFixture::new();
     store_parts(&fixture, &[1_u16, 2_u16], fixture.time.now()).await;
-    let deadline = fixture.clock.now() + Duration::from_secs(601);
-    fixture.clock.sleep(deadline);
+    advance(&fixture, 601);
     let cancel = CancellationToken::new();
     let port = fixture.port();
     let time = fixture.time_source();
@@ -9352,37 +9428,50 @@ async fn reassembly_commit_timeout_leaves_one_row() {
         let _result = reassembly_timeout_ticker_with(
             port,
             time,
-            Duration::from_secs(1),
+            Duration::from_millis(10),
             config,
             ticker_cancel,
         )
         .await;
     });
-    // The ticker ticks every 1s of paused time; give it several ticks.
-    let mut rows = Vec::new();
-    for _ in 0..50 {
-        rows = fixture.inbound_rows().await;
-        if !rows.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    // The ticker ticks every 10 ms of real time: wait for the partial.
+    let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
     assert_eq!(rows.len(), 1, "the partial must be delivered");
     assert_eq!(rows[0].segments_missing, Some((1_u32, 3_u32)));
     assert!(
         fixture.reassembly_parts().await.is_empty(),
         "the parts must be deleted"
     );
+    // 5 more minutes of ticks: the ticker polls every 10 ms of real time,
+    // so wait until it has really looked 30 more times.
+    let counting = Arc::new(TickerStore::new(fixture.port()));
+    let shared: Arc<TickerStore> = Arc::clone(&counting);
+    let counting_port: Arc<TickerStore> = Arc::clone(&shared);
+    let counting_time = fixture.time_source();
+    let counting_config = Arc::new(fixture.config.clone());
+    let counting_cancel = CancellationToken::new();
+    let counting_cancel_inner = counting_cancel.clone();
+    let counter = tokio::spawn(async move {
+        let _result = reassembly_timeout_ticker_with(
+            counting_port,
+            counting_time,
+            Duration::from_millis(10),
+            counting_config,
+            counting_cancel_inner,
+        )
+        .await;
+    });
     for _ in 0..30 {
-        let next = fixture.clock.now() + Duration::from_secs(10);
-        fixture.clock.sleep(next);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        advance(&fixture, 10);
+        shared.wait_polls(3).await;
         assert_eq!(
             fixture.inbound_rows().await.len(),
             1,
             "the ticks must not add a row"
         );
     }
+    counting_cancel.cancel();
+    drop(counter);
     cancel.cancel();
     drop(ticker);
 }

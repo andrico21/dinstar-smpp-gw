@@ -2602,6 +2602,31 @@ async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std:
         .await
         .unwrap_or_else(|| unreachable!("the row"));
     let expected_tg = i32::try_from(stored.tg_message).unwrap_or(0_i32);
+    // The reply is posted after the saved state: wait for it.
+    let mut calls = fixture.messenger.calls();
+    let mut reply_count = 0_usize;
+    for _ in 0..500 {
+        reply_count = calls
+            .iter()
+            .filter(|call| {
+                matches!(
+                    call,
+                    MessengerCall::Reply {
+                        chat: _,
+                        message_id: _,
+                        text: _,
+                        retry: _,
+                    }
+                )
+            })
+            .count();
+        if reply_count == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        calls = fixture.messenger.calls();
+    }
+    assert_eq!(reply_count, 1, "exactly one Reply");
     let messenger_calls = fixture.messenger.calls();
     let replies: Vec<&MessengerCall> = messenger_calls
         .iter()
@@ -2617,7 +2642,6 @@ async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std:
             )
         })
         .collect();
-    assert_eq!(replies.len(), 1, "exactly one Reply");
     let MessengerCall::Reply {
         chat: _,
         message_id,
