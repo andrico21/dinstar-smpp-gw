@@ -4474,6 +4474,15 @@ impl ScriptedStore {
             .unwrap_or_else(PoisonError::into_inner)
             .push(predicate);
     }
+
+    /// The number of failure predicates left (the injected failures that
+    /// were not used yet).
+    fn failures_left(&self) -> usize {
+        self.fail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
 impl StorePort for ScriptedStore {
@@ -7083,7 +7092,8 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
-    let worker = fixture.worker_on(scripted, cancel.clone());
+    let dyn_scripted = Arc::clone(&scripted);
+    let worker = fixture.worker_on(dyn_scripted, cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     let rows = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Delivering)
@@ -7096,6 +7106,11 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
         "the row must be Delivering while the mark is unsaved"
     );
     assert_deliver_count(&fixture, 1, "the first delivery").await;
+    assert_eq!(
+        scripted.failures_left(),
+        0,
+        "the injected failure must be used"
+    );
     advance(&fixture, 1);
     let saved = wait_rows(&fixture, |pending| {
         pending
@@ -7127,8 +7142,9 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
 }
 
 /// A failed delivery whose `Delivering -> Stored` failure mark could not be
-/// saved: the row is delivered again (2 deliveries) and ends `Delivered`,
-/// without a restart.
+/// saved: the row stays `Delivering`, the mark is resent one second later
+/// (the row goes back to `Stored` with its retry time), is delivered again
+/// (2 deliveries) and ends `Delivered`, without a restart.
 #[tokio::test]
 async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -7146,16 +7162,32 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
                 id: _,
                 retry_at: _,
                 tg_ids: _,
-            } if matches!(from.as_slice(), [InboundState::Delivering])
-                && *to == InboundState::Stored
+            } if *to == InboundState::Stored && from.contains(&InboundState::Delivering)
         )
     });
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
-    let worker = fixture.worker_on(scripted, cancel.clone());
+    let dyn_scripted = Arc::clone(&scripted);
+    let worker = fixture.worker_on(dyn_scripted, cancel.clone());
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "the first delivery fails").await;
+    assert_eq!(
+        scripted.failures_left(),
+        0,
+        "the injected failure must be used"
+    );
+    let delivering = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivering)
+    })
+    .await;
+    assert_eq!(delivering.len(), 1, "one row must exist");
+    assert_eq!(
+        delivering[0].state,
+        InboundState::Delivering,
+        "the lost failure mark leaves the row Delivering"
+    );
+    advance(&fixture, 1);
     let waiting = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Stored)
     })
@@ -7163,18 +7195,9 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
     assert_eq!(waiting.len(), 1, "one row must exist");
     assert!(
         waiting[0].retry_at.is_some(),
-        "the lost failure mark carries a retry time"
+        "the resent failure mark carries a retry time"
     );
-    advance(&fixture, 1);
-    let resent = wait_rows(&fixture, |rows| {
-        rows.iter().any(|row| row.state == InboundState::Delivering)
-    })
-    .await;
-    assert_eq!(
-        resent.len(),
-        1,
-        "the lost failure mark is resent: the row is Delivering again"
-    );
+    assert_deliver_count(&fixture, 1, "the row waits for its retry time").await;
     advance(&fixture, 2);
     let rows = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Delivered)
@@ -7187,6 +7210,78 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
         "the row must be delivered"
     );
     assert_deliver_count(&fixture, 2, "exactly two deliveries").await;
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+    Ok(())
+}
+
+/// The pending `Delivered` marks are resent at most once per second: three
+/// injected failures are used one per second (the row stays `Delivering`),
+/// then the mark is saved, the body is deleted and the row is delivered
+/// exactly once.
+#[tokio::test]
+async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    for _ in 0..3 {
+        scripted.add_fail(|command| {
+            matches!(
+                command,
+                StoreCommand::MarkInbound {
+                    from: _,
+                    to,
+                    id: _,
+                    retry_at: _,
+                    tg_ids: _,
+                } if *to == InboundState::Delivered
+            )
+        });
+    }
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let dyn_scripted = Arc::clone(&scripted);
+    let worker = fixture.worker_on(dyn_scripted, cancel.clone());
+    send_sms(&events_tx, 1_u32, "Hello").await;
+    assert_deliver_count(&fixture, 1, "the first delivery").await;
+    assert_eq!(
+        scripted.failures_left(),
+        2,
+        "the first injected failure must be used, the other two wait"
+    );
+    advance(&fixture, 1);
+    assert_deliver_count(&fixture, 1, "the first resend fails").await;
+    assert_eq!(
+        scripted.failures_left(),
+        1,
+        "the second injected failure must be used"
+    );
+    advance(&fixture, 1);
+    assert_deliver_count(&fixture, 1, "the second resend fails").await;
+    assert_eq!(
+        scripted.failures_left(),
+        0,
+        "the third injected failure must be used"
+    );
+    let delivering = fixture.inbound_rows().await;
+    assert_eq!(delivering.len(), 1, "one row must exist");
+    assert_eq!(
+        delivering[0].state,
+        InboundState::Delivering,
+        "the row is still Delivering while the marks fail"
+    );
+    advance(&fixture, 1);
+    let saved = wait_rows(&fixture, |rows| {
+        rows.iter().any(|row| row.state == InboundState::Delivered)
+    })
+    .await;
+    assert_eq!(saved.len(), 1, "one row must exist");
+    assert_eq!(
+        saved[0].text, "",
+        "the body must be deleted with the saved mark"
+    );
+    assert_deliver_count(&fixture, 1, "the row is never delivered again").await;
     cancel.cancel();
     drop(pipeline);
     drop(worker);

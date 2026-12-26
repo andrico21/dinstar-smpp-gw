@@ -1150,10 +1150,13 @@ pub struct DeliveryWorker {
     /// The last `due_inbound` failure that was logged (at most once per minute).
     last_store_error_log: Mutex<Option<Timestamp>>,
     /// Row changes that the store could not save after a successful
-    /// Telegram answer: `save_pending_marks` resends them (todo 29).
+    /// Telegram answer: `save_pending_marks` resends them (todo 29). A
+    /// saved entry leaves the map, so the row is delivered again once the
+    /// change is saved.
     unsaved: Mutex<HashMap<Uuid, PendingMark>>,
-    /// The last `save_pending_marks` pass: at most once per second, so a
-    /// store that is down does not get hundreds of commands.
+    /// The last `save_pending_marks` pass: at most once per second of
+    /// `self.time.now()`, so a store that is down does not get hundreds of
+    /// commands. `None` means the pass is due.
     last_save: Mutex<Option<Timestamp>>,
 }
 
@@ -1639,9 +1642,7 @@ impl DeliveryWorker {
                     }
                 }
                 if let Some(mark) = unsaved {
-                    let mut unsaved_map =
-                        self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _previous: Option<PendingMark> = unsaved_map.insert(id, mark);
+                    self.remember_unsaved(id, mark);
                 }
                 let _removed: Option<u32> = self
                     .attempts
@@ -1664,39 +1665,64 @@ impl DeliveryWorker {
         }
     }
 
+    /// Remembers a row change the store could not save (todo 29).
+    ///
+    /// When the map was empty before the insert, `last_save` is set to
+    /// `now`: the first resend comes one second later. The two locks are
+    /// never held at the same time.
+    fn remember_unsaved(&self, id: Uuid, mark: PendingMark) {
+        let first = {
+            let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            let first = unsaved.is_empty();
+            let _previous: Option<PendingMark> = unsaved.insert(id, mark);
+            first
+        };
+        if first {
+            let mut last = self
+                .last_save
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *last = Some(self.time.now());
+        }
+        tracing::error!(%id, "inbound: a row change waits for the store");
+    }
+
     /// Resends the row changes that the store could not save after a
     /// successful Telegram answer (todo 29).
     ///
     /// At most once per second of `self.time.now()`: a store that is down
     /// does not get hundreds of commands. `Conflict` counts as saved for
     /// the mark (it was saved before), the body is still deleted. An entry
-    /// that fails again stays, and the pass ends (the store is down).
+    /// that fails again stays, and the pass ends (the store is down). A
+    /// saved entry leaves `unsaved`.
     async fn save_pending_marks(&self) {
+        let entries: Vec<(Uuid, PendingMark)> = {
+            let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+            if unsaved.is_empty() {
+                return;
+            }
+            unsaved
+                .iter()
+                .map(|(id, mark)| (*id, mark.clone()))
+                .collect()
+        };
         let now = self.time.now();
         {
             let mut last = self
                 .last_save
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let due = last.is_none_or(|_previous| {
-                now.checked_sub(SignedDuration::from_secs(1))
-                    .is_ok_and(|cutoff| now >= cutoff)
+            let due = last.is_none_or(|previous| {
+                now < previous || now.duration_since(previous) >= SignedDuration::from_secs(1)
             });
             if !due {
                 return;
             }
             *last = Some(now);
         }
-        let entries: Vec<(Uuid, PendingMark)> = {
-            let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-            unsaved
-                .iter()
-                .map(|(id, mark)| (*id, mark.clone()))
-                .collect()
-        };
-        let mut failed: Vec<(Uuid, PendingMark)> = Vec::new();
+        let mut saved = 0_usize;
         for (id, mark) in entries {
-            let (command, retry) = match mark {
+            let (command, delete_body) = match mark {
                 PendingMark::Delivered {
                     message,
                     delete_body,
@@ -1708,7 +1734,7 @@ impl DeliveryWorker {
                         retry_at: None,
                         tg_ids: vec![message],
                     },
-                    Some((message, delete_body)),
+                    delete_body,
                 ),
                 PendingMark::Stored { retry_at } => (
                     StoreCommand::MarkInbound {
@@ -1718,7 +1744,7 @@ impl DeliveryWorker {
                         retry_at: Some(retry_at),
                         tg_ids: Vec::new(),
                     },
-                    None,
+                    false,
                 ),
             };
             let mark_result = self.store.send(command).await;
@@ -1730,38 +1756,28 @@ impl DeliveryWorker {
                 ))
             );
             if !mark_saved {
-                failed.push((id, mark));
                 // The store is down: the pass ends, the entry stays.
                 break;
             }
-            if let Some((message, delete_body)) = retry
-                && delete_body
-            {
+            if delete_body {
                 let delete_result = self
                     .store
                     .send(StoreCommand::DeleteInboundBody { id })
                     .await;
                 if delete_result.is_err() {
-                    failed.push((
-                        id,
-                        PendingMark::Delivered {
-                            message,
-                            delete_body,
-                        },
-                    ));
+                    // The store is down: the pass ends, the entry stays.
                     break;
                 }
             }
+            let _removed: Option<PendingMark> = self
+                .unsaved
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id);
+            saved = saved.saturating_add(1);
         }
-        let count = {
-            let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-            for (id, mark) in failed {
-                let _previous: Option<PendingMark> = unsaved.insert(id, mark);
-            }
-            unsaved.len()
-        };
-        if count > 0 {
-            tracing::error!(count, "inbound: row changes wait for the store");
+        if saved > 0 {
+            tracing::info!(count = saved, "inbound: waiting row changes were saved");
         }
     }
 
@@ -1824,9 +1840,7 @@ impl DeliveryWorker {
         // The failure mark failed with an error and the row may be
         // Delivering: remember it, `save_pending_marks` resends it.
         if stored.is_err() {
-            let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
-            let _previous: Option<PendingMark> =
-                unsaved.insert(id, PendingMark::Stored { retry_at });
+            self.remember_unsaved(id, PendingMark::Stored { retry_at });
         }
     }
 
