@@ -58,8 +58,7 @@ pub const TG_TOPIC_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("tg_topic_map");
 
 /// The Telegram outbox table (§R8.6).
-pub(crate) const TG_OUTBOX_TABLE: TableDefinition<'_, Uuid, &[u8]> =
-    TableDefinition::new("tg_outbox");
+pub const TG_OUTBOX_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("tg_outbox");
 
 /// The rate counters table (§R8.6).
 pub(crate) const RATE_COUNTERS_TABLE: TableDefinition<'_, &[u8], &[u8]> =

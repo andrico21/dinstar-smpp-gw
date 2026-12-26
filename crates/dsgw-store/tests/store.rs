@@ -72,8 +72,8 @@ use dsgw_store::{
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
     OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE,
     RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION,
-    SMPP_MSGID_TABLE, Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TransitionOutcome,
-    open_envelope_for_test,
+    SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
+    TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -508,11 +508,13 @@ async fn retry_cas_transitions_once() -> Result<(), Box<dyn Error>> {
             id,
             from: vec![OutboundState::Unknown],
             to: OutboundState::Pending,
+            reply: None,
         }),
         handle.send(StoreCommand::Transition {
             id,
             from: vec![OutboundState::Unknown],
             to: OutboundState::Pending,
+            reply: None,
         }),
     );
     let transitioned = [first?, second?]
@@ -2063,6 +2065,124 @@ async fn read_outbound(
     .await
     .map_err(|error| StoreError::Writer(error.to_string()))?;
     record
+}
+
+/// Reads every sealed `tg_outbox` row through the handle's database.
+async fn read_tg_outbox(handle: &StoreHandle) -> Result<Vec<TgOutboxRecord>, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let records = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let table = txn.open_table(TG_OUTBOX_TABLE)?;
+        let mut records = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let plaintext: Vec<u8> = open_envelope_for_test(
+                &keyring,
+                "tg_outbox",
+                key.value().as_bytes(),
+                value.value(),
+            )?;
+            records.push(postcard::from_bytes::<TgOutboxRecord>(&plaintext)?);
+        }
+        Ok::<_, StoreError>(records)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))??;
+    Ok(records)
+}
+
+/// Pins that a `Transition` with a reply saves the state and the reply in
+/// ONE write.
+///
+/// The `tg_outbox` row carries the reply text, keyboard, chat and
+/// `reply_to`; the same command again is a Conflict and queues nothing; a
+/// `Transition` with `reply: None` queues no row either.
+#[tokio::test]
+async fn transition_saves_state_and_reply_together() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(id, OutboundState::Submitting),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    let reply = StatusReply {
+        text: "t".to_owned(),
+        keyboard: Some("r:x".to_owned()),
+    };
+    let first = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Unknown,
+            reply: Some(reply.clone()),
+        })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {first:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(queued.len(), 1_usize, "exactly one outbox row: {queued:?}");
+    let row = queued
+        .first()
+        .unwrap_or_else(|| panic!("the outbox row must exist: {queued:?}"));
+    assert_eq!(row.schema, SCHEMA_VERSION);
+    assert_eq!(row.chat, 11_i64);
+    assert_eq!(row.reply_to, Some(22_i64));
+    assert_eq!(row.text, "t");
+    assert_eq!(row.keyboard.as_deref(), Some("r:x"));
+    let second = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Unknown,
+            reply: Some(reply),
+        })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::Transition(TransitionOutcome::Conflict)
+        ),
+        "got {second:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(
+        queued.len(),
+        1_usize,
+        "the Conflict queues nothing: {queued:?}"
+    );
+    let without_reply = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Unknown],
+            to: OutboundState::Expired,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            without_reply,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {without_reply:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(
+        queued.len(),
+        1_usize,
+        "a Transition with None queues no row: {queued:?}"
+    );
+    Ok(())
 }
 
 /// Counts the rows of one table through the handle's database.

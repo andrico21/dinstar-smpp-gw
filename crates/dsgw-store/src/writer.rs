@@ -20,7 +20,7 @@ use crate::{
     records::{
         ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
         OutboundState, RateCounter, ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION,
-        TgOutboxRecord,
+        StatusReply, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -96,7 +96,12 @@ impl StoreWriter {
                 action,
                 tg_replies,
             } => self.ingest_update(txn, offset, action, tg_replies),
-            Command::Transition { id, from, to } => self.transition(txn, id, &from, to),
+            Command::Transition {
+                id,
+                from,
+                to,
+                reply,
+            } => self.transition(txn, id, &from, to, reply.as_ref()),
             Command::RecordSegmentResult {
                 id,
                 segment,
@@ -304,6 +309,7 @@ impl StoreWriter {
         id: Uuid,
         from: &[OutboundState],
         to: OutboundState,
+        reply: Option<&StatusReply>,
     ) -> Result<CommandResult, StoreError> {
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let Some(mut record) =
@@ -320,7 +326,32 @@ impl StoreWriter {
         }
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
+        drop(outbound);
+        if let Some(reply) = reply {
+            self.queue_status_reply(txn, &record, reply)?;
+        }
         Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+    }
+
+    /// Queues one status reply in `tg_outbox` for an outbound row
+    /// (§R6.4): the reply belongs to the same write as the transition.
+    fn queue_status_reply(
+        &self,
+        txn: &WriteTransaction,
+        record: &OutboundRecord,
+        reply: &StatusReply,
+    ) -> Result<(), StoreError> {
+        self.insert_tg_outbox(
+            txn,
+            &TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: record.chat,
+                text: reply.text.clone(),
+                reply_to: Some(record.tg_message),
+                keyboard: reply.keyboard.clone(),
+            },
+        )
     }
 
     /// Records one segment submit result (§R7.1).

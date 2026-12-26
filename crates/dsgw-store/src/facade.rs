@@ -12,7 +12,7 @@ pub use crate::{
     records::{
         ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
         InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateCounter,
-        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, TgOutboxRecord,
+        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -24,7 +24,7 @@ pub use crate::{
     tables::{
         CONVERSATIONS_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, META_TABLE, OUTBOUND_TABLE,
         PENDING_DLR_TABLE, QUARANTINE_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE,
-        TG_TOPIC_MAP_TABLE,
+        TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
     },
     writer::StoreWriter,
 };

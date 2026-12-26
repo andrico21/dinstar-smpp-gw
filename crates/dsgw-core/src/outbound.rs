@@ -813,6 +813,7 @@ where
                 id,
                 from: vec![from],
                 to: verdict.to,
+                reply: None,
             })
             .await;
         let outcome = match transition {

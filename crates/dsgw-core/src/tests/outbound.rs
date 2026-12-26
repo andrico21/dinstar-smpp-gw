@@ -1495,6 +1495,7 @@ fn transition_to_submitted(command: &StoreCommand) -> bool {
             id: _,
             from: _,
             to,
+            reply: _,
         } if *to == OutboundState::Submitted
     )
 }

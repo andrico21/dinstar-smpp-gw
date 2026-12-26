@@ -22,7 +22,7 @@ use crate::{
     keyring::KeyRing,
     records::{
         ConversationRecord, InboundRecord, InboundState, OutboundRecord, OutboundState,
-        SCHEMA_VERSION,
+        SCHEMA_VERSION, StatusReply,
     },
     tables::{
         DB_FILE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA,
@@ -75,6 +75,9 @@ pub enum Command {
         from: Vec<OutboundState>,
         /// The target state.
         to: OutboundState,
+        /// Queued in `tg_outbox` in the same write, only when the
+        /// transition happens.
+        reply: Option<StatusReply>,
     },
     /// Record one segment submit result.
     RecordSegmentResult {

@@ -290,6 +290,18 @@ pub struct TgOutboxRecord {
 
 redact_debug!(TgOutboxRecord);
 
+/// A status reply queued in `tg_outbox` (§R6.4): the text and the inline
+/// keyboard of the bot reply that belongs to a state change.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StatusReply {
+    /// The reply text.
+    pub text: String,
+    /// The inline keyboard JSON, when present.
+    pub keyboard: Option<String>,
+}
+
+redact_debug!(StatusReply);
+
 /// A persisted reassembly part (§R5.5, §R8.6).
 ///
 /// The part is stored as **raw user-data bytes** and decoded only after all
