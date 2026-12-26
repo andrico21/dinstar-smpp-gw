@@ -81,7 +81,7 @@ use crate::{
         dest_prefix_valid, forbidden_keys_in, is_forbidden_key, listen_port, validate,
     },
     fakes::{DeliverScript, FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
-    inbound::{QuarantineReason, Routing, route_inbound},
+    inbound::{QuarantineReason, Routing, canonical_sender, route_inbound},
     messenger::{Messenger, Reaction, RetryButton, TopicId},
     model::{
         AckHandle, ChatMode, Destination, DestinationKey, InboundRender, Line, ModelError,
@@ -89,7 +89,7 @@ use crate::{
     },
     outbound::transmission_count,
     paused::PausedDestinations,
-    resolve::{Denial, MessageContext, resolve_target},
+    resolve::{ConversationRef, Denial, MessageContext, resolve_target},
     transport::{DeviceTransport as _, Shared, SharedFlag},
     transport_smpp::{ack_status, build_submit, inbound_body, session_state_name},
     wake::DlrWake,
@@ -356,6 +356,7 @@ fn sms_context(text: &str) -> MessageContext {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec!["+79991234512".to_owned(), text.to_owned()],
         text: SmsText::new(text),
     }
@@ -368,6 +369,7 @@ fn sms_context_line(line: &str, text: &str) -> MessageContext {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec![
             format!("@{line}"),
             "+79991234512".to_owned(),
@@ -1970,7 +1972,7 @@ fn denial_not_replyable_variant_name() {
     );
     assert_eq!(
         Denial::NotReplyable.message(),
-        "Not sent: only text messages are supported",
+        "This sender cannot receive replies",
         "message must match \u{a7}R6.4"
     );
     let alpha = Address::new(5, 1, "FOO".to_owned());
@@ -2026,6 +2028,7 @@ fn resolve_target_bad_number() {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec!["not-a-number".to_owned(), "hello".to_owned()],
         text: SmsText::new("hello"),
     };
@@ -2048,6 +2051,7 @@ fn resolve_target_missing_number() {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: Vec::new(),
         text: SmsText::new("hello"),
     };
@@ -2068,6 +2072,7 @@ fn resolve_target_missing_text() {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec!["+79991234512".to_owned()],
         text: SmsText::new("   "),
     };
@@ -2088,6 +2093,7 @@ fn resolve_target_shared_chat_no_default() {
         chat: 42,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec!["+79991234512".to_owned(), "hello".to_owned()],
         text: SmsText::new("hello"),
     };
@@ -2108,6 +2114,7 @@ fn resolve_target_user_not_configured() {
         chat: OWNER,
         topic_id: None,
         reply_to: None,
+        conversation: None,
         args: vec!["+79991234512".to_owned(), "hello".to_owned()],
         text: SmsText::new("hello"),
     };
@@ -2168,6 +2175,256 @@ fn resolve_target_line_selection_ok() {
             panic!("valid line selection must resolve, got {denial:?}");
         }
     }
+}
+
+/// `canonical_sender` pins the §R5.6 sender form: a numeric international
+/// sender becomes E.164, everything else stays as received.
+#[test]
+fn canonical_sender_table() {
+    let valid = base_valid();
+    let line = line_id();
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "56982337484", &valid),
+        "+56982337484",
+        "TON 1 digits become E.164"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 0, "56982337484", &valid),
+        "56982337484",
+        "TON 0 stays unchanged"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "+56982337484", &valid),
+        "+56982337484",
+        "an E.164 sender stays unchanged"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 5, "Bank", &valid),
+        "Bank",
+        "TON 5 stays unchanged"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "900", &valid),
+        "900",
+        "a short code stays unchanged"
+    );
+    let mut knobbed = base_valid();
+    knobbed.lines[0].national_prefix_8_to_plus7 = true;
+    assert_eq!(
+        canonical_sender(Some(&line), 0, "89991234567", &knobbed),
+        "+79991234567",
+        "the knob rewrites national-8"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "89991234567", &knobbed),
+        "+79991234567",
+        "the knob output is E.164 on TON 1"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 0, "89991234567", &valid),
+        "89991234567",
+        "the knob off leaves TON 0 unchanged"
+    );
+}
+
+/// A conversation of the owner resolves to its number and line.
+#[test]
+fn resolve_target_conversation_owner() {
+    let valid = base_valid();
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: Some(ConversationRef {
+            line: line_id(),
+            remote: "+56982337484".to_owned(),
+            owner: owner_id(),
+        }),
+        args: vec!["hello".to_owned()],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    match result {
+        Ok(target) => {
+            assert_eq!(target.line, line_id(), "line mismatch");
+            assert_eq!(
+                target.destination.as_str(),
+                "+56982337484",
+                "destination mismatch"
+            );
+            assert!(
+                target.conversation.is_some(),
+                "the conversation must be carried"
+            );
+        }
+        Err(denial) => {
+            panic!("the owner's conversation must resolve, got {denial:?}");
+        }
+    }
+}
+
+/// A conversation of another user is denied.
+#[test]
+fn resolve_target_conversation_owner_mismatch() {
+    let valid = base_valid();
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: Some(ConversationRef {
+            line: line_id(),
+            remote: "+56982337484".to_owned(),
+            owner: "999".parse::<TgUserId>().unwrap_or_else(|_| unreachable!()),
+        }),
+        args: vec!["hello".to_owned()],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    assert_eq!(
+        result.err(),
+        Some(Denial::ConversationOwnerMismatch),
+        "must deny ConversationOwnerMismatch"
+    );
+}
+
+/// An alphanumeric remote is not replyable.
+#[test]
+fn resolve_target_conversation_not_replyable() {
+    let valid = base_valid();
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: Some(ConversationRef {
+            line: line_id(),
+            remote: "Bank".to_owned(),
+            owner: owner_id(),
+        }),
+        args: vec!["hello".to_owned()],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    assert_eq!(
+        result.err(),
+        Some(Denial::NotReplyable),
+        "must deny NotReplyable"
+    );
+}
+
+/// A shared chat with the default on the second destination resolves to
+/// that line.
+#[test]
+fn resolve_target_shared_chat_default_second() {
+    let mut valid = base_valid();
+    let second_line: LineId = "second".parse().unwrap_or_else(|_| unreachable!());
+    valid.destinations.push(Destination {
+        user: owner_id(),
+        line: second_line.clone(),
+        chat_id: OWNER,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: true,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    valid.destinations[0].default_for_chat = false;
+    valid.destinations[0].allow_shared_chat = true;
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: None,
+        args: vec!["+79991234512".to_owned(), "hello".to_owned()],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    match result {
+        Ok(target) => {
+            assert_eq!(target.line, second_line, "line mismatch");
+        }
+        Err(denial) => {
+            panic!("the default destination must resolve, got {denial:?}");
+        }
+    }
+}
+
+/// `@work` for a line of the user bound to another chat is denied.
+#[test]
+fn resolve_target_line_bound_to_another_chat() {
+    let mut valid = base_valid();
+    let work_line: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
+    valid.users[0].may_select_line = true;
+    valid.users[0].lines.push(work_line.clone());
+    valid.destinations.push(Destination {
+        user: owner_id(),
+        line: work_line,
+        chat_id: 42,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: None,
+        args: vec![
+            "@work".to_owned(),
+            "+79991234512".to_owned(),
+            "hello".to_owned(),
+        ],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    assert_eq!(
+        result.err(),
+        Some(Denial::LineNotAvailableInChat {
+            line: "work".to_owned(),
+        }),
+        "must deny LineNotAvailableInChat"
+    );
+}
+
+/// `+7` is a bad number: fewer than 7 digits.
+#[test]
+fn resolve_target_short_number_is_bad() {
+    let valid = base_valid();
+    let context = MessageContext {
+        user: owner_id(),
+        chat: OWNER,
+        topic_id: None,
+        reply_to: None,
+        conversation: None,
+        args: vec!["+7".to_owned(), "hello".to_owned()],
+        text: SmsText::new("hello"),
+    };
+    let result = resolve_target(&valid, &context);
+    assert_eq!(
+        result.err(),
+        Some(Denial::BadNumber {
+            number: "+7".to_owned(),
+        }),
+        "must deny BadNumber"
+    );
+}
+
+/// A parse error of "+7999abc" shows no number (privacy, §R11.3).
+#[test]
+fn parse_error_shows_no_number() {
+    let parsed = MsisdnE164::parse("+7999abc");
+    let Some(error) = parsed.err() else {
+        panic!("+7999abc must not parse");
+    };
+    let display = error.to_string();
+    let debug = format!("{error:?}");
+    assert_eq!(display, "not an E.164 number", "display mismatch");
+    assert!(!display.contains("7999"), "display leaks the number");
+    assert!(!debug.contains("7999"), "debug leaks the number");
 }
 
 // ---------------------------------------------------------------------------
@@ -2326,9 +2583,7 @@ fn msisdn_e164_parse_rejects_bad() {
     let result = MsisdnE164::parse("not-e164");
     assert!(result.is_err(), "bad number must be rejected");
     match result.err() {
-        Some(ModelError::NotE164 { input }) => {
-            assert_eq!(input, "not-e164", "input mismatch");
-        }
+        Some(ModelError::NotE164) => {}
         other => {
             panic!("must be NotE164, got {other:?}");
         }
@@ -5233,7 +5488,7 @@ async fn pipeline_ucs2_mo_delivers_once() {
         "the header must carry the line: {rendered}"
     );
     assert!(
-        rendered.contains("From: 56982337484"),
+        rendered.contains("From: +56982337484"),
         "the header must carry the sender: {rendered}"
     );
     assert!(
@@ -5863,8 +6118,8 @@ async fn pipeline_conversation_key_is_line_and_sender() {
     assert_eq!(
         values,
         vec![
-            conversation_bytes(LINE_ID, "56982337484"),
-            conversation_bytes(LINE_ID, "56982337499"),
+            conversation_bytes(LINE_ID, "+56982337484"),
+            conversation_bytes(LINE_ID, "+56982337499"),
         ],
         "the stored conversation bytes must be line \\0 sender"
     );
@@ -5921,8 +6176,8 @@ async fn pipeline_conversation_key_is_line_and_sender_forum() {
     assert_eq!(
         values,
         vec![
-            conversation_bytes(LINE_ID, "56982337484"),
-            conversation_bytes(LINE_ID, "56982337499"),
+            conversation_bytes(LINE_ID, "+56982337484"),
+            conversation_bytes(LINE_ID, "+56982337499"),
         ],
         "the stored conversation bytes must be line \\0 sender"
     );
@@ -6518,7 +6773,7 @@ async fn pipeline_direct_text_is_exact() {
         unreachable!("the call is a Deliver");
     };
     let expected =
-        format!("SMS | Personal SIM (port 0)\nFrom: 56982337484\nReceived: {time}\n\nHello");
+        format!("SMS | Personal SIM (port 0)\nFrom: +56982337484\nReceived: {time}\n\nHello");
     assert_eq!(
         render.text.expose_for_delivery(),
         expected,
@@ -6557,7 +6812,7 @@ async fn pipeline_forum_text_is_exact() {
         unreachable!("the call is an EnsureTopic");
     };
     assert_eq!(*chat, -100, "ensure_topic must use the forum chat");
-    assert_eq!(name, "56982337484", "the topic is the sender");
+    assert_eq!(name, "+56982337484", "the topic is the sender");
     let delivers: Vec<_> = calls
         .iter()
         .filter(|call| {
@@ -7626,7 +7881,7 @@ async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Err
         .handle
         .send(StoreCommand::ResolveConversation {
             line: LINE_ID.to_owned(),
-            remote: "56982337484".to_owned(),
+            remote: "+56982337484".to_owned(),
             owner: second_id.get(),
         })
         .await?;
@@ -7714,7 +7969,7 @@ async fn worker_waits_when_the_owner_has_no_destination() -> Result<(), Box<dyn 
         .handle
         .send(StoreCommand::ResolveConversation {
             line: LINE_ID.to_owned(),
-            remote: "56982337484".to_owned(),
+            remote: "+56982337484".to_owned(),
             owner: owner_id.get(),
         })
         .await?;
@@ -8148,7 +8403,7 @@ async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>
         .handle
         .send(StoreCommand::ResolveConversation {
             line: LINE_ID.to_owned(),
-            remote: "56982337484".to_owned(),
+            remote: "+56982337484".to_owned(),
             owner: 999,
         })
         .await?;
@@ -8208,7 +8463,7 @@ async fn stored_conversation_owner_is_the_line_owner() -> Result<(), Box<dyn cor
         .handle
         .send(StoreCommand::ResolveConversation {
             line: LINE_ID.to_owned(),
-            remote: "56982337484".to_owned(),
+            remote: "+56982337484".to_owned(),
             owner: 999,
         })
         .await?;

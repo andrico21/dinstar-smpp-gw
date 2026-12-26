@@ -37,7 +37,7 @@ use dsgw_smpp_codec::{
 };
 use dsgw_sms::{
     Receipt, SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
-    parse_receipt_text, sanitize_for_telegram, unpack,
+    normalize_national_8, parse_receipt_text, sanitize_for_telegram, unpack,
 };
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, InboundRecord,
@@ -668,7 +668,12 @@ impl InboundPipeline {
 
         let request = DeliverRequest {
             line: line_id_or_empty(line.as_ref()).to_owned(),
-            source: c_octet(&pdu.fields.source_addr),
+            source: canonical_sender(
+                line.as_ref(),
+                pdu.fields.source_addr_ton,
+                &c_octet(&pdu.fields.source_addr),
+                &self.config,
+            ),
             destination: c_octet(&pdu.fields.destination_addr),
             data_coding: pdu.fields.data_coding,
             esm_class,
@@ -811,7 +816,12 @@ impl InboundPipeline {
             return;
         }
         let Some(reassembly_line) = line else { return };
-        let source = c_octet(&raw.pdu.fields.source_addr);
+        let source = canonical_sender(
+            Some(reassembly_line),
+            raw.pdu.fields.source_addr_ton,
+            &c_octet(&raw.pdu.fields.source_addr),
+            &self.config,
+        );
         let peek = self
             .store
             .send(StoreCommand::ReassemblyPeek {
@@ -1126,6 +1136,47 @@ fn c_octet(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .trim_end_matches('\u{00}')
         .to_owned()
+}
+
+/// The stored sender of a mobile-originated message (plan §R5.6): a reply
+/// goes to the number stored as the sender, so a numeric international
+/// sender is stored in E.164 form.
+///
+/// Trim; TON 5 or not (optional `+`, then only ASCII digits) leaves the
+/// value unchanged; otherwise the `national_prefix_8_to_plus7` knob of the
+/// line applies, then: starts with `+` unchanged; TON 1 (international),
+/// 7 to 15 digits, first digit not 0 becomes `+` + digits; everything else
+/// unchanged. A sender whose country code cannot be guessed stays as it is:
+/// such a sender cannot be answered, but `/sms` works.
+pub(crate) fn canonical_sender(
+    line: Option<&LineId>,
+    ton: u8,
+    source: &str,
+    config: &ValidConfig,
+) -> String {
+    let trimmed = source.trim();
+    let stripped = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    let numeric = !stripped.is_empty() && stripped.bytes().all(|byte| byte.is_ascii_digit());
+    if ton == 5 || !numeric {
+        return trimmed.to_owned();
+    }
+    let knobbed = line.and_then(|line_id| config.line(line_id)).map_or_else(
+        || trimmed.to_owned(),
+        |line_config| {
+            if line_config.national_prefix_8_to_plus7 {
+                normalize_national_8(trimmed)
+            } else {
+                trimmed.to_owned()
+            }
+        },
+    );
+    if knobbed.starts_with('+') {
+        return knobbed;
+    }
+    if ton == 1 && knobbed.len() >= 7 && knobbed.len() <= 15 && !knobbed.starts_with('0') {
+        return format!("+{knobbed}");
+    }
+    knobbed
 }
 
 /// Encodes a `deliver_sm` into its wire frame (the quarantine raw PDU).

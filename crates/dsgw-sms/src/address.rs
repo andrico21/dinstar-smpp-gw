@@ -51,31 +51,21 @@ impl MsisdnE164 {
     #[inline]
     pub fn parse(input: &str) -> Result<Self, AddressError> {
         let Some(body) = input.strip_prefix('+') else {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         };
         let digit_count = body.chars().count();
         if digit_count == 0 || digit_count > MAX_E164_DIGITS {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         let first = body.chars().next();
         let Some(first_ch) = first else {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         };
         if !first_ch.is_ascii_digit() || first_ch == '0' {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         if !body.chars().all(|ch| ch.is_ascii_digit()) {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         Ok(Self {
             digits: input.to_owned(),
@@ -214,11 +204,8 @@ impl Debug for MaskedNumber<'_> {
 pub enum AddressError {
     /// The input is not a `+` followed by 1..=15 digits, the first digit
     /// 1-9.
-    #[error("not an E.164 MSISDN: {input:?}")]
-    NotE164 {
-        /// The offending input.
-        input: String,
-    },
+    #[error("not an E.164 number")]
+    NotE164,
 }
 
 /// Applies the `national_prefix_8_to_plus7` knob (§R5.6): an 11-digit
@@ -378,7 +365,7 @@ mod tests {
         let result = MsisdnE164::parse("+0123");
         assert!(result.is_err(), "+0123 must be invalid");
         assert!(
-            matches!(result, Err(AddressError::NotE164 { input: _ })),
+            matches!(result, Err(AddressError::NotE164)),
             "must be NotE164"
         );
     }
@@ -504,10 +491,10 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// Fails if the error loses the input.
+    /// Pins that the parse error shows no number (privacy, §R11.3).
     #[test]
     fn address_error_carries_input() {
-        let Err(AddressError::NotE164 { input }) = MsisdnE164::parse("+0123") else {
+        let Err(error) = MsisdnE164::parse("+0123") else {
             #[expect(
                 clippy::assertions_on_constants,
                 reason = "the else-arm of a let-else always fails; the constant assert! is the failure message"
@@ -520,6 +507,10 @@ mod tests {
                 unreachable!()
             }
         };
-        assert_eq!(input, "+0123", "error must carry the input");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert_eq!(display, "not an E.164 number", "display mismatch");
+        assert!(!display.contains("0123"), "display leaks the number");
+        assert!(!debug.contains("0123"), "debug leaks the number");
     }
 }

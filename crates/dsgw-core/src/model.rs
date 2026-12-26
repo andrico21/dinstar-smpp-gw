@@ -332,9 +332,7 @@ impl MsisdnE164 {
     #[inline]
     pub fn parse(input: &str) -> Result<Self, ModelError> {
         dsgw_sms::MsisdnE164::parse(input)
-            .map_err(|_parse_error| ModelError::NotE164 {
-                input: input.to_owned(),
-            })
+            .map_err(|_parse_error| ModelError::NotE164)
             .map(|inner| Self { inner })
     }
 
@@ -393,9 +391,6 @@ impl<'de> Deserialize<'de> for MsisdnE164 {
 #[non_exhaustive]
 pub enum ModelError {
     /// The input is not a `+` followed by 1..=15 digits, first digit 1-9.
-    #[error("not an E.164 MSISDN: {input:?}")]
-    NotE164 {
-        /// The offending input.
-        input: String,
-    },
+    #[error("not an E.164 number")]
+    NotE164,
 }

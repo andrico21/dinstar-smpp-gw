@@ -8,11 +8,12 @@
 //! non-empty and segments within `max_segments`. Each failure produces a
 //! specific [`Denial`] with a user-facing message. Pure: no I/O.
 
-use dsgw_sms::{ConcatMode, ConcatRef, Encoding, SmsText, plan_segments};
+use dsgw_sms::{SegmentError, SmsText};
 
 use crate::{
-    config::{LineId, LongMessageMode, TgUserId, ValidConfig},
+    config::{LineId, TgUserId, ValidConfig},
     model::{Destination, MsisdnE164},
+    outbound::transmission_count,
     resolve::{Denial, MessageContext, ResolvedTarget, resolve_target},
 };
 
@@ -106,29 +107,31 @@ pub fn authorize_outbound(
     if text.expose_for_delivery().trim().is_empty() {
         return Err(Denial::EmptyText);
     }
-    let encoding = if config.gateway.outbound_gsm7 {
-        Encoding::Gsm7Unpacked
-    } else {
-        Encoding::Ucs2
-    };
-    let concat = match config.gateway.long_message {
-        LongMessageMode::Udh8 => ConcatMode::Udh8,
-        LongMessageMode::Udh16 => ConcatMode::Udh16,
-        LongMessageMode::Sar => ConcatMode::Sar,
-        LongMessageMode::Payload => ConcatMode::Payload,
-    };
-    if plan_segments(
-        text.expose_for_delivery(),
-        encoding,
-        concat,
-        ConcatRef::Eight(0_u8),
-        usize::try_from(config.limits.max_segments).unwrap_or(usize::MAX),
-    )
-    .is_err()
-    {
-        return Err(Denial::TooManySegments {
-            max: config.limits.max_segments,
-        });
+    match transmission_count(config, text.expose_for_delivery()) {
+        Ok(count) if count > config.limits.max_segments => {
+            return Err(Denial::TooManySegments {
+                max: config.limits.max_segments,
+            });
+        }
+        Ok(_) => {}
+        Err(SegmentError::TooLong {
+            segments_needed: _,
+            max_segments: _,
+        }) => {
+            return Err(Denial::TooManySegments {
+                max: config.limits.max_segments,
+            });
+        }
+        Err(
+            SegmentError::NotEncodable {
+                ch: _,
+                code: _,
+                encoding: _,
+            }
+            | _,
+        ) => {
+            return Err(Denial::NotEncodable);
+        }
     }
     let destination = target.destination.clone();
     Ok(Authorized {

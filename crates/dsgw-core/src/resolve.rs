@@ -10,7 +10,7 @@ use dsgw_sms::SmsText;
 
 use crate::{
     config::{LineId, TgUserId, ValidConfig},
-    model::MsisdnE164,
+    model::{Destination, MsisdnE164},
 };
 
 /// One inbound message context (plan §R6.5).
@@ -25,6 +25,8 @@ pub struct MessageContext {
     pub topic_id: Option<i32>,
     /// The replied-to Telegram message id, when the message is a reply.
     pub reply_to: Option<i32>,
+    /// The topic or the replied-to message resolved by the caller.
+    pub conversation: Option<ConversationRef>,
     /// The `/sms` command arguments: `[<number> <text>]` or
     /// `[@<line-id> <number> <text>]`.
     pub args: Vec<String>,
@@ -114,6 +116,9 @@ pub enum Denial {
         /// The configured maximum.
         max: u32,
     },
+    /// The text has characters this gateway cannot send (GSM 7-bit).
+    #[error("Not sent: the text has characters that this gateway cannot send")]
+    NotEncodable,
     /// `/sms @<line-id>` but `may_select_line = false`.
     #[error("Line selection is not enabled for you")]
     LineSelectionDisabled,
@@ -127,7 +132,7 @@ pub enum Denial {
     #[error("This conversation belongs to another user")]
     ConversationOwnerMismatch,
     /// The reply targets an alphanumeric sender.
-    #[error("Not sent: only text messages are supported")]
+    #[error("This sender cannot receive replies")]
     NotReplyable,
     /// The message is an edited message.
     #[error("Edits are not sent; send a new message")]
@@ -173,6 +178,7 @@ impl Denial {
             Self::RateLimitPerDayLine => "RateLimitPerDayLine",
             Self::EmptyText => "EmptyText",
             Self::TooManySegments { max: _ } => "TooManySegments",
+            Self::NotEncodable => "NotEncodable",
             Self::LineSelectionDisabled => "LineSelectionDisabled",
             Self::LineNotAvailableInChat { line: _ } => "LineNotAvailableInChat",
             Self::ConversationOwnerMismatch => "ConversationOwnerMismatch",
@@ -206,13 +212,45 @@ pub fn resolve_target(
 ) -> Result<ResolvedTarget, Denial> {
     let user_config = config.user(context.user).ok_or(Denial::UserNotConfigured)?;
     let destinations = config.destinations_for_chat(context.chat);
-    let Some(destination) = destinations.first() else {
+    let mine: Vec<&Destination> = destinations
+        .iter()
+        .copied()
+        .filter(|destination| {
+            let same_user = destination.user == context.user;
+            let same_chat = destination.chat_id == context.chat;
+            same_user && same_chat
+        })
+        .collect();
+    let Some(destination) = mine.first() else {
         return Err(Denial::ChatNotDestination);
     };
-    if destinations.len() > 1 && !destination.default_for_chat {
-        return Err(Denial::ChatNotDestination);
+    if let Some(conversation) = context.conversation.as_ref() {
+        if conversation.owner != context.user {
+            return Err(Denial::ConversationOwnerMismatch);
+        }
+        if !mine.iter().any(|dest| dest.line == conversation.line) {
+            return Err(Denial::ChatNotDestination);
+        }
+        let destination_number =
+            MsisdnE164::parse(&conversation.remote).map_err(|_parse_error| Denial::NotReplyable)?;
+        let text = context.text.clone();
+        if text.expose_for_delivery().trim().is_empty() {
+            return Err(Denial::MissingText);
+        }
+        return Ok(ResolvedTarget {
+            line: conversation.line.clone(),
+            conversation: Some(conversation.clone()),
+            destination: destination_number,
+        });
     }
-    let mut line = destination.line.clone();
+    let mut line = if mine.len() > 1 {
+        mine.iter()
+            .find(|dest| dest.default_for_chat)
+            .map(|dest| dest.line.clone())
+            .ok_or(Denial::ChatNotDestination)?
+    } else {
+        destination.line.clone()
+    };
     let arg_index = if let Some(first) = context.args.first()
         && let Some(line_id) = first.strip_prefix('@')
     {
@@ -229,6 +267,11 @@ pub fn resolve_target(
                 line: line_id.to_owned(),
             });
         }
+        if !mine.iter().any(|dest| dest.line == requested) {
+            return Err(Denial::LineNotAvailableInChat {
+                line: line_id.to_owned(),
+            });
+        }
         line = requested;
         1_usize
     } else {
@@ -239,6 +282,11 @@ pub fn resolve_target(
         MsisdnE164::parse(number).map_err(|_parse_error| Denial::BadNumber {
             number: number.clone(),
         })?;
+    if destination_number.digits().len() < 7 {
+        return Err(Denial::BadNumber {
+            number: number.clone(),
+        });
+    }
     let text = context.text.clone();
     if text.expose_for_delivery().trim().is_empty() {
         return Err(Denial::MissingText);
