@@ -212,6 +212,8 @@ enum SubmitOutcome {
     },
     /// The response timed out or the connection dropped: ambiguous.
     Ambiguous,
+    /// The request was never written.
+    NotSent,
 }
 
 /// A pending request: the oneshot the response resolves.
@@ -228,6 +230,9 @@ struct SessionShared {
     sequence: AtomicU32,
     /// The connection state.
     state: watch::Sender<SessionState>,
+    /// The current state, kept in sync with `state` so `submit` can check
+    /// it without a borrow across an await.
+    current: Mutex<SessionState>,
     /// The event channel (mpsc: events queue, never overwrite).
     events: mpsc::Sender<SessionEvent>,
     /// The event receiver (single-consumer; `SessionHandle::events` takes it).
@@ -268,6 +273,7 @@ impl SessionShared {
         if let Some(metrics) = &self.metrics {
             metrics.set_session_state(&self.line, state.gauge());
         }
+        *lock(&self.current) = state;
         // `send_replace` (not `send`): `send` returns `Err` and does NOT
         // update the value when no receiver is subscribed, so a state change
         // before the test subscribes its receiver would be lost.
@@ -306,7 +312,7 @@ impl SessionShared {
                     SubmitResult::Rejected
                 }
             }
-            SubmitOutcome::Ambiguous => SubmitResult::Unknown,
+            SubmitOutcome::Ambiguous | SubmitOutcome::NotSent => SubmitResult::Unknown,
         };
         self.record_submit(result);
     }
@@ -363,12 +369,27 @@ impl SessionHandle {
     // (core section 5).
     #[inline]
     pub async fn submit(&self, submit: SubmitSm) -> Result<SubmitOk, SubmitError> {
+        // The session is not bound: the request is never written. The
+        // borrow ends before the await below (no borrow across an await).
+        if !matches!(
+            *lock(&self.shared.current),
+            SessionState::Bound {
+                tlvs_allowed: _,
+                version: _,
+            }
+        ) {
+            return Err(SubmitError::NotBound);
+        }
         let (response_tx, response_rx) = oneshot::channel();
         let request = SubmitRequest {
             submit,
             response_tx,
         };
-        drop(self.submit_tx.send(request).await);
+        // A failed `send` is `NotBound` too: the request never reaches the
+        // session.
+        if self.submit_tx.send(request).await.is_err() {
+            return Err(SubmitError::NotBound);
+        }
         // The per-request response timeout (plan §R4.8): a timed-out or
         // vanished response resolves to `Ambiguous`, never "lost".
         let outcome = match timeout(self.shared.response_timeout, response_rx).await {
@@ -399,6 +420,7 @@ impl SessionHandle {
             SubmitOutcome::Ambiguous => Err(SubmitError::Ambiguous(
                 "the response timed out or the connection dropped".to_owned(),
             )),
+            SubmitOutcome::NotSent => Err(SubmitError::NotBound),
         }
     }
 
@@ -506,6 +528,7 @@ impl Session {
             pending: Mutex::new(HashMap::new()),
             sequence: AtomicU32::new(SequenceNumber::MIN),
             state: state_tx,
+            current: Mutex::new(SessionState::Disconnected),
             events: events_tx,
             events_rx: Mutex::new(Some(events_rx)),
             response_timeout: config.timers.response_timeout,
@@ -756,6 +779,12 @@ async fn reader_loop(
     mut writer_rx: mpsc::Receiver<Outbound>,
 ) {
     let mut attempt: u32 = 0;
+    // The backoff future is pinned outside of the loop: during the backoff
+    // the queued submits are refused at once (plan §R4.8).
+    let mut backoff = Box::pin(reconnect_backoff(attempt, &config, jitter.as_ref()));
+    // Whether the backoff arm was already polled: once the channel is
+    // closed the arm is never polled again (it would spin).
+    let mut backoff_done = false;
     loop {
         tokio::select! {
             biased;
@@ -769,8 +798,19 @@ async fn reader_loop(
                     .await;
                 break;
             }
-            () = reconnect_backoff(attempt, &config, jitter.as_ref()) => {
+            request = submit_rx.recv(), if !backoff_done => {
+                // During the reconnect backoff the queued submits are
+                // refused at once, without starting the backoff again.
+                let Some(next_request) = request else {
+                    backoff_done = true;
+                    continue;
+                };
+                drop(next_request.response_tx.send(SubmitOutcome::NotSent));
+                continue;
+            }
+            () = &mut backoff => {
                 attempt = attempt.saturating_add(1);
+                backoff = Box::pin(reconnect_backoff(attempt, &config, jitter.as_ref()));
             }
         }
         shared.set_state(SessionState::Connecting);
@@ -796,6 +836,7 @@ async fn reader_loop(
             ConnectionOutcome::Stopped => {
                 // The graceful stop completed: end disconnected.
                 shared.set_state(SessionState::Disconnected);
+                refuse_queued(&mut submit_rx);
                 shared
                     .emit(SessionEvent::Disconnected {
                         reason: DisconnectReason::Stopped,
@@ -805,6 +846,7 @@ async fn reader_loop(
             }
             ConnectionOutcome::Dropped => {
                 shared.set_state(SessionState::Disconnected);
+                refuse_queued(&mut submit_rx);
                 shared
                     .emit(SessionEvent::Disconnected {
                         reason: DisconnectReason::Closed,
@@ -813,6 +855,7 @@ async fn reader_loop(
             }
             ConnectionOutcome::InvalidLength => {
                 shared.set_state(SessionState::Disconnected);
+                refuse_queued(&mut submit_rx);
                 shared
                     .emit(SessionEvent::Disconnected {
                         reason: DisconnectReason::InvalidCommandLength,
@@ -889,6 +932,7 @@ async fn connection_loop(
         tlvs_allowed: negotiated.tlvs_allowed,
         version: negotiated.version,
     });
+    refuse_queued(submit_rx);
     shared
         .emit(SessionEvent::Bound {
             version: negotiated.version,
@@ -933,6 +977,7 @@ async fn connection_loop(
                     // The transport failed (the peer closed): the connection
                     // is dropped.
                     drain_pending(shared);
+                    refuse_queued(submit_rx);
                     return ConnectionOutcome::Dropped;
                 }
             }
@@ -941,6 +986,7 @@ async fn connection_loop(
                     // The connection dropped: every in-flight submit becomes
                     // Ambiguous (§R4.8, Metis B4).
                     drain_pending(shared);
+                    refuse_queued(submit_rx);
                     return ConnectionOutcome::Dropped;
                 };
                 match next_frame {
@@ -957,6 +1003,7 @@ async fn connection_loop(
                         if close {
                             // The MC unbound: close and reconnect (§R4.8).
                             drain_pending(shared);
+                            refuse_queued(submit_rx);
                             return ConnectionOutcome::Dropped;
                         }
                     }
@@ -964,6 +1011,7 @@ async fn connection_loop(
                         // A peer that lies about lengths is not trusted
                         // further (§R4.5).
                         drain_pending(shared);
+                        refuse_queued(submit_rx);
                         return ConnectionOutcome::InvalidLength;
                     }
                 }
@@ -971,6 +1019,7 @@ async fn connection_loop(
             request = submit_rx.recv() => {
                 let Some(next_request) = request else {
                     drain_pending(shared);
+                    refuse_queued(submit_rx);
                     return ConnectionOutcome::Dropped;
                 };
                 let submitted = handle_submit(
@@ -985,6 +1034,7 @@ async fn connection_loop(
                     // is dropped (the fake's `DropConnection` closed the
                     // client's write half).
                     drain_pending(shared);
+                    refuse_queued(submit_rx);
                     return ConnectionOutcome::Dropped;
                 }
             }
@@ -1010,6 +1060,7 @@ async fn connection_loop(
                         // The transport failed (the peer closed): the connection
                         // is dropped.
                         drain_pending(shared);
+                        refuse_queued(submit_rx);
                         return ConnectionOutcome::Dropped;
                     }
                 }
@@ -1026,6 +1077,14 @@ fn drain_pending(shared: &Arc<SessionShared>) {
     for request in pending.drain().map(|(_sequence, request)| request) {
         shared.record_submit_outcome(&SubmitOutcome::Ambiguous);
         drop(request.responder.send(SubmitOutcome::Ambiguous));
+    }
+}
+
+/// Answers every queued request with [`SubmitOutcome::NotSent`]: a submit
+/// the caller was told anything about is never written later (plan §R4.8).
+fn refuse_queued(submit_rx: &mut mpsc::Receiver<SubmitRequest>) {
+    while let Ok(request) = submit_rx.try_recv() {
+        drop(request.response_tx.send(SubmitOutcome::NotSent));
     }
 }
 
@@ -1345,6 +1404,10 @@ async fn handle_submit(
     let _permit = shared.window.acquire().await;
     // The throttle pause: new submits wait until the pause expires (§R4.8).
     wait_throttle(shared).await;
+    // The caller is gone: nothing is sent, the request is refused.
+    if request.response_tx.is_closed() {
+        return true;
+    }
     let sequence = shared.next_sequence();
     let command = Command::new(
         Header::new(

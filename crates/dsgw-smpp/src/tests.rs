@@ -1190,6 +1190,12 @@ async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> 
         ],
         fast_config(),
     );
+    wait_bound_event(
+        &mut handle
+            .events()
+            .ok_or_else(|| crate::error::SessionError::Stopped)?,
+    )
+    .await?;
     let first = handle.submit(submit_sm());
     let second = handle.submit(submit_sm());
     let first_result = timeout(TEST_TIMEOUT, first).await?;
@@ -2118,6 +2124,105 @@ async fn one_connection_carries_everything() -> Result<(), Box<dyn Error>> {
         unbind.header.command_id,
         CommandId::Known(KnownCommand::Unbind),
         "the third PDU is the unbind"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a `submit` before the first bind is refused at once
+/// (`Err(SubmitError::NotBound)`) and that the request is never written:
+/// after `fake.done()` no recorded PDU is a `submit_sm`.
+#[tokio::test(start_paused = true)]
+async fn submit_while_unbound_is_never_sent() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    // The submit runs before any other await: the session is still
+    // unbound, so the request is refused at once.
+    let result = handle.submit(submit_sm()).await;
+    assert!(
+        matches!(result, Err(crate::error::SubmitError::NotBound)),
+        "the unbound submit is refused: {result:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        !received.iter().any(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+            })
+        }),
+        "no recorded PDU is a submit_sm: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a `submit` during the reconnect backoff is refused at once
+/// (`Err(SubmitError::NotBound)`) without any tokio time passing.
+#[tokio::test(start_paused = true)]
+async fn submit_during_backoff_is_refused_at_once() -> Result<(), Box<dyn Error>> {
+    let (handle, _fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    // The first `Disconnected` event: the session is now in the reconnect
+    // backoff.
+    let event = loop {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Disconnected { .. }) {
+            break event;
+        }
+    };
+    let SessionEvent::Disconnected {
+        reason: crate::types::DisconnectReason::Closed,
+    } = event
+    else {
+        panic!("the event is Disconnected{{Closed}}: {event:?}");
+    };
+    // The submit is refused at once: no tokio time passes.
+    let before = Instant::now();
+    let result = handle.submit(submit_sm()).await;
+    let elapsed = Instant::now().checked_duration_since(before);
+    assert!(
+        matches!(result, Err(crate::error::SubmitError::NotBound)),
+        "the backoff submit is refused: {result:?}"
+    );
+    assert_eq!(
+        elapsed,
+        Some(Duration::ZERO),
+        "the refusal passes no tokio time: {elapsed:?}"
     );
     drop(handle);
     Ok(())
