@@ -1537,7 +1537,6 @@ impl DeliveryWorker {
             | CommandResult::ExpirePendingDlr(_)
             | CommandResult::MarkInbound(_)
             | CommandResult::RecoverDelivering(_)
-            | CommandResult::PersistThrottleResume
             | CommandResult::RecordMessageIds
             | CommandResult::MapTgMessage
             | CommandResult::MapTgTopic
@@ -1550,7 +1549,6 @@ impl DeliveryWorker {
             | CommandResult::DeleteInboundBody
             | CommandResult::OutboundRows(_)
             | CommandResult::SubmittingRows(_)
-            | CommandResult::PendingBackoff
             | CommandResult::Shutdown => None,
         }
     }

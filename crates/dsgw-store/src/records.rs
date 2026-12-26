@@ -130,6 +130,9 @@ pub struct OutboundRecord {
     pub state: OutboundState,
     /// When the row was created.
     pub created_at: Timestamp,
+    /// When the row became Pending last: created, or retried;
+    /// `outbound_pending_ttl` counts from here.
+    pub pending_since: Timestamp,
     /// When the row reached its final state.
     pub final_at: Option<Timestamp>,
     /// Earliest submit time (throttle resume / retry).

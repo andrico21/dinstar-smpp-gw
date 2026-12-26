@@ -71,8 +71,8 @@ use dsgw_store::{
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
     OUTBOUND_TABLE, OutboundRecord, OutboundState, RateCheckOutcome, RateScope, ReceiptRecord,
-    ReceiptState, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy, SweepReport,
-    TransitionOutcome, open_envelope_for_test,
+    ReceiptState, RetryCasRequest, SCHEMA_VERSION, Store, StoreError, StoreHandle, SweepPolicy,
+    SweepReport, TransitionOutcome, open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -188,6 +188,8 @@ fn fixture_outbound(id: Uuid, state: OutboundState) -> OutboundRecord {
         text: FIXTURE_TEXT.to_owned(),
         state,
         created_at: Timestamp::from_second(1_700_000_000_i64)
+            .unwrap_or_else(|error| panic!("timestamp: {error}")),
+        pending_since: Timestamp::from_second(1_700_000_000_i64)
             .unwrap_or_else(|error| panic!("timestamp: {error}")),
         final_at: None,
         not_before: None,
@@ -1162,7 +1164,13 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
             not_before: backoff_at,
         })
         .await?;
-    assert!(matches!(ack, CommandResult::PendingBackoff), "got {ack:?}");
+    assert!(
+        matches!(
+            ack,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {ack:?}"
+    );
     let record = read_outbound(&handle, resume_id)
         .await?
         .unwrap_or_else(|| panic!("outbound row {resume_id} must exist"));
@@ -1172,6 +1180,265 @@ async fn outbound_listing_and_pending_backoff() -> Result<(), Box<dyn Error>> {
     assert_eq!(record.next_segment, None);
     assert_eq!(record.accepted_ids, Vec::<String>::new());
     assert_eq!(record.pause_started_at, None);
+    Ok(())
+}
+
+/// Two `BeginSubmit` on the same Pending row at the same time: exactly
+/// one wins, the row is Submitting with the concatenation reference and
+/// `ListOutbound` no longer returns it.
+#[tokio::test]
+async fn begin_submit_happens_once() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(id, OutboundState::Pending),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    let (first, second) = tokio::join!(
+        handle.send(StoreCommand::BeginSubmit {
+            id,
+            reference: Some(9_u16),
+        }),
+        handle.send(StoreCommand::BeginSubmit {
+            id,
+            reference: Some(9_u16),
+        }),
+    );
+    let transitioned = [first?, second?]
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            )
+        })
+        .count();
+    assert_eq!(transitioned, 1_usize, "exactly one BeginSubmit may win");
+    let record = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(record.state, OutboundState::Submitting);
+    assert_eq!(record.concat_ref, Some(9_u16));
+    let listed = handle
+        .send(StoreCommand::ListOutbound {
+            now: Timestamp::from_second(1_700_000_000_i64)?,
+        })
+        .await?;
+    let CommandResult::OutboundRows(rows) = listed else {
+        panic!("expected OutboundRows, got {listed:?}");
+    };
+    assert!(
+        rows.is_empty(),
+        "the Submitting row must not be listed: {rows:?}"
+    );
+    Ok(())
+}
+
+/// `ResumeSubmit` on a throttled row happens once.
+///
+/// The first call transitions, the second conflicts, the accepted ids
+/// and the concatenation reference survive, the row leaves
+/// `ListOutbound` and stays in `ListSubmitting`.
+#[tokio::test]
+async fn resume_submit_happens_once() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let pause_started_at = Timestamp::from_second(1_699_999_990_i64)?;
+    let resume_id = Uuid::now_v7();
+    let mut resume_record = fixture_outbound(resume_id, OutboundState::Submitting);
+    resume_record.created_at = base;
+    resume_record.concat_ref = Some(7_u16);
+    resume_record.accepted_ids = vec!["msg-1".to_owned()];
+    resume_record.next_segment = Some(2_u16);
+    resume_record.pause_started_at = Some(pause_started_at);
+    resume_record.not_before = None;
+    ingest_outbound(&handle, resume_record, 13_i64, 24_i64).await?;
+
+    let first = handle
+        .send(StoreCommand::ResumeSubmit { id: resume_id })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {first:?}"
+    );
+    let second = handle
+        .send(StoreCommand::ResumeSubmit { id: resume_id })
+        .await?;
+    assert!(
+        matches!(
+            second,
+            CommandResult::Transition(TransitionOutcome::Conflict)
+        ),
+        "got {second:?}"
+    );
+    let record = read_outbound(&handle, resume_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {resume_id} must exist"));
+    assert_eq!(record.concat_ref, Some(7_u16));
+    assert_eq!(record.accepted_ids, vec!["msg-1".to_owned()]);
+    assert_eq!(record.next_segment, None);
+    assert_eq!(record.pause_started_at, None);
+    assert_eq!(record.not_before, None);
+    let listed = handle
+        .send(StoreCommand::ListOutbound { now: base })
+        .await?;
+    let CommandResult::OutboundRows(rows) = listed else {
+        panic!("expected OutboundRows, got {listed:?}");
+    };
+    assert!(
+        rows.is_empty(),
+        "the resumed row must not be listed: {rows:?}"
+    );
+    let submitting = handle.send(StoreCommand::ListSubmitting).await?;
+    let CommandResult::SubmittingRows(rows) = submitting else {
+        panic!("expected SubmittingRows, got {submitting:?}");
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|found| found.id).collect();
+    assert_eq!(
+        ids,
+        vec![resume_id],
+        "the row must stay Submitting: {ids:?}"
+    );
+    Ok(())
+}
+
+/// `PendingBackoff` and `PersistThrottleResume` only act on a
+/// `Submitting` row: for `Unknown` and `Rejected` rows both conflict
+/// and the state does not change.
+#[tokio::test]
+async fn backoff_and_pause_need_submitting() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let unknown_id = Uuid::now_v7();
+    let rejected_id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(unknown_id, OutboundState::Unknown),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    ingest_outbound(
+        &handle,
+        fixture_outbound(rejected_id, OutboundState::Rejected),
+        12_i64,
+        23_i64,
+    )
+    .await?;
+    let backoff_at = Timestamp::from_second(1_700_000_200_i64)?;
+    let resume_at = Timestamp::from_second(1_700_000_300_i64)?;
+    for id in [unknown_id, rejected_id] {
+        let ack = handle
+            .send(StoreCommand::PendingBackoff {
+                id,
+                not_before: backoff_at,
+            })
+            .await?;
+        assert!(
+            matches!(ack, CommandResult::Transition(TransitionOutcome::Conflict)),
+            "got {ack:?}"
+        );
+        let ack = handle
+            .send(StoreCommand::PersistThrottleResume {
+                id,
+                accepted_ids: vec!["msg-1".to_owned()],
+                next_segment: 2_u16,
+                reference: 7_u16,
+                pause_started_at: backoff_at,
+                not_before: resume_at,
+            })
+            .await?;
+        assert!(
+            matches!(ack, CommandResult::Transition(TransitionOutcome::Conflict)),
+            "got {ack:?}"
+        );
+    }
+    let unknown = read_outbound(&handle, unknown_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {unknown_id} must exist"));
+    assert_eq!(unknown.state, OutboundState::Unknown);
+    assert_eq!(unknown.not_before, None);
+    let rejected = read_outbound(&handle, rejected_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {rejected_id} must exist"));
+    assert_eq!(rejected.state, OutboundState::Rejected);
+    assert_eq!(rejected.not_before, None);
+    Ok(())
+}
+
+/// `RetryCas` clears the old attempt: another user changes nothing, the
+/// owner resets every resume field and stamps `pending_since`, a second
+/// `RetryCas` changes nothing.
+#[tokio::test]
+async fn retry_starts_from_scratch() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let created_at = Timestamp::from_second(1_700_000_000_i64)?;
+    let now = Timestamp::from_second(1_700_100_000_i64)?;
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Unknown);
+    record.created_at = created_at;
+    record.final_at = Some(created_at);
+    record.not_before = Some(created_at);
+    record.concat_ref = Some(7_u16);
+    record.accepted_ids = vec!["msg-1".to_owned()];
+    record.next_segment = Some(2_u16);
+    record.pause_started_at = Some(created_at);
+    record.message_ids = vec!["a".to_owned(), "b".to_owned()];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+
+    let retry = |user: i64| {
+        handle.send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: id,
+                user,
+                now,
+            })),
+            tg_replies: Vec::new(),
+        })
+    };
+    let foreign = retry(8_i64).await?;
+    assert!(matches!(foreign, CommandResult::IngestUpdate));
+    let untouched = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(untouched.state, OutboundState::Unknown);
+    assert_eq!(untouched.pending_since, created_at);
+    assert_eq!(untouched.concat_ref, Some(7_u16));
+
+    let owner = retry(7_i64).await?;
+    assert!(matches!(owner, CommandResult::IngestUpdate));
+    let retried = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(retried.state, OutboundState::Pending);
+    assert_eq!(retried.pending_since, now);
+    assert_eq!(retried.created_at, created_at);
+    assert_eq!(retried.final_at, None);
+    assert_eq!(retried.not_before, None);
+    assert_eq!(retried.concat_ref, None);
+    assert_eq!(retried.next_segment, None);
+    assert_eq!(retried.pause_started_at, None);
+    assert_eq!(retried.accepted_ids, Vec::<String>::new());
+    assert_eq!(retried.message_ids, Vec::<String>::new());
+
+    let again = retry(7_i64).await?;
+    assert!(matches!(again, CommandResult::IngestUpdate));
+    let second = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(second.state, OutboundState::Pending);
+    assert_eq!(second.pending_since, now);
+    assert_eq!(second.created_at, created_at);
     Ok(())
 }
 

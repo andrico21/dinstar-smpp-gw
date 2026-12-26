@@ -16,8 +16,9 @@ pub use crate::{
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
-        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup, Store,
-        StoreHandle, SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
+        IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup,
+        RetryCasRequest, Store, StoreHandle, SweepPolicy, SweepReport, TransitionOutcome,
+        WriterCommand,
     },
     sweep::default_sweep_policy,
     tables::{

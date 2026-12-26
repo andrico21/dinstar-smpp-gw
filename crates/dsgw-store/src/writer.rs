@@ -25,7 +25,7 @@ use crate::{
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
         IngestAction, NewOutboundRequest, RateCheckOutcome, RateScope, ReassemblyGroup,
-        SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
+        RetryCasRequest, SweepPolicy, SweepReport, TransitionOutcome, WriterCommand,
     },
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
@@ -173,6 +173,8 @@ impl StoreWriter {
             Command::DeleteInboundBody { id } => self.delete_inbound_body(txn, id),
             Command::ListOutbound { now } => self.list_outbound(txn, now),
             Command::ListSubmitting => self.list_submitting(txn),
+            Command::BeginSubmit { id, reference } => self.begin_submit(txn, id, reference),
+            Command::ResumeSubmit { id } => self.resume_submit(txn, id),
             Command::ListThrottleResumeOlderThan { older_than } => {
                 self.list_throttle_resume_older_than(txn, older_than)
             }
@@ -217,8 +219,8 @@ impl StoreWriter {
             IngestAction::NewOutbound(request) => {
                 self.insert_outbound(txn, &request)?;
             }
-            IngestAction::RetryCas { outbound_id, user } => {
-                self.retry_cas(txn, outbound_id, user)?;
+            IngestAction::RetryCas(request) => {
+                self.retry_cas(txn, &request)?;
             }
         }
         for reply in tg_replies {
@@ -257,23 +259,33 @@ impl StoreWriter {
     fn retry_cas(
         &self,
         txn: &WriteTransaction,
-        outbound_id: Uuid,
-        user: i64,
+        request: &RetryCasRequest,
     ) -> Result<(), StoreError> {
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
-        let Some(existing) =
-            read_record::<OutboundRecord>(self, &outbound, "outbound", outbound_id.as_bytes())?
+        let Some(existing) = read_record::<OutboundRecord>(
+            self,
+            &outbound,
+            "outbound",
+            request.outbound_id.as_bytes(),
+        )?
         else {
             return Ok(());
         };
-        if existing.state != OutboundState::Unknown || existing.user != user {
+        if existing.state != OutboundState::Unknown || existing.user != request.user {
             return Ok(());
         }
         let mut record = existing;
         record.state = OutboundState::Pending;
+        record.pending_since = request.now;
         record.not_before = None;
-        let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
-        drop(outbound.insert(outbound_id, sealed.as_slice())?);
+        record.final_at = None;
+        record.concat_ref = None;
+        record.next_segment = None;
+        record.pause_started_at = None;
+        record.accepted_ids = Vec::new();
+        record.message_ids = Vec::new();
+        let sealed = seal(self, "outbound", request.outbound_id.as_bytes(), &record)?;
+        drop(outbound.insert(request.outbound_id, sealed.as_slice())?);
         Ok(())
     }
 
@@ -904,8 +916,8 @@ impl StoreWriter {
         Ok(CommandResult::SubmittingRows(rows))
     }
 
-    /// Moves one outbound row back to Pending with a backoff (§R7.1):
-    /// sets `not_before` and clears the throttle-resume fields.
+    /// Moves one Submitting outbound row back to Pending with a backoff
+    /// (§R7.1): sets `not_before` and clears the throttle-resume fields.
     fn pending_backoff(
         &self,
         txn: &WriteTransaction,
@@ -916,18 +928,22 @@ impl StoreWriter {
         let Some(existing) =
             read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
         else {
-            return Ok(CommandResult::PendingBackoff);
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
         };
+        if existing.state != OutboundState::Submitting {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        }
         let mut record = existing;
         record.state = OutboundState::Pending;
         record.not_before = Some(not_before);
         record.concat_ref = None;
         record.next_segment = None;
         record.accepted_ids = Vec::new();
+        record.message_ids = Vec::new();
         record.pause_started_at = None;
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
-        Ok(CommandResult::PendingBackoff)
+        Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
     }
 
     /// Reads every outbound row, skipping rows that fail to decode
@@ -946,7 +962,59 @@ impl StoreWriter {
         Ok(records)
     }
 
-    /// Persists a throttle resume (§R7.1).
+    /// Begins a submit: `Pending -> Submitting`, clearing the resume
+    /// fields and setting the concatenation reference (§R7.1).
+    fn begin_submit(
+        &self,
+        txn: &WriteTransaction,
+        id: Uuid,
+        reference: Option<u16>,
+    ) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        };
+        if existing.state != OutboundState::Pending {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        }
+        let mut record = existing;
+        record.state = OutboundState::Submitting;
+        record.concat_ref = reference;
+        record.not_before = None;
+        record.next_segment = None;
+        record.pause_started_at = None;
+        record.accepted_ids = Vec::new();
+        record.message_ids = Vec::new();
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+    }
+
+    /// Resumes a throttled submit: clears `next_segment`,
+    /// `pause_started_at` and `not_before`, keeps the accepted ids and
+    /// the concatenation reference (§R7.1).
+    fn resume_submit(&self, txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let Some(existing) =
+            read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
+        else {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        };
+        if existing.state != OutboundState::Submitting || existing.next_segment.is_none() {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        }
+        let mut record = existing;
+        record.next_segment = None;
+        record.pause_started_at = None;
+        record.not_before = None;
+        let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
+        drop(outbound.insert(id, sealed.as_slice())?);
+        Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
+    }
+
+    /// Persists a throttle resume (§R7.1), only from `Submitting`.
     fn persist_throttle_resume(
         &self,
         txn: &WriteTransaction,
@@ -961,8 +1029,11 @@ impl StoreWriter {
         let Some(existing) =
             read_record::<OutboundRecord>(self, &outbound, "outbound", id.as_bytes())?
         else {
-            return Ok(CommandResult::PersistThrottleResume);
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
         };
+        if existing.state != OutboundState::Submitting {
+            return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
+        }
         let mut record = existing;
         record.accepted_ids = accepted_ids;
         record.next_segment = Some(next_segment);
@@ -972,10 +1043,11 @@ impl StoreWriter {
         record.state = OutboundState::Submitting;
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
-        Ok(CommandResult::PersistThrottleResume)
+        Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
     }
 
-    /// Records SMPP message ids (§R8.6).
+    /// Records SMPP message ids (§R8.6), only while the row is
+    /// `Submitting`.
     fn record_message_ids(
         &self,
         txn: &WriteTransaction,
@@ -990,6 +1062,9 @@ impl StoreWriter {
         else {
             return Ok(CommandResult::RecordMessageIds);
         };
+        if existing.state != OutboundState::Submitting {
+            return Ok(CommandResult::RecordMessageIds);
+        }
         let mut record = existing;
         record.message_ids.push(message_id.to_owned());
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;

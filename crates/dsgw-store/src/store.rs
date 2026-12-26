@@ -248,6 +248,21 @@ pub enum Command {
     },
     /// List every Submitting outbound row, sorted by `(created_at, id)`.
     ListSubmitting,
+    /// Begin a submit: `Pending -> Submitting`, clearing the resume
+    /// fields and setting the concatenation reference (§R7.1).
+    BeginSubmit {
+        /// The outbound row id.
+        id: Uuid,
+        /// The concatenation reference.
+        reference: Option<u16>,
+    },
+    /// Resume a throttled submit: clears `next_segment`,
+    /// `pause_started_at` and `not_before`, keeps the accepted ids
+    /// and the concatenation reference (§R7.1).
+    ResumeSubmit {
+        /// The outbound row id.
+        id: Uuid,
+    },
     /// List the Submitting rows carrying throttle-resume state whose
     /// `pause_started_at` is older than `older_than` (the throttle
     /// watchdog, §R7.1).
@@ -361,6 +376,17 @@ pub struct SweepReport {
     pub history_deleted: u64,
 }
 
+/// The Retry compare-and-set payload (§R6.7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetryCasRequest {
+    /// The outbound row id.
+    pub outbound_id: Uuid,
+    /// The Telegram user.
+    pub user: i64,
+    /// The retry time.
+    pub now: jiff::Timestamp,
+}
+
 /// The ingest action (§R6.4).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum IngestAction {
@@ -369,12 +395,7 @@ pub enum IngestAction {
     /// A new outbound message.
     NewOutbound(Box<NewOutboundRequest>),
     /// A Retry compare-and-set (§R6.7).
-    RetryCas {
-        /// The outbound row id.
-        outbound_id: Uuid,
-        /// The Telegram user.
-        user: i64,
-    },
+    RetryCas(Box<RetryCasRequest>),
 }
 
 /// A new outbound request (§R6.4).
@@ -473,8 +494,6 @@ pub enum CommandResult {
     ReassemblyGroup(Vec<crate::records::ReassemblyPart>),
     /// The timed-out reassembly groups (§R5.5).
     ReassemblyGroups(Vec<ReassemblyGroup>),
-    /// The throttle resume result.
-    PersistThrottleResume,
     /// The record-message-ids result.
     RecordMessageIds,
     /// The map-tg-message result.
@@ -501,8 +520,6 @@ pub enum CommandResult {
     OutboundRows(Vec<OutboundRecord>),
     /// The Submitting outbound rows, sorted by `(created_at, id)` (§R7.1).
     SubmittingRows(Vec<OutboundRecord>),
-    /// The pending-backoff ack (§R7.1).
-    PendingBackoff,
     /// The shutdown ack.
     Shutdown,
 }
