@@ -11,11 +11,16 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
+use dsgw_smpp::{Session, SessionConfig};
+use dsgw_smpp_codec::{KnownStatus, Pdu, SubmitSm};
+use dsgw_sms::encode_utf16be;
 use dsgw_store::{
     Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OUTBOUND_TABLE,
     OutboundRecord, OutboundState, RetryCasRequest, SCHEMA_VERSION, StoreError,
     open_envelope_for_test,
 };
+use dsgw_testkit::{FakeSmsc, ScriptStep};
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use tokio::{task::JoinHandle, time::timeout};
@@ -24,15 +29,17 @@ use uuid::Uuid;
 
 use super::{
     DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore,
-    advance,
+    TestConnector, advance, line_id, udh8,
 };
 use crate::{
-    config::{LineId, LongMessageMode, PortIndex, TgUserId},
+    config::{DigitString, LineId, LongMessageMode, PortIndex, TgUserId},
     fakes::{FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::StorePort,
     messenger::{Reaction, RetryButton},
     model::{Line, MsisdnE164, OutboundSms, SubmitReceipt, TransportState},
     outbound::OutboundPipeline,
+    transport::DeviceTransport,
+    transport_smpp::SmppTransport,
 };
 
 /// The notice text of an Unknown row (plan §R7.1).
@@ -116,12 +123,15 @@ async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundRecord> {
 }
 
 /// Starts the outbound pipeline on `store` until `cancel`.
-fn start(
+fn start<T>(
     fixture: &PipelineFixture,
     store: Arc<dyn StorePort>,
-    transport: Arc<FakeTransport>,
+    transport: Arc<T>,
     cancel: CancellationToken,
-) -> JoinHandle<()> {
+) -> JoinHandle<()>
+where
+    T: DeviceTransport + Send + Sync + 'static,
+{
     let config = Arc::new(fixture.config.clone());
     let messenger: Arc<FakeMessenger> = Arc::clone(&fixture.messenger);
     let dlr_wake: crate::wake::DlrWake = (*fixture.dlr_wake).clone();
@@ -2893,5 +2903,139 @@ async fn audit_events_cover_every_terminal_outcome() -> Result<(), Box<dyn core:
         "no message text in the log: {logged}"
     );
     drop(capture);
+    Ok(())
+}
+
+/// A fixture whose gateway routes through a real SMPP transport:
+/// `dest_plus = false`, `dest_ton = 0`, `dest_npi = 1`,
+/// `long_message = Udh8` and the `91` routing prefix (todo 29).
+fn wire_fixture() -> PipelineFixture {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.gateway.dest_plus = false;
+    fixture.config.gateway.dest_ton = 0;
+    fixture.config.gateway.dest_npi = 1;
+    fixture.config.gateway.long_message = LongMessageMode::Udh8;
+    fixture.config.lines[0].routing_prefix = "91"
+        .parse::<DigitString>()
+        .unwrap_or_else(|_| unreachable!());
+    fixture
+}
+
+/// Builds an [`SmppTransport`] over `connector` with the fixture's config
+/// and short reconnect timers (todo 29).
+fn smpp_transport(
+    fixture: &PipelineFixture,
+    connector: &Arc<dyn dsgw_smpp::Connector>,
+    cancel: CancellationToken,
+) -> Arc<SmppTransport> {
+    let mut config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    config.timers.reconnect_min = Duration::from_millis(10);
+    config.timers.reconnect_max = Duration::from_millis(50);
+    let handle = Session::spawn(config, connector, cancel);
+    Arc::new(SmppTransport::new(
+        handle,
+        line_id(),
+        Arc::new(fixture.config.clone()),
+    ))
+}
+
+/// Every `submit_sm` the fake received, in arrival order (todo 29).
+fn submits(fake: &FakeSmsc) -> Vec<SubmitSm> {
+    fake.received()
+        .into_iter()
+        .filter_map(|pdu| {
+            let command = pdu.command?;
+            if let Pdu::SubmitSm(submit) = command.pdu {
+                Some(submit)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Pins (todo 29): a whole 71-char UCS-2 message reaches the FakeSmsc as two
+/// `submit_sm` PDUs — the §R4.9 addressing (`9179991234567`, ton 0, npi 1),
+/// `data_coding` 8, `esm_class` 0x40, the 8-bit UDH concatenation header
+/// `[5, 0, 3, R, 2, seq]` with one shared reference, the UTF-16BE text after
+/// the 6-octet header (140 octets in the first segment) — and both message
+/// ids are recorded on the row.
+#[tokio::test]
+async fn outbound_reaches_the_smsc() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = wire_fixture();
+    let text = "\u{043F}".repeat(71);
+    let mut record = outbound_row(&text, LINE_ID);
+    record.destination = "+79991234567".to_owned();
+    let id = insert(&fixture, record).await;
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"m-1"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"m-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+        ],
+    );
+    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client));
+    let cancel = CancellationToken::new();
+    let transport = smpp_transport(&fixture, &connector, cancel.clone());
+    let task = start(&fixture, fixture.port(), transport, cancel.clone());
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    let stored = row(&fixture, id).await.ok_or("the row must exist")?;
+    assert_eq!(
+        stored.message_ids,
+        vec!["m-1".to_owned(), "m-2".to_owned()],
+        "the row must carry both message ids"
+    );
+    let received = submits(&fake);
+    let (first, after_first) = received.split_first().ok_or("the first submit_sm")?;
+    let (second, after_second) = after_first.split_first().ok_or("the second submit_sm")?;
+    assert!(
+        after_second.is_empty(),
+        "exactly two submit_sm must reach the fake"
+    );
+    let full = encode_utf16be(&text);
+    for submit in [first, second] {
+        let fields = &submit.fields;
+        assert_eq!(
+            fields.destination_addr,
+            Bytes::from_static(b"9179991234567"),
+            "destination mismatch"
+        );
+        assert_eq!(fields.dest_addr_ton, 0_u8, "dest_addr_ton mismatch");
+        assert_eq!(fields.dest_addr_npi, 1_u8, "dest_addr_npi mismatch");
+        assert_eq!(fields.data_coding, 0x08_u8, "data_coding mismatch");
+        assert_eq!(fields.esm_class, 0x40_u8, "esm_class mismatch");
+    }
+    let (first_udh, first_rest) = first.fields.short_message.split_at(6);
+    let (second_udh, second_rest) = second.fields.short_message.split_at(6);
+    // The first `NextUdh8Ref` on a fresh store is 1; both segments share it.
+    assert_eq!(first_udh, udh8(1_u8, 2_u8, 1_u8).as_slice(), "first UDH");
+    assert_eq!(second_udh, udh8(1_u8, 2_u8, 2_u8).as_slice(), "second UDH");
+    assert_eq!(
+        first.fields.short_message.len(),
+        140,
+        "the first segment carries 140 octets"
+    );
+    let mut joined = first_rest.to_vec();
+    joined.extend_from_slice(second_rest);
+    assert_eq!(joined, full, "the rests must be the UTF-16BE text");
+    cancel.cancel();
+    let _joined = timeout(Duration::from_secs(5), task).await?;
     Ok(())
 }
