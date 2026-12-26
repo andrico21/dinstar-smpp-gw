@@ -8765,7 +8765,8 @@ async fn pipeline_esm_class_receipts() {
         .count();
     assert_eq!(delivers, 0, "an SME ack is never delivered");
     // esm_class 0x20: an EnRoute receipt. The `message_state` TLV (state 0,
-    // EnRoute) is the authoritative state source (§R4.12).
+    // EnRoute) is the authoritative state source (§R4.12); the
+    // `receipted_message_id` TLV is the correlation id (§R8.6).
     let (receipt_tx, mut receipt_rx) = mpsc::channel(4);
     let receipt_command = deliver_command(
         2_u32,
@@ -8774,10 +8775,16 @@ async fn pipeline_esm_class_receipts() {
         0x20_u8,
         0_u8,
         &gsm7("receipt"),
-        vec![Tlv::new(
-            TlvTag::Known(KnownTag::MessageState),
-            Bytes::from_static(b"\x00"),
-        )],
+        vec![
+            Tlv::new(
+                TlvTag::Known(KnownTag::ReceiptedMessageId),
+                Bytes::from_static(b"rcpt-1"),
+            ),
+            Tlv::new(
+                TlvTag::Known(KnownTag::MessageState),
+                Bytes::from_static(b"\x00"),
+            ),
+        ],
     );
     let Pdu::DeliverSm(receipt_pdu) = receipt_command.pdu else {
         unreachable!("the command is a deliver_sm")
@@ -8886,6 +8893,62 @@ async fn pipeline_receipt_text_form_falls_back() {
     cancel.cancel();
     drop(pipeline);
 }
+
+/// (k) A receipt without a message id (no `receipted_message_id` TLV and
+/// no text-form `id:`) is acknowledged with 0 and dropped: no pending
+/// receipt, no inbound row, no quarantine row, no wake.
+#[tokio::test]
+async fn pipeline_receipt_without_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        &gsm7("stat:DELIVRD err:000"),
+        Vec::new(),
+    );
+    let Pdu::DeliverSm(pdu) = command.pdu else {
+        unreachable!("the command is a deliver_sm")
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(
+        status.raw(),
+        0x0000_0000_u32,
+        "the receipt without an id is acknowledged OK"
+    );
+    let receipts = fixture.pending_receipts().await;
+    assert_eq!(receipts.len(), 0, "no pending receipt is stored");
+    let rows = fixture.inbound_rows().await;
+    assert_eq!(rows.len(), 0, "no inbound row is stored");
+    let quarantined = fixture.quarantine_rows().await;
+    assert_eq!(quarantined.len(), 0, "no quarantine row is stored");
+    let wake = tokio::time::timeout(Duration::from_millis(50), fixture.dlr_wake.notified()).await;
+    assert!(wake.is_err(), "a dropped receipt wakes nobody");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
 /// A receipt with no `message_state` TLV and no `stat:` text defaults to
 /// `EnRoute` for esm_class 0x20 (intermediate) and `ReportUnknown` for
 /// esm_class 0x04 (final).
@@ -8901,7 +8964,10 @@ async fn pipeline_intermediate_receipt_defaults() {
         0x20_u8,
         0_u8,
         &gsm7("receipt"),
-        Vec::new(),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ReceiptedMessageId),
+            Bytes::from_static(b"rcpt-2"),
+        )],
     );
     let event = deliver_event(command);
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
@@ -8928,8 +8994,8 @@ async fn pipeline_intermediate_receipt_defaults() {
         ReceiptState::EnRoute,
         "a 0x20 receipt without TLV/stat defaults to EnRoute"
     );
-    // esm_class 0x04 with the same body: ReportUnknown. The source differs
-    // so the two receipts get distinct pending_dlr blind-index keys.
+    // esm_class 0x04 with the same body: ReportUnknown. The correlation id
+    // differs so the two receipts get distinct pending_dlr blind-index keys.
     let second_command = deliver_command(
         3_u32,
         b"56982337485",
@@ -8937,7 +9003,10 @@ async fn pipeline_intermediate_receipt_defaults() {
         0x04_u8,
         0_u8,
         &gsm7("receipt"),
-        Vec::new(),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ReceiptedMessageId),
+            Bytes::from_static(b"rcpt-3"),
+        )],
     );
     let second_event = deliver_event(second_command);
     events_tx

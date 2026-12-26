@@ -24,8 +24,7 @@ pub(crate) const OUTBOUND_BY_TG_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("outbound_by_tg");
 
 /// The SMPP message id table (§R8.6).
-pub(crate) const SMPP_MSGID_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("smpp_msgid");
+pub const SMPP_MSGID_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("smpp_msgid");
 
 /// The pending DLR table (§R8.6).
 pub const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =

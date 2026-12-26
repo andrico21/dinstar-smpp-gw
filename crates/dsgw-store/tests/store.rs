@@ -70,9 +70,10 @@ use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE,
     InboundRecord, InboundState, IngestAction, KeyRing, META_TABLE, NewOutboundRequest,
-    OUTBOUND_TABLE, OutboundRecord, OutboundState, REASSEMBLY_TABLE, RateCheckOutcome, RateScope,
-    ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION, Store, StoreError, StoreHandle,
-    SweepPolicy, SweepReport, TransitionOutcome, open_envelope_for_test,
+    OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE,
+    RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION,
+    SMPP_MSGID_TABLE, Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TransitionOutcome,
+    open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -199,6 +200,161 @@ fn fixture_outbound(id: Uuid, state: OutboundState) -> OutboundRecord {
         next_segment: None,
         pause_started_at: None,
     }
+}
+
+/// Stores one receipt through `RecordDeliver` with the fixture source.
+async fn store_receipt(
+    handle: &StoreHandle,
+    message_id: &str,
+    state: ReceiptState,
+) -> Result<(), Box<dyn Error>> {
+    let mut delivery = fixture_delivery(Timestamp::from_second(1_700_000_000_i64)?)?;
+    delivery.receipt = Some(ReceiptRecord {
+        schema: SCHEMA_VERSION,
+        state,
+        message_id: Some(message_id.to_owned()),
+        err: None,
+        network_error_code: None,
+        received_at: delivery.received_at,
+    });
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+        ),
+        "the receipt must be stored: {stored:?}"
+    );
+    Ok(())
+}
+
+/// Reads one sealed receipt row by its blind-index key.
+async fn read_receipt(
+    handle: &StoreHandle,
+    key: &[u8],
+) -> Result<Option<ReceiptRecord>, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let key = key.to_vec();
+    let record = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let table = txn.open_table(PENDING_DLR_TABLE)?;
+        let Some(guard) = table.get(key.as_slice())? else {
+            return Ok(None);
+        };
+        let plaintext: Vec<u8> =
+            open_envelope_for_test(&keyring, "pending_dlr", &key, guard.value())?;
+        let decoded: Result<Option<ReceiptRecord>, StoreError> =
+            Ok(Some(postcard::from_bytes(&plaintext)?));
+        decoded
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))?;
+    match record {
+        Ok(Some(record)) => Ok(Some(record)),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// (h) Pending receipts are keyed by the lowercased message id: "A-1" and
+/// "b-2" are two rows, "a-1 " again (whitespace, case) is not a third.
+#[tokio::test]
+async fn receipts_are_keyed_by_message_id() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    store_receipt(&handle, "A-1", ReceiptState::Delivered).await?;
+    store_receipt(&handle, "b-2", ReceiptState::Delivered).await?;
+    let count = count_rows(&handle, "pending_dlr").await?;
+    assert_eq!(count, 2, "two distinct ids are two rows");
+    store_receipt(&handle, "a-1 ", ReceiptState::Delivered).await?;
+    let count = count_rows(&handle, "pending_dlr").await?;
+    assert_eq!(count, 2, "the same id again is not a new row");
+    Ok(())
+}
+
+/// (h) A final receipt (Delivered, Failed) is never replaced by a later
+/// intermediate one; an intermediate one is replaced.
+#[tokio::test]
+async fn final_receipt_is_not_replaced() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let keyring = handle.keyring();
+    let delivered_key = keyring.blind(b"smpp-msgid", b"a-1");
+    store_receipt(&handle, "a-1", ReceiptState::Delivered).await?;
+    store_receipt(&handle, "a-1", ReceiptState::Accepted).await?;
+    let stored = read_receipt(&handle, &delivered_key)
+        .await?
+        .unwrap_or_else(|| panic!("the receipt for a-1 must exist"));
+    assert_eq!(
+        stored.state,
+        ReceiptState::Delivered,
+        "a final receipt must not be replaced"
+    );
+    let failed_key = keyring.blind(b"smpp-msgid", b"b-2");
+    store_receipt(&handle, "b-2", ReceiptState::Accepted).await?;
+    store_receipt(&handle, "b-2", ReceiptState::Failed).await?;
+    let stored = read_receipt(&handle, &failed_key)
+        .await?
+        .unwrap_or_else(|| panic!("the receipt for b-2 must exist"));
+    assert_eq!(
+        stored.state,
+        ReceiptState::Failed,
+        "an intermediate receipt is replaced by the final one"
+    );
+    Ok(())
+}
+
+/// `RecordMessageIds` with an empty id still appends it to the row's
+/// `message_ids`, but writes no `smpp_msgid` entry: two rows with an empty
+/// id do not collide in the blind-index table.
+#[tokio::test]
+async fn empty_message_ids_do_not_collide() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let first_id = Uuid::now_v7();
+    let second_id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(first_id, OutboundState::Submitting),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    ingest_outbound(
+        &handle,
+        fixture_outbound(second_id, OutboundState::Submitting),
+        12_i64,
+        23_i64,
+    )
+    .await?;
+    for id in [first_id, second_id] {
+        let recorded = handle
+            .send(StoreCommand::RecordMessageIds {
+                id,
+                segment: 0_u16,
+                message_id: String::new(),
+            })
+            .await?;
+        assert!(
+            matches!(recorded, CommandResult::RecordMessageIds),
+            "got {recorded:?}"
+        );
+    }
+    let first = read_outbound(&handle, first_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {first_id} must exist"));
+    let second = read_outbound(&handle, second_id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {second_id} must exist"));
+    assert_eq!(first.message_ids, vec![String::new()]);
+    assert_eq!(second.message_ids, vec![String::new()]);
+    let count = count_rows(&handle, "smpp_msgid").await?;
+    assert_eq!(count, 0, "an empty id writes no smpp_msgid entry");
+    Ok(())
 }
 
 /// (a) An envelope moved to another key fails to open (AAD binding).
@@ -741,7 +897,7 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
     let receipt = ReceiptRecord {
         schema: SCHEMA_VERSION,
         state: ReceiptState::Delivered,
-        message_id: None,
+        message_id: Some("old-receipt".to_owned()),
         err: None,
         network_error_code: None,
         received_at: old,
@@ -1919,6 +2075,8 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
         let count = match name.as_str() {
             "outbound" => txn.open_table(OUTBOUND_TABLE)?.len()?,
             "inbound" => txn.open_table(INBOUND_TABLE)?.len()?,
+            "pending_dlr" => txn.open_table(PENDING_DLR_TABLE)?.len()?,
+            "smpp_msgid" => txn.open_table(SMPP_MSGID_TABLE)?.len()?,
             other => panic!("unknown table {other}"),
         };
         Ok(count)

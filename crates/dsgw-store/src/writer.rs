@@ -14,8 +14,8 @@ use crate::{
     envelope::{Envelope, open_bytes},
     error::StoreError,
     keyring::{
-        DOMAIN_CONV, DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY, DOMAIN_SMPP_MSGID,
-        KeyRing,
+        BLIND_LEN, DOMAIN_CONV, DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY,
+        DOMAIN_SMPP_MSGID, KeyRing,
     },
     records::{
         ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
@@ -359,7 +359,7 @@ impl StoreWriter {
         delivery: &DeliverRequest,
     ) -> Result<CommandResult, StoreError> {
         if let Some(receipt) = &delivery.receipt {
-            return self.record_receipt(txn, receipt, delivery);
+            return self.record_receipt(txn, receipt);
         }
         if let Some(raw_pdu) = &delivery.raw_pdu {
             return self.record_quarantine(txn, raw_pdu, delivery);
@@ -378,17 +378,36 @@ impl StoreWriter {
         self.record_inbound(txn, delivery, text)
     }
 
-    /// Records a receipt into pending_dlr (§R4.12, §R8.6).
+    /// The blind-index key of a message id (§R8.6): whitespace and NUL
+    /// characters trimmed, lowercased; `None` when nothing is left.
+    fn msgid_key(&self, message_id: &str) -> Option<[u8; BLIND_LEN]> {
+        let trimmed = message_id.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(
+            self.keyring
+                .blind(DOMAIN_SMPP_MSGID, trimmed.to_lowercase().as_bytes()),
+        )
+    }
+
+    /// Records a receipt into pending_dlr (§R4.12, §R8.6): the key is the
+    /// blind index of the lowercased correlation id, so every message id
+    /// gets its own row. A stored final receipt (Delivered, Failed) is
+    /// never replaced; an intermediate one is.
     fn record_receipt(
         &self,
         txn: &WriteTransaction,
         receipt: &ReceiptRecord,
-        delivery: &DeliverRequest,
     ) -> Result<CommandResult, StoreError> {
         let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
-        let key = self
-            .keyring
-            .blind(DOMAIN_SMPP_MSGID, delivery.source.as_bytes());
+        let Some(key) = self.msgid_key(receipt.message_id.as_deref().unwrap_or_default()) else {
+            return Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored));
+        };
+        let existing = read_blind_record::<ReceiptRecord>(self, &pending_dlr, "pending_dlr", &key)?;
+        if existing.is_some_and(|existing| existing.state.is_final()) {
+            return Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored));
+        }
         let sealed = seal(self, "pending_dlr", &key, receipt)?;
         drop(pending_dlr.insert(key.as_slice(), sealed.as_slice())?);
         Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored))
@@ -1117,9 +1136,9 @@ impl StoreWriter {
         record.message_ids.push(message_id.to_owned());
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
-        let blind = self
-            .keyring
-            .blind(DOMAIN_SMPP_MSGID, message_id.to_lowercase().as_bytes());
+        let Some(blind) = self.msgid_key(message_id) else {
+            return Ok(CommandResult::RecordMessageIds);
+        };
         let entry = MsgIdEntry {
             schema: SCHEMA_VERSION,
             outbound_id: id,

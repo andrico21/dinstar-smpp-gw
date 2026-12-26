@@ -553,6 +553,25 @@ impl InboundPipeline {
                 } else {
                     ReceiptState::ReportUnknown
                 });
+            let message_id = pdu
+                .tlvs
+                .iter()
+                .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned))
+                .or_else(|| receipt.id.clone());
+            // A receipt without a correlation id can never be matched
+            // against an outbound row: acknowledge and drop it (§R8.6).
+            let has_id = message_id.as_deref().is_some_and(|id| {
+                !id.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0')
+                    .is_empty()
+            });
+            if !has_id {
+                tracing::warn!(
+                    line = line_id_or_empty(line.as_ref()),
+                    "inbound: receipt without a message id",
+                );
+                ack.ok();
+                return;
+            }
             let request = DeliverRequest {
                 line: line_id_or_empty(line.as_ref()).to_owned(),
                 source: c_octet(&pdu.fields.source_addr),
@@ -567,11 +586,7 @@ impl InboundPipeline {
                 receipt: Some(ReceiptRecord {
                     schema: dsgw_store::SCHEMA_VERSION,
                     state,
-                    message_id: pdu
-                        .tlvs
-                        .iter()
-                        .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned))
-                        .or_else(|| receipt.id.clone()),
+                    message_id,
                     err: receipt.err.as_deref().and_then(|err| err.parse().ok()),
                     network_error_code: pdu
                         .tlvs
