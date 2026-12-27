@@ -12,7 +12,7 @@ use dsgw_tls::{KxObserver, is_handshake_reset};
 use reqwest::{Client, Proxy, StatusCode};
 use rustls::{ClientConfig, crypto::aws_lc_rs};
 use serde::de::{DeserializeOwned, Error as DeError};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::time::timeout as tokio_timeout;
 use tracing::{debug, warn};
 
@@ -403,7 +403,7 @@ impl BotClient {
         R: serde::Serialize + Sync,
     {
         let url = format!("{}/bot{token}/{method}", self.base_url, token = self.token);
-        let body: Value = serde_json::to_value(request)?;
+        let body = request_body(request)?;
         let chat_id = chat_id_of(request);
         let mut attempt = 0_u32;
         loop {
@@ -652,6 +652,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn chat_id_of(request: &impl serde::Serialize) -> Option<i64> {
     let value = serde_json::to_value(request).ok()?;
     value.get("chat_id")?.as_i64()
+}
+
+/// The JSON body of a request: an absent parameter is left out, because
+/// the Bot API takes `null` as a value, and a request without parameters
+/// is an empty object.
+///
+/// # Errors
+///
+/// Propagates the serialization error.
+fn request_body<R>(request: &R) -> Result<Value, serde_json::Error>
+where
+    R: serde::Serialize,
+{
+    let value = serde_json::to_value(request)?;
+    if value.is_null() {
+        return Ok(Value::Object(Map::new()));
+    }
+    Ok(without_nulls(value))
+}
+
+/// `value` without the fields that are `null`, at every depth.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .filter(|(_name, field)| !field.is_null())
+                .map(|(name, field)| (name, without_nulls(field)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_nulls).collect()),
+        plain @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => plain,
+    }
 }
 
 /// The [`io::ErrorKind`] of a reqwest error, from its source chain.

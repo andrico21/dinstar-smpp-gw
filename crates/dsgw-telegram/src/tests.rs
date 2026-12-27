@@ -62,8 +62,8 @@ use tokio::{
 
 use crate::{
     ApiError, BanChatMember, BotClient, ChatMember, Clock, GetChat, GetChatMember,
-    GetChatMemberCount, ReactionType, SendMessage, SetMessageReaction, SystemClock, TelegramError,
-    UnbanChatMember, limiter::RateLimiter,
+    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, ReactionType, SendMessage,
+    SetMessageReaction, SystemClock, TelegramError, UnbanChatMember, limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -812,7 +812,7 @@ async fn reply_to_builder_takes_a_message_id() -> Result<(), Box<dyn Error>> {
         .ok_or("the reply_parameters are sent")?;
     assert_eq!(
         reply_parameters,
-        &json!({ "message_id": 19_i64, "chat_id": null }),
+        &json!({ "message_id": 19_i64 }),
         "reply_to(Some(19)) becomes reply_parameters.message_id = 19"
     );
 
@@ -1199,5 +1199,105 @@ async fn a_reaction_has_the_format_of_the_bot_api() -> Result<(), Box<dyn Error>
         None,
     ))?;
     assert_eq!(request.pointer("/reaction/0"), Some(&emoji));
+    Ok(())
+}
+
+/// Pins that an absent parameter is left out of a request: `getMe` sends
+/// an empty object, `sendMessage` carries only the set parameters, and
+/// `reply_parameters` / `reply_markup` carry the set values with no
+/// `null` field.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn a_request_carries_no_null() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response(
+        "getMe",
+        ScriptedResponse::Fixed {
+            body: json!({
+                "ok": true,
+                "result": { "id": 11_i32, "is_bot": true, "first_name": "bot" },
+            }),
+            status: 200_u16,
+        },
+    );
+    fake.set_default_response(json!({
+        "ok": true,
+        "result": {
+            "message_id": 11_i32,
+            "chat": { "id": 100_i32, "type": "private" },
+        },
+    }));
+    let client = client_for(&fake).await?;
+
+    let _user = timeout(TEST_TIMEOUT, client.get_me()).await??;
+    let _plain_message = timeout(
+        TEST_TIMEOUT,
+        client.send_message(&SendMessage::new(100_i64, "hi".to_owned())),
+    )
+    .await??;
+    let _reply_message = timeout(
+        TEST_TIMEOUT,
+        client.send_message(
+            &SendMessage::new(100_i64, "hi".to_owned())
+                .reply_to(Some(7_i64))
+                .with_keyboard(InlineKeyboardMarkup::new(vec![vec![
+                    InlineKeyboardButton::new("Retry".to_owned(), Some("x".to_owned())),
+                ]])),
+        ),
+    )
+    .await??;
+
+    let recorded = fake
+        .wait_for(|requests| requests.len() == 3, Duration::from_secs(5))
+        .await;
+    assert!(recorded, "the fake recorded three requests");
+    let requests = fake.requests();
+
+    let get_me = requests.first().ok_or("the fake logged no request")?;
+    assert_eq!(get_me.method, "getMe", "the first method is getMe");
+    assert_eq!(get_me.body, json!({}), "getMe sends an empty object");
+
+    let plain = requests.get(1).ok_or("the fake logged no request")?;
+    assert_eq!(
+        plain.method, "sendMessage",
+        "the second method is sendMessage"
+    );
+    assert_eq!(
+        plain.body,
+        json!({"chat_id": 100_i32, "text": "hi", "link_preview_options": {"is_disabled": true}}),
+        "sendMessage sends only the set parameters"
+    );
+    assert_eq!(
+        plain.body.get("reply_parameters"),
+        None,
+        "an absent reply_parameters is left out of the plain sendMessage"
+    );
+    assert_eq!(
+        plain.body.get("reply_markup"),
+        None,
+        "an absent reply_markup is left out of the plain sendMessage"
+    );
+
+    let with_reply = requests.get(2).ok_or("the fake logged no request")?;
+    assert_eq!(
+        with_reply.method, "sendMessage",
+        "the third method is sendMessage"
+    );
+    assert_eq!(
+        with_reply.body.get("reply_parameters"),
+        Some(&json!({"message_id": 7_i32})),
+        "reply_parameters carries the message id"
+    );
+    assert_eq!(
+        with_reply.body.get("reply_markup"),
+        Some(&json!({"inline_keyboard": [[{"text": "Retry", "callback_data": "x"}]]})),
+        "reply_markup carries the keyboard"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
     Ok(())
 }
