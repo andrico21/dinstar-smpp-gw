@@ -431,8 +431,9 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that `alive` is true for a fresh beat and false when the beat is
-    /// 31 s old.
+    /// Pins that `alive` is true for a fresh beat, false when the beat is 31 s
+    /// old, and false at the exact [`BEAT_WINDOW`] boundary (a beat exactly
+    /// 30 s old is stale, so the comparison is `<`, not `<=`).
     #[tokio::test]
     async fn alive_is_false_when_the_beat_is_old() -> Result<(), Box<dyn Error>> {
         let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
@@ -443,12 +444,47 @@ mod tests {
             .checked_add(Duration::from_secs(31_u64))
             .ok_or("the stale instant overflowed")?;
         assert!(!state.alive(old_beat), "a 31 s old beat is stale");
+        // The exact boundary: a beat exactly BEAT_WINDOW old is stale.
+        state.beat();
+        let beat = *state.beat.lock().unwrap_or_else(PoisonError::into_inner);
+        let boundary = beat
+            .checked_add(BEAT_WINDOW)
+            .ok_or("the boundary instant overflowed")?;
+        assert!(!state.alive(boundary), "a beat exactly 30 s old is stale");
+        Ok(())
+    }
+
+    /// Pins that `beat()` really moves the beat forward.
+    ///
+    /// After the clock has passed the construction instant, a beat recorded
+    /// later keeps `alive` true at the exact `BEAT_WINDOW` boundary, which a
+    /// `beat()` that does nothing (the beat frozen at construction) fails.
+    #[tokio::test]
+    async fn beat_moves_the_beat_forward() -> Result<(), Box<dyn Error>> {
+        let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
+        let born = Instant::now();
+        // The monotonic clock must pass `born` before the beat is recorded.
+        let deadline = born
+            .checked_add(Duration::from_micros(1_u64))
+            .ok_or("the spin deadline overflowed")?;
+        while Instant::now() < deadline {}
+        state.beat();
+        let boundary = born
+            .checked_add(BEAT_WINDOW)
+            .ok_or("the boundary instant overflowed")?;
+        assert!(
+            state.alive(boundary),
+            "a beat recorded after `born` is alive at born + 30 s"
+        );
         Ok(())
     }
 
     /// Pins that `ready` is false with no poll, false with a 121 s old poll,
-    /// false with a closed store, and true with the store open and a fresh
-    /// poll.
+    /// false at the exact [`POLL_WINDOW`] boundary, false with a closed store,
+    /// and true with the store open and a fresh poll.
+    ///
+    /// A poll exactly 120 s old is not ready, so the comparison is `<`, not
+    /// `<=`.
     #[tokio::test]
     async fn ready_is_false_when_the_poll_is_old() -> Result<(), Box<dyn Error>> {
         let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
@@ -464,6 +500,19 @@ mod tests {
             .checked_add(Duration::from_secs(121_u64))
             .ok_or("the stale instant overflowed")?;
         assert!(!state.ready(old_poll), "a 121 s old poll is not ready");
+        // The exact boundary: a poll exactly POLL_WINDOW old is not ready.
+        let poll = state
+            .polled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ok_or("the poll is missing")?;
+        let boundary = poll
+            .checked_add(POLL_WINDOW)
+            .ok_or("the boundary instant overflowed")?;
+        assert!(
+            !state.ready(boundary),
+            "a poll exactly 120 s old is not ready"
+        );
         state.set_store_open(false);
         assert!(!state.ready(now), "a closed store is not ready");
         Ok(())
