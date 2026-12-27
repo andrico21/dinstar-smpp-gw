@@ -1914,7 +1914,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): Telegram ingestion, commands, status reactions and retry
   Recommended task executor category: unspecified-high.
 
-- [ ] 32. Membership guard and Telegram startup checks (`dsgw-core/src/guard.rs`)
+- [x] 32. Membership guard and Telegram startup checks (`dsgw-core/src/guard.rs`)
   What to do / Must NOT do:
   - TDD per §R6.8-§R6.9: `Guard::check_all()` at startup (fatal errors named) and every 10 min; a `chat_member` update handler (kick plus re-check); the `PausedDestinations` registry from todo 22 (`src/paused.rs`) is written here and read by the delivery worker of todo 28; the `dsgw_destination_paused` gauge.
   - Tests with FakeBotApi:
