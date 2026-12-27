@@ -655,6 +655,23 @@ pub(crate) fn reply_update(update_id: i64, user: i64, reply_to: i64, text: &str)
     update
 }
 
+/// A press of the button with `data` below the message `message_id`.
+pub(crate) fn callback_update(update_id: i64, user: i64, message_id: i64, data: &str) -> Value {
+    json!({
+        "update_id": update_id,
+        "callback_query": {
+            "id": format!("cq-{update_id}"),
+            "from": { "id": user, "is_bot": false, "first_name": "user" },
+            "message": {
+                "message_id": message_id,
+                "date": 0,
+                "chat": { "id": user, "type": "private" },
+            },
+            "data": data,
+        },
+    })
+}
+
 /// The NAMES of all fixtures that `haystack` contains, never their content:
 /// numbers as `+7..`, `7..` and `8..`, texts as UTF-8 and UTF-16BE, secrets.
 pub(crate) fn find(haystack: &[u8]) -> Vec<&'static str> {

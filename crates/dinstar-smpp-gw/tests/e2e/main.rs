@@ -26,7 +26,7 @@ mod tests {
 
     use super::support::{
         ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_LONG, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS,
-        World, command_update, find, logs, receipt_text, reply_update,
+        World, callback_update, command_update, find, logs, receipt_text, reply_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -421,6 +421,87 @@ mod tests {
             "the unknown notices sent to the owner: {unknown_count}"
         );
         daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that the Retry button sends once, also after a restart.
+    ///
+    /// The dropped answer shows the unknown notice, the restart keeps
+    /// the single submit, one press of the button sends the second
+    /// submit and the second press sends nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_after_a_restart_sends_once() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let first = world.start().await?;
+        world.smsc().queue_submit_answer(SubmitAnswer::Drop);
+        world.api().push_sticky_update(command_update(
+            810,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_ONE}"),
+        ));
+        let notice = world.wait_text(OWNER, "Outcome unknown").await?;
+        let data = notice
+            .body
+            .pointer("/reply_markup/inline_keyboard/0/0/callback_data")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("the unknown notice carries no callback_data")?;
+        first.stop().await?;
+        let second = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        let after_restart = world.submits();
+        assert_eq!(
+            after_restart.len(),
+            1,
+            "the submits after the restart: {}",
+            after_restart.len()
+        );
+        world
+            .api()
+            .push_sticky_update(callback_update(811, OWNER, 1000, data));
+        let retried = world.wait_submits(2).await;
+        assert_eq!(
+            retried,
+            vec![
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+            ],
+            "the submits after the retry"
+        );
+        world
+            .api()
+            .push_sticky_update(callback_update(812, OWNER, 1000, data));
+        let answered = world
+            .api()
+            .wait_for(
+                |requests| {
+                    requests
+                        .iter()
+                        .filter(|request| request.method == "answerCallbackQuery")
+                        .count()
+                        >= 2
+                },
+                super::support::TEST_TIMEOUT,
+            )
+            .await;
+        assert!(answered, "the second press was never answered");
+        world.api().push_sticky_update(command_update(
+            813,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_TWO}"),
+        ));
+        let all = world.wait_submits(3).await;
+        assert_eq!(
+            all,
+            vec![
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+                (BORIS.trim_start_matches('+').to_owned(), OUT_TWO.to_owned()),
+            ],
+            "the submits of the world"
+        );
+        second.stop().await?;
         world.audit(true)?;
         Ok(())
     }
