@@ -1040,22 +1040,15 @@ async fn tls_sender_checks_server_name_against_the_certificate() -> Result<(), B
         .map_err(|error| IoError::other(format!("handshake timed out: {error}")))??
         .map_err(|error| IoError::other(error.to_string()))?;
     assert!(sender.try_send(b"tls-by-name".to_vec()), "send failed");
-    // The sender is inside the forward loop once it holds a frame: only
-    // then can a cancel reach the write phase (the connect phase ends on
-    // cancel before the handshake).
-    let mut passes: u32 = 0_u32;
-    while passes < 64_u32 {
-        tokio::task::yield_now().await;
-        passes = passes
-            .checked_add(1_u32)
-            .ok_or("the pass counter overflowed")?;
-    }
-    cancel.cancel();
 
     let received: Vec<u8> = tokio::time::timeout(Duration::from_secs(10_u64), frame_rx)
         .await
         .map_err(|error| IoError::other(format!("frame receive timed out: {error}")))??
         .map_err(|error| IoError::other(error.to_string()))?;
+    // The sender is inside the forward loop once it holds a frame: only
+    // then can a cancel reach the write phase (the connect phase ends on
+    // cancel before the handshake).
+    cancel.cancel();
     tokio::time::timeout(Duration::from_secs(10_u64), accept_task)
         .await
         .map_err(|error| IoError::other(format!("accept task timed out: {error}")))??;
@@ -1127,10 +1120,13 @@ async fn cancel_during_the_backoff_ends_the_task() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-/// Pins that the frames already queued are written when the task is
-/// cancelled: three frames in, three frames at the server.
-#[tokio::test]
-async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
+/// One round of the flush test: the frames queued when `cancel` fires are
+/// all written.
+///
+/// # Errors
+///
+/// The accept, read or join failure, or a frame that does not arrive.
+async fn flush_round() -> Result<(), Box<dyn Error>> {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let config: SyslogConfig = SyslogConfig {
         transport: SyslogTransport::Tcp,
@@ -1149,22 +1145,26 @@ async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
     // The sender is connected and forwarding: only now can a cancel reach
     // the forward loop (the connect phase ends on cancel before connecting).
     assert!(sender.try_send(b"one".to_vec()), "first send failed");
+    let mut one: Vec<u8> = vec![0_u8; octet_counting_frame(b"one").len()];
+    let _first_read: usize =
+        tokio::time::timeout(Duration::from_secs(10_u64), peer.read_exact(&mut one))
+            .await
+            .map_err(|error| IoError::other(format!("first frame read timed out: {error}")))??;
+    assert_eq!(
+        one,
+        octet_counting_frame(b"one"),
+        "the first frame was not written"
+    );
+
+    // The sender is inside the forward loop once it holds a frame: the two
+    // frames and the cancel are all pending at the same time, so a random
+    // select may drop the frames it never wrote.
     assert!(sender.try_send(b"two".to_vec()), "second send failed");
     assert!(sender.try_send(b"three".to_vec()), "third send failed");
-    // The sender is inside the forward loop once it holds a frame: only
-    // then can a cancel reach the write phase (the connect phase ends on
-    // cancel before connecting).
-    let mut passes: u32 = 0_u32;
-    while passes < 64_u32 {
-        tokio::task::yield_now().await;
-        passes = passes
-            .checked_add(1_u32)
-            .ok_or("the pass counter overflowed")?;
-    }
     cancel.cancel();
 
     let mut expected: Vec<u8> = Vec::new();
-    for line in [b"one".as_slice(), b"two", b"three"] {
+    for line in [b"two".as_slice(), b"three"] {
         expected.extend_from_slice(&octet_counting_frame(line));
     }
     let mut got: Vec<u8> = vec![0_u8; expected.len()];
@@ -1176,6 +1176,25 @@ async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
     tokio::time::timeout(Duration::from_secs(10_u64), task)
         .await
         .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that the frames already queued are written when the task is
+/// cancelled: three frames in, three frames at the server.
+#[tokio::test]
+async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
+    flush_round().await
+}
+
+/// Pins that a frame waiting in the channel is never dropped at the stop:
+/// 20 rounds, each with its own listener, sender and token.
+#[tokio::test]
+async fn cancel_never_drops_a_waiting_frame() -> Result<(), Box<dyn Error>> {
+    for round in 0_usize..20_usize {
+        flush_round()
+            .await
+            .map_err(|error| IoError::other(format!("flush round {round} failed: {error}")))?;
+    }
     Ok(())
 }
 

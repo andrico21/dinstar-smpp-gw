@@ -638,6 +638,7 @@ async fn run_udp(
     };
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
                 // The frames already queued are still sent: the last
                 // lines of the program matter most.
@@ -787,6 +788,42 @@ where
     .map_err(|_elapsed| IoError::new(IoErrorKind::TimedOut, "syslog write timed out after 10 s"))?
 }
 
+/// Writes one frame and reports whether `cancel` fired during the write.
+///
+/// A frame that is already being written is finished within
+/// [`FLUSH_TIMEOUT`] when `cancel` fires: the second element of the result
+/// is `true` exactly then.
+///
+/// # Errors
+///
+/// The write or flush failure, or a [`IoErrorKind::TimedOut`] when a
+/// cancelled write does not finish within [`FLUSH_TIMEOUT`].
+async fn send_frame<S>(
+    stream: &mut S,
+    frame: &[u8],
+    cancel: &CancellationToken,
+) -> (Result<(), IoError>, bool)
+where
+    S: AsyncWrite + Unpin,
+{
+    let write = write_frame(stream, frame);
+    tokio::pin!(write);
+    tokio::select! {
+        biased;
+        written = &mut write => (written, false),
+        () = cancel.cancelled() => {
+            let finished = timeout(FLUSH_TIMEOUT, &mut write).await;
+            let result = finished.unwrap_or_else(|_elapsed| {
+                Err(IoError::new(
+                    IoErrorKind::TimedOut,
+                    "syslog write not finished at the stop",
+                ))
+            });
+            (result, true)
+        }
+    }
+}
+
 /// Forwards frames from `rx` to the stream with octet counting, until the
 /// channel closes, the peer closes the connection, or `cancel` fires.
 ///
@@ -803,6 +840,7 @@ where
     let mut probe: [u8; 1] = [0_u8; 1];
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => {
                 // The frames already queued are still written: the last
                 // lines of the program matter most.
@@ -824,12 +862,17 @@ where
             },
             frame = rx.recv() => match frame {
                 Some(queued) => {
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Ended::Cancelled,
-                        written = write_frame(&mut stream, &queued) => {
-                            if let Err(error) = written { return lost(&error, true); }
+                    let (written, stopping) = send_frame(&mut stream, &queued, cancel).await;
+                    match (written, stopping) {
+                        (Ok(()), false) => {}
+                        (Ok(()), true) => {
+                            flush_queued(&mut stream, rx).await;
+                            return Ended::Cancelled;
                         }
+                        // The frame is half written: more bytes would be
+                        // garbage.
+                        (Err(_), true) => return Ended::Cancelled,
+                        (Err(error), false) => return lost(&error, true),
                     }
                 }
                 None => return Ended::Closed,
