@@ -10,8 +10,9 @@ use core::fmt::Debug;
 
 use dsgw_sms::SmsText;
 use dsgw_store::{
-    Command, CommandResult, IngestAction, IngestOutcome, NewOutboundRequest, OutboundRecord,
-    OutboundState, RateCheckOutcome, RateScope, SCHEMA_VERSION, StoreError, TgOutboxRecord,
+    Command, CommandResult, ConversationRecord, IngestAction, IngestOutcome, NewOutboundRequest,
+    OutboundRecord, OutboundState, RateCheckOutcome, RateScope, SCHEMA_VERSION, StoreError,
+    TgOutboxRecord,
 };
 use dsgw_telegram::{Message, Update};
 use jiff::Timestamp;
@@ -23,7 +24,7 @@ use crate::{
     config::{LineId, TgUserId, ValidConfig},
     inbound::{StorePort, TimeSource, format_received},
     model::{TelegramUser, TransportState},
-    resolve::{Denial, MessageContext, ResolvedTarget, resolve_target},
+    resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
     transport::Shared,
 };
 
@@ -244,8 +245,78 @@ impl UpdateIngest {
                 _ => Ok(answer(config, origin, UNKNOWN_COMMAND)),
             }
         } else {
-            Ok(answer(config, origin, USE_SMS))
+            self.plan_reply(config, origin, message, text).await
         }
+    }
+
+    /// Plans a plain text message (plan §R6.4): a topic message or a reply
+    /// targets the conversation of its topic or replied-to message; when
+    /// that conversation is found, the message is sent to its number.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the lookups and the rate check.
+    async fn plan_reply(
+        &self,
+        config: &ValidConfig,
+        origin: Origin,
+        message: &Message,
+        text: &str,
+    ) -> Result<Planned, StoreError> {
+        let lookup = origin.thread.map_or_else(
+            || {
+                message
+                    .reply_to_message
+                    .as_ref()
+                    .map(|replied| Command::LookupTgMessage {
+                        chat: origin.chat,
+                        msg_id: replied.message_id,
+                    })
+            },
+            |topic_id| {
+                Some(Command::LookupTgTopic {
+                    chat: origin.chat,
+                    topic_id,
+                })
+            },
+        );
+        let Some(command) = lookup else {
+            return Ok(answer(config, origin, USE_SMS));
+        };
+        let Some(record) = self.conversation_of(command).await? else {
+            return Ok(answer(config, origin, USE_SMS));
+        };
+        let Some(conversation) = conversation_ref(&record) else {
+            tracing::error!("telegram: unreadable conversation row");
+            return Ok(answer(config, origin, USE_SMS));
+        };
+        let context = MessageContext {
+            user: origin.user,
+            chat: origin.chat,
+            topic_id: origin.thread,
+            reply_to: None,
+            conversation: Some(conversation),
+            args: Vec::new(),
+            text: SmsText::new(text),
+        };
+        self.plan_send(config, origin, context).await
+    }
+
+    /// Looks up one conversation by its store command.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn conversation_of(
+        &self,
+        command: Command,
+    ) -> Result<Option<ConversationRecord>, StoreError> {
+        let CommandResult::Lookup(record) = self.store.send(command).await? else {
+            return Err(StoreError::Writer(
+                "unexpected answer to a lookup".to_owned(),
+            ));
+        };
+        Ok(record)
     }
 
     /// Plans one `/sms` send (plan §R6.4, §R6.5): resolve, authorize, rate
@@ -265,6 +336,21 @@ impl UpdateIngest {
             Err(denial) => return Ok(denied(origin, None, denial)),
         };
         let target = resolved;
+        if context.conversation.is_none() {
+            let command = Command::LookupConversation {
+                line: target.line.as_str().to_owned(),
+                remote: target.destination.as_str().to_owned(),
+            };
+            if let Some(record) = self.conversation_of(command).await?
+                && record.owner != origin.user.get()
+            {
+                return Ok(denied(
+                    origin,
+                    Some(&target),
+                    Denial::ConversationOwnerMismatch,
+                ));
+            }
+        }
         let counters = CountersView {
             user_per_minute: 0,
             user_per_day: 0,
@@ -326,6 +412,19 @@ impl UpdateIngest {
         }
         Ok(new_outbound_plan(origin, &target, &context, now))
     }
+}
+
+/// Builds the [`ConversationRef`] of one conversation row: the line and the
+/// owner must parse, or the row is unreadable and the result is `None`.
+#[must_use]
+fn conversation_ref(record: &ConversationRecord) -> Option<ConversationRef> {
+    let line = record.line.parse::<LineId>().ok()?;
+    let owner = record.owner.to_string().parse::<TgUserId>().ok()?;
+    Some(ConversationRef {
+        line,
+        remote: record.remote.clone(),
+        owner,
+    })
 }
 
 /// Builds the `NewOutbound` plan of one authorized `/sms` (plan §R6.4).

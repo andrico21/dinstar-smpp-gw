@@ -58,6 +58,13 @@ pub struct WriterCommand {
 /// A store command (the writer actor's input).
 #[derive(Debug)]
 pub enum Command {
+    /// Looks up a conversation by line and remote number, read-only.
+    LookupConversation {
+        /// The SIM line.
+        line: String,
+        /// The correspondent address.
+        remote: String,
+    },
     /// Ingest one Telegram update atomically (§R6.4).
     IngestUpdate {
         /// The new Telegram offset.

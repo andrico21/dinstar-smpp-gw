@@ -2,18 +2,27 @@
 //! `IngestUpdate` with the right reply, the stored offset and the reply
 //! record (plan §R6.4, §R6.6).
 
-use std::{error::Error, sync::Arc};
+use std::{
+    error::Error,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, IngestOutcome, OutboundRecord, OutboundState,
-    TgOutboxRecord,
+    Command as StoreCommand, CommandResult, InboundRecord, IngestOutcome, OutboundRecord,
+    OutboundState, StoreError, StoreHandle, TgOutboxRecord,
 };
 use dsgw_telegram::{Chat, Message, Update, User};
 use jiff::Timestamp;
+use uuid::Uuid;
 
-use super::{OWNER, PipelineFixture, ScriptedStore, advance};
+use super::{OWNER, PipelineFixture, SECOND, ScriptedStore, advance};
 use crate::{
     config::LineId,
+    inbound::StorePort,
     model::TransportState,
     telegram_ui::{LineStatus, UpdateIngest},
     transport::Shared,
@@ -95,6 +104,170 @@ async fn rows(fixture: &PipelineFixture) -> Result<Vec<OutboundRecord>, Box<dyn 
         return Err("ListOutbound answered otherwise".into());
     };
     Ok(rows)
+}
+
+/// Builds a text update from `user` in `chat`, optionally a reply to
+/// `reply_to` and a topic message in `thread`.
+fn user_update(
+    update_id: i64,
+    message_id: i64,
+    user: i64,
+    chat: i64,
+    reply_to: Option<i64>,
+    thread: Option<i32>,
+    text: &str,
+) -> Update {
+    let mut update = Update::default();
+    update.update_id = update_id;
+    let mut message = Message::default();
+    message.message_id = message_id;
+    let mut chat_object = Chat::default();
+    chat_object.id = chat;
+    message.chat = chat_object;
+    let mut from = User::default();
+    from.id = user;
+    message.from = Some(from);
+    message.text = Some(text.to_owned());
+    if let Some(replied_id) = reply_to {
+        let mut replied = Message::default();
+        replied.message_id = replied_id;
+        message.reply_to_message = Some(Box::new(replied));
+    }
+    if let Some(topic) = thread {
+        message.message_thread_id = Some(topic);
+        message.is_topic_message = Some(true);
+    }
+    update.message = Some(message);
+    update
+}
+
+/// The conversation key bytes of `(line, remote)`: `line ++ [0x00] ++ remote`.
+fn conv_key(line: &str, remote: &str) -> Vec<u8> {
+    super::conversation_bytes(line, remote)
+}
+
+/// Creates the conversation `(line, remote)` owned by `owner` and maps
+/// `chat`/`msg_id` (or `chat`/`topic_id`) to it.
+async fn create_conversation(
+    fixture: &PipelineFixture,
+    owner: i64,
+    line: &str,
+    remote: &str,
+    chat: i64,
+    msg_id: i64,
+    topic_id: Option<i32>,
+) -> Result<(), Box<dyn Error>> {
+    let CommandResult::Conversation(record) = fixture
+        .port()
+        .send(StoreCommand::ResolveConversation {
+            line: line.to_owned(),
+            remote: remote.to_owned(),
+            owner,
+        })
+        .await?
+    else {
+        return Err("ResolveConversation answered otherwise".into());
+    };
+    assert_eq!(record.owner, owner, "the conversation is owned by {owner}");
+    let key = conv_key(line, remote);
+    match topic_id {
+        Some(topic) => {
+            let CommandResult::MapTgTopic = fixture
+                .port()
+                .send(StoreCommand::MapTgTopic {
+                    chat,
+                    topic_id: topic,
+                    conversation: key,
+                })
+                .await?
+            else {
+                return Err("MapTgTopic answered otherwise".into());
+            };
+        }
+        None => {
+            let CommandResult::MapTgMessage = fixture
+                .port()
+                .send(StoreCommand::MapTgMessage {
+                    chat,
+                    msg_id,
+                    conversation: key,
+                })
+                .await?
+            else {
+                return Err("MapTgMessage answered otherwise".into());
+            };
+        }
+    }
+    Ok(())
+}
+
+/// The outbound rows whose `tg_message` is one of `ids` (the rows made by
+/// the ingest, not by the conversation helper).
+fn rows_by_tg_message(rows: &[OutboundRecord], ids: &[i64]) -> Vec<OutboundRecord> {
+    rows.iter()
+        .filter(|row| ids.contains(&row.tg_message))
+        .cloned()
+        .collect()
+}
+
+/// A store port that inserts the conversation `(personal, +79994444444)`
+/// for SECOND through the inner store before it forwards the FIRST
+/// `CheckAndIncrement` (the owner race).
+struct RaceStore {
+    /// The inner store.
+    inner: StoreHandle,
+    /// Whether the race conversation was inserted.
+    inserted: AtomicBool,
+}
+
+impl std::fmt::Debug for RaceStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RaceStore")
+    }
+}
+
+impl StorePort for RaceStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = self.inner.clone();
+        let inserted = &self.inserted;
+        Box::pin(async move {
+            if matches!(
+                command,
+                StoreCommand::CheckAndIncrement {
+                    scopes: _,
+                    limits: _,
+                }
+            ) && !inserted.swap(true, Ordering::SeqCst)
+            {
+                let CommandResult::Conversation(record) = inner
+                    .send(StoreCommand::ResolveConversation {
+                        line: "personal".to_owned(),
+                        remote: "+79994444444".to_owned(),
+                        owner: SECOND,
+                    })
+                    .await?
+                else {
+                    return Err(StoreError::Writer(
+                        "ResolveConversation answered otherwise".to_owned(),
+                    ));
+                };
+                assert_eq!(record.owner, SECOND, "the race conversation");
+            }
+            inner.send(command).await
+        })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + '_>>
+    {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
 }
 
 /// Pins that an unknown user (999) gets no reply and no row, the offset
@@ -666,5 +839,232 @@ async fn ingest_sms_rate_check_failure_is_not_swallowed() -> Result<(), Box<dyn 
     let outcome = ingester.process(&update).await?;
     assert_eq!(outcome, IngestOutcome::Inserted);
     assert_eq!(rows(&fixture).await?.len(), 1, "one row");
+    Ok(())
+}
+
+/// Pins that a reply to a mapped message goes to the number of its own
+/// conversation: two conversations, one reply to each, one row per reply
+/// with the exact destination and text.
+#[tokio::test]
+async fn ingest_reply_to_message_targets_its_conversation() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    create_conversation(&fixture, OWNER, "personal", "+79991111111", OWNER, 71, None).await?;
+    create_conversation(&fixture, OWNER, "personal", "+79992222222", OWNER, 72, None).await?;
+    let ingester = ingest(&fixture);
+    let first = user_update(901, 100, OWNER, OWNER, Some(71), None, "answer one");
+    let first_outcome = ingester.process(&first).await?;
+    assert_eq!(first_outcome, IngestOutcome::Inserted);
+    let second = user_update(903, 101, OWNER, OWNER, Some(72), None, "answer two");
+    let second_outcome = ingester.process(&second).await?;
+    assert_eq!(second_outcome, IngestOutcome::Inserted);
+    let outbound = rows(&fixture).await?;
+    let made = rows_by_tg_message(&outbound, &[100, 101]);
+    assert_eq!(made.len(), 2, "exactly two rows: {made:?}");
+    let first_row = made
+        .iter()
+        .find(|row| row.tg_message == 100)
+        .ok_or("the reply to 71 is missing")?;
+    assert_eq!(first_row.destination, "+79991111111");
+    assert_eq!(first_row.text, "answer one");
+    assert_eq!(first_row.line, "personal");
+    assert_eq!(first_row.user, OWNER);
+    let second_row = made
+        .iter()
+        .find(|row| row.tg_message == 101)
+        .ok_or("the reply to 72 is missing")?;
+    assert_eq!(second_row.destination, "+79992222222");
+    assert_eq!(second_row.text, "answer two");
+    assert_eq!(offset(&fixture).await?, Some(904));
+    Ok(())
+}
+
+/// Pins that a topic message goes to the number of its conversation, even
+/// when its `reply_to_message` points to an unknown message.
+#[tokio::test]
+async fn ingest_topic_message_targets_its_conversation() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    create_conversation(
+        &fixture,
+        OWNER,
+        "personal",
+        "+79991111111",
+        OWNER,
+        0,
+        Some(5),
+    )
+    .await?;
+    create_conversation(
+        &fixture,
+        OWNER,
+        "personal",
+        "+79992222222",
+        OWNER,
+        0,
+        Some(6),
+    )
+    .await?;
+    let ingester = ingest(&fixture);
+    let first = user_update(911, 100, OWNER, OWNER, Some(999), Some(5), "topic one");
+    let first_outcome = ingester.process(&first).await?;
+    assert_eq!(first_outcome, IngestOutcome::Inserted);
+    let second = user_update(913, 101, OWNER, OWNER, Some(999), Some(6), "topic two");
+    let second_outcome = ingester.process(&second).await?;
+    assert_eq!(second_outcome, IngestOutcome::Inserted);
+    let outbound = rows(&fixture).await?;
+    let made = rows_by_tg_message(&outbound, &[100, 101]);
+    assert_eq!(made.len(), 2, "exactly two rows: {made:?}");
+    let first_row = made
+        .iter()
+        .find(|row| row.tg_message == 100)
+        .ok_or("the topic 5 row is missing")?;
+    assert_eq!(first_row.destination, "+79991111111");
+    assert_eq!(first_row.text, "topic one");
+    let second_row = made
+        .iter()
+        .find(|row| row.tg_message == 101)
+        .ok_or("the topic 6 row is missing")?;
+    assert_eq!(second_row.destination, "+79992222222");
+    assert_eq!(second_row.text, "topic two");
+    Ok(())
+}
+
+/// Pins that the same message id in another chat finds no conversation:
+/// the reply is `ChatNotDestination` and no row is made.
+#[tokio::test]
+async fn ingest_reply_in_another_chat_finds_nothing() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    create_conversation(&fixture, OWNER, "personal", "+79991111111", OWNER, 71, None).await?;
+    let update = user_update(921, 100, OWNER, -100, Some(71), None, "answer");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the reply is missing")?;
+    assert_eq!(reply.text, "This chat is not bound to you");
+    assert_eq!(reply.chat, -100);
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins that a reply to an unknown message answers the `/sms` hint and
+/// makes no row.
+#[tokio::test]
+async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = user_update(931, 100, OWNER, OWNER, Some(77), None, "answer");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the reply is missing")?;
+    assert_eq!(
+        reply.text,
+        "Use /sms <number> <text>, or reply to a message"
+    );
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins that `/sms` to the number of a conversation of SECOND is denied
+/// with `ConversationOwnerMismatch`: one denial reply, no row, one
+/// `sms_send_denied`.
+#[tokio::test]
+async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    create_conversation(&fixture, SECOND, "personal", "+79993333333", OWNER, 0, None).await?;
+    let update = user_update(941, 100, OWNER, OWNER, None, None, "/sms +79993333333 hi");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This conversation belongs to another user");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    Ok(())
+}
+
+/// Pins that a reply to a message of a conversation of SECOND is denied
+/// with `ConversationOwnerMismatch`.
+#[tokio::test]
+async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    create_conversation(
+        &fixture,
+        SECOND,
+        "personal",
+        "+79993333333",
+        OWNER,
+        71,
+        None,
+    )
+    .await?;
+    let update = user_update(951, 100, OWNER, OWNER, Some(71), None, "answer");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This conversation belongs to another user");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    Ok(())
+}
+
+/// Pins that a reply to a message of a conversation whose remote is
+/// alphanumeric answers `NotReplyable`.
+#[tokio::test]
+async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    create_conversation(&fixture, OWNER, "personal", "MYBANK", OWNER, 71, None).await?;
+    let update = user_update(961, 100, OWNER, OWNER, Some(71), None, "answer");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This sender cannot receive replies");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins the owner race: the conversation of the target appears after the
+/// lookup, so the `/sms` is denied with `ConversationOwnerMismatch`, the
+/// outcome is Done, no row of OWNER, one `sms_send_denied`, no
+/// `sms_send_attempt`, and the offset moves.
+#[tokio::test]
+async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let race = Arc::new(RaceStore {
+        inner: fixture.handle.clone(),
+        inserted: AtomicBool::new(false),
+    });
+    let race_port: Arc<RaceStore> = Arc::clone(&race);
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        race_port,
+        Arc::new(Shared::new(fixture.config.clone())),
+        status,
+        fixture.time_source(),
+    );
+    let update = user_update(971, 100, OWNER, OWNER, None, None, "/sms +79994444444 hi");
+    let outcome = ingester.process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done, "the race is committed");
+    assert!(race.inserted.load(Ordering::SeqCst), "the race ran");
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This conversation belongs to another user");
+    let outbound = rows(&fixture).await?;
+    assert!(
+        rows_by_tg_message(&outbound, &[100]).is_empty(),
+        "no row of OWNER: {outbound:?}"
+    );
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
+    assert_eq!(offset(&fixture).await?, Some(972));
     Ok(())
 }

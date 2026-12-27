@@ -92,6 +92,12 @@ impl StoreWriter {
         command: Command,
     ) -> Result<CommandResult, StoreError> {
         match command {
+            Command::LookupConversation { line, remote } => {
+                let mut key = line.as_bytes().to_vec();
+                key.push(0_u8);
+                key.extend_from_slice(remote.as_bytes());
+                self.lookup_conversation(txn, &key)
+            }
             Command::IngestUpdate {
                 offset,
                 action,
