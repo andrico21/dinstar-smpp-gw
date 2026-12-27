@@ -45,6 +45,8 @@ pub(crate) const DOMAIN_SMPP_MSGID: &[u8] = b"smpp-msgid";
 pub(crate) const DOMAIN_REASSEMBLY: &[u8] = b"reassembly";
 /// The blind-index domain tag for rate counters.
 pub(crate) const DOMAIN_RATE: &[u8] = b"rate";
+/// The blind-index domain tag for the daemon log.
+pub(crate) const DOMAIN_LOG: &[u8] = b"log";
 
 /// The derived key material of one kid (§R8.3, §R8.4).
 #[derive(Zeroize)]
@@ -87,9 +89,8 @@ pub struct KeyRing {
 }
 
 impl KeyRing {
-    /// Loads and validates the keys file (§R8.3): UTF-8 lines
-    /// `"<kid> <base64 standard of exactly 32 bytes>"`, kid 1..=255, at
-    /// least one line. The first line is the active write key.
+    /// Loads and validates the keys file (§R8.3): reads the file, then
+    /// [`KeyRing::parse`]s its text.
     ///
     /// # Errors
     ///
@@ -98,6 +99,19 @@ impl KeyRing {
     pub fn load(path: &Path) -> Result<Self, StoreError> {
         let text = fs::read_to_string(path)
             .map_err(|err| StoreError::keys_file(format!("{}: {err}", path.display())))?;
+        Self::parse(&text)
+    }
+
+    /// Parses and validates the keys file text (§R8.3): UTF-8 lines
+    /// `"<kid> <base64 standard of exactly 32 bytes>"`, kid 1..=255, at
+    /// least one line. The first line that is not empty is the active
+    /// write key.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::KeysFile`] when the text is malformed, empty, or
+    /// holds a bad kid or key length.
+    pub fn parse(text: &str) -> Result<Self, StoreError> {
         let mut keys = BTreeMap::new();
         let mut active_kid: Option<u8> = None;
         for (line_no, line) in text.lines().enumerate() {
@@ -138,7 +152,7 @@ impl KeyRing {
                     line_no + 1
                 )));
             }
-            if line_no == 0 {
+            if active_kid.is_none() {
                 active_kid = Some(kid);
             }
         }
@@ -194,6 +208,19 @@ impl KeyRing {
     #[must_use]
     pub fn has_kid(&self, kid: u8) -> bool {
         self.keys.contains_key(&kid)
+    }
+
+    /// The daemon log hash of `digits`: the first 4 bytes of
+    /// `self.blind(DOMAIN_LOG, digits)` as 8 lower-case hex characters.
+    #[must_use]
+    pub fn log_hash(&self, digits: &str) -> String {
+        let digest = self.blind(DOMAIN_LOG, digits.as_bytes());
+        let mut out = String::with_capacity(8_usize);
+        for byte in &digest[..4_usize] {
+            out.push(char::from_digit(u32::from(byte >> 4_u32), 16_u32).unwrap_or('0'));
+            out.push(char::from_digit(u32::from(byte & 0x0F_u8), 16_u32).unwrap_or('0'));
+        }
+        out
     }
 }
 

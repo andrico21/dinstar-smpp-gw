@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 
-use redb::{Database, ReadableDatabase as _, ReadableTable as _};
+use redb::{Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
@@ -908,6 +908,26 @@ impl StoreHandle {
             }
             drop(guard);
             Ok(rows)
+        })
+        .await
+        .map_err(|err| StoreError::writer(format!("spawn_blocking: {err}")))?
+    }
+
+    /// The number of entries of `inbound_open`: the inbound rows that are
+    /// not yet `Delivered`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    pub async fn inbound_backlog(&self) -> Result<u64, StoreError> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+            let txn = guard.begin_read()?;
+            let open = txn.open_table(INBOUND_OPEN_TABLE)?;
+            let count = open.len()?;
+            drop(guard);
+            Ok(count)
         })
         .await
         .map_err(|err| StoreError::writer(format!("spawn_blocking: {err}")))?

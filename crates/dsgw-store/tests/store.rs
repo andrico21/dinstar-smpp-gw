@@ -1316,6 +1316,100 @@ async fn backlog_counts_only_open_rows() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins `KeyRing::parse`: the first non-empty line is the active kid and
+/// every kid is readable.
+#[test]
+fn keyring_parse_first_non_empty_line_is_active() {
+    let ring = KeyRing::parse(
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n2 u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=\n",
+    )
+    .unwrap_or_else(|err| panic!("parse: {err}"));
+    assert_eq!(ring.active_kid(), 1_u8, "the first line is the active kid");
+    assert!(ring.has_kid(1_u8), "kid 1 must be present");
+    assert!(ring.has_kid(2_u8), "kid 2 must be present");
+}
+
+/// Pins `KeyRing::parse`: empty lines in front change nothing; the first
+/// non-empty line stays the active kid.
+#[test]
+fn keyring_parse_leading_empty_lines_change_nothing() {
+    let ring = KeyRing::parse(
+        "\n\n1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n2 u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=\n",
+    )
+    .unwrap_or_else(|err| panic!("parse: {err}"));
+    assert_eq!(
+        ring.active_kid(),
+        1_u8,
+        "the first non-empty line is active"
+    );
+}
+
+/// Pins `KeyRing::parse`: a bad base64 value never reaches the error text.
+#[test]
+fn keyring_parse_error_hides_key_material() {
+    let Err(error) = KeyRing::parse("1 z!z!z!z!\n") else {
+        panic!("a bad base64 value must fail");
+    };
+    let text = error.to_string();
+    assert!(!text.contains("z!z!z!z!"), "key material leaked: {text}");
+}
+
+/// Pins `KeyRing::log_hash`: equal input gives equal output, the output is
+/// 8 lower-case hex characters, and another key gives another value.
+#[test]
+fn keyring_log_hash_is_stable_and_key_dependent() {
+    let ring = KeyRing::parse("1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n")
+        .unwrap_or_else(|err| panic!("parse: {err}"));
+    let first = ring.log_hash("12345");
+    assert_eq!(
+        first,
+        ring.log_hash("12345"),
+        "same input must hash the same"
+    );
+    assert_eq!(first.len(), 8_usize, "the log hash must be 8 characters");
+    assert!(
+        first
+            .chars()
+            .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()),
+        "the log hash must be lower-case hex: {first}"
+    );
+    let other = KeyRing::parse("1 u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=\n")
+        .unwrap_or_else(|err| panic!("parse: {err}"));
+    assert_ne!(
+        first,
+        other.log_hash("12345"),
+        "another key must hash differently"
+    );
+}
+
+/// Pins `StoreHandle::inbound_backlog`: 0 on a fresh store, 2 after two
+/// stored deliveries, 1 after one is marked Delivered.
+#[tokio::test]
+async fn inbound_backlog_counts_open_rows() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    assert_eq!(
+        handle.inbound_backlog().await?,
+        0_u64,
+        "fresh store backlog"
+    );
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let first = store_row(&handle, base, b"FIRST").await?;
+    let mut second = fixture_delivery(base)?;
+    second.user_data = b"SECOND".to_vec();
+    second.text = Some("SECOND".to_owned());
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: second })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(_)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    assert_eq!(handle.inbound_backlog().await?, 2_u64, "two open rows");
+    deliver_row(&handle, first, 42_i64, false).await?;
+    assert_eq!(handle.inbound_backlog().await?, 1_u64, "one delivered row");
+    Ok(())
+}
+
 /// (m) A `Stored` row with a future `retry_at` is due only once `now`
 /// reaches it.
 #[tokio::test]

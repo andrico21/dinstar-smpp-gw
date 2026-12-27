@@ -1369,6 +1369,8 @@ pub struct ValidConfig {
     pub crypto: CryptoConfig,
     /// The gateway settings.
     pub gateway: GatewayConfig,
+    /// The telegram settings.
+    pub telegram: TelegramConfig,
     /// The configured lines.
     pub lines: Vec<Line>,
     /// The configured users.
@@ -1485,6 +1487,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
             health: config.health.clone(),
             crypto: config.crypto.clone(),
             gateway: config.gateway.clone(),
+            telegram: config.telegram.clone(),
             lines: config
                 .lines
                 .iter()

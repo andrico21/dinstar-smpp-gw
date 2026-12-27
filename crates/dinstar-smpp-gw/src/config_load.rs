@@ -115,7 +115,7 @@ pub(crate) struct LoadedConfig {
     /// The validated configuration.
     valid: dsgw_core::ValidConfig,
     /// The telegram configuration (the probe reads `api_base_url`, `min_tls`
-    /// and `pq_mode` from it; `ValidConfig` does not carry the section).
+    /// and `pq_mode` from it; `ValidConfig` carries the section too).
     telegram: TelegramConfig,
     /// The secret material.
     secrets: Secrets,
