@@ -8,7 +8,10 @@
 
 use std::{error::Error, sync::Arc, time::Duration};
 
+use bytes::Bytes;
+use dsgw_smpp_codec::{KnownTag, Tlv, TlvTag};
 use dsgw_store::{InboundRecord, InboundState, OutboundRecord};
+use dsgw_testkit::FakeBotApi;
 use serde_json::{Value, json};
 use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -18,7 +21,7 @@ use super::{
     ingest::{ingest, rows, test_waits, wait_outbound_rows},
     line_id,
     telegram::{TgFixture, run_outbox},
-    wait_rows,
+    ucs2, wait_rows,
 };
 use crate::{
     config::{TgUserId, ValidConfig},
@@ -29,6 +32,9 @@ use crate::{
 
 /// The hang guard of every real-time test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The chat id of the forum every destination uses in the forum tests.
+const FORUM: i64 = -1_001_234_567_890;
 
 /// The bridge fixture: all real parts running together over one store,
 /// one messenger and one `FakeBotApi`.
@@ -153,6 +159,22 @@ impl Bridge {
         })
         .await
     }
+
+    /// Stops every task, then starts all real parts again over the SAME
+    /// store: new event channel, new cancellation token, new messenger and
+    /// new tasks.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the stop errors and the fake-API spawn errors.
+    async fn restart(&mut self) -> Result<(), Box<dyn Error>> {
+        self.stop().await?;
+        let (events, cancel, tasks) = start_parts(&self.tg);
+        self.events = events;
+        self.cancel = cancel;
+        self.tasks = tasks;
+        Ok(())
+    }
 }
 
 /// The `tg_ids` of the row with `source`, empty when there is none.
@@ -184,12 +206,63 @@ fn message_update(update_id: i64, user: i64, chat: i64, reply_to: i64, text: &st
     })
 }
 
+/// Builds a topic message update: a plain message inside the forum topic
+/// `thread` of [`FORUM`].
+///
+/// Exactly as the real Telegram does for every plain message in a topic,
+/// the update carries a `reply_to_message` whose `message_id` is the topic
+/// id. The message id is `5_000 + update_id` so it never collides with the
+/// ids the fake Bot API hands out (starting at 1000).
+fn topic_update(update_id: i64, thread: i64, text: &str) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 5_000_i64.checked_add(update_id).unwrap_or(update_id),
+            "date": 0,
+            "chat": { "id": FORUM, "type": "supergroup", "is_forum": true },
+            "from": { "id": OWNER, "is_bot": false, "first_name": "user" },
+            "message_thread_id": thread,
+            "is_topic_message": true,
+            "text": text,
+            "reply_to_message": {
+                "message_id": thread,
+                "date": 0,
+                "chat": { "id": FORUM, "type": "supergroup", "is_forum": true }
+            }
+        }
+    })
+}
+
 /// The destinations of all outbound rows with exactly `text`.
 fn destination_of(all: &[OutboundRecord], text: &str) -> Vec<String> {
     all.iter()
         .filter(|row| row.text == text)
         .map(|row| row.destination.clone())
         .collect()
+}
+
+/// The `message_thread_id` of every `sendMessage` request whose `text`
+/// contains `text`.
+fn thread_of(api: &FakeBotApi, text: &str) -> Vec<Option<i64>> {
+    api.requests()
+        .iter()
+        .filter(|req| req.method == "sendMessage")
+        .filter(|req| {
+            req.body
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|body| body.contains(text))
+        })
+        .map(|req| req.body.get("message_thread_id").and_then(Value::as_i64))
+        .collect()
+}
+
+/// The number of recorded requests with `method`.
+fn method_count(api: &FakeBotApi, method: &str) -> usize {
+    api.requests()
+        .iter()
+        .filter(|req| req.method == method)
+        .count()
 }
 
 /// Sets every user's allowed destination prefixes to `+7` and `+56`.
@@ -321,6 +394,142 @@ async fn bridge_reply_by_a_user_without_this_chat_is_denied() -> Result<(), Box<
 
     let outbound = rows(&bridge.tg.fixture).await?;
     assert!(outbound.is_empty(), "no outbound row");
+
+    bridge.stop().await?;
+    Ok(())
+}
+
+/// Pins that forum topics are created once per number, that topic replies
+/// find their number, and that the topics survive a restart: the third sms
+/// reuses the first number's topic instead of creating a new one.
+#[tokio::test]
+async fn bridge_forum_topics_survive_a_restart() -> Result<(), Box<dyn Error>> {
+    let mut bridge = Bridge::start(|config| {
+        direct(config);
+        for destination in &mut config.destinations {
+            destination.mode = ChatMode::Forum;
+            destination.chat_id = FORUM;
+        }
+    })
+    .await?;
+    bridge.sms(1, "56982337484", "first sms").await?;
+    bridge.sms(2, "56911111111", "second sms").await?;
+    let delivered = bridge.delivered(2).await;
+    assert_eq!(delivered.len(), 2, "both sms are delivered");
+
+    assert_eq!(
+        method_count(&bridge.tg.api, "createForumTopic"),
+        2,
+        "one topic per number"
+    );
+    let first_threads = thread_of(&bridge.tg.api, "first sms");
+    let second_threads = thread_of(&bridge.tg.api, "second sms");
+    assert_eq!(first_threads.len(), 1, "first sms has one sendMessage");
+    assert_eq!(second_threads.len(), 1, "second sms has one sendMessage");
+    let first_thread = first_threads[0].ok_or("first sms has a thread")?;
+    let second_thread = second_threads[0].ok_or("second sms has a thread")?;
+    assert_ne!(first_thread, second_thread, "the two topics differ");
+
+    // Push the SECOND topic reply first, then the FIRST topic reply.
+    bridge
+        .tg
+        .api
+        .push_sticky_update(topic_update(601, second_thread, "topic two"));
+    bridge
+        .tg
+        .api
+        .push_sticky_update(topic_update(602, first_thread, "topic one"));
+
+    wait_outbound_rows(&bridge.tg.fixture, 2).await;
+    let outbound = rows(&bridge.tg.fixture).await?;
+    assert_eq!(outbound.len(), 2, "exactly 2 outbound rows");
+    assert_eq!(
+        destination_of(&outbound, "topic one"),
+        vec!["+56982337484".to_owned()]
+    );
+    assert_eq!(
+        destination_of(&outbound, "topic two"),
+        vec!["+56911111111".to_owned()]
+    );
+
+    bridge.restart().await?;
+    bridge.sms(3, "56982337484", "third sms").await?;
+    let delivered_after = bridge.delivered(3).await;
+    assert_eq!(delivered_after.len(), 3, "all three sms are delivered");
+
+    assert_eq!(
+        method_count(&bridge.tg.api, "createForumTopic"),
+        2,
+        "no new topic after the restart"
+    );
+    assert_eq!(
+        thread_of(&bridge.tg.api, "third sms"),
+        vec![Some(first_thread)],
+        "the third sms reuses the first number's topic"
+    );
+    assert_eq!(
+        thread_of(&bridge.tg.api, "first sms").len(),
+        1,
+        "nothing is delivered twice after the restart"
+    );
+    let outbound_after = rows(&bridge.tg.fixture).await?;
+    assert_eq!(outbound_after.len(), 2, "still exactly 2 outbound rows");
+
+    bridge.stop().await?;
+    Ok(())
+}
+
+/// Pins that a long SMS is split into chunks, every chunk gets its own
+/// Telegram message id stored on the row, and a reply to the second chunk
+/// finds the sender's number.
+#[tokio::test]
+async fn bridge_reply_to_the_second_chunk_finds_the_number() -> Result<(), Box<dyn Error>> {
+    let mut bridge = Bridge::start(direct).await?;
+    let text = "x".repeat(9_000);
+    let event = deliver_event(deliver_command(
+        1,
+        b"56982337484",
+        b"79990000001",
+        0,
+        8,
+        &[],
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::MessagePayload),
+            Bytes::from(ucs2(&text)),
+        )],
+    ));
+    bridge.events.send(event).await?;
+    let delivered = bridge.delivered(1).await;
+
+    let ids = ids_of(&delivered, "+56982337484");
+    assert_eq!(ids.len(), 3, "the row has exactly three chunk ids");
+
+    let requests = bridge.tg.api.requests();
+    let chunk_texts: Vec<&str> = requests
+        .iter()
+        .filter(|req| req.method == "sendMessage")
+        .filter_map(|req| req.body.get("text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(chunk_texts.len(), 3, "three sendMessage requests");
+    let x_count: usize = chunk_texts
+        .iter()
+        .map(|chunk| chunk.matches('x').count())
+        .sum();
+    assert!(x_count >= 9_000, "the chunks carry at least 9_000 'x'");
+
+    // Reply to the SECOND chunk: it must find the sender's number.
+    bridge
+        .tg
+        .api
+        .push_sticky_update(message_update(701, OWNER, OWNER, ids[1], "answer long"));
+
+    wait_outbound_rows(&bridge.tg.fixture, 1).await;
+    let outbound = rows(&bridge.tg.fixture).await?;
+    assert_eq!(outbound.len(), 1, "exactly one outbound row");
+    assert_eq!(
+        destination_of(&outbound, "answer long"),
+        vec!["+56982337484".to_owned()]
+    );
 
     bridge.stop().await?;
     Ok(())
