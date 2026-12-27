@@ -252,17 +252,43 @@ mod tests {
 
     use alloc::sync::Arc;
     use core::{error::Error, time::Duration};
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::PathBuf, time::Instant};
 
     use bytes::Bytes;
-    use dsgw_core::{InterfaceVersion, ValidConfig};
+    use dsgw_core::{InterfaceVersion, LineId, LineStatus as _, TransportState, ValidConfig};
     use dsgw_observe::Metrics;
+    use dsgw_smpp::SessionState;
+    use dsgw_smpp_codec::{CommandId, KnownCommand, KnownStatus};
+    use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
     use secrecy::SecretString;
     use tempfile::TempDir;
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
     use tokio_util::sync::CancellationToken;
 
-    use super::{DeviceError, session_config};
-    use crate::config_load::load_valid;
+    use super::{DeviceError, DeviceStatus, session_config};
+    use crate::{config_load::load_valid, health::HealthState};
+
+    /// The hang guard of every real-time test (10 s).
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Waits until `condition` holds, polling every 10 ms; panics with
+    /// `what` when the 10 s hang guard runs out.
+    async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+        let started = Instant::now();
+        loop {
+            if condition() {
+                return;
+            }
+            assert!(
+                started.elapsed() < TEST_TIMEOUT,
+                "{what}: the condition never held within {TEST_TIMEOUT:?}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     /// Writes one secret file with `content` and mode `mode`, returns its path.
     fn secret_file(
@@ -440,6 +466,101 @@ mod tests {
             matches!(result, Err(DeviceError::NoLine)),
             "no line is refused: {result:?}"
         );
+        Ok(())
+    }
+
+    /// Pins the device over a real TCP loopback.
+    ///
+    /// The bind reaches the [`FakeSmsc`] with version `0x34`, the line
+    /// state becomes [`TransportState::Bound`] with `tlvs_allowed` and a
+    /// bound time, the `/readyz` label is the bound state name for every
+    /// line, and the graceful stop sends the unbind.
+    #[tokio::test]
+    async fn device_binds_reports_and_unbinds() -> Result<(), Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut config = base_config()?;
+        config.gateway.host = "127.0.0.1".to_owned();
+        config.gateway.port = addr.port();
+        config.gateway.tls = None;
+        config.gateway.interface_version = InterfaceVersion::V34;
+        let first_line = config
+            .lines
+            .first()
+            .ok_or("the example config has no line")?
+            .id
+            .clone();
+        let other_line = "other".parse::<LineId>()?;
+        let password = SecretString::new("pw".to_owned().into());
+        let metrics = Arc::new(Metrics::new("0.1.0-test"));
+        let cancel = CancellationToken::new();
+        let device = super::start_device(&Arc::new(config), &password, &metrics, cancel.clone())?;
+        let (stream, _peer) = timeout(TEST_TIMEOUT, listener.accept()).await??;
+        let fake = FakeSmsc::spawn(
+            stream,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: 0x34_u8,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+                ScriptStep::ExpectUnbind,
+            ],
+        );
+        let status = Arc::new(DeviceStatus::new(Arc::clone(&device.transport)));
+        let health = Arc::new(HealthState::new(Arc::new(Metrics::new("0.1.0-test"))));
+        let (_, unbound_time) = status.line_status(&first_line);
+        assert!(unbound_time.is_none(), "no bound time before the bind");
+        let follow_cancel = CancellationToken::new();
+        let follow_status = Arc::clone(&status);
+        let follow_health = Arc::clone(&health);
+        let follow_token = follow_cancel.clone();
+        let follow_task = tokio::spawn(async move {
+            follow_status.follow(&follow_health, follow_token).await;
+        });
+        wait_until("the bound time", || {
+            status.line_status(&first_line).1.is_some()
+        })
+        .await;
+        let (bound_state, bound_time) = status.line_status(&first_line);
+        assert!(bound_time.is_some(), "the bound time is set");
+        assert_eq!(
+            bound_state,
+            TransportState::Bound { tlvs_allowed: true },
+            "the bound state"
+        );
+        let bound_name = SessionState::Bound {
+            tlvs_allowed: true,
+            version: 0x34_u8,
+        }
+        .name();
+        assert_eq!(health.session(), bound_name, "the /readyz session label");
+        let other_report = status.line_status(&other_line);
+        assert_eq!(
+            other_report,
+            (TransportState::Bound { tlvs_allowed: true }, bound_time),
+            "every line reports the transport state"
+        );
+        cancel.cancel();
+        timeout(TEST_TIMEOUT, device.handle.closed()).await?;
+        let unbind_seen = timeout(
+            TEST_TIMEOUT,
+            fake.wait_for(
+                |pdus| {
+                    pdus.iter().any(|pdu| {
+                        pdu.command.as_ref().is_some_and(|command| {
+                            command.header.command_id == CommandId::Known(KnownCommand::Unbind)
+                        })
+                    })
+                },
+                TEST_TIMEOUT,
+            ),
+        )
+        .await?;
+        assert!(unbind_seen, "the fake recorded the unbind");
+        follow_cancel.cancel();
+        timeout(TEST_TIMEOUT, follow_task).await??;
         Ok(())
     }
 }
