@@ -81,8 +81,8 @@ use crate::{
     Command, DEFAULT_MAX_MESSAGE_LEN, Direction, EventField, EventFields, Facility, FinalState,
     LogFormat, LoggingConfig, MaskedNumber, Metrics, PiiMode, Severity, SmsKind, StoreOp,
     SubmitResult, SyslogConfig, SyslogSender, SyslogTransport, TelegramMethod, TelegramResult,
-    build_logging, command_from_raw, format_rfc5424, msgid_from_target, octet_counting_frame,
-    run_syslog_sender, truncate_udp,
+    build_logging, command_from_raw, format_rfc5424, msgid_from_target, next_backoff,
+    octet_counting_frame, run_syslog_sender, truncate_udp,
 };
 
 /// The fixed timestamp of the golden test: 2026-12-16T10:00:00.000000Z.
@@ -168,6 +168,8 @@ struct TestCa {
     cert: rustls::pki_types::CertificateDer<'static>,
     /// The CA key pair.
     key: KeyPair,
+    /// The CA certificate parameters (the issuer of every leaf).
+    params: CertificateParams,
 }
 
 impl TestCa {
@@ -195,15 +197,15 @@ impl TestCa {
         Self {
             cert: cert.der().clone(),
             key,
+            params,
         }
     }
 
-    /// Issues a leaf certificate for `localhost`, signed by this CA.
-    fn issue_leaf(&self) -> (rustls::pki_types::CertificateDer<'static>, KeyPair) {
+    /// Issues a leaf certificate for `name`, signed by this CA.
+    fn issue_leaf(&self, name: &str) -> (rustls::pki_types::CertificateDer<'static>, KeyPair) {
         let mut params = CertificateParams::default();
         params.subject_alt_names = vec![rcgen::SanType::DnsName(
-            "localhost"
-                .try_into()
+            name.try_into()
                 .unwrap_or_else(|error| panic!("invalid DNS name: {error}")),
         )];
         params.key_usages = vec![
@@ -211,13 +213,11 @@ impl TestCa {
             KeyUsagePurpose::KeyEncipherment,
         ];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
-        params
-            .distinguished_name
-            .push(DnType::CommonName, "localhost");
+        params.distinguished_name.push(DnType::CommonName, name);
         let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap_or_else(|error| {
             panic!("leaf key generation failed: {error}");
         });
-        let issuer = Issuer::from_params(&params, &self.key);
+        let issuer = Issuer::from_params(&self.params, &self.key);
         let cert = params
             .signed_by(&key, &issuer)
             .unwrap_or_else(|error| panic!("leaf signing failed: {error}"));
@@ -255,8 +255,10 @@ impl TestCa {
 const BASE64_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Wraps `body` in a PEM block of `label` (raw base64, 64 chars per line).
+/// Wraps `body` in a PEM block of `label` (raw base64, 64 chars per line,
+/// `=` padding on the last line only).
 fn pem_block(label: &str, body: &[u8]) -> String {
+    // Encode without padding so no `=` lands mid-block.
     let mut encoded: String = String::with_capacity(body.len().saturating_mul(4_usize));
     for chunk in body.chunks(3_usize) {
         let b0: u8 = chunk.first().copied().unwrap_or(0_u8);
@@ -266,10 +268,22 @@ fn pem_block(label: &str, body: &[u8]) -> String {
         encoded.push(char::from(
             BASE64_ALPHABET[((usize::from(b0) & 0x03_usize) << 4) | (usize::from(b1) >> 4)],
         ));
-        encoded.push(char::from(
-            BASE64_ALPHABET[((usize::from(b1) & 0x0F_usize) << 2) | (usize::from(b2) >> 6)],
-        ));
-        encoded.push(char::from(BASE64_ALPHABET[usize::from(b2) & 0x3F_usize]));
+        if chunk.len() > 1 {
+            encoded.push(char::from(
+                BASE64_ALPHABET[((usize::from(b1) & 0x0F_usize) << 2) | (usize::from(b2) >> 6)],
+            ));
+        }
+        if chunk.len() > 2 {
+            encoded.push(char::from(BASE64_ALPHABET[usize::from(b2) & 0x3F_usize]));
+        }
+    }
+    // Add `=` padding to the final line only.
+    let remainder: usize = encoded.len().checked_rem(4_usize).unwrap_or(0_usize);
+    if remainder > 0 {
+        let padding: usize = 4_usize.saturating_sub(remainder);
+        for _ in 0_usize..padding {
+            encoded.push('=');
+        }
     }
     let mut lines: Vec<String> = Vec::new();
     for chunk in encoded.as_bytes().chunks(64_usize) {
@@ -283,7 +297,15 @@ fn pem_block(label: &str, body: &[u8]) -> String {
 
 /// Builds the TLS server `ServerConfig` with the test leaf.
 fn tls_server_config(ca: &TestCa) -> ServerConfig {
-    let (cert, key) = ca.issue_leaf();
+    let (cert, key) = ca.issue_leaf("localhost");
+    tls_server_config_with(cert, key)
+}
+
+/// Builds the TLS server `ServerConfig` from an explicit leaf.
+fn tls_server_config_with(
+    cert: rustls::pki_types::CertificateDer<'static>,
+    key: KeyPair,
+) -> ServerConfig {
     let mut provider: CryptoProvider = rustls::crypto::aws_lc_rs::default_provider();
     provider.cipher_suites = provider.cipher_suites.clone();
     let config: ServerConfig = ServerConfig::builder_with_provider(Arc::new(provider))
@@ -844,6 +866,7 @@ fn tcp_syslog_frame_is_bare() -> Result<(), Box<dyn Error>> {
         syslog: Some(SyslogConfig {
             transport: SyslogTransport::Tcp,
             address: "127.0.0.1:6514".to_owned(),
+            server_name: None,
             facility: Facility::Daemon,
             hostname: None,
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
@@ -877,5 +900,259 @@ fn full_channel_drops_are_counted() -> Result<(), Box<dyn Error>> {
         tracing::info!("three");
     });
     assert_eq!(handle.syslog_dropped(), 2_u64, "drop count mismatch");
+    Ok(())
+}
+
+/// Pins the backoff rule: a failed connect doubles the wait (capped at 60 s),
+/// a connection that stood restarts it at 1 s.
+#[test]
+fn next_backoff_restarts_after_a_stood_connection() {
+    let (first_wait, first_next) = next_backoff(Duration::from_secs(1_u64), false);
+    assert_eq!(
+        first_wait,
+        Duration::from_secs(1_u64),
+        "first wait mismatch"
+    );
+    assert_eq!(
+        first_next,
+        Duration::from_secs(2_u64),
+        "first next mismatch"
+    );
+    let (cap_wait, cap_next) = next_backoff(Duration::from_secs(60_u64), false);
+    assert_eq!(
+        cap_wait,
+        Duration::from_secs(60_u64),
+        "capped wait mismatch"
+    );
+    assert_eq!(
+        cap_next,
+        Duration::from_secs(60_u64),
+        "capped next mismatch"
+    );
+    let (restart_wait, restart_next) = next_backoff(Duration::from_secs(32_u64), true);
+    assert_eq!(
+        restart_wait,
+        Duration::from_secs(1_u64),
+        "restart wait mismatch"
+    );
+    assert_eq!(
+        restart_next,
+        Duration::from_secs(2_u64),
+        "restart next mismatch"
+    );
+}
+
+/// Pins that the TCP sender connects to a host name, not only to an IP
+/// literal.
+#[tokio::test]
+async fn tcp_sender_connects_to_a_host_name() -> Result<(), Box<dyn Error>> {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let port: u16 = listener.local_addr()?.port();
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tcp,
+        address: format!("localhost:{port}"),
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
+
+    let _ = sender.try_send(b"by-name".to_vec());
+    let (mut peer, _peer_addr) =
+        tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+            .await
+            .map_err(|error| IoError::other(format!("accept timed out: {error}")))??;
+    let expected: Vec<u8> = octet_counting_frame(b"by-name");
+    let mut got: Vec<u8> = vec![0_u8; expected.len()];
+    let _read: usize = tokio::time::timeout(Duration::from_secs(10_u64), peer.read_exact(&mut got))
+        .await
+        .map_err(|error| IoError::other(format!("frame read timed out: {error}")))??;
+    assert_eq!(got, expected, "named-address frame mismatch");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that the TLS sender checks the certificate against `server_name`
+/// while the address is an IP literal (the test certificate is issued for
+/// `localhost` only).
+#[tokio::test]
+async fn tls_sender_checks_server_name_against_the_certificate() -> Result<(), Box<dyn Error>> {
+    let ca: TestCa = TestCa::generate();
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let port: u16 = listener.local_addr()?.port();
+    let ca_pem_path: std::path::PathBuf = ca.ca_pem_file();
+    let (leaf_cert, leaf_key) = ca.issue_leaf("logs.example.net");
+    let (handshake_tx, handshake_rx) = oneshot::channel::<std::io::Result<()>>();
+    let (frame_tx, frame_rx) = oneshot::channel::<std::io::Result<Vec<u8>>>();
+    let accept_task: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+        let accept_result: std::io::Result<()> = async {
+            let (stream, _addr) = listener.accept().await?;
+            let server_config: ServerConfig = tls_server_config_with(leaf_cert, leaf_key);
+            let acceptor: TlsAcceptor = TlsAcceptor::from(Arc::new(server_config));
+            let mut tls_stream: tokio_rustls::server::TlsStream<TcpStream> =
+                acceptor.accept(stream).await?;
+            // Signal the handshake before reading: the client waits for this
+            // before it sends the first frame.
+            handshake_tx
+                .send(Ok(()))
+                .unwrap_or_else(|error| panic!("handshake send failed: {error:?}"));
+            // One read takes the first frame.
+            let mut buf: Vec<u8> = vec![0_u8; 64_usize];
+            let read_result: std::io::Result<usize> = tls_stream.read(&mut buf).await;
+            frame_tx
+                .send(read_result.map(|read_len| buf[..read_len].to_vec()))
+                .unwrap_or_else(|error| panic!("frame send failed: {error:?}"));
+            Ok(())
+        }
+        .await;
+        if let Err(error) = accept_result {
+            panic!("accept task failed: {error}");
+        }
+    });
+
+    let mut policy: TlsPolicy = TlsPolicy::new();
+    policy.roots = Roots::File(ca_pem_path);
+    let observer: Arc<dyn KxObserver> = RecordingObserver::new();
+    let client_config: Arc<rustls::ClientConfig> = client_config(&policy, "syslog", observer)?;
+
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tls,
+        address: format!("127.0.0.1:{port}"),
+        server_name: Some("logs.example.net".to_owned()),
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> =
+        spawn_sender(config, Some(client_config), rx, cancel.clone());
+
+    // The handshake proves the certificate was checked against
+    // `logs.example.net` while the address is an IP literal; only then
+    // queue and cancel.
+    tokio::time::timeout(Duration::from_secs(10_u64), handshake_rx)
+        .await
+        .map_err(|error| IoError::other(format!("handshake timed out: {error}")))??
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(sender.try_send(b"tls-by-name".to_vec()), "send failed");
+    cancel.cancel();
+
+    let received: Vec<u8> = tokio::time::timeout(Duration::from_secs(10_u64), frame_rx)
+        .await
+        .map_err(|error| IoError::other(format!("frame receive timed out: {error}")))??
+        .map_err(|error| IoError::other(error.to_string()))?;
+    tokio::time::timeout(Duration::from_secs(10_u64), accept_task)
+        .await
+        .map_err(|error| IoError::other(format!("accept task timed out: {error}")))??;
+    let expected: Vec<u8> = octet_counting_frame(b"tls-by-name");
+    assert_eq!(
+        received, expected,
+        "TLS frame mismatch: {received:?} vs {expected:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(10_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that a closed channel ends the sender task instead of looping.
+#[tokio::test]
+async fn closed_channel_ends_the_sender_task() -> Result<(), Box<dyn Error>> {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tcp,
+        address: listener.local_addr()?.to_string(),
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
+    drop(sender);
+
+    // The accept proves the task connected; the closed channel then ends it.
+    let _accepted = tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+        .await
+        .map_err(|error| IoError::other(format!("accept timed out: {error}")))??;
+    tokio::time::timeout(Duration::from_secs(10_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that a cancel during the reconnect backoff ends the task: the port
+/// has no listener, so every connect is refused and the task backs off.
+#[tokio::test]
+async fn cancel_during_the_backoff_ends_the_task() -> Result<(), Box<dyn Error>> {
+    let probe: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let address: String = probe.local_addr()?.to_string();
+    drop(probe);
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tcp,
+        address,
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
+
+    // Give the task the chance to reach the backoff wait, then cancel it.
+    let mut passes: u32 = 0_u32;
+    while passes < 64_u32 {
+        tokio::task::yield_now().await;
+        passes = passes
+            .checked_add(1_u32)
+            .ok_or("the pass counter overflowed")?;
+    }
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that the frames already queued are written when the task is
+/// cancelled: three frames in, three frames at the server.
+#[tokio::test]
+async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tcp,
+        address: listener.local_addr()?.to_string(),
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
+
+    let (mut peer, _peer_addr) =
+        tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+            .await
+            .map_err(|error| IoError::other(format!("accept timed out: {error}")))??;
+    assert!(sender.try_send(b"one".to_vec()), "first send failed");
+    assert!(sender.try_send(b"two".to_vec()), "second send failed");
+    assert!(sender.try_send(b"three".to_vec()), "third send failed");
+    cancel.cancel();
+
+    let mut expected: Vec<u8> = Vec::new();
+    for line in [b"one".as_slice(), b"two", b"three"] {
+        expected.extend_from_slice(&octet_counting_frame(line));
+    }
+    let mut got: Vec<u8> = vec![0_u8; expected.len()];
+    let _read: usize = tokio::time::timeout(Duration::from_secs(10_u64), peer.read_exact(&mut got))
+        .await
+        .map_err(|error| IoError::other(format!("frame read timed out: {error}")))??;
+    assert_eq!(got, expected, "queued frames mismatch");
+
+    tokio::time::timeout(Duration::from_secs(10_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
     Ok(())
 }

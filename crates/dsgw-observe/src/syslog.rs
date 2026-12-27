@@ -16,6 +16,7 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 use core::{
+    net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -25,11 +26,12 @@ use std::{
 };
 
 use jiff::Timestamp;
+use rustls_pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
-    net::{TcpSocket, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket, lookup_host},
     sync::mpsc,
-    time::sleep,
+    time::{sleep, timeout},
 };
 use tokio_rustls::client::{TlsConnector, TlsStream as ClientTlsStream};
 use tokio_util::sync::CancellationToken;
@@ -54,6 +56,9 @@ pub struct SyslogConfig {
     pub transport: SyslogTransport,
     /// The peer address (`host:port`).
     pub address: String,
+    /// The name the TLS certificate is checked against; `None` falls back to
+    /// the host part of `address`.
+    pub server_name: Option<String>,
     /// The syslog facility (default `daemon` = 3).
     pub facility: Facility,
     /// The hostname reported in the RFC 5424 header; `None` falls back to
@@ -69,6 +74,7 @@ impl Default for SyslogConfig {
         Self {
             transport: SyslogTransport::Udp,
             address: String::new(),
+            server_name: None,
             facility: Facility::Daemon,
             hostname: None,
             max_message_len: DEFAULT_MAX_MESSAGE_LEN,
@@ -90,6 +96,9 @@ pub const DEFAULT_SYSLOG_CHANNEL_CAPACITY: usize = 4096_usize;
 
 /// The UTF-8 BOM the RFC 5424 `BOM` field carries before the message.
 pub const RFC5424_BOM: u32 = 0xFEFF_u32;
+
+/// The whole cancel flush of the queued frames (plan §R11.2).
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(1_u64);
 
 /// The syslog facility (RFC 5424 section 6.2.1; `logging.syslog.facility`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -473,6 +482,46 @@ impl Default for SyslogSender {
     }
 }
 
+/// How a sender run ended (plan §R11.2).
+///
+/// `Cancelled` and `Closed` end the task; `Lost` makes the caller back off
+/// and reconnect, `connected` saying whether the connection (for TLS the
+/// handshake) stood before the error.
+#[derive(Debug)]
+enum Ended {
+    /// `cancel` fired: the task ends.
+    Cancelled,
+    /// The channel is closed: the task ends.
+    Closed,
+    /// The connection failed or dropped.
+    Lost {
+        /// Whether the connection (for TLS the handshake) stood before the
+        /// error: a connection that stood restarts the backoff at 1 s.
+        connected: bool,
+    },
+}
+
+/// Maps a sender failure to [`Ended::Lost`], logging it (the address and the
+/// failure are not private).
+fn lost(error: &IoError, connected: bool) -> Ended {
+    tracing::debug!(%error, "syslog: connection lost");
+    Ended::Lost { connected }
+}
+
+/// The reconnect backoff rule (plan §R11.2): a connection that stood
+/// restarts the wait at 1 s, a failed one doubles the current wait, at most
+/// 60 s. Returns `(wait now, next)`.
+#[must_use]
+#[inline]
+pub fn next_backoff(current: Duration, connected: bool) -> (Duration, Duration) {
+    if connected {
+        return (Duration::from_secs(1_u64), Duration::from_secs(2_u64));
+    }
+    let wait: Duration = current.min(Duration::from_secs(60_u64));
+    let next: Duration = wait.saturating_mul(2_u32).min(Duration::from_secs(60_u64));
+    (wait, next)
+}
+
 /// Runs the syslog sender task (plan §R11.2).
 ///
 /// Connects per `config.transport`, forwards every received frame, and
@@ -490,103 +539,189 @@ pub async fn run_syslog_sender(
         if cancel.is_cancelled() {
             return;
         }
-        let result: Result<(), IoError> = match config.transport {
+        let ended: Ended = match config.transport {
             SyslogTransport::Udp => run_udp(&config.address, &mut rx, &cancel).await,
             SyslogTransport::Tcp => run_tcp(&config.address, &mut rx, &cancel).await,
-            SyslogTransport::Tls => run_tls(&config.address, tls.as_ref(), &mut rx, &cancel).await,
+            SyslogTransport::Tls => {
+                run_tls(
+                    &config.address,
+                    tls.as_ref(),
+                    config.server_name.as_deref(),
+                    &mut rx,
+                    &cancel,
+                )
+                .await
+            }
         };
-        if cancel.is_cancelled() {
-            return;
-        }
-        // The connection dropped: back off and reconnect (1s..60s).
-        if result.is_err() {
-            sleep(backoff).await;
-            backoff = backoff
-                .saturating_mul(2_u32)
-                .min(Duration::from_secs(60_u64));
-        } else {
-            backoff = Duration::from_secs(1_u64);
+        match ended {
+            // A cancel and a closed channel both end the task: a closed
+            // channel must never loop.
+            Ended::Cancelled | Ended::Closed => return,
+            Ended::Lost { connected } => {
+                let (wait, next) = next_backoff(backoff, connected);
+                backoff = next;
+                // The backoff is interruptible: a cancel ends the task.
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = sleep(wait) => {}
+                }
+            }
         }
     }
 }
 
+/// Writes every frame `rx` still holds, with octet counting, at most
+/// [`FLUSH_TIMEOUT`] in total (the last lines of the program matter most).
+async fn flush_queued<S>(mut stream: S, rx: &mut mpsc::Receiver<Vec<u8>>)
+where
+    S: AsyncWrite + Unpin,
+{
+    let _flush: Result<(), IoError> = timeout(FLUSH_TIMEOUT, async {
+        while let Ok(queued) = rx.try_recv() {
+            let framed: Vec<u8> = octet_counting_frame(&queued);
+            stream.write_all(&framed).await?;
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Ok(()));
+}
+
 /// The UDP sender: one datagram per message (RFC 5426 section 3.2).
 ///
-/// # Errors
-///
-/// The bind or connect failure of the UDP socket, or a send failure.
+/// Resolves `address` first and binds the matching family, so a host name
+/// works like an IP literal.
 async fn run_udp(
     address: &str,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
-) -> Result<(), IoError> {
-    let socket: UdpSocket = UdpSocket::bind("0.0.0.0:0").await?;
-    socket.connect(address).await?;
+) -> Ended {
+    let resolved: Vec<SocketAddr> = match lookup_host(address).await {
+        Ok(resolved) => resolved.collect(),
+        Err(error) => return lost(&error, false),
+    };
+    let Some(target) = resolved.first() else {
+        return lost(
+            &IoError::new(IoErrorKind::NotFound, "syslog address resolved to nothing"),
+            false,
+        );
+    };
+    let local: &str = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket: UdpSocket = match UdpSocket::bind(local).await {
+        Ok(bound) => bound,
+        Err(error) => return lost(&error, false),
+    };
+    if let Err(error) = socket.connect(*target).await {
+        return lost(&error, false);
+    }
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Ok(()),
+            () = cancel.cancelled() => {
+                // The frames already queued are still sent: the last
+                // lines of the program matter most.
+                let _flush: Result<(), IoError> = timeout(FLUSH_TIMEOUT, async {
+                    while let Ok(queued) = rx.try_recv() {
+                        let _: usize = socket.send(queued.as_slice()).await?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap_or(Ok(()));
+                return Ended::Cancelled;
+            }
             frame = rx.recv() => match frame {
                 Some(queued) => {
-                    let _: usize = socket.send(queued.as_slice()).await?;
+                    if socket.send(queued.as_slice()).await.is_err() {
+                        return Ended::Lost { connected: true };
+                    }
                 }
-                None => return Ok(()),
+                None => return Ended::Closed,
             },
         }
     }
 }
 
 /// The TCP sender: octet counting (RFC 6587 section 3.4.1).
-///
-/// # Errors
-///
-/// The connect failure of the TCP socket, or a forward failure.
 async fn run_tcp(
     address: &str,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
-) -> Result<(), IoError> {
-    let stream: TcpStream = TcpSocket::new_v4()?
-        .connect(
-            address
-                .parse()
-                .map_err(|error| IoError::new(IoErrorKind::InvalidInput, error))?,
-        )
-        .await?;
+) -> Ended {
+    let stream: TcpStream = match connect_stream(address).await {
+        Ok(connected) => connected,
+        Err(error) => return lost(&error, false),
+    };
     forward(stream, rx, cancel).await
 }
 
 /// The TLS sender: octet counting over TLS (RFC 5425 section 4.3).
 ///
-/// # Errors
-///
-/// The connect failure of the TCP socket, the TLS handshake failure, or a
-/// forward failure.
+/// The certificate is checked against `config.server_name` when set, else
+/// the host part of `address`.
 async fn run_tls(
     address: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
+    server_name: Option<&str>,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
-) -> Result<(), IoError> {
-    let config: Arc<rustls::ClientConfig> = tls
-        .cloned()
-        .ok_or_else(|| IoError::other("syslog TLS transport without a client config"))?;
-    let stream: TcpStream = TcpSocket::new_v4()?
-        .connect(
-            address
-                .parse()
-                .map_err(|error| IoError::new(IoErrorKind::InvalidInput, error))?,
-        )
-        .await?;
-    let server_name: rustls_pki_types::ServerName<'static> = address
-        .split_once(':')
-        .map_or_else(
-            || rustls_pki_types::ServerName::try_from(address.to_owned()),
-            |(host, _)| rustls_pki_types::ServerName::try_from(host.to_owned()),
-        )
-        .map_err(|error| IoError::new(IoErrorKind::InvalidInput, error))?;
-    let connector: TlsConnector = TlsConnector::from(config);
-    let tls_stream: ClientTlsStream<TcpStream> = connector.connect(server_name, stream).await?;
+) -> Ended {
+    let Some(config) = tls else {
+        return lost(
+            &IoError::other("syslog TLS transport without a client config"),
+            false,
+        );
+    };
+    let stream: TcpStream = match connect_stream(address).await {
+        Ok(connected) => connected,
+        Err(error) => return lost(&error, false),
+    };
+    let checked: ServerName<'static> = match tls_server_name(address, server_name) {
+        Some(name) => name,
+        None => {
+            return lost(
+                &IoError::new(
+                    IoErrorKind::InvalidInput,
+                    "syslog TLS server name is not a valid name",
+                ),
+                false,
+            );
+        }
+    };
+    let connector: TlsConnector = TlsConnector::from(Arc::clone(config));
+    let tls_stream: ClientTlsStream<TcpStream> = match connector.connect(checked, stream).await {
+        Ok(handshaken) => handshaken,
+        Err(error) => return lost(&error, false),
+    };
     forward(tls_stream, rx, cancel).await
+}
+
+/// Connects to `address` (`host:port`, a name or an IP) with a 10 s timeout;
+/// a timeout is an [`IoErrorKind::TimedOut`].
+///
+/// # Errors
+///
+/// The connect failure, or a [`IoErrorKind::TimedOut`] after 10 s.
+async fn connect_stream(address: &str) -> Result<TcpStream, IoError> {
+    timeout(Duration::from_secs(10_u64), TcpStream::connect(address))
+        .await
+        .map_err(|_elapsed| {
+            IoError::new(IoErrorKind::TimedOut, "syslog connect timed out after 10 s")
+        })?
+}
+
+/// The name the certificate is checked against: `server_name` when set, else
+/// the host part of `address` (brackets of an IPv6 literal cut).
+fn tls_server_name(address: &str, server_name: Option<&str>) -> Option<ServerName<'static>> {
+    let name: &str = server_name.unwrap_or_else(|| {
+        let (host, _) = address.rsplit_once(':').unwrap_or((address, ""));
+        host.trim_start_matches('[').trim_end_matches(']')
+    });
+    ServerName::try_from(name.to_owned()).ok()
 }
 
 /// Forwards frames from `rx` to the stream with octet counting, until the
@@ -594,38 +729,44 @@ async fn run_tls(
 ///
 /// The read branch detects a peer close (EOF) even when the next write would
 /// still buffer, so the caller reconnects instead of blocking on `rx.recv()`.
-///
-/// # Errors
-///
-/// A peer close (EOF) or a read/write failure of the stream.
 async fn forward<S>(
     mut stream: S,
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
-) -> Result<(), IoError>
+) -> Ended
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut probe: [u8; 1] = [0_u8; 1];
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Ok(()),
+            () = cancel.cancelled() => {
+                // The frames already queued are still written: the last
+                // lines of the program matter most.
+                flush_queued(&mut stream, rx).await;
+                return Ended::Cancelled;
+            }
             read = stream.read(&mut probe) => match read {
                 Ok(0_usize) => {
-                    return Err(IoError::new(
-                        IoErrorKind::ConnectionReset,
-                        "syslog peer closed the connection",
-                    ));
+                    return lost(
+                        &IoError::new(
+                            IoErrorKind::ConnectionReset,
+                            "syslog peer closed the connection",
+                        ),
+                        true,
+                    );
                 }
                 Ok(_) => {}
-                Err(error) => return Err(error),
+                Err(error) => return lost(&error, true),
             },
             frame = rx.recv() => match frame {
                 Some(queued) => {
                     let framed: Vec<u8> = octet_counting_frame(&queued);
-                    stream.write_all(&framed).await?;
+                    if stream.write_all(&framed).await.is_err() {
+                        return Ended::Lost { connected: true };
+                    }
                 }
-                None => return Ok(()),
+                None => return Ended::Closed,
             },
         }
     }

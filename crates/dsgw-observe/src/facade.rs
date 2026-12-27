@@ -14,7 +14,7 @@ pub use crate::{
     syslog::{
         APP_NAME, DEFAULT_MAX_MESSAGE_LEN, DEFAULT_SYSLOG_CHANNEL_CAPACITY, EventField,
         EventFields, Facility, MAX_MSGID_LEN, RFC5424_BOM, Severity, SyslogConfig, SyslogSender,
-        SyslogTransport, format_rfc5424, msgid_from_target, octet_counting_frame,
+        SyslogTransport, format_rfc5424, msgid_from_target, next_backoff, octet_counting_frame,
         run_syslog_sender, truncate_udp,
     },
 };
