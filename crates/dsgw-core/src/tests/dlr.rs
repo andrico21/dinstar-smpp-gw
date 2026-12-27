@@ -3,7 +3,9 @@
 //!
 //! Receipts come in through `RecordDeliver` and a `dlr_wake.notify_one()`;
 //! every test waits for a saved state with a time limit and proves "nothing
-//! more" with one more wake and a counted finished pass, never with a sleep.
+//! more" with two more wakes and two counted finished passes (`full_pass`),
+//! never with a sleep; only the tests that count single passes on purpose
+//! use one wake and one counted pass.
 
 use std::{
     pin::Pin,
@@ -563,9 +565,8 @@ async fn dlr_delivered_reacts_once() {
     counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Delivered).await;
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
-    // "Nothing more": one more wake, one more counted pass, still one react.
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    // "Nothing more": two more finished passes, still one react.
+    counting.full_pass(&harness.dlr_wake()).await;
     let reacts = harness.reacts();
     assert_eq!(reacts.len(), 1, "exactly one react: {reacts:?}");
     assert_eq!(
@@ -740,8 +741,7 @@ async fn dlr_receipt_before_ids() {
         OutboundState::Submitted,
     )
     .await;
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::Delivered).await;
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
     cancel.cancel();
@@ -812,8 +812,7 @@ async fn dlr_no_report_after_dlr_wait() {
     counting.full_pass(&harness.dlr_wake()).await;
     // 48 h minus 10 s: still Submitted.
     advance(&harness.fixture, 48 * 3600 - 10);
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     let stored = harness
         .row(id)
         .await
@@ -821,8 +820,7 @@ async fn dlr_no_report_after_dlr_wait() {
     assert_eq!(stored.state, OutboundState::Submitted, "still Submitted");
     // Past the wait: NoReport.
     advance(&harness.fixture, 20);
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     harness.wait_state(id, OutboundState::NoReport).await;
     assert!(
         harness.reacts().is_empty(),
@@ -866,14 +864,12 @@ async fn dlr_unknown_id_expires_after_one_hour() {
     counting.full_pass(&harness.dlr_wake()).await;
     // 59 min: still in the store.
     advance(&harness.fixture, 59 * 60);
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     let still_pending = harness.fixture.pending_receipts().await;
     assert_eq!(still_pending.len(), 1, "the receipt is still pending");
     // 61 min: gone, the counter is 1.
     advance(&harness.fixture, 2 * 60);
-    harness.fixture.dlr_wake.notify_one();
-    counting.wait_passes(1).await;
+    counting.full_pass(&harness.dlr_wake()).await;
     let expired_pending = harness.fixture.pending_receipts().await;
     assert!(
         expired_pending.is_empty(),
@@ -987,21 +983,41 @@ async fn dlr_restart_reacts_once() {
     harness.wait_reaction(id, Reaction::ThumbsUpDouble).await;
     cancel.cancel();
     drop(processor);
-    // A new processor on the same store, woken once.
+    // A new processor on the same store: two finished passes, no new react.
+    let counting2 = Arc::new(ListCounter::new(harness.port()));
+    let shared2: Arc<ListCounter> = Arc::clone(&counting2);
+    let port2: Arc<dyn StorePort> = shared2;
     let cancel2 = CancellationToken::new();
-    let processor2 = harness.processor_on(harness.port(), cancel2.clone());
-    harness.fixture.dlr_wake.notify_one();
-    for _ in 0..500 {
-        let reacts = harness.reacts();
-        if !reacts.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let processor2 = harness.processor_on(port2, cancel2.clone());
+    counting2.full_pass(&harness.dlr_wake()).await;
     let reacts = harness.reacts();
     assert_eq!(reacts.len(), 1, "still exactly one react: {reacts:?}");
     cancel2.cancel();
     drop(processor2);
+}
+
+/// Pins the contract the "nothing more" sites rely on: `full_pass` wakes
+/// the processor twice and waits for TWO more FINISHED passes, so the
+/// second pass started after the test changed something.
+#[tokio::test]
+async fn dlr_full_pass_waits_for_two_finished_passes() {
+    let harness = DlrFixture::new();
+    let counting = Arc::new(ListCounter::new(harness.port()));
+    let shared: Arc<ListCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let processor = harness.processor_on(port, cancel.clone());
+    counting.wait_passes(1).await; // the startup pass of the loop.
+    let before = counting.passes();
+    counting.full_pass(&harness.dlr_wake()).await;
+    let after = counting.passes();
+    let finished = after.checked_sub(before).unwrap_or(after);
+    assert_eq!(
+        finished, 2,
+        "full_pass must wait for two finished passes: {finished}"
+    );
+    cancel.cancel();
+    drop(processor);
 }
 
 /// (j) Unknown: the receipt is gone, the state stays Unknown, no call.
