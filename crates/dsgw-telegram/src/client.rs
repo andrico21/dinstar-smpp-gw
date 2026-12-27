@@ -38,6 +38,17 @@ const DEFAULT_ALLOWED_UPDATES: [&str; 5] = [
     "my_chat_member",
 ];
 
+/// The methods that read or change the membership of a chat and post
+/// nothing into it: they do not count against the message limit of the
+/// chat, so a stranger is removed without a wait.
+const MEMBERSHIP_METHODS: [&str; 5] = [
+    "getChat",
+    "getChatMember",
+    "getChatMemberCount",
+    "banChatMember",
+    "unbanChatMember",
+];
+
 /// The endpoint label of the Telegram API (§R9.6).
 pub const TELEGRAM_ENDPOINT: &str = "telegram";
 
@@ -396,7 +407,7 @@ impl BotClient {
         let chat_id = chat_id_of(request);
         let mut attempt = 0_u32;
         loop {
-            self.wait_rate(chat_id).await;
+            self.wait_rate(method, chat_id).await;
             let (status, bytes) = tokio_timeout(limit, async {
                 let response = self.send_request(&url, &body).await?;
                 let status = response.status();
@@ -417,7 +428,16 @@ impl BotClient {
     }
 
     /// Waits for the rate limiter (per-chat and global buckets).
-    async fn wait_rate(&self, chat_id: Option<i64>) {
+    async fn wait_rate(&self, method: &str, chat_id: Option<i64>) {
+        if MEMBERSHIP_METHODS.contains(&method) {
+            let deadline = self.limiter.wait_until_global();
+            let now = self.clock.now();
+            if deadline > now {
+                self.clock.sleep_async(deadline).await;
+            }
+            self.limiter.record_global();
+            return;
+        }
         let is_group = chat_id.is_some_and(|id| id < 0_i64);
         let deadline = self.limiter.wait_until(chat_id.unwrap_or(0_i64), is_group);
         let now = self.clock.now();

@@ -138,11 +138,18 @@ impl RateLimiter {
         bucket.refill(now);
         let chat_deadline = bucket.wait_until(now);
         drop(chats);
+        chat_deadline.max(self.wait_until_global())
+    }
+
+    /// The instant the next call that posts nothing into a chat may
+    /// proceed (the global bucket only).
+    #[must_use]
+    #[inline]
+    pub fn wait_until_global(&self) -> Instant {
+        let now = self.clock.now();
         let mut global = lock(&self.global);
         global.refill(now);
-        let global_deadline = global.wait_until(now);
-        drop(global);
-        chat_deadline.max(global_deadline)
+        global.wait_until(now)
     }
 
     /// Records that one send for `chat_id` proceeded (takes one token
@@ -162,10 +169,16 @@ impl RateLimiter {
         bucket.refill(now);
         bucket.take();
         drop(chats);
+        self.record_global();
+    }
+
+    /// Records one call that posts nothing into a chat (one global token).
+    #[inline]
+    pub fn record_global(&self) {
+        let now = self.clock.now();
         let mut global = lock(&self.global);
         global.refill(now);
         global.take();
-        drop(global);
     }
 
     /// The clock the limiter waits on (for tests).

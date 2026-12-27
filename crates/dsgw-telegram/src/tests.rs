@@ -61,7 +61,8 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, BotClient, ChatMember, Clock, SendMessage, SystemClock, TelegramError,
+    ApiError, BanChatMember, BotClient, ChatMember, Clock, GetChat, GetChatMember,
+    GetChatMemberCount, SendMessage, SystemClock, TelegramError, UnbanChatMember,
     limiter::RateLimiter,
 };
 
@@ -970,6 +971,72 @@ async fn rate_limiter_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
         second >= deadline,
         "the second send waits at least 1 s (private chat 1/s)"
     );
+    Ok(())
+}
+
+/// The membership calls (getChat, getChatMember, getChatMemberCount,
+/// banChatMember, unbanChatMember) take only the global token, not the
+/// per-chat message token: after the only chat token is spent, the five
+/// membership calls sleep zero times and a second send still waits on the
+/// chat bucket.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn membership_calls_skip_the_message_limit() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.forum_fixture(-100_i64, 42_i64, 7_i64);
+    let fake_clock = Arc::new(FakeClock::new(Instant::now()));
+    let clock: Arc<dyn Clock> = fake_clock.clone();
+    let client = build_client(&fake.base_url(), None, &clock, None).await?;
+
+    let _message = timeout(
+        TEST_TIMEOUT,
+        client.send_message(&SendMessage::new(-100_i64, "one".to_owned())),
+    )
+    .await??;
+
+    let _chat = timeout(TEST_TIMEOUT, client.get_chat(&GetChat::new(-100_i64))).await??;
+    let _member = timeout(
+        TEST_TIMEOUT,
+        client.get_chat_member(&GetChatMember::new(-100_i64, 7_i64)),
+    )
+    .await??;
+    let _count = timeout(
+        TEST_TIMEOUT,
+        client.get_chat_member_count(&GetChatMemberCount::new(-100_i64)),
+    )
+    .await??;
+    let _banned = timeout(
+        TEST_TIMEOUT,
+        client.ban_chat_member(&BanChatMember::new(-100_i64, 9_i64)),
+    )
+    .await??;
+    let _unbanned = timeout(
+        TEST_TIMEOUT,
+        client.unban_chat_member(&UnbanChatMember::new(-100_i64, 9_i64, true)),
+    )
+    .await??;
+
+    assert!(
+        fake_clock.sleeps().is_empty(),
+        "the membership calls slept no time"
+    );
+
+    let _second = timeout(
+        TEST_TIMEOUT,
+        client.send_message(&SendMessage::new(-100_i64, "two".to_owned())),
+    )
+    .await??;
+    assert_eq!(
+        fake_clock.sleeps().len(),
+        1,
+        "the second send waits on the chat bucket"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
     Ok(())
 }
 
