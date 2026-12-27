@@ -19,7 +19,7 @@ mod tests {
     use std::fs;
 
     use bytes::Bytes;
-    use dsgw_core::InterfaceVersion;
+    use dsgw_core::{InterfaceVersion, PiiMode};
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
     use dsgw_testkit::{ScriptedResponse, SubmitAnswer};
     use serde_json::{Value, json};
@@ -27,8 +27,8 @@ mod tests {
     use super::support::{
         ANNA, BORIS, CLARA, FORUM, IN_LONG, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG,
         OUT_ONE, OUT_TWO, OWNER, SECOND, STORAGE_KEYS, STRANGER, World, add_work_line,
-        callback_update, check_log, command_update, find, logs, long_part, member_update,
-        receipt_text, reply_update, request_chat_id, topic_update,
+        callback_update, check_log, command_update, find, logs, logs_text, long_part,
+        member_update, receipt_text, reply_update, request_chat_id, topic_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -912,6 +912,90 @@ mod tests {
         haystack.extend_from_slice(b" end");
         assert_eq!(find(&haystack), vec!["STORAGE_KEYS"]);
         assert_eq!(find(b"nothing to see here"), Vec::<&str>::new());
+    }
+
+    /// Pins that with `pii = hashed` the audit log shows `h:` followed by
+    /// exactly 8 hex digits on an `sms_` line: no mask and no number, but
+    /// the blind hash.
+    ///
+    /// The hashed mode is global for the process, so this test looks only
+    /// at the presence of the hash, not at the absence of masks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hashed_mode_shows_neither_mask_nor_number() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|config| {
+            config.logging.pii = PiiMode::Hashed;
+            Ok(())
+        })
+        .await?;
+        let daemon = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world
+            .api()
+            .push_sticky_update(reply_update(850, OWNER, 1000, OUT_ONE));
+        let _submits = world.wait_submits(1).await;
+        world.wait_reaction(OWNER, 5850, "\u{1f44d}").await;
+        daemon.stop().await?;
+        world.audit(true)?;
+        assert!(
+            hashed_line_present(),
+            "no sms_ log line carries h: with 8 hex digits"
+        );
+        Ok(())
+    }
+
+    /// Whether any line of the log buffer contains `sms_` and `h:`
+    /// followed by exactly 8 lower-case hex characters.
+    fn hashed_line_present() -> bool {
+        logs_text().lines().any(line_has_hash)
+    }
+
+    /// Whether `line` contains `sms_` and `h:` followed by exactly 8
+    /// lower-case hex characters.
+    fn line_has_hash(line: &str) -> bool {
+        line.contains("sms_") && line.split("h:").skip(1).any(hex_hash)
+    }
+
+    /// Whether `segment` starts with exactly 8 lower-case hex characters
+    /// followed by a non-hex character or the end.
+    fn hex_hash(segment: &str) -> bool {
+        let mut count = 0_usize;
+        for byte in segment.bytes() {
+            if byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) {
+                count = count.saturating_add(1);
+                if count > 8 {
+                    return false;
+                }
+            } else {
+                return count == 8;
+            }
+        }
+        count == 8
+    }
+
+    /// Pins that a line with `sms_` but no `h:` does not pass the hash
+    /// check, and a line with `h:` followed by 8 lower-case hex digits
+    /// does.
+    #[test]
+    fn line_hash_check_needs_h_prefix() {
+        assert!(!line_has_hash(
+            "1766908800123 sms_inbound from=+79991234512"
+        ));
+        assert!(!line_has_hash("12345678 sms_inbound"));
+        assert!(line_has_hash("sms_inbound h:12345678"));
+    }
+
+    /// Pins that `hex_hash` accepts exactly 8 lower-case hex digits and
+    /// rejects upper-case digits, runs longer than 8, and runs shorter
+    /// than 8.
+    #[test]
+    fn hex_hash_pins_exactly_eight_lower_hex() {
+        assert!(hex_hash("12345678"));
+        assert!(hex_hash("abcdef01"));
+        assert!(!hex_hash("DEADBEEF"));
+        assert!(!hex_hash("0123456789abcdef"));
+        assert!(!hex_hash("1234567"));
+        assert!(!hex_hash(""));
     }
 
     /// Pins that `logs()` installs the global default and the buffer

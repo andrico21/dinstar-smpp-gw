@@ -206,6 +206,11 @@ pub(crate) fn logs() -> &'static LogBuffer {
     })
 }
 
+/// The whole log buffer as text.
+pub(crate) fn logs_text() -> String {
+    String::from_utf8_lossy(&logs().bytes()).into_owned()
+}
+
 /// The test secrets.
 fn secrets() -> Secrets {
     Secrets::new(
