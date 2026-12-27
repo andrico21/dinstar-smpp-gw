@@ -1,5 +1,497 @@
-//! Membership guard and Telegram startup checks (todo 32): `Guard::check_all`
-//! at startup and every 10 minutes, the `chat_member` kick handler and the
-//! `PausedDestinations` registry writes (plan §R6.8-§R6.9).
+//! Membership guard and Telegram startup checks (todo 32).
 //!
-//! Module doc only in todo 22; filled by todo 32.
+//! `Guard::start` and `Guard::check_all` at startup and every 10 minutes,
+//! the `PausedDestinations` registry writes and the `chat_member` kick
+//! handler (plan §R6.8-§R6.9).
+
+use alloc::sync::Arc;
+use core::{error::Error, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Mutex, PoisonError},
+};
+
+use dsgw_observe::Metrics;
+use dsgw_telegram::{
+    ApiError, BotClient, Chat, ChatMember, GetChat, GetChatMember, GetChatMemberCount,
+    TelegramError,
+};
+
+use crate::{
+    config::ValidConfig,
+    messenger::Messenger,
+    model::{ChatMode, Destination, DestinationKey},
+    paused::PausedDestinations,
+    transport::Shared,
+};
+
+/// Why a destination is paused, or why the startup check failed.
+///
+/// `Display` carries the chat id and never a Telegram description or URL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GuardError {
+    /// `getMe` failed.
+    GetMe,
+    /// `deleteWebhook` failed.
+    DeleteWebhook,
+    /// The chat could not be reached.
+    ChatUnreachable(i64),
+    /// A forum destination is not a forum supergroup.
+    NotAForum(i64),
+    /// A direct destination is not a private chat.
+    NotPrivate(i64),
+    /// The bot is not an administrator of the chat.
+    NotAnAdministrator(i64),
+    /// The bot lacks a right in the chat.
+    MissingBotRight(&'static str, i64),
+    /// The chat has more members than allowed.
+    TooManyMembers(i64),
+    /// The owner has left the chat.
+    OwnerNotInChat(i64),
+    /// The user blocked the bot.
+    Blocked(i64),
+}
+
+impl fmt::Display for GuardError {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::GetMe => f.write_str("getMe failed"),
+            Self::DeleteWebhook => f.write_str("deleteWebhook failed"),
+            Self::ChatUnreachable(chat) => write!(f, "chat {chat} unreachable"),
+            Self::NotAForum(chat) => write!(f, "chat {chat} is not a forum"),
+            Self::NotPrivate(chat) => write!(f, "chat {chat} is not private"),
+            Self::NotAnAdministrator(chat) => {
+                write!(f, "bot is not an administrator of chat {chat}")
+            }
+            Self::MissingBotRight(right, chat) => {
+                write!(f, "bot lacks {right} in chat {chat}")
+            }
+            Self::TooManyMembers(chat) => write!(f, "chat {chat} has too many members"),
+            Self::OwnerNotInChat(chat) => write!(f, "owner is not in chat {chat}"),
+            Self::Blocked(chat) => write!(f, "chat {chat} blocked the bot"),
+        }
+    }
+}
+
+impl Error for GuardError {}
+
+/// A problem found for one chat or destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Problem {
+    /// The chat is not a forum supergroup.
+    NotAForum,
+    /// The chat is not private.
+    NotPrivate,
+    /// The bot is not an administrator.
+    NotAnAdministrator,
+    /// The bot lacks a right.
+    MissingBotRight(&'static str),
+    /// The chat could not be reached.
+    ChatUnreachable,
+    /// The user blocked the bot.
+    Blocked,
+    /// The chat has too many members.
+    TooManyMembers,
+    /// The owner has left the chat.
+    OwnerNotInChat,
+}
+
+/// The verdict of one destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Verdict {
+    /// The destination is good.
+    Good,
+    /// The destination violates one rule.
+    Violation(Problem),
+    /// The API answer was unclear.
+    Unsure,
+}
+
+/// How one Telegram API read failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fail {
+    /// HTTP 403.
+    Forbidden,
+    /// The user blocked the bot.
+    BotBlocked,
+    /// The chat was not found.
+    NotFound,
+    /// A network, timeout, 429, 5xx or decode failure.
+    Unsure,
+}
+
+/// The facts of one chat, read once per chat.
+#[derive(Debug)]
+struct ChatFacts {
+    /// The `getChat` answer.
+    chat: Result<Chat, Fail>,
+    /// The `getChatMember(bot)` answer.
+    bot_member: Result<ChatMember, Fail>,
+    /// The `getChatMember(owner)` answer.
+    owner_member: Result<ChatMember, Fail>,
+    /// The `getChatMemberCount` answer.
+    count: Result<u32, Fail>,
+}
+
+/// The membership guard and the Telegram startup checks.
+pub struct Guard {
+    /// The Bot API client.
+    bot: Arc<BotClient>,
+    /// The validated config (reloadable).
+    config: Arc<Shared<ValidConfig>>,
+    /// The paused-destinations registry.
+    paused: PausedDestinations,
+    /// The messenger (the paused notice).
+    messenger: Arc<dyn Messenger>,
+    /// The metrics registry.
+    metrics: Arc<Metrics>,
+    /// The bot id from `getMe`.
+    bot_id: i64,
+    /// The forum chats already notified (one notice per chat).
+    notified: Mutex<HashSet<i64>>,
+}
+
+impl fmt::Debug for Guard {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guard")
+            .field("bot_id", &self.bot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Guard {
+    /// Reads the bot identity, drops the webhook and checks every
+    /// destination.
+    ///
+    /// # Errors
+    ///
+    /// [`GuardError::GetMe`] or [`GuardError::DeleteWebhook`] when the
+    /// startup calls fail, and the named error of the first fatal
+    /// destination violation otherwise.
+    #[inline]
+    pub async fn start(
+        bot: Arc<BotClient>,
+        config: Arc<Shared<ValidConfig>>,
+        paused: PausedDestinations,
+        messenger: Arc<dyn Messenger>,
+        metrics: Arc<Metrics>,
+    ) -> Result<Self, GuardError> {
+        let me = bot.get_me().await.map_err(|_error| GuardError::GetMe)?;
+        let bot_id = me.id;
+        bot.delete_webhook(false)
+            .await
+            .map_err(|_error| GuardError::DeleteWebhook)?;
+        let guard = Self {
+            bot,
+            config,
+            paused,
+            messenger,
+            metrics,
+            bot_id,
+            notified: Mutex::new(HashSet::new()),
+        };
+        guard.start_check().await?;
+        Ok(guard)
+    }
+
+    /// The startup check: every destination is checked once, the fatal
+    /// violations end the start and the pausing ones pause.
+    ///
+    /// # Errors
+    ///
+    /// The named error of the first fatal destination violation.
+    async fn start_check(&self) -> Result<(), GuardError> {
+        let config = self.config.load();
+        let facts = self.read_facts(&config).await;
+        for destination in &config.destinations {
+            let key = destination.key();
+            let verdict = judge(facts.get(&destination.chat_id), destination);
+            match verdict {
+                Verdict::Good => {
+                    self.metrics.set_destination_paused(key.line.as_str(), 0);
+                }
+                Verdict::Violation(problem) => {
+                    let error = guard_error(problem, destination.chat_id);
+                    match problem {
+                        Problem::TooManyMembers | Problem::OwnerNotInChat | Problem::Blocked => {
+                            self.pause(&key, destination, &error);
+                        }
+                        Problem::NotAForum
+                        | Problem::NotPrivate
+                        | Problem::NotAnAdministrator
+                        | Problem::MissingBotRight(_)
+                        | Problem::ChatUnreachable => return Err(error),
+                    }
+                }
+                Verdict::Unsure => return Err(GuardError::ChatUnreachable(destination.chat_id)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-checks every destination: a good destination that was paused is
+    /// resumed, a violated destination that was running is paused, an
+    /// unclear answer changes nothing.
+    #[inline]
+    pub async fn check_all(&self) {
+        let config = self.config.load();
+        let facts = self.read_facts(&config).await;
+        for destination in &config.destinations {
+            let key = destination.key();
+            let verdict = judge(facts.get(&destination.chat_id), destination);
+            let was_paused = self.paused.is_paused(&key);
+            match verdict {
+                Verdict::Good => {
+                    if was_paused {
+                        self.resume(&key);
+                    }
+                }
+                Verdict::Violation(problem) => {
+                    if !was_paused {
+                        let error = guard_error(problem, destination.chat_id);
+                        self.pause(&key, destination, &error);
+                    }
+                }
+                Verdict::Unsure => {}
+            }
+        }
+        // A destination the config does not have any more is resumed and
+        // forgotten.
+        for key in self.paused.paused_keys() {
+            let still_configured = config
+                .destinations
+                .iter()
+                .any(|destination| destination.key() == key);
+            if !still_configured {
+                self.paused.resume(&key);
+                let _removed: bool = self
+                    .notified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key.chat_id);
+            }
+        }
+    }
+
+    /// Reads the facts of every chat once (the owner user is the user of
+    /// the first destination of the chat; §R6.2 keeps one user per chat).
+    async fn read_facts(&self, config: &ValidConfig) -> HashMap<i64, ChatFacts> {
+        let mut facts: HashMap<i64, ChatFacts> = HashMap::new();
+        for destination in &config.destinations {
+            let chat_id = destination.chat_id;
+            if facts.contains_key(&chat_id) {
+                continue;
+            }
+            let owner = destination.user.get();
+            let read = read_chat_facts(&self.bot, chat_id, self.bot_id, owner).await;
+            let _inserted: Option<ChatFacts> = facts.insert(chat_id, read);
+        }
+        facts
+    }
+
+    /// Pauses one destination: the registry, the gauge, the ERROR log and
+    /// one paused notice per forum chat.
+    fn pause(&self, key: &DestinationKey, destination: &Destination, error: &GuardError) {
+        self.paused.pause(key.clone());
+        self.metrics.set_destination_paused(key.line.as_str(), 1);
+        tracing::error!(
+            line = key.line.as_str(),
+            chat = destination.chat_id,
+            reason = %error,
+            "destination paused"
+        );
+        let first_notice = {
+            let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+            notified.insert(destination.chat_id)
+        };
+        if destination.mode == ChatMode::Forum && first_notice {
+            self.messenger.notify_paused(destination.clone());
+        }
+    }
+
+    /// Resumes one destination: the registry, the gauge and the INFO log.
+    fn resume(&self, key: &DestinationKey) {
+        self.paused.resume(key);
+        self.metrics.set_destination_paused(key.line.as_str(), 0);
+        tracing::info!(
+            line = key.line.as_str(),
+            chat = key.chat_id,
+            "destination resumed"
+        );
+    }
+
+    /// The paused destination keys.
+    #[must_use]
+    #[inline]
+    pub fn paused_keys(&self) -> Vec<DestinationKey> {
+        self.paused.paused_keys()
+    }
+}
+
+/// Maps a [`Problem`] to its [`GuardError`].
+const fn guard_error(problem: Problem, chat_id: i64) -> GuardError {
+    match problem {
+        Problem::NotAForum => GuardError::NotAForum(chat_id),
+        Problem::NotPrivate => GuardError::NotPrivate(chat_id),
+        Problem::NotAnAdministrator => GuardError::NotAnAdministrator(chat_id),
+        Problem::MissingBotRight(right) => GuardError::MissingBotRight(right, chat_id),
+        Problem::ChatUnreachable => GuardError::ChatUnreachable(chat_id),
+        Problem::Blocked => GuardError::Blocked(chat_id),
+        Problem::TooManyMembers => GuardError::TooManyMembers(chat_id),
+        Problem::OwnerNotInChat => GuardError::OwnerNotInChat(chat_id),
+    }
+}
+
+/// Classifies a [`TelegramError`] into a [`Fail`].
+const fn classify_fail(error: &TelegramError) -> Fail {
+    match error {
+        TelegramError::Api {
+            kind: ApiError::Forbidden,
+            code: _,
+            description: _,
+            retry_after: _,
+            migrate_to_chat_id: _,
+        } => Fail::Forbidden,
+        TelegramError::Api {
+            kind: ApiError::BotBlocked,
+            code: _,
+            description: _,
+            retry_after: _,
+            migrate_to_chat_id: _,
+        } => Fail::BotBlocked,
+        TelegramError::Api {
+            kind: ApiError::ChatNotFound,
+            code: _,
+            description: _,
+            retry_after: _,
+            migrate_to_chat_id: _,
+        } => Fail::NotFound,
+        TelegramError::Api {
+            code: _,
+            description: _,
+            retry_after: _,
+            migrate_to_chat_id: _,
+            kind: _,
+        }
+        | TelegramError::Conflict409
+        | TelegramError::Network { kind: _, source: _ }
+        | TelegramError::Decode(_)
+        | TelegramError::Timeout
+        | _ => Fail::Unsure,
+    }
+}
+
+/// Reads the facts of one chat (the three member reads and the count).
+async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, owner: i64) -> ChatFacts {
+    let chat = bot
+        .get_chat(&GetChat::new(chat_id))
+        .await
+        .map_err(|error| classify_fail(&error));
+    let bot_member = bot
+        .get_chat_member(&GetChatMember::new(chat_id, bot_id))
+        .await
+        .map_err(|error| classify_fail(&error));
+    let owner_member = bot
+        .get_chat_member(&GetChatMember::new(chat_id, owner))
+        .await
+        .map_err(|error| classify_fail(&error));
+    let count = bot
+        .get_chat_member_count(&GetChatMemberCount::new(chat_id))
+        .await
+        .map_err(|error| classify_fail(&error));
+    ChatFacts {
+        chat,
+        bot_member,
+        owner_member,
+        count,
+    }
+}
+
+/// Judges one destination on the facts of its chat.
+fn judge(facts: Option<&ChatFacts>, destination: &Destination) -> Verdict {
+    let Some(chat_facts) = facts else {
+        return Verdict::Unsure;
+    };
+    if destination.mode == ChatMode::Forum {
+        judge_forum(chat_facts, destination)
+    } else {
+        judge_direct(chat_facts)
+    }
+}
+
+/// The forum judgment (§R6.8 item 8).
+fn judge_forum(facts: &ChatFacts, destination: &Destination) -> Verdict {
+    match &facts.chat {
+        Ok(chat) => {
+            if chat.kind != "supergroup" || chat.is_forum != Some(true) {
+                return Verdict::Violation(Problem::NotAForum);
+            }
+        }
+        Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound) => {
+            return Verdict::Violation(Problem::ChatUnreachable);
+        }
+        Err(Fail::Unsure) => return Verdict::Unsure,
+    }
+    match &facts.bot_member {
+        Ok(member) => {
+            if member.status != "administrator" && member.status != "creator" {
+                return Verdict::Violation(Problem::NotAnAdministrator);
+            }
+            if member.can_manage_topics != Some(true) {
+                return Verdict::Violation(Problem::MissingBotRight("can_manage_topics"));
+            }
+            if member.can_restrict_members != Some(true) {
+                return Verdict::Violation(Problem::MissingBotRight("can_restrict_members"));
+            }
+        }
+        Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound) => {
+            return Verdict::Violation(Problem::ChatUnreachable);
+        }
+        Err(Fail::Unsure) => return Verdict::Unsure,
+    }
+    match &facts.count {
+        Ok(count) => {
+            let allowed = 2_u32.saturating_add(
+                u32::try_from(destination.allowed_extra_member_ids.len()).unwrap_or(u32::MAX),
+            );
+            if *count > allowed {
+                return Verdict::Violation(Problem::TooManyMembers);
+            }
+        }
+        Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound) => {
+            return Verdict::Violation(Problem::ChatUnreachable);
+        }
+        Err(Fail::Unsure) => return Verdict::Unsure,
+    }
+    match &facts.owner_member {
+        Ok(member) => {
+            if !member.is_in_chat() {
+                return Verdict::Violation(Problem::OwnerNotInChat);
+            }
+        }
+        Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound) => {
+            return Verdict::Violation(Problem::ChatUnreachable);
+        }
+        Err(Fail::Unsure) => return Verdict::Unsure,
+    }
+    Verdict::Good
+}
+
+/// The direct judgment (§R6.8 item 8).
+fn judge_direct(facts: &ChatFacts) -> Verdict {
+    match &facts.chat {
+        Ok(chat) => {
+            if chat.kind == "private" {
+                Verdict::Good
+            } else {
+                Verdict::Violation(Problem::NotPrivate)
+            }
+        }
+        Err(Fail::Forbidden | Fail::BotBlocked) => Verdict::Violation(Problem::Blocked),
+        Err(Fail::NotFound) => Verdict::Violation(Problem::ChatUnreachable),
+        Err(Fail::Unsure) => Verdict::Unsure,
+    }
+}

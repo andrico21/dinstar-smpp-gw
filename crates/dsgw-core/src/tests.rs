@@ -97,6 +97,7 @@ use crate::{
 
 mod bridge;
 mod dlr;
+mod guard;
 mod ingest;
 mod outbound;
 mod telegram;

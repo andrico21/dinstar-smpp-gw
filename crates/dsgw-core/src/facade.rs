@@ -17,6 +17,7 @@ pub use crate::{
         listen_port, validate,
     },
     dlr::{DlrError, DlrProcessor},
+    guard::{Guard, GuardError},
     inbound::{
         Decoded, DeliveryWorker, InboundError, InboundPipeline, QuarantineReason, Routing,
         StorePort, TimeSource, backoff_duration, decode_user_data, quarantine_notice,
