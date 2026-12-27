@@ -15,27 +15,40 @@ extern crate alloc;
 mod tests {
     use alloc::sync::Arc;
     use core::{error::Error, net::SocketAddr, str::FromStr as _, time::Duration};
-    use std::{fs, os::unix::fs::PermissionsExt as _, path::Path, time::Instant};
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt as _,
+        path::Path,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
 
+    use bytes::Bytes;
     use dinstar_smpp_gw::{
         ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon,
     };
     use dsgw_core::{
-        ChatMode, Config, GuardError, LineId, SyslogTransport, TgUserId, ValidConfig, validate,
+        ChatMode, Config, GuardError, InterfaceVersion, LineId, SyslogTransport, TgUserId,
+        ValidConfig, validate,
     };
     use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, init_logging};
+    use dsgw_smpp_codec::{
+        Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus,
+        MessageFields, Pdu,
+    };
     use dsgw_store::{KeyRing, Store};
     use dsgw_telegram::{Clock, SystemClock};
-    use dsgw_testkit::{FakeBotApi, ScriptedResponse};
+    use dsgw_testkit::{
+        FakeBotApi, FakeSmsc, ScriptStep, ScriptedResponse, sc_interface_version_tlv,
+    };
     use secrecy::SecretString;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::{TcpListener, TcpStream, UdpSocket},
         sync::{mpsc, oneshot},
         task::JoinHandle,
-        time::timeout,
+        time::{sleep, timeout},
     };
 
     /// The hang guard of every real-time test (10 s).
@@ -255,6 +268,282 @@ mod tests {
         let mut response = String::new();
         let _read = stream.read_to_string(&mut response).await?;
         Ok(response)
+    }
+    /// Builds one inbound `deliver_sm` addressed to the line destination
+    /// `b"79990000001"` carrying GSM-7 `text` (copied from tests/probe.rs).
+    fn deliver_cmd(sequence: u32, text: &str) -> Command {
+        let user_data: Vec<u8> = text.bytes().collect();
+        let fields = MessageFields::new(
+            Bytes::new(),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"00000000000"),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"79990000001"),
+            0_u8,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            1_u8,
+            0_u8,
+            0_u8,
+            0_u8,
+            u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+            Bytes::copy_from_slice(&user_data),
+        );
+        Command::new(
+            Header::new(
+                0_u32,
+                CommandId::Known(KnownCommand::DeliverSm),
+                CommandStatus::Known(KnownStatus::EsmeRok),
+                sequence,
+            ),
+            Pdu::DeliverSm(DeliverSm::new(fields, Vec::new())),
+        )
+    }
+
+    /// Starts the daemon against a bound loopback gateway and returns the
+    /// daemon together with the fake SMSC that serves `middle` between the
+    /// bind and the unbind.
+    ///
+    /// The accept happens after the start: the daemon's connection waits in
+    /// the backlog of the listener.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the daemon start, the accept timeout and the I/O errors.
+    async fn start_bound(
+        mut config: ValidConfig,
+        middle: Vec<ScriptStep>,
+    ) -> Result<(Daemon, FakeSmsc), Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener_addr = listener.local_addr()?;
+        config.gateway.host = "127.0.0.1".to_owned();
+        config.gateway.port = listener_addr.port();
+        config.gateway.tls = None;
+        config.gateway.interface_version = InterfaceVersion::V34;
+        let mut script = vec![ScriptStep::ExpectBind {
+            version: 0x34_u8,
+            respond_status: KnownStatus::EsmeRok,
+            system_id: Bytes::from_static(b"mc"),
+            tlvs: vec![sc_interface_version_tlv()],
+        }];
+        script.extend(middle);
+        script.push(ScriptStep::ExpectUnbind);
+        let daemon = start(config).await?;
+        let (stream, _peer) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .map_err(|_elapsed| "the gateway connection did not arrive in time")??;
+        let fake = FakeSmsc::spawn(stream, script);
+        Ok((daemon, fake))
+    }
+    /// Pins that the daemon binds the gateway with `bind_transceiver`, that
+    /// `/readyz` reports the bound session and that the daemon unbinds on
+    /// stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_binds_and_unbinds() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config = config_in(&dir)?;
+        let (daemon, fake) = start_bound(config, Vec::new()).await?;
+        let readyz = wait_ready(daemon.addr).await?;
+        assert!(
+            readyz.contains("\"smpp\":\"bound\""),
+            "the readyz body: {readyz}"
+        );
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, fake.done()).await??;
+        assert_eq!(
+            count(&fake, KnownCommand::BindTransceiver),
+            1,
+            "the bind_transceiver count"
+        );
+        assert_eq!(count(&fake, KnownCommand::Unbind), 1, "the unbind count");
+        Ok(())
+    }
+
+    /// Pins that an inbound `deliver_sm` reaches Telegram as exactly one
+    /// `sendMessage` in the owner chat and that the gateway gets its
+    /// `deliver_sm_resp`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_sms_reaches_telegram() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config = config_in(&dir)?;
+        let middle = vec![
+            ScriptStep::InjectDeliver(deliver_cmd(100_u32, "hello-daemon")),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+        ];
+        let (daemon, fake) = start_bound(config, middle).await?;
+        let got_send = daemon
+            .api
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        request.method == "sendMessage"
+                            && request
+                                .body
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| text.contains("hello-daemon"))
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(got_send, "the sendMessage was never recorded");
+        let sends: Vec<_> = daemon
+            .api
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.method == "sendMessage"
+                    && request
+                        .body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains("hello-daemon"))
+            })
+            .collect();
+        assert_eq!(sends.len(), 1, "the sendMessage count");
+        let sent = sends.first().ok_or("no sendMessage")?;
+        let chat_id = sent
+            .body
+            .get("chat_id")
+            .or_else(|| {
+                let chat = sent.body.get("chat")?;
+                chat.get("id")
+            })
+            .and_then(Value::as_i64);
+        assert_eq!(chat_id, Some(111_111_111), "the sendMessage chat id");
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, fake.done()).await??;
+        assert_eq!(
+            count(&fake, KnownCommand::DeliverSm),
+            1,
+            "the deliver_sm count"
+        );
+        assert_eq!(count(&fake, KnownCommand::Unbind), 1, "the unbind count");
+        Ok(())
+    }
+
+    /// Pins that a `/sms` command sends exactly one `submit_sm` with the
+    /// right destination address and short message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_sends_one_sms() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let mut config = config_in(&dir)?;
+        config.gateway.outbound_gsm7 = true;
+        let middle = vec![ScriptStep::RespondSubmit {
+            status: KnownStatus::EsmeRok,
+            message_id: Bytes::from_static(b"1"),
+            tlvs: Vec::new(),
+            delay: Duration::ZERO,
+        }];
+        let (daemon, fake) = start_bound(config, middle).await?;
+        let _readyz = wait_ready(daemon.addr).await?;
+        let date = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let update = json!({
+            "update_id": 201_i32,
+            "message": {
+                "message_id": 52_i32,
+                "date": date,
+                "chat": { "id": 111_111_111_i32, "type": "private" },
+                "from": { "id": 111_111_111_i32, "is_bot": false, "first_name": "owner" },
+                "text": "/sms +79991234567 hello-out",
+            },
+        });
+        daemon.api.push_update(update);
+        let got_submit = fake
+            .wait_for(
+                |pdus| {
+                    pdus.iter().any(|pdu| {
+                        pdu.command.as_ref().is_some_and(|command| {
+                            command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+                        })
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(got_submit, "the submit_sm was never recorded");
+        assert_eq!(
+            count(&fake, KnownCommand::SubmitSm),
+            1,
+            "the submit_sm count"
+        );
+        let submit = fake
+            .received()
+            .into_iter()
+            .filter_map(|pdu| pdu.command)
+            .find(|command| command.header.command_id == CommandId::Known(KnownCommand::SubmitSm))
+            .ok_or("no submit_sm")?;
+        let Pdu::SubmitSm(submit_body) = &submit.pdu else {
+            return Err("the submit_sm body".into());
+        };
+        assert_eq!(
+            submit_body.fields.destination_addr,
+            Bytes::from_static(b"79991234567"),
+            "the destination address"
+        );
+        assert_eq!(
+            submit_body.fields.short_message,
+            Bytes::from_static(b"hello-out"),
+            "the short message"
+        );
+        let _confirmed = daemon
+            .api
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        request.method == "sendMessage" || request.method == "editMessageText"
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, fake.done()).await??;
+        assert_eq!(count(&fake, KnownCommand::Unbind), 1, "the unbind count");
+        Ok(())
+    }
+
+    /// Counts the received PDUs whose command id is `wanted`.
+    fn count(fake: &FakeSmsc, wanted: KnownCommand) -> usize {
+        fake.received()
+            .iter()
+            .filter(|pdu| {
+                pdu.command
+                    .as_ref()
+                    .is_some_and(|command| command.header.command_id == CommandId::Known(wanted))
+            })
+            .count()
+    }
+
+    /// Polls `/readyz` every 10 ms until it answers 200 and returns the
+    /// response.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the connect and I/O errors.
+    async fn wait_ready(addr: SocketAddr) -> Result<String, Box<dyn Error>> {
+        let started = Instant::now();
+        loop {
+            let response = get(addr, "/readyz").await?;
+            if response.starts_with("HTTP/1.1 200") {
+                return Ok(response);
+            }
+            assert!(
+                started.elapsed() < TEST_TIMEOUT,
+                "readyz never returned 200, last: {response}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Pins that the running daemon answers `/healthz` with 200 and
