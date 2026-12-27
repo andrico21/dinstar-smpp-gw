@@ -18,9 +18,9 @@ use crate::{
         DOMAIN_SMPP_MSGID, KeyRing,
     },
     records::{
-        ConversationRecord, DedupEntry, InboundRecord, InboundState, MsgIdEntry, OutboundRecord,
-        OutboundState, RateCounter, ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION,
-        StatusReply, TgOutboxRecord,
+        ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
+        InboundState, MsgIdEntry, OutboundRecord, OutboundState, RateCounter, ReassemblyPart,
+        ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -45,6 +45,8 @@ pub struct StoreWriter {
     /// Reassembly part keys already reported as unreadable, so the
     /// warning is logged once per key and not on every listing.
     reported_parts: Mutex<HashSet<Vec<u8>>>,
+    /// The history retention rules (§R8.7), shared with the store.
+    history_rules: Arc<Mutex<Vec<HistoryPolicy>>>,
 }
 
 impl Debug for StoreWriter {
@@ -61,7 +63,15 @@ impl StoreWriter {
             db,
             keyring,
             reported_parts: Mutex::new(HashSet::new()),
+            history_rules: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Replaces the history retention rules (§R8.7).
+    #[must_use]
+    pub(crate) fn with_history_rules(mut self, rules: Arc<Mutex<Vec<HistoryPolicy>>>) -> Self {
+        self.history_rules = rules;
+        self
     }
 
     /// Runs the actor loop until a `Shutdown` command or a closed channel.
@@ -387,6 +397,15 @@ impl StoreWriter {
         }
         record.state = to;
         if to.is_final() || to == OutboundState::Unknown {
+            if to.is_final() {
+                self.write_history(
+                    txn,
+                    &record.line,
+                    &record.destination,
+                    &record.text,
+                    HistoryDirection::Outbound,
+                )?;
+            }
             finish_outbound(&mut record, jiff::Timestamp::now());
         }
         if to == OutboundState::Submitted {
@@ -444,6 +463,13 @@ impl StoreWriter {
         }
         if let Some(_status) = status {
             record.state = OutboundState::Rejected;
+            self.write_history(
+                txn,
+                &record.line,
+                &record.destination,
+                &record.text,
+                HistoryDirection::Outbound,
+            )?;
             finish_outbound(&mut record, jiff::Timestamp::now());
         }
         let _ = segment;
@@ -734,6 +760,13 @@ impl StoreWriter {
             };
         }
         if record.state.is_final() {
+            self.write_history(
+                txn,
+                &record.line,
+                &record.destination,
+                &record.text,
+                HistoryDirection::Outbound,
+            )?;
             finish_outbound(&mut record, jiff::Timestamp::now());
         }
         let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
@@ -854,6 +887,13 @@ impl StoreWriter {
             }
             let mut expired_record = record;
             expired_record.state = OutboundState::NoReport;
+            self.write_history(
+                txn,
+                &expired_record.line,
+                &expired_record.destination,
+                &expired_record.text,
+                HistoryDirection::Outbound,
+            )?;
             finish_outbound(&mut expired_record, jiff::Timestamp::now());
             let sealed = seal(self, "outbound", id.as_bytes(), &expired_record)?;
             drop(outbound.insert(id, sealed.as_slice())?);
@@ -887,6 +927,15 @@ impl StoreWriter {
         record.state = to;
         record.retry_at = retry_at;
         record.tg_ids = tg_ids;
+        if to == InboundState::Delivered {
+            self.write_history(
+                txn,
+                &record.line,
+                &record.source,
+                &record.text,
+                HistoryDirection::Inbound,
+            )?;
+        }
         if delete_body {
             record.text.clear();
             record.body_deleted = true;
@@ -1643,18 +1692,53 @@ impl StoreWriter {
         Ok(CommandResult::NextUdh16Ref(next))
     }
 
+    /// Writes one history row when a rule matches (§R8.7): nothing when
+    /// the text is empty or no rule matches, otherwise ONE row with a new
+    /// `Uuid::now_v7()` and `created_at` = now.
+    fn write_history(
+        &self,
+        txn: &WriteTransaction,
+        line: &str,
+        remote: &str,
+        text: &str,
+        direction: HistoryDirection,
+    ) -> Result<(), StoreError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let rules = self
+            .history_rules
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let matched = rules.iter().any(|rule| rule.matches(line, remote));
+        drop(rules);
+        if !matched {
+            return Ok(());
+        }
+        let record = HistoryRecord {
+            schema: SCHEMA_VERSION,
+            id: Uuid::now_v7(),
+            line: line.to_owned(),
+            remote: remote.to_owned(),
+            text: text.to_owned(),
+            direction,
+            created_at: jiff::Timestamp::now(),
+        };
+        let mut history = txn.open_table(HISTORY_TABLE)?;
+        let sealed = seal(self, "history", record.id.as_bytes(), &record)?;
+        drop(history.insert(record.id, sealed.as_slice())?);
+        Ok(())
+    }
+
     /// Records a history row when opted in (§R8.7).
     fn record_history_if_opted_in(
         &self,
         txn: &WriteTransaction,
-        record: crate::records::HistoryRecord,
+        record: HistoryRecord,
         policy: &HistoryPolicy,
     ) -> Result<CommandResult, StoreError> {
         let mut history = txn.open_table(HISTORY_TABLE)?;
-        if !policy.line.is_empty() && policy.line != record.line {
-            return Ok(CommandResult::RecordHistoryIfOptedIn);
-        }
-        if !policy.numbers.is_empty() && !policy.numbers.contains(&record.remote) {
+        if !policy.matches(&record.line, &record.remote) {
             return Ok(CommandResult::RecordHistoryIfOptedIn);
         }
         let sealed = seal(self, "history", record.id.as_bytes(), &record)?;
@@ -1789,6 +1873,51 @@ impl StoreWriter {
         Ok(keys)
     }
 
+    /// Turns the `Unknown` outbound rows whose `final_at` is older than
+    /// the unknown body TTL into `Expired` (§R8.7), writing their history
+    /// in the same write. Returns the number of expired rows.
+    fn sweep_unknown_expired(
+        &self,
+        txn: &WriteTransaction,
+        now: jiff::Timestamp,
+        policy: &SweepPolicy,
+    ) -> Result<u64, StoreError> {
+        let unknown_cutoff = cutoff(now.as_second(), policy.unknown_body_ttl_secs);
+        let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let unknown_rows: Vec<(Uuid, OutboundRecord)> = outbound
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let record: OutboundRecord =
+                    open_record(self, "outbound", key.value().as_ref(), value.value()).ok()?;
+                (record.state == OutboundState::Unknown
+                    && record
+                        .final_at
+                        .is_some_and(|final_at| final_at.as_second() < unknown_cutoff))
+                .then(|| (uuid_from_slice(key.value().as_ref()), record))
+            })
+            .collect();
+        let mut expired_count = 0_u64;
+        for (id, record) in &unknown_rows {
+            let mut expired = record.clone();
+            expired.state = OutboundState::Expired;
+            self.write_history(
+                txn,
+                &expired.line,
+                &expired.destination,
+                &expired.text,
+                HistoryDirection::Outbound,
+            )?;
+            finish_outbound(&mut expired, now);
+            let sealed = seal(self, "outbound", id.as_bytes(), &expired)?;
+            drop(outbound.insert(*id, sealed.as_slice())?);
+            expired_count = expired_count.saturating_add(1_u64);
+        }
+        drop(outbound);
+        Ok(expired_count)
+    }
+
     /// Runs the retention sweep (§R8.7).
     fn sweep(
         &self,
@@ -1798,6 +1927,12 @@ impl StoreWriter {
     ) -> Result<CommandResult, StoreError> {
         let mut report = SweepReport::default();
         let now_secs = now.as_second();
+
+        // The Unknown -> Expired sweep runs FIRST: it writes the history of
+        // the expired rows while `HISTORY_TABLE` is not open yet, and the
+        // history sweep below then sees those rows.
+        let unknown_expired = self.sweep_unknown_expired(txn, now, policy)?;
+        report.unknown_expired = unknown_expired;
 
         let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
         let dedup_cutoff = now_secs.saturating_sub(
@@ -1884,25 +2019,30 @@ impl StoreWriter {
         drop(rate_counters);
 
         let mut history = txn.open_table(HISTORY_TABLE)?;
+        let history_rows: Vec<(Uuid, Option<HistoryRecord>)> = history
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let id = uuid_from_slice(key.value().as_ref());
+                let record = open_record(self, "history", key.value().as_ref(), value.value()).ok();
+                Some((id, record))
+            })
+            .collect();
         let mut history_keys: Vec<Uuid> = Vec::new();
-        for rule in &policy.history {
-            let history_cutoff =
-                now_secs.saturating_sub(i64::from(rule.keep_days.saturating_mul(86_400_u32)));
-            history_keys.extend(
-                history
-                    .range(..)
-                    .map_err(StoreError::from)?
-                    .filter_map(|entry| {
-                        let (key, value) = entry.map_err(StoreError::from).ok()?;
-                        let record: crate::records::HistoryRecord =
-                            open_record(self, "history", key.value().as_ref(), value.value())
-                                .ok()?;
-                        (record.created_at.as_second() < history_cutoff
-                            && (rule.line.is_empty() || rule.line == record.line)
-                            && (rule.numbers.is_empty() || rule.numbers.contains(&record.remote)))
-                        .then(|| uuid_from_slice(key.value().as_ref()))
-                    }),
-            );
+        for (id, record) in &history_rows {
+            let kept = record.as_ref().is_some_and(|record| {
+                policy.history.iter().any(|rule| {
+                    rule.matches(&record.line, &record.remote)
+                        && record.created_at.as_second()
+                            >= now_secs.saturating_sub(i64::from(
+                                rule.keep_days.saturating_mul(86_400_u32),
+                            ))
+                })
+            });
+            if !kept {
+                history_keys.push(*id);
+            }
         }
         for key in &history_keys {
             drop(history.remove(*key)?);
@@ -1919,7 +2059,6 @@ impl StoreWriter {
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
 
         let metadata_cutoff = cutoff(now_secs, policy.metadata_ttl_secs);
-        let unknown_cutoff = cutoff(now_secs, policy.unknown_body_ttl_secs);
         let conversation_cutoff = cutoff(now_secs, policy.conversation_ttl_secs);
 
         let inbound_keys: Vec<Uuid> = inbound
@@ -1951,34 +2090,21 @@ impl StoreWriter {
                 Some((uuid_from_slice(key.value().as_ref()), record))
             })
             .collect();
-        let mut unknown_expired = 0_u64;
         let mut outbound_keys: Vec<Uuid> = Vec::new();
         for (id, record) in &outbound_rows {
             let Some(final_at) = record.final_at else {
                 continue;
             };
-            if record.state == OutboundState::Unknown && final_at.as_second() < unknown_cutoff {
-                let mut expired = record.clone();
-                expired.state = OutboundState::Expired;
-                finish_outbound(&mut expired, now);
-                let sealed = seal(self, "outbound", id.as_bytes(), &expired)?;
-                drop(outbound.insert(*id, sealed.as_slice())?);
-                unknown_expired = unknown_expired.saturating_add(1_u64);
+            if record.state == OutboundState::Unknown {
                 continue;
             }
-            let row_cutoff = if record.state == OutboundState::Unknown {
-                unknown_cutoff
-            } else {
-                metadata_cutoff
-            };
-            if final_at.as_second() < row_cutoff {
+            if final_at.as_second() < metadata_cutoff {
                 outbound_keys.push(*id);
             }
         }
         for key in &outbound_keys {
             drop(outbound.remove(*key)?);
         }
-        report.unknown_expired = unknown_expired;
         report.outbound_deleted =
             u64::try_from(outbound_keys.len()).unwrap_or_else(|_| unreachable!());
 

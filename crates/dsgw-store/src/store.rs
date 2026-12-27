@@ -44,6 +44,8 @@ pub struct Store {
     writer_tx: mpsc::UnboundedSender<WriterCommand>,
     /// The writer join handle.
     writer_join: Option<std::thread::JoinHandle<()>>,
+    /// The history retention rules (§R8.7), shared with the writer.
+    history_rules: Arc<Mutex<Vec<HistoryPolicy>>>,
 }
 
 /// A writer command: the command plus its reply channel.
@@ -372,6 +374,18 @@ pub struct RateScope {
     pub day: i64,
 }
 
+/// Trims whitespace and removes one leading `+` or `00` from a number.
+fn digits(number: &str) -> &str {
+    let trimmed = number.trim();
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        return rest;
+    }
+    if let Some(rest) = trimmed.strip_prefix("00") {
+        return rest;
+    }
+    trimmed
+}
+
 /// The history retention policy (§R8.7).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryPolicy {
@@ -381,6 +395,24 @@ pub struct HistoryPolicy {
     pub numbers: Vec<String>,
     /// The keep duration in days.
     pub keep_days: u32,
+}
+
+impl HistoryPolicy {
+    /// Whether this rule matches a history row: the line is empty or
+    /// equal, and `numbers` is empty or contains the number. Numbers are
+    /// compared by `digits`: one leading `+` or `00` is removed.
+    #[must_use]
+    pub fn matches(&self, line: &str, remote: &str) -> bool {
+        if !self.line.is_empty() && self.line != line {
+            return false;
+        }
+        if self.numbers.is_empty() {
+            return true;
+        }
+        self.numbers
+            .iter()
+            .any(|number| digits(number) == digits(remote))
+    }
 }
 
 /// The sweep policy (§R8.7).
@@ -685,6 +717,8 @@ pub struct StoreHandle {
     keyring: Arc<KeyRing>,
     /// The ids of the unreadable rows already reported (logged once per process, shared by clones).
     reported_unreadable: Arc<Mutex<HashSet<Uuid>>>,
+    /// The history retention rules (§R8.7), shared with the writer.
+    history_rules: Arc<Mutex<Vec<HistoryPolicy>>>,
 }
 
 impl Debug for Store {
@@ -735,11 +769,13 @@ impl Store {
             _lock: lock_file,
             writer_tx,
             writer_join: None,
+            history_rules: Arc::new(Mutex::new(Vec::new())),
         };
         store.init_tables()?;
 
         let writer =
-            crate::writer::StoreWriter::new(Arc::clone(&store.db), Arc::clone(&store.keyring));
+            crate::writer::StoreWriter::new(Arc::clone(&store.db), Arc::clone(&store.keyring))
+                .with_history_rules(Arc::clone(&store.history_rules));
         let writer_join = std::thread::Builder::new()
             .name("dsgw-store-writer".to_owned())
             .spawn(move || writer.run(writer_rx))
@@ -803,6 +839,7 @@ impl Store {
             db: Arc::clone(&self.db),
             keyring: Arc::clone(&self.keyring),
             reported_unreadable: Arc::new(Mutex::new(HashSet::new())),
+            history_rules: Arc::clone(&self.history_rules),
         }
     }
 
@@ -854,6 +891,15 @@ impl StoreHandle {
     #[must_use]
     pub const fn keyring(&self) -> &Arc<KeyRing> {
         &self.keyring
+    }
+
+    /// Replaces the history retention rules (§R8.7).
+    pub fn set_history_rules(&self, rules: Vec<HistoryPolicy>) {
+        let mut guard = self
+            .history_rules
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = rules;
     }
 
     /// The inbound rows that are due for delivery: the `Held` ones, plus the

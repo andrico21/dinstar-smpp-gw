@@ -76,6 +76,10 @@ use dsgw_store::{
     SweepPolicy, SweepReport, TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome,
     open_envelope_for_test,
 };
+
+/// The history table definition (the facade does not export it).
+const HISTORY_TABLE: redb::TableDefinition<'_, Uuid, &[u8]> = redb::TableDefinition::new("history");
+
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use tempfile::TempDir;
@@ -1225,7 +1229,18 @@ async fn store_row(
     received_at: Timestamp,
     text: &[u8],
 ) -> Result<Uuid, Box<dyn Error>> {
+    store_row_on_line(handle, received_at, "line-a", text).await
+}
+
+/// Stores one inbound row on `line` with `text` and returns its id.
+async fn store_row_on_line(
+    handle: &StoreHandle,
+    received_at: Timestamp,
+    line: &str,
+    text: &[u8],
+) -> Result<Uuid, Box<dyn Error>> {
     let mut delivery = fixture_delivery(received_at)?;
+    delivery.line = line.to_owned();
     delivery.user_data = text.to_vec();
     delivery.text = Some(String::from_utf8(text.to_vec())?);
     let stored = handle
@@ -2157,9 +2172,20 @@ async fn ingest_outbound(
     chat: i64,
     tg_message: i64,
 ) -> Result<(), Box<dyn Error>> {
+    ingest_outbound_with_offset(handle, record, chat, tg_message, 1_i64).await
+}
+
+/// Ingests one outbound row through the handle with a given offset.
+async fn ingest_outbound_with_offset(
+    handle: &StoreHandle,
+    record: OutboundRecord,
+    chat: i64,
+    tg_message: i64,
+    offset: i64,
+) -> Result<(), Box<dyn Error>> {
     let ingest = handle
         .send(StoreCommand::IngestUpdate {
-            offset: 1_i64,
+            offset,
             action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
                 record,
                 chat,
@@ -2196,6 +2222,28 @@ async fn read_outbound(
     .await
     .map_err(|error| StoreError::Writer(error.to_string()))?;
     record
+}
+
+/// Reads every sealed `history` row through the handle's database.
+async fn read_history(handle: &StoreHandle) -> Result<Vec<HistoryRecord>, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let records = tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = db.begin_read()?;
+        let table = txn.open_table(HISTORY_TABLE)?;
+        let mut records = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let plaintext: Vec<u8> =
+                open_envelope_for_test(&keyring, "history", key.value().as_bytes(), value.value())?;
+            records.push(postcard::from_bytes::<HistoryRecord>(&plaintext)?);
+        }
+        Ok::<_, StoreError>(records)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))??;
+    Ok(records)
 }
 
 /// Reads every sealed `tg_outbox` row through the handle's database.
@@ -4059,5 +4107,479 @@ async fn activity_keeps_the_conversation() -> Result<(), Box<dyn Error>> {
         panic!("expected a lookup, got {lookup:?}");
     };
     assert!(found.is_none(), "the conversation must be gone: {found:?}");
+    Ok(())
+}
+
+/// Pins that history is written in the same write as the final state,
+/// only for matching rules.
+///
+/// The rule keeps line "work" for 90 days: the inbound SMS on "work"
+/// (marked Delivered with `delete_body: true`) and the outbound SMS on
+/// "work" (Failed) write exactly two history rows, both of "work", with
+/// the exact texts and directions, and both source rows have an empty
+/// text. The SMS on "personal" writes nothing. A sweep + 89 days keeps
+/// both rows; + 91 days removes both.
+#[tokio::test]
+async fn history_is_kept_only_for_its_line() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: "work".to_owned(),
+        numbers: Vec::new(),
+        keep_days: 90_u32,
+    }]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    // Inbound on "work", marked Delivered with `delete_body: true`.
+    let work_inbound = store_row_on_line(&handle, base, "work", b"WORK-IN").await?;
+    deliver_row(&handle, work_inbound, 31_i64, true).await?;
+    // Inbound on "personal": no rule matches, no history row.
+    let personal_inbound = store_row_on_line(&handle, base, "personal", b"PERSONAL-IN").await?;
+    deliver_row(&handle, personal_inbound, 32_i64, true).await?;
+
+    // Outbound on "work" -> Failed.
+    let work_outbound = Uuid::now_v7();
+    let mut work_record = fixture_outbound(work_outbound, OutboundState::Pending);
+    work_record.line = "work".to_owned();
+    work_record.text = "WORK-OUT".to_owned();
+    ingest_outbound(&handle, work_record, 11_i64, 22_i64).await?;
+    fail_outbound(&handle, work_outbound).await?;
+    // Outbound on "personal" -> Failed: no rule matches.
+    let personal_outbound = Uuid::now_v7();
+    let mut personal_record = fixture_outbound(personal_outbound, OutboundState::Pending);
+    personal_record.line = "personal".to_owned();
+    personal_record.text = "PERSONAL-OUT".to_owned();
+    ingest_outbound_with_offset(&handle, personal_record, 12_i64, 23_i64, 2_i64).await?;
+    fail_outbound(&handle, personal_outbound).await?;
+
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 2_usize, "exactly two rows: {rows:?}");
+    let mut work_rows: Vec<&HistoryRecord> = rows.iter().filter(|row| row.line == "work").collect();
+    assert_eq!(
+        work_rows.len(),
+        2_usize,
+        "both rows are of line work: {rows:?}"
+    );
+    work_rows.sort_by(|left, right| left.text.cmp(&right.text));
+    let Some([inbound_row, outbound_row]) = work_rows.first_chunk::<2>() else {
+        panic!("two work rows are required, got {work_rows:?}");
+    };
+    assert_eq!(
+        inbound_row.text, "WORK-IN",
+        "the inbound text: {work_rows:?}"
+    );
+    assert_eq!(
+        inbound_row.direction,
+        HistoryDirection::Inbound,
+        "the inbound direction: {work_rows:?}"
+    );
+    assert_eq!(
+        inbound_row.remote,
+        deliver_source_of(&handle, work_inbound).await?,
+        "the inbound remote: {work_rows:?}"
+    );
+    assert_eq!(
+        outbound_row.text, "WORK-OUT",
+        "the outbound text: {work_rows:?}"
+    );
+    assert_eq!(
+        outbound_row.direction,
+        HistoryDirection::Outbound,
+        "the outbound direction: {work_rows:?}"
+    );
+    assert_eq!(
+        outbound_row.remote, FIXTURE_NUMBER,
+        "the outbound remote: {work_rows:?}"
+    );
+
+    // Both source rows have an empty text.
+    let work_inbound_row = read_inbound_row(&handle, work_inbound).await?;
+    assert_eq!(work_inbound_row.text, "", "the inbound text must be gone");
+    let work_outbound_row = read_outbound(&handle, work_outbound)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {work_outbound} must exist"));
+    assert_eq!(work_outbound_row.text, "", "the outbound text must be gone");
+
+    // + 89 days: both rows are kept.
+    let kept_at =
+        Timestamp::now() + jiff::SignedDuration::from_secs(89_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: kept_at,
+            policy: work_history_policy(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.history_deleted, 0_u64, "both rows must stay");
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 2_usize, "both rows must stay: {rows:?}");
+
+    // + 91 days: both rows are removed.
+    let gone_at =
+        Timestamp::now() + jiff::SignedDuration::from_secs(91_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: gone_at,
+            policy: work_history_policy(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.history_deleted, 2_u64, "both rows must go");
+    let rows = read_history(&handle).await?;
+    assert!(rows.is_empty(), "both rows must be gone: {rows:?}");
+    Ok(())
+}
+
+/// Transitions one outbound row to Failed and asserts it applied.
+async fn fail_outbound(handle: &StoreHandle, id: Uuid) -> Result<(), Box<dyn Error>> {
+    let failed = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Failed,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            failed,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {failed:?}"
+    );
+    Ok(())
+}
+
+/// The sweep policy that keeps line "work" for 90 days.
+fn work_history_policy() -> SweepPolicy {
+    SweepPolicy {
+        history: vec![HistoryPolicy {
+            line: "work".to_owned(),
+            numbers: Vec::new(),
+            keep_days: 90_u32,
+        }],
+        ..SweepPolicy::default()
+    }
+}
+
+/// Reads the source address of an inbound row.
+async fn deliver_source_of(handle: &StoreHandle, id: Uuid) -> Result<String, Box<dyn Error>> {
+    let row = read_inbound_row(handle, id).await?;
+    Ok(row.source)
+}
+
+/// Pins that a rule with numbers matches by digits only.
+///
+/// The rule numbers `["+79990000001"]`: a source "79990000001" matches,
+/// "79990000002" does not.
+#[tokio::test]
+async fn history_rule_with_numbers() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: vec!["+79990000001".to_owned()],
+        keep_days: 90_u32,
+    }]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    let matching = store_source_row(&handle, base, "79990000001", b"MATCH").await?;
+    deliver_row(&handle, matching, 41_i64, true).await?;
+    let other = store_source_row(&handle, base, "79990000002", b"OTHER").await?;
+    deliver_row(&handle, other, 42_i64, true).await?;
+
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "only the matching row: {rows:?}");
+    let Some(row) = rows.first() else {
+        panic!("the matching row is required, got {rows:?}");
+    };
+    assert_eq!(row.text, "MATCH", "the matching text: {rows:?}");
+    assert_eq!(row.remote, "79990000001", "the matching number: {rows:?}");
+    assert_eq!(
+        row.direction,
+        HistoryDirection::Inbound,
+        "the direction: {rows:?}"
+    );
+    Ok(())
+}
+
+/// Stores one inbound row with the source `source` and returns its id.
+async fn store_source_row(
+    handle: &StoreHandle,
+    received_at: Timestamp,
+    source: &str,
+    text: &[u8],
+) -> Result<Uuid, Box<dyn Error>> {
+    let mut delivery = fixture_delivery(received_at)?;
+    delivery.source = source.to_owned();
+    delivery.user_data = text.to_vec();
+    delivery.text = Some(String::from_utf8(text.to_vec())?);
+    let stored = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(id)) = stored else {
+        panic!("expected Stored, got {stored:?}");
+    };
+    Ok(id)
+}
+
+/// Pins that a history row is removed when no rule keeps it any more.
+///
+/// A row is written under a rule, then the sweep runs with an empty list
+/// of rules: the row is gone.
+#[tokio::test]
+async fn history_without_a_rule_is_removed() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: Vec::new(),
+        keep_days: 90_u32,
+    }]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let row_id = store_row(&handle, base, b"KEEP-ME").await?;
+    deliver_row(&handle, row_id, 51_i64, true).await?;
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "the row must be written: {rows:?}");
+
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: Timestamp::now(),
+            policy: SweepPolicy {
+                history: Vec::new(),
+                ..SweepPolicy::default()
+            },
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.history_deleted, 1_u64, "the row must go");
+    let rows = read_history(&handle).await?;
+    assert!(rows.is_empty(), "the row must be gone: {rows:?}");
+    Ok(())
+}
+
+/// Pins that an `Unknown` row writes its history only at its end.
+///
+/// The rule matches every line: Submitting -> Unknown writes no history
+/// row; the sweep after 8 days (the unknown body TTL) turns it Expired
+/// and writes exactly one row.
+#[tokio::test]
+async fn unknown_writes_history_only_at_its_end() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: Vec::new(),
+        keep_days: 90_u32,
+    }]);
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitting);
+    record.text = "UNKNOWN-OUT".to_owned();
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    let unknown = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Unknown,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            unknown,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {unknown:?}"
+    );
+    let rows = read_history(&handle).await?;
+    assert!(rows.is_empty(), "no history row yet: {rows:?}");
+
+    let late = Timestamp::now() + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: SweepPolicy {
+                history: vec![HistoryPolicy {
+                    line: String::new(),
+                    numbers: Vec::new(),
+                    keep_days: 90_u32,
+                }],
+                ..SweepPolicy::default()
+            },
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.unknown_expired, 1_u64, "the row must expire");
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "exactly one row: {rows:?}");
+    let Some(row) = rows.first() else {
+        panic!("the history row is required, got {rows:?}");
+    };
+    assert_eq!(row.text, "UNKNOWN-OUT", "the text: {rows:?}");
+    assert_eq!(
+        row.direction,
+        HistoryDirection::Outbound,
+        "the direction: {rows:?}"
+    );
+    Ok(())
+}
+/// Pins that `RecordHistoryIfOptedIn` matches numbers by digits, the same
+/// way as `HistoryPolicy::matches` and the history sweep.
+///
+/// The rule numbers `["+79990000001"]`: a record with remote
+/// "79990000001" is inserted (digits match), a record with remote
+/// "79990000002" is not.
+#[tokio::test]
+async fn record_history_if_opted_in_matches_by_digits() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let policy = HistoryPolicy {
+        line: String::new(),
+        numbers: vec!["+79990000001".to_owned()],
+        keep_days: 90_u32,
+    };
+    for (remote, text) in [("79990000001", "MATCH"), ("79990000002", "OTHER")] {
+        let record = HistoryRecord {
+            schema: SCHEMA_VERSION,
+            id: Uuid::now_v7(),
+            line: "line-a".to_owned(),
+            remote: remote.to_owned(),
+            text: text.to_owned(),
+            direction: HistoryDirection::Inbound,
+            created_at: Timestamp::from_second(1_700_000_000_i64)?,
+        };
+        let result = handle
+            .send(StoreCommand::RecordHistoryIfOptedIn {
+                record,
+                policy: policy.clone(),
+            })
+            .await?;
+        assert!(
+            matches!(result, CommandResult::RecordHistoryIfOptedIn),
+            "got {result:?}"
+        );
+    }
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "only the matching row: {rows:?}");
+    let Some(row) = rows.first() else {
+        panic!("the matching row is required, got {rows:?}");
+    };
+    assert_eq!(row.text, "MATCH", "the matching text: {rows:?}");
+    assert_eq!(row.remote, "79990000001", "the matching number: {rows:?}");
+    Ok(())
+}
+
+/// Corrupts the one `history` row: 20 bytes, not a sealed record.
+async fn corrupt_history(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+        let txn = db
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_write()?;
+        {
+            let mut history = txn.open_table(HISTORY_TABLE)?;
+            let key = {
+                let mut rows = history.iter()?;
+                let Some(entry) = rows.next() else {
+                    return Ok(());
+                };
+                let (key, _value) = entry?;
+                key.value()
+            };
+            drop(history.insert(key, b"twenty-bytes-long-value".as_slice())?);
+        }
+        txn.commit()?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// Pins that an undecryptable history row is removed by the sweep and
+/// counted in `history_deleted`.
+///
+/// A history row is written, corrupted (undecryptable) and the sweep runs
+/// with an empty list of rules: the row is gone and `history_deleted` is 1.
+#[tokio::test]
+async fn undecryptable_history_row_is_removed_by_the_sweep() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: Vec::new(),
+        keep_days: 90_u32,
+    }]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let row_id = store_row(&handle, base, b"OLD-ROW").await?;
+    deliver_row(&handle, row_id, 61_i64, true).await?;
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "the row must be written: {rows:?}");
+    corrupt_history(&handle).await?;
+
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: Timestamp::now(),
+            policy: SweepPolicy {
+                history: Vec::new(),
+                ..SweepPolicy::default()
+            },
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.history_deleted, 1_u64,
+        "the undecryptable row must be counted"
+    );
+    let rows = read_history(&handle).await?;
+    assert!(rows.is_empty(), "the row must be gone: {rows:?}");
+    Ok(())
+}
+
+/// Pins that a rule with numbers matches the `00` prefix and trims
+/// whitespace, the same way as `HistoryPolicy::matches`.
+///
+/// The rule numbers `["0079990000001"]` and `[" 79990000001 "]`: a source
+/// "79990000001" matches both, "79990000002" matches neither.
+#[tokio::test]
+async fn history_rule_with_numbers_matches_00_and_trims() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: vec!["0079990000001".to_owned(), " 79990000001 ".to_owned()],
+        keep_days: 90_u32,
+    }]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    let matching = store_source_row(&handle, base, "79990000001", b"MATCH").await?;
+    deliver_row(&handle, matching, 71_i64, true).await?;
+    let other = store_source_row(&handle, base, "79990000002", b"OTHER").await?;
+    deliver_row(&handle, other, 72_i64, true).await?;
+
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "only the matching row: {rows:?}");
+    let Some(row) = rows.first() else {
+        panic!("the matching row is required, got {rows:?}");
+    };
+    assert_eq!(row.text, "MATCH", "the matching text: {rows:?}");
+    assert_eq!(row.remote, "79990000001", "the matching number: {rows:?}");
+    assert_eq!(
+        row.direction,
+        HistoryDirection::Inbound,
+        "the direction: {rows:?}"
+    );
     Ok(())
 }
