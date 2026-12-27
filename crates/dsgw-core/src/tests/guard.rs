@@ -723,6 +723,141 @@ async fn guard_stranger_join_ban_fails_stays_paused() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+/// Pins the unused extra slot: a forum with one `allowed_extra_member_ids`
+/// entry who is NOT in the chat (member count 3, 3 allowed) leaves the
+/// destination running at the start; a stranger join with a failing ban
+/// pauses it with one notice; the next `check_all` retries the ban (a second
+/// `banChatMember` plus one `unbanChatMember`) and resumes the destination.
+#[tokio::test]
+async fn guard_stranger_in_an_unused_extra_slot_keeps_the_pause() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let extra = 444_444_444_i64
+        .to_string()
+        .parse::<crate::config::TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, vec![extra]),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert!(
+        started_guard.paused_keys().is_empty(),
+        "the start must leave the destination running"
+    );
+
+    tg.api.script_response(
+        "banChatMember",
+        ScriptedResponse::BadRequest {
+            description: "Bad Request: not enough rights".to_owned(),
+        },
+    );
+    started_guard
+        .on_chat_member(&member_change(FORUM, STRANGER, "member"))
+        .await;
+    assert!(
+        started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the destination must be paused after the failed ban"
+    );
+    assert_eq!(notice_count(&messenger), 1, "exactly one notice is posted");
+
+    tg.api.script_response(
+        "banChatMember",
+        ScriptedResponse::Fixed {
+            body: json!({"ok": true, "result": true}),
+            status: 200_u16,
+        },
+    );
+    tg.api.set_member_count(FORUM, 2);
+    started_guard.check_all().await;
+
+    let methods = methods(&tg.api);
+    let bans = methods
+        .iter()
+        .filter(|method| method.as_str() == "banChatMember")
+        .count();
+    let unbans = methods
+        .iter()
+        .filter(|method| method.as_str() == "unbanChatMember")
+        .count();
+    assert_eq!(bans, 2, "check_all retries the ban: {methods:?}");
+    assert_eq!(unbans, 1, "the successful ban is unbanned: {methods:?}");
+    assert!(
+        started_guard.paused_keys().is_empty(),
+        "the destination must be running after the retry"
+    );
+    Ok(())
+}
+
+/// Pins the stranger who left: after a failed ban the `left` update removes
+/// the pair, so `check_chat` resumes the destination and no further
+/// `banChatMember` is requested (exactly 1).
+#[tokio::test]
+async fn guard_stranger_who_left_ends_the_pause() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let extra = 444_444_444_i64
+        .to_string()
+        .parse::<crate::config::TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, vec![extra]),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+
+    tg.api.script_response(
+        "banChatMember",
+        ScriptedResponse::BadRequest {
+            description: "Bad Request: not enough rights".to_owned(),
+        },
+    );
+    started_guard
+        .on_chat_member(&member_change(FORUM, STRANGER, "member"))
+        .await;
+    assert!(
+        started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the destination must be paused after the failed ban"
+    );
+
+    tg.api.set_member_count(FORUM, 2);
+    started_guard
+        .on_chat_member(&member_change(FORUM, STRANGER, "left"))
+        .await;
+
+    let methods = methods(&tg.api);
+    let bans = methods
+        .iter()
+        .filter(|method| method.as_str() == "banChatMember")
+        .count();
+    assert_eq!(bans, 1, "no further ban is requested: {methods:?}");
+    assert!(
+        started_guard.paused_keys().is_empty(),
+        "the destination must be running after the stranger left"
+    );
+    Ok(())
+}
+
 /// (j) Joins of the owner, of the bot and of an allowed extra id are not
 /// banned; a member who LEAVES is not banned; an update from a chat that
 /// is no destination makes no request at all.

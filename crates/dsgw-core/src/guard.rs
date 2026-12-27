@@ -56,6 +56,8 @@ pub enum GuardError {
     OwnerNotInChat(i64),
     /// The user blocked the bot.
     Blocked(i64),
+    /// The chat has a member that is not allowed and could not be removed.
+    UnexpectedMember(i64),
 }
 
 impl fmt::Display for GuardError {
@@ -76,6 +78,9 @@ impl fmt::Display for GuardError {
             Self::TooManyMembers(chat) => write!(f, "chat {chat} has too many members"),
             Self::OwnerNotInChat(chat) => write!(f, "owner is not in chat {chat}"),
             Self::Blocked(chat) => write!(f, "chat {chat} blocked the bot"),
+            Self::UnexpectedMember(chat) => {
+                write!(f, "chat {chat} has an unexpected member")
+            }
         }
     }
 }
@@ -101,6 +106,8 @@ enum Problem {
     TooManyMembers,
     /// The owner has left the chat.
     OwnerNotInChat,
+    /// A stranger is in the chat and was not removed.
+    UnexpectedMember,
 }
 
 /// The verdict of one destination.
@@ -156,6 +163,8 @@ pub struct Guard {
     bot_id: i64,
     /// The forum chats already notified (one notice per chat).
     notified: Mutex<HashSet<i64>>,
+    /// The strangers seen joining and not removed yet (chat id, user id).
+    strangers: Mutex<HashSet<(i64, i64)>>,
 }
 
 impl fmt::Debug for Guard {
@@ -197,6 +206,7 @@ impl Guard {
             metrics,
             bot_id,
             notified: Mutex::new(HashSet::new()),
+            strangers: Mutex::new(HashSet::new()),
         };
         guard.start_check().await?;
         Ok(guard)
@@ -221,7 +231,10 @@ impl Guard {
                 Verdict::Violation(problem) => {
                     let error = guard_error(problem, destination.chat_id);
                     match problem {
-                        Problem::TooManyMembers | Problem::OwnerNotInChat | Problem::Blocked => {
+                        Problem::TooManyMembers
+                        | Problem::OwnerNotInChat
+                        | Problem::Blocked
+                        | Problem::UnexpectedMember => {
                             self.pause(&key, destination, &error);
                         }
                         Problem::NotAForum
@@ -243,10 +256,39 @@ impl Guard {
     #[inline]
     pub async fn check_all(&self) {
         let config = self.config.load();
+        // Retry: every known stranger is removed again, unless its chat is
+        // not configured any more or the user is allowed now.
+        let pairs: Vec<(i64, i64)> = self
+            .strangers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect();
+        for (chat_id, user_id) in pairs {
+            let Some(destinations) = destinations_of_chat(&config, chat_id) else {
+                let _removed: bool = self
+                    .strangers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(chat_id, user_id));
+                continue;
+            };
+            let allowed = allowed_ids(self.bot_id, &destinations);
+            if allowed.contains(&user_id) {
+                let _removed: bool = self
+                    .strangers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&(chat_id, user_id));
+                continue;
+            }
+            self.kick(chat_id, user_id).await;
+        }
         let facts = self.read_facts(&config).await;
         for destination in &config.destinations {
             let key = destination.key();
-            let verdict = judge(facts.get(&destination.chat_id), destination);
+            let verdict = self.verdict_of(&facts, destination);
             let was_paused = self.paused.is_paused(&key);
             match verdict {
                 Verdict::Good => {
@@ -379,31 +421,70 @@ impl Guard {
         };
         let user_id = change.new_chat_member.user.id;
         let allowed = allowed_ids(self.bot_id, &destinations);
-        if change.new_chat_member.is_in_chat() && !allowed.contains(&user_id) {
-            for destination in &destinations {
-                self.pause_silent(&destination.key(), destination);
-            }
-            let ban = BanChatMember::new(change.chat.id, user_id);
-            if let Err(err) = self.bot.ban_chat_member(&ban).await {
-                tracing::error!(
-                    chat = change.chat.id,
-                    user = user_id,
-                    reason = %err,
-                    "guard: banChatMember failed"
-                );
-            } else {
-                let unban = UnbanChatMember::new(change.chat.id, user_id, true);
-                if let Err(err) = self.bot.unban_chat_member(&unban).await {
-                    tracing::error!(
-                        chat = change.chat.id,
-                        user = user_id,
-                        reason = %err,
-                        "guard: unbanChatMember failed"
-                    );
+        if change.new_chat_member.is_in_chat() {
+            if !allowed.contains(&user_id) {
+                let _inserted: bool = self
+                    .strangers
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert((change.chat.id, user_id));
+                for destination in &destinations {
+                    self.pause_silent(&destination.key(), destination);
                 }
+                self.kick(change.chat.id, user_id).await;
             }
+        } else {
+            let _removed: bool = self
+                .strangers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(change.chat.id, user_id));
         }
         self.check_chat(change.chat.id).await;
+    }
+
+    /// Bans and unbans `user_id` in `chat_id`; on a successful ban the pair
+    /// leaves `strangers` (also when the unban fails afterwards).
+    async fn kick(&self, chat_id: i64, user_id: i64) {
+        let ban = BanChatMember::new(chat_id, user_id);
+        if let Err(err) = self.bot.ban_chat_member(&ban).await {
+            tracing::error!(
+                chat = chat_id,
+                user = user_id,
+                reason = %err,
+                "guard: banChatMember failed"
+            );
+        } else {
+            let _removed: bool = self
+                .strangers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&(chat_id, user_id));
+            let unban = UnbanChatMember::new(chat_id, user_id, true);
+            if let Err(err) = self.bot.unban_chat_member(&unban).await {
+                tracing::error!(
+                    chat = chat_id,
+                    user = user_id,
+                    reason = %err,
+                    "guard: unbanChatMember failed"
+                );
+            }
+        }
+    }
+
+    /// The verdict of one destination: a known stranger in the chat is a
+    /// violation whatever the member count says, otherwise the facts judge.
+    fn verdict_of(&self, facts: &HashMap<i64, ChatFacts>, destination: &Destination) -> Verdict {
+        let stranger = self
+            .strangers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(chat, _)| *chat == destination.chat_id);
+        if stranger {
+            return Verdict::Violation(Problem::UnexpectedMember);
+        }
+        judge(facts.get(&destination.chat_id), destination)
     }
 
     /// Checks one chat again like [`Guard::check_all`]: a good destination
@@ -418,7 +499,7 @@ impl Guard {
             .filter(|destination| destination.chat_id == chat_id)
         {
             let key = destination.key();
-            let verdict = judge(facts.get(&destination.chat_id), destination);
+            let verdict = self.verdict_of(&facts, destination);
             match verdict {
                 Verdict::Good => {
                     if self.paused.is_paused(&key) {
@@ -519,6 +600,7 @@ const fn guard_error(problem: Problem, chat_id: i64) -> GuardError {
         Problem::Blocked => GuardError::Blocked(chat_id),
         Problem::TooManyMembers => GuardError::TooManyMembers(chat_id),
         Problem::OwnerNotInChat => GuardError::OwnerNotInChat(chat_id),
+        Problem::UnexpectedMember => GuardError::UnexpectedMember(chat_id),
     }
 }
 
