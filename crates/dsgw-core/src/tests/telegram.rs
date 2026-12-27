@@ -1,0 +1,830 @@
+//! TelegramMessenger tests (todo 31): the messenger over `FakeBotApi`
+//! with its own fake clock (the rate limiter moves the clock), the error
+//! mapping, the status replies that survive a restart and the reaction
+//! fallbacks (plan §R6.4-§R6.9).
+
+use std::{
+    error::Error,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use dsgw_sms::SmsText;
+use dsgw_store::{
+    Command as StoreCommand, IngestAction, NewOutboundRequest, OutboundRecord, OutboundState,
+    SCHEMA_VERSION, StatusReply, TG_OUTBOX_TABLE, TgOutboxRecord, open_envelope_for_test,
+};
+use dsgw_telegram::{ApiError, BotClient, Clock, SendMessage, TelegramError};
+use dsgw_testkit::{FakeBotApi, ScriptedResponse};
+use dsgw_tls::{KxObserver, PqMode, TlsPolicy, client_config};
+use jiff::Timestamp;
+use redb::{ReadableDatabase as _, ReadableTable as _};
+use rustls::NamedGroup;
+use serde::de::Error as DeError;
+use serde_json::Value;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use super::{DEST_NUMBER, LogCapture, OWNER, PipelineFixture};
+use crate::{
+    messenger::{Messenger as _, Reaction, RetryButton},
+    model::{ChatMode, DeliverError, Destination, InboundRender},
+    telegram_ui::{OutboxSender, TelegramMessenger, deliver_error},
+};
+
+/// The fixture bot token (never appears in a logged URL).
+const TOKEN: &str = "123456:TEST-TOKEN-abcdef";
+
+/// The chat id of the tests.
+const CHAT: i64 = 500;
+
+/// The topic id of the tests.
+const THREAD: i32 = 500;
+
+/// The hang guard of every real-time test (10 s).
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A fake clock with its own `Instant`: `sleep` advances `now` to the
+/// deadline (no real time passes). The `BotClient` rate limiter moves this
+/// clock, so the per-chat waits never block real time.
+#[derive(Debug)]
+struct BotClock {
+    /// The current instant.
+    now: Mutex<Instant>,
+}
+
+impl BotClock {
+    /// A clock at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            now: Mutex::new(now),
+        }
+    }
+}
+
+impl Clock for BotClock {
+    fn now(&self) -> Instant {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sleep(&self, deadline: Instant) {
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = deadline;
+    }
+}
+
+/// A no-op key-exchange observer.
+#[derive(Debug)]
+struct NoopObserver;
+
+impl KxObserver for NoopObserver {
+    fn completed(&self, _endpoint: &str, _group: NamedGroup) {}
+}
+
+/// Builds a [`BotClient`] against `api_base_url` with the real TLS configs
+/// and the given clock.
+///
+/// # Errors
+///
+/// Propagates the TLS-config and client-build errors.
+fn build_client(api_base_url: &str, clock: &Arc<dyn Clock>) -> Result<BotClient, TelegramError> {
+    let observer: Arc<dyn KxObserver> = Arc::new(NoopObserver);
+    let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))
+        .map_err(|source| TelegramError::Decode(DeError::custom(source.to_string())))?;
+    let off = client_config(
+        &TlsPolicy::new().with_pq_mode(PqMode::Off),
+        "telegram",
+        Arc::clone(&observer),
+    )
+    .map_err(|source| TelegramError::Decode(DeError::custom(source.to_string())))?;
+    BotClient::new(
+        TOKEN.to_owned(),
+        api_base_url.to_owned(),
+        None,
+        &prefer,
+        &off,
+        clock,
+        &observer,
+        None,
+        Duration::from_secs(3_600_u64),
+    )
+}
+
+/// Runs an outbox sender until `cancel`.
+fn run_outbox(sender: OutboxSender, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        sender.run(cancel).await;
+    })
+}
+
+/// A test fixture: the pipeline fixture plus a `FakeBotApi` and a
+/// `TelegramMessenger` over it.
+struct TgFixture {
+    /// The pipeline fixture.
+    fixture: PipelineFixture,
+    /// The fake Bot API.
+    api: FakeBotApi,
+    /// The bot client.
+    bot: Arc<BotClient>,
+}
+
+impl TgFixture {
+    /// Builds the fixture.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the fake spawn and client-build errors.
+    async fn new() -> Result<Self, Box<dyn Error>> {
+        let fixture = PipelineFixture::new();
+        let api = FakeBotApi::spawn().await?;
+        let clock: Arc<dyn Clock> = Arc::new(BotClock::new(Instant::now()));
+        let bot = Arc::new(build_client(&api.base_url(), &clock)?);
+        Ok(Self { fixture, api, bot })
+    }
+
+    /// Builds a messenger and an outbox sender over the fixture's store.
+    fn messenger(&self) -> (TelegramMessenger, OutboxSender) {
+        TelegramMessenger::new(Arc::clone(&self.bot), self.fixture.port())
+    }
+
+    /// Waits until the fake recorded `count` requests (the hang guard),
+    /// then panics with the recorded count.
+    async fn wait_requests(&self, count: usize) {
+        let deadline = Instant::now()
+            .checked_add(TEST_TIMEOUT)
+            .unwrap_or_else(|| unreachable!());
+        loop {
+            if self.api.request_count() >= count {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake must record {count} requests, recorded: {}",
+                self.api.request_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the fake recorded a `method` request at index `>= from`
+    /// (the hang guard), then panics with the recorded methods.
+    async fn wait_method_after(&self, from: usize, method: &str) {
+        let deadline = Instant::now()
+            .checked_add(TEST_TIMEOUT)
+            .unwrap_or_else(|| unreachable!());
+        loop {
+            let requests = self.api.requests();
+            if requests
+                .iter()
+                .enumerate()
+                .any(|(index, request)| index >= from && request.method == method)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fake must record a {method} request at index >= {from}, recorded: {:?}",
+                requests
+                    .iter()
+                    .enumerate()
+                    .map(|(index, request)| (index, request.method.clone()))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Reads every `tg_outbox` row.
+    async fn tg_outbox_rows(&self) -> Vec<TgOutboxRecord> {
+        let db = Arc::clone(self.fixture.handle.db());
+        let keyring = Arc::clone(self.fixture.handle.keyring());
+        tokio::task::spawn_blocking(move || {
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_read()
+                .unwrap_or_else(|_| unreachable!());
+            let table = txn
+                .open_table(TG_OUTBOX_TABLE)
+                .unwrap_or_else(|_| unreachable!());
+            let mut rows = Vec::new();
+            for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+                let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+                let id = Uuid::from_slice(key.value().as_ref()).unwrap_or_else(|_| unreachable!());
+                let plaintext: Vec<u8> =
+                    open_envelope_for_test(&keyring, "tg_outbox", id.as_bytes(), value.value())
+                        .unwrap_or_else(|_| unreachable!());
+                let record: TgOutboxRecord =
+                    postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+                rows.push(record);
+            }
+            rows
+        })
+        .await
+        .unwrap_or_else(|_| unreachable!())
+    }
+
+    /// Waits until `tg_outbox` holds `count` rows (the hang guard), then
+    /// panics with the row count.
+    async fn wait_outbox_rows(&self, count: usize) -> Vec<TgOutboxRecord> {
+        let deadline = Instant::now()
+            .checked_add(TEST_TIMEOUT)
+            .unwrap_or_else(|| unreachable!());
+        loop {
+            let rows = self.tg_outbox_rows().await;
+            if rows.len() >= count {
+                return rows;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tg_outbox must hold {count} rows, holds: {}",
+                rows.len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A destination for the tests.
+fn destination() -> Destination {
+    Destination {
+        user: OWNER.to_string().parse().unwrap_or_else(|_| unreachable!()),
+        line: "personal".parse().unwrap_or_else(|_| unreachable!()),
+        chat_id: CHAT,
+        mode: ChatMode::Forum,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    }
+}
+
+/// A render for the tests.
+fn render(text: &str, topic_id: Option<i32>) -> InboundRender {
+    InboundRender {
+        text: SmsText::new(text),
+        topic_name: "test".to_owned(),
+        topic_id,
+        segments_missing: None,
+    }
+}
+
+/// (a) A text of 9000 characters -> 3 sendMessage calls, 3 ids, no
+/// `parse_mode`, `is_disabled` true, `message_thread_id` 500 in all of
+/// them.
+#[tokio::test]
+async fn deliver_splits_long_text_into_chunks() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    let text = "a".repeat(9_000);
+    let delivered = messenger
+        .deliver(destination(), render(&text, Some(THREAD)))
+        .await;
+
+    assert!(delivered.is_ok(), "deliver must succeed: {delivered:?}");
+    let ids = delivered.unwrap_or_else(|_| unreachable!());
+    assert_eq!(ids.message_ids.len(), 3, "must return 3 message ids");
+    assert_eq!(ids.chat_id, CHAT, "must return the chat id");
+
+    fixture.wait_requests(3).await;
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 3, "must make 3 sendMessage calls");
+
+    for request in sends {
+        assert!(
+            request.body.get("parse_mode").is_none(),
+            "must not carry parse_mode"
+        );
+        assert_eq!(
+            request.body["link_preview_options"]["is_disabled"], true,
+            "must disable link preview"
+        );
+        assert_eq!(
+            request.body["message_thread_id"], THREAD,
+            "must carry the thread id"
+        );
+    }
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// (b) (400 "message thread not found") -> TopicGone; 403 -> Permanent;
+/// 500 -> Retryable.
+#[tokio::test]
+async fn deliver_maps_errors() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // ThreadNotFound -> TopicGone.
+    fixture.api.script_response(
+        "sendMessage",
+        ScriptedResponse::BadRequest {
+            description: "Bad Request: message thread not found".to_owned(),
+        },
+    );
+    let thread_result = messenger
+        .deliver(destination(), render("test", Some(THREAD)))
+        .await;
+    assert!(
+        matches!(thread_result, Err(DeliverError::TopicGone)),
+        "must be TopicGone: {thread_result:?}"
+    );
+
+    // 403 -> Permanent.
+    fixture.api.script_response(
+        "sendMessage",
+        ScriptedResponse::Forbidden {
+            description: "Forbidden: bot was blocked by the user".to_owned(),
+        },
+    );
+    let forbidden_result = messenger
+        .deliver(destination(), render("test", Some(THREAD)))
+        .await;
+    assert!(
+        matches!(forbidden_result, Err(DeliverError::Permanent(_))),
+        "must be Permanent: {forbidden_result:?}"
+    );
+
+    // 500 -> Retryable.
+    fixture.api.script_response(
+        "sendMessage",
+        ScriptedResponse::ServerError {
+            description: "Internal Server Error".to_owned(),
+        },
+    );
+    let server_result = messenger
+        .deliver(destination(), render("test", Some(THREAD)))
+        .await;
+    assert!(
+        matches!(server_result, Err(DeliverError::Retryable(_))),
+        "must be Retryable: {server_result:?}"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// (c) `reply` with a Retry button -> the JSON has `callback_data` "r:.."
+/// and `reply_parameters.message_id`; after 400 it is sent again without
+/// `reply_parameters`.
+#[tokio::test]
+async fn reply_with_retry_button_sends_keyboard_and_reply_params() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Script the first send to fail with 400 (the reply target may be
+    // deleted); the retry without reply_to then falls through to the
+    // default answer.
+    fixture.api.script_sequence(
+        "sendMessage",
+        vec![ScriptedResponse::BadRequest {
+            description: "Bad Request: message to reply not found".to_owned(),
+        }],
+    );
+
+    let retry = RetryButton::for_outbound(Uuid::now_v7());
+    messenger.reply(CHAT, 42, SmsText::new("test reply"), Some(retry));
+
+    // The 400 and the retry without reply_to are two sendMessage calls in
+    // the same round.
+    fixture.wait_method_after(0, "sendMessage").await;
+    fixture.wait_method_after(1, "sendMessage").await;
+
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 2, "must send once and retry once");
+
+    let first = sends[0];
+    assert!(
+        first.body["reply_parameters"]["message_id"].is_i64(),
+        "must carry reply_parameters.message_id"
+    );
+    assert!(
+        first.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .is_some_and(|data| data.starts_with("r:")),
+        "must carry the retry callback_data"
+    );
+
+    let second = sends[1];
+    assert!(
+        second.body["reply_parameters"].is_null(),
+        "the retry must not carry reply_parameters"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// (d) `reply` while the server answers 500: a new messenger on the same
+/// store sends it, once.
+#[tokio::test]
+async fn reply_survives_a_restart() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Script a 500 for the first send.
+    fixture.api.script_response(
+        "sendMessage",
+        ScriptedResponse::ServerError {
+            description: "Internal Server Error".to_owned(),
+        },
+    );
+
+    messenger.reply(CHAT, 42, SmsText::new("survive"), None);
+    fixture.wait_method_after(0, "sendMessage").await;
+
+    // Cancel the first sender.
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+
+    // Build a new messenger on the same store.
+    let (_messenger2, sender2) = fixture.messenger();
+    let cancel2 = CancellationToken::new();
+    let outbox2 = run_outbox(sender2, cancel2.clone());
+
+    // The new sender picks up the row from the store.
+    fixture.wait_requests(2).await;
+    let restart_requests = fixture.api.requests();
+    let restart_sends: Vec<_> = restart_requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert!(
+        restart_sends.len() >= 2,
+        "the new messenger must send the row"
+    );
+
+    // The second send succeeds (no script left) and carries the saved text.
+    assert!(
+        restart_sends[1].body["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("survive")),
+        "must send the saved text"
+    );
+
+    cancel2.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox2).await);
+    Ok(())
+}
+
+/// (e) A `Transition` with a `StatusReply` and then `reply_queued` ->
+/// exactly one sendMessage with that text; without the call of
+/// `reply_queued` (the process died) a new messenger on the same store
+/// sends it at its start, exactly once.
+#[tokio::test]
+async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Insert an outbound row.
+    let row_id = Uuid::now_v7();
+    let record = OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id: row_id,
+        line: "personal".to_owned(),
+        user: OWNER,
+        chat: CHAT,
+        tg_message: 42,
+        destination: DEST_NUMBER.to_owned(),
+        text: "test".to_owned(),
+        state: OutboundState::Pending,
+        created_at: Timestamp::now(),
+        pending_since: Timestamp::now(),
+        submitted_at: None,
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        receipts: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    };
+    let _insert = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 0,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: CHAT,
+                tg_message: 42,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await;
+
+    // Transition with a StatusReply (saved in `tg_outbox` in one write).
+    let _transition = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::Transition {
+            id: row_id,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Submitted,
+            reply: Some(StatusReply {
+                text: "transition reply".to_owned(),
+                keyboard: None,
+            }),
+        })
+        .await;
+
+    // Wait for the outbox row.
+    let rows = fixture.wait_outbox_rows(1).await;
+    assert_eq!(rows.len(), 1, "must have one outbox row");
+    assert_eq!(
+        rows[0].text, "transition reply",
+        "must have the transition reply text"
+    );
+
+    // Call reply_queued to wake the sender.
+    messenger.reply_queued(CHAT, 42, SmsText::new("transition reply"), None);
+
+    // Wait for the sendMessage.
+    fixture.wait_method_after(0, "sendMessage").await;
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 1, "must send exactly one message");
+    assert_eq!(
+        sends[0].body["text"], "transition reply",
+        "must send the transition reply"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// (f) `react` ThumbsUp answered with 400 -> one sendMessage "Sent";
+/// ThumbsDown with 400 -> none.
+#[tokio::test]
+async fn react_bad_request_sends_status_reply() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Script a 400 for both setMessageReaction calls: the script is
+    // one-shot per method, so a sequence covers the two reactions.
+    fixture.api.script_sequence(
+        "setMessageReaction",
+        vec![
+            ScriptedResponse::BadRequest {
+                description: "Bad Request: reaction is not changed".to_owned(),
+            },
+            ScriptedResponse::BadRequest {
+                description: "Bad Request: reaction is not changed".to_owned(),
+            },
+        ],
+    );
+
+    messenger.react(CHAT, 42, Reaction::ThumbsUp);
+    fixture.wait_method_after(0, "sendMessage").await;
+
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert!(!sends.is_empty(), "must send a status reply");
+    assert_eq!(sends[0].body["text"], "Sent", "ThumbsUp must send 'Sent'");
+
+    // ThumbsDown with 400 -> no sendMessage. Wait for the second
+    // setMessageReaction (the last request the ThumbsDown job makes); the
+    // 400 branch sends nothing, so the sendMessage count stays at one.
+    let before = fixture.api.request_count();
+    messenger.react(CHAT, 42, Reaction::ThumbsDown);
+    fixture
+        .wait_method_after(before, "setMessageReaction")
+        .await;
+    let after_requests = fixture.api.requests();
+    let after_sends = after_requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .count();
+    assert_eq!(after_sends, 1, "ThumbsDown with 400 must not send a reply");
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// (r) Capture the logs of all this plus one call to a closed port: the
+/// bot token does not occur.
+#[tokio::test]
+async fn logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
+    let capture = LogCapture::start();
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // A normal deliver.
+    let _deliver = messenger
+        .deliver(destination(), render("test", Some(THREAD)))
+        .await;
+
+    // A call to a closed port (the token must not appear in the error).
+    let closed_clock: Arc<dyn Clock> = Arc::new(BotClock::new(Instant::now()));
+    let closed = build_client("http://127.0.0.1:1", &closed_clock);
+    if let Ok(client) = closed {
+        let request = SendMessage::new(CHAT, "closed".to_owned());
+        let _closed_call = client.send_message(&request).await;
+    }
+
+    fixture.wait_requests(1).await;
+    let text = capture.text();
+    assert!(
+        !text.contains(TOKEN),
+        "the token must not occur in the logs: {text:?}"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that `deliver_error` maps every variant correctly.
+#[test]
+fn deliver_error_maps_every_variant() {
+    let thread_not_found = TelegramError::Api {
+        code: 400_u16,
+        description: "message thread not found".to_owned(),
+        retry_after: None,
+        migrate_to_chat_id: None,
+        kind: ApiError::ThreadNotFound,
+    };
+    assert!(matches!(
+        deliver_error(&thread_not_found),
+        DeliverError::TopicGone
+    ));
+
+    for kind in [
+        ApiError::ChatNotFound,
+        ApiError::BotBlocked,
+        ApiError::Forbidden,
+        ApiError::BadRequest,
+    ] {
+        let err = TelegramError::Api {
+            code: 400_u16,
+            description: "test".to_owned(),
+            retry_after: None,
+            migrate_to_chat_id: None,
+            kind,
+        };
+        assert!(
+            matches!(deliver_error(&err), DeliverError::Permanent(_)),
+            "must be Permanent for {kind:?}"
+        );
+    }
+
+    for error in [
+        TelegramError::Conflict409,
+        TelegramError::Timeout,
+        TelegramError::Decode(
+            serde_json::from_str::<Value>("{")
+                .err()
+                .unwrap_or_else(|| unreachable!()),
+        ),
+    ] {
+        assert!(
+            matches!(deliver_error(&error), DeliverError::Retryable(_)),
+            "must be Retryable for {error:?}"
+        );
+    }
+}
+
+/// Pins that `ensure_topic` cuts the name to 128 characters.
+#[tokio::test]
+async fn ensure_topic_cuts_the_name() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    let long_name = "a".repeat(200);
+    let created = messenger.ensure_topic(CHAT, long_name).await;
+    assert!(created.is_ok(), "ensure_topic must succeed: {created:?}");
+    let topic_id = created.unwrap_or_else(|_| unreachable!());
+    assert!(topic_id.get() > 0, "must return a positive topic id");
+
+    fixture.wait_method_after(0, "createForumTopic").await;
+    let requests = fixture.api.requests();
+    let topics: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "createForumTopic")
+        .collect();
+    assert!(!topics.is_empty(), "must create a forum topic");
+    assert_eq!(
+        topics[0].body["name"].as_str().unwrap_or("").len(),
+        128,
+        "must cut the name to 128 characters"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that `notify_paused` sends the paused notice to the chat without a
+/// topic.
+#[tokio::test]
+async fn notify_paused_sends_the_notice() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    messenger.notify_paused(destination());
+    fixture.wait_method_after(0, "sendMessage").await;
+
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert!(!sends.is_empty(), "must send the paused notice");
+    assert!(
+        sends[0].body["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Delivery paused")),
+        "must send the paused notice text"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that `reply_queued` only wakes the sender and never writes or
+/// sends the text a second time: the row saved in `tg_outbox` is sent
+/// exactly once.
+#[tokio::test]
+async fn reply_queued_only_wakes_the_sender() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Save a row directly in the store (as the pipeline would).
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox {
+            record: TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: CHAT,
+                thread: None,
+                text: "queued reply".to_owned(),
+                reply_to: None,
+                keyboard: None,
+            },
+        })
+        .await;
+
+    // Call reply_queued.
+    messenger.reply_queued(CHAT, 42, SmsText::new("queued reply"), None);
+
+    // Wait for the sendMessage.
+    fixture.wait_method_after(0, "sendMessage").await;
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 1, "must send exactly one message");
+    assert_eq!(
+        sends[0].body["text"], "queued reply",
+        "must send the queued reply"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}

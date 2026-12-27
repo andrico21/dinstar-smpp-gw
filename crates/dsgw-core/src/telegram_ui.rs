@@ -3,3 +3,7 @@
 //! the `/sms` commands and the Retry callback (plan §R6.4-§R6.9).
 //!
 //! Module body filled by todo 31.
+
+mod messenger;
+
+pub use messenger::{OutboxSender, TelegramMessenger, deliver_error};

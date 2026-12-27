@@ -97,6 +97,7 @@ use crate::{
 
 mod dlr;
 mod outbound;
+mod telegram;
 
 /// The canonical example config path (plan §R12).
 const EXAMPLE_CONFIG: &str = concat!(
