@@ -23,6 +23,7 @@ mod tests {
     use dsgw_core::{Config, ValidConfig, validate};
     use dsgw_store::{KeyRing, Store};
     use dsgw_telegram::{Clock, SystemClock};
+    use dsgw_testkit::FakeBotApi;
     use secrecy::SecretString;
     use tempfile::TempDir;
     use tokio::{
@@ -39,8 +40,8 @@ mod tests {
     /// The storage keys of the test keyring.
     const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
 
-    /// A started daemon: the signal sender, the bound health address and the
-    /// run task.
+    /// A started daemon: the signal sender, the bound health address, the
+    /// run task and the fake Bot API.
     struct Daemon {
         /// The signal sender.
         signals: mpsc::UnboundedSender<Signal>,
@@ -48,6 +49,8 @@ mod tests {
         addr: SocketAddr,
         /// The run task.
         task: JoinHandle<Result<(), RunError>>,
+        /// The fake Bot API the daemon talks to.
+        api: FakeBotApi,
     }
 
     impl Daemon {
@@ -61,6 +64,7 @@ mod tests {
             let joined = timeout(TEST_TIMEOUT, self.task)
                 .await
                 .map_err(|_elapsed| "the daemon did not stop in time")?;
+            self.api.shutdown();
             Ok(joined??)
         }
     }
@@ -133,7 +137,10 @@ mod tests {
     /// # Errors
     ///
     /// Propagates the ready timeout and the receive error.
-    async fn start(config: ValidConfig) -> Result<Daemon, Box<dyn Error>> {
+    async fn start(mut config: ValidConfig) -> Result<Daemon, Box<dyn Error>> {
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        config.telegram.api_base_url = api.base_url();
         let (signals_tx, signals_rx) = mpsc::unbounded_channel();
         let (run_deps, ready_rx) = deps(signals_rx);
         let task = tokio::spawn(run_daemon(config, secrets(), run_deps));
@@ -144,6 +151,7 @@ mod tests {
             signals: signals_tx,
             addr,
             task,
+            api,
         })
     }
 
