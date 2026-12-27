@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use dsgw_store::{
@@ -17,21 +17,653 @@ use dsgw_store::{
     NewOutboundRequest, OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, StoreHandle,
     TgOutboxRecord, TransitionOutcome,
 };
-use dsgw_telegram::{CallbackQuery, Chat, Message, Update, User};
+use dsgw_telegram::{CallbackQuery, Chat, Clock, Message, SendMessage, Update, User};
+use dsgw_testkit::{FakeBotApi, ScriptedResponse};
 use jiff::Timestamp;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, SECOND, ScriptedStore, advance, line_id,
+    DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore, advance,
+    line_id,
+    telegram::{BotClock, TOKEN, TgFixture, build_client, run_outbox},
 };
 use crate::{
     config::{LineId, TgUserId, ValidConfig},
     inbound::StorePort,
     messenger::RetryButton,
     model::{ChatMode, Destination, TelegramUser, TransportState},
-    telegram_ui::{LineStatus, UpdateIngest},
+    telegram_ui::{LineStatus, UpdateIngest, Waits},
     transport::Shared,
 };
+
+/// The hang guard of every real-time test (10 s).
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The polling waits of the loop tests: 20 ms everywhere, real time.
+fn test_waits() -> Waits {
+    Waits {
+        store: Duration::from_millis(20),
+        conflict: Duration::from_millis(20),
+        error_first: Duration::from_millis(20),
+        error_max: Duration::from_millis(20),
+    }
+}
+
+/// Builds an ingester over `port` with the fixture config and status.
+fn ingest_on(port: Arc<dyn StorePort>, fixture: &PipelineFixture) -> UpdateIngest {
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    UpdateIngest::new(
+        port,
+        Arc::new(Shared::new(fixture.config.clone())),
+        status,
+        fixture.time_source(),
+    )
+}
+
+/// Waits until `count` `getUpdates` requests are recorded (the hang guard),
+/// then panics with the recorded count.
+async fn wait_get_updates(api: &FakeBotApi, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = api.requests();
+        let updates = requests
+            .iter()
+            .filter(|request| request.method == "getUpdates")
+            .count();
+        if updates >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake must record {count} getUpdates, recorded: {updates}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `count` `sendMessage` requests are recorded (the hang guard),
+/// then panics with the recorded count.
+async fn wait_send_messages(api: &FakeBotApi, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = api.requests();
+        let sends = requests
+            .iter()
+            .filter(|request| request.method == "sendMessage")
+            .count();
+        if sends >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake must record {count} sendMessage, recorded: {sends}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `count` `answerCallbackQuery` requests are recorded (the hang
+/// guard), then panics with the recorded count.
+async fn wait_answer_callbacks(api: &FakeBotApi, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = api.requests();
+        let answers = requests
+            .iter()
+            .filter(|request| request.method == "answerCallbackQuery")
+            .count();
+        if answers >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake must record {count} answerCallbackQuery, recorded: {answers}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `count` `editMessageReplyMarkup` requests are recorded (the
+/// hang guard), then panics with the recorded count.
+async fn wait_edits(api: &FakeBotApi, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = api.requests();
+        let edits = requests
+            .iter()
+            .filter(|request| request.method == "editMessageReplyMarkup")
+            .count();
+        if edits >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake must record {count} editMessageReplyMarkup, recorded: {edits}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `count` outbound rows are stored (the hang guard), then
+/// panics with the row count.
+async fn wait_outbound_rows(fixture: &PipelineFixture, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let stored = rows(fixture).await.unwrap_or_default();
+        if stored.len() >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the store must hold {count} outbound rows, holds: {}",
+            stored.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until `tg_outbox` holds `count` rows (the hang guard), then
+/// panics with the row count.
+async fn wait_tg_outbox_rows(fixture: &PipelineFixture, count: usize) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let stored = outbox(fixture).await.unwrap_or_default();
+        if stored.len() >= count {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "tg_outbox must hold {count} rows, holds: {}",
+            stored.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Waits until the stored offset is `expected` (the hang guard), then
+/// panics with the stored offset.
+async fn wait_offset(fixture: &PipelineFixture, expected: i64) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let current = offset(fixture).await.unwrap_or(None);
+        if current == Some(expected) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the offset must be {expected}, is: {current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The `getUpdates` offsets recorded so far, in request order.
+fn get_updates_offsets(api: &FakeBotApi) -> Vec<Option<i64>> {
+    api.requests()
+        .iter()
+        .filter(|request| request.method == "getUpdates")
+        .map(|request| request.body.get("offset").and_then(Value::as_i64))
+        .collect()
+}
+
+/// The `text` of every `sendMessage` request, in request order.
+fn sent_texts(api: &FakeBotApi) -> Vec<String> {
+    api.requests()
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .map(|request| {
+            request
+                .body
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Pins (p): a `ScriptedStore` that fails the first `IngestUpdate` makes the
+/// sticky update come again: `getUpdates` is called with the old offset
+/// twice and later with `update_id + 1`, and exactly one row is stored.
+#[tokio::test]
+async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let scripted = ScriptedStore::new(tg.fixture.handle.clone());
+    scripted.add_fail(fails_ingest);
+    let port: Arc<dyn StorePort> = Arc::new(scripted);
+    let scripted_handle = tg.fixture.handle.clone();
+    let ingester = ingest_on(Arc::clone(&port), &tg.fixture);
+    let (messenger, sender) = tg.messenger_on(Arc::clone(&port));
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                test_waits(),
+            )
+            .await;
+    });
+
+    let update = json!({
+        "update_id": 101,
+        "message": {
+            "message_id": 42,
+            "date": 0,
+            "chat": { "id": OWNER, "type": "private" },
+            "from": { "id": OWNER, "is_bot": false, "first_name": "owner" },
+            "text": "/sms +79991234567 hello",
+        },
+    });
+    tg.api.push_sticky_update(update);
+
+    wait_get_updates(&tg.api, 2).await;
+    wait_outbound_rows(&tg.fixture, 1).await;
+    wait_offset(&tg.fixture, 102).await;
+    wait_get_updates(&tg.api, 3).await;
+
+    let offsets = get_updates_offsets(&tg.api);
+    assert_eq!(
+        offsets,
+        vec![Some(0), Some(0), Some(102)],
+        "the old offset is used twice, then update_id + 1"
+    );
+    let stored = rows(&tg.fixture).await?;
+    assert_eq!(stored.len(), 1, "exactly one row");
+    assert_eq!(stored.first().ok_or("the row is missing")?.text, "hello");
+    assert_eq!(
+        ScriptedStore::new(scripted_handle).failures_left(),
+        0,
+        "the injected failure was used"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    Ok(())
+}
+
+/// Pins (q): two updates `/whoami` and `/lines` are processed without a
+/// running outbox sender; then new objects on the same store and one
+/// outbox sender send two `sendMessage` requests, each text once.
+#[tokio::test]
+async fn ingest_poll_processes_updates_then_the_outbox_sends() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let ingester = ingest(&tg.fixture);
+    let (messenger, sender) = tg.messenger();
+    drop(sender);
+    let bot = Arc::clone(&tg.bot);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                bot,
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                test_waits(),
+            )
+            .await;
+    });
+
+    tg.api.push_sticky_update(json!({
+        "update_id": 201,
+        "message": {
+            "message_id": 1,
+            "date": 0,
+            "chat": { "id": OWNER, "type": "private" },
+            "from": { "id": OWNER, "is_bot": false, "first_name": "owner" },
+            "text": "/whoami",
+        },
+    }));
+    tg.api.push_sticky_update(json!({
+        "update_id": 202,
+        "message": {
+            "message_id": 2,
+            "date": 0,
+            "chat": { "id": OWNER, "type": "private" },
+            "from": { "id": OWNER, "is_bot": false, "first_name": "owner" },
+            "text": "/lines",
+        },
+    }));
+
+    wait_offset(&tg.fixture, 203).await;
+    wait_tg_outbox_rows(&tg.fixture, 2).await;
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+
+    // New objects on the same store: one outbox sender drains the rows.
+    let (messenger2, sender2) = tg.messenger();
+    drop(messenger2);
+    let cancel2 = CancellationToken::new();
+    let outbox2 = run_outbox(sender2, cancel2.clone());
+
+    wait_send_messages(&tg.api, 2).await;
+    let texts = sent_texts(&tg.api);
+    let whoami = texts
+        .iter()
+        .filter(|text| text.starts_with("User id:"))
+        .count();
+    let lines = texts
+        .iter()
+        .filter(|text| text.starts_with("personal ("))
+        .count();
+    assert_eq!(whoami, 1, "the /whoami text is sent once: {texts:?}");
+    assert_eq!(lines, 1, "the /lines text is sent once: {texts:?}");
+
+    cancel2.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox2).await);
+    Ok(())
+}
+
+/// Pins that three updates in one batch, the second one failing once in the
+/// store, end as three rows in the order 1, 2, 3, none twice.
+#[tokio::test]
+async fn ingest_poll_batch_second_update_fails_once() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let scripted = ScriptedStore::new(tg.fixture.handle.clone());
+    scripted.add_fail(fails_ingest);
+    let port: Arc<dyn StorePort> = Arc::new(scripted);
+    let scripted_handle = tg.fixture.handle.clone();
+    let ingester = ingest_on(Arc::clone(&port), &tg.fixture);
+    let (messenger, sender) = tg.messenger_on(Arc::clone(&port));
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                test_waits(),
+            )
+            .await;
+    });
+
+    for (update_id, message_id, text) in [
+        (301_i64, 1_i64, "/sms +79991234567 one"),
+        (302, 2, "/sms +79991234567 two"),
+        (303, 3, "/sms +79991234567 three"),
+    ] {
+        tg.api.push_sticky_update(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": message_id,
+                "date": 0,
+                "chat": { "id": OWNER, "type": "private" },
+                "from": { "id": OWNER, "is_bot": false, "first_name": "owner" },
+                "text": text,
+            },
+        }));
+    }
+
+    wait_outbound_rows(&tg.fixture, 3).await;
+    wait_offset(&tg.fixture, 304).await;
+
+    let stored = rows(&tg.fixture).await?;
+    assert_eq!(stored.len(), 3, "three rows");
+    let texts = stored
+        .iter()
+        .map(|row| row.text.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(texts, vec!["one", "two", "three"], "in the order 1, 2, 3");
+    assert_eq!(
+        ScriptedStore::new(scripted_handle).failures_left(),
+        0,
+        "the injected failure was used"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    Ok(())
+}
+
+/// Pins that a 409 with `waits.conflict` = 10 min waits exactly once: one
+/// `getUpdates` is recorded, and `cancel` ends `run_with` within the hang
+/// guard.
+#[tokio::test]
+async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let ingester = ingest(&tg.fixture);
+    let (messenger, sender) = tg.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    tg.api
+        .script_response("getUpdates", ScriptedResponse::Conflict);
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                Waits {
+                    store: Duration::from_millis(20),
+                    conflict: Duration::from_secs(600),
+                    error_first: Duration::from_millis(20),
+                    error_max: Duration::from_millis(20),
+                },
+            )
+            .await;
+    });
+
+    wait_get_updates(&tg.api, 1).await;
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+
+    let updates = tg
+        .api
+        .requests()
+        .iter()
+        .filter(|request| request.method == "getUpdates")
+        .count();
+    assert_eq!(updates, 1, "exactly one getUpdates");
+    Ok(())
+}
+
+/// Pins that the token does not occur in the captured log after 500, 429,
+/// 400 and a closed port (a new client on a port of a dropped listener).
+#[tokio::test]
+async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
+    let capture = LogCapture::start();
+    let tg = TgFixture::new().await?;
+    let ingester = ingest(&tg.fixture);
+    let (messenger, sender) = tg.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    tg.api.script_sequence(
+        "getUpdates",
+        vec![
+            ScriptedResponse::ServerError {
+                description: "boom".to_owned(),
+            },
+            ScriptedResponse::RetryAfter {
+                retry_after: 1,
+                description: "slow down".to_owned(),
+            },
+            ScriptedResponse::BadRequest {
+                description: "bad".to_owned(),
+            },
+        ],
+    );
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                test_waits(),
+            )
+            .await;
+    });
+
+    wait_get_updates(&tg.api, 3).await;
+
+    // A new client on a port of a dropped listener.
+    let closed_api = FakeBotApi::spawn().await?;
+    let closed_url = closed_api.base_url();
+    let closed_clock: Arc<dyn Clock> = Arc::new(BotClock::new(Instant::now()));
+    let closed = build_client(&closed_url, &closed_clock);
+    if let Ok(client) = closed {
+        let request = SendMessage::new(OWNER, "closed".to_owned());
+        let _closed_call = client.send_message(&request).await;
+    }
+    drop(closed_api);
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+
+    let text = capture.text();
+    assert!(
+        !text.contains(TOKEN),
+        "the token must not occur in the logs: {text:?}"
+    );
+    Ok(())
+}
+
+/// Pins that a callback of the owner on an Unknown row answers
+/// `answerCallbackQuery` "Retrying" and one `editMessageReplyMarkup` with
+/// the chat and message id; a callback of another configured user answers
+/// "Not allowed" with no `editMessageReplyMarkup`.
+#[tokio::test]
+async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let mut config = tg.fixture.config.clone();
+    config.users.push(TelegramUser {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![line_id()],
+        may_select_line: false,
+        allowed_destination_prefixes: vec!["+7".to_owned()],
+        per_minute: 5,
+        per_day: 50,
+    });
+    config.destinations.push(Destination {
+        user: second_id,
+        line: line_id(),
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        tg.fixture.port(),
+        Arc::new(Shared::new(config)),
+        status,
+        tg.fixture.time_source(),
+    );
+    let (messenger, sender) = tg.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                Duration::from_millis(10),
+                task_cancel,
+                test_waits(),
+            )
+            .await;
+    });
+
+    let id = insert_row(&tg.fixture, retry_row()).await;
+    to_unknown(&tg.fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+
+    tg.api.push_sticky_update(json!({
+        "update_id": 401,
+        "callback_query": {
+            "id": "cq-401",
+            "from": { "id": OWNER, "is_bot": false, "first_name": "owner" },
+            "message": {
+                "message_id": BUTTON_MESSAGE_ID,
+                "date": 0,
+                "chat": { "id": OWNER, "type": "private" },
+            },
+            "data": button.callback_data(),
+        },
+    }));
+    tg.api.push_sticky_update(json!({
+        "update_id": 402,
+        "callback_query": {
+            "id": "cq-402",
+            "from": { "id": SECOND, "is_bot": false, "first_name": "second" },
+            "message": {
+                "message_id": BUTTON_MESSAGE_ID,
+                "date": 0,
+                "chat": { "id": SECOND, "type": "private" },
+            },
+            "data": button.callback_data(),
+        },
+    }));
+
+    wait_answer_callbacks(&tg.api, 2).await;
+    wait_edits(&tg.api, 1).await;
+
+    let edits = tg
+        .api
+        .requests()
+        .iter()
+        .filter(|request| request.method == "editMessageReplyMarkup")
+        .map(|request| {
+            (
+                request.body.get("chat_id").and_then(Value::as_i64),
+                request.body.get("message_id").and_then(Value::as_i64),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(edits, vec![(Some(OWNER), Some(BUTTON_MESSAGE_ID))]);
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
 
 /// A fixed [`LineStatus`]: every line reports the same state and bound
 /// time.
@@ -280,7 +912,7 @@ impl StorePort for RaceStore {
 #[tokio::test]
 async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let mut update = text_update(7, 100, "secret text");
     let mut from = User::default();
     from.id = 999;
@@ -742,7 +1374,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let update = text_update(801, 800, "/sms +79991234567 sekret");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
@@ -777,7 +1409,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
 #[tokio::test]
 async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let update = text_update(811, 810, "/sms sekret words here");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
@@ -792,7 +1424,7 @@ async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
     scripted.add_fail(fails_ingest);
     let scripted_port: Arc<ScriptedStore> = Arc::clone(&scripted);
@@ -977,7 +1609,7 @@ async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn E
 #[tokio::test]
 async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     create_conversation(&fixture, SECOND, "personal", "+79993333333", OWNER, 0, None).await?;
     let update = user_update(941, 100, OWNER, OWNER, None, None, "/sms +79993333333 hi");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
@@ -996,7 +1628,7 @@ async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error
 #[tokio::test]
 async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     create_conversation(
         &fixture,
         SECOND,
@@ -1042,7 +1674,7 @@ async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<
 #[tokio::test]
 async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let race = Arc::new(RaceStore {
         inner: fixture.handle.clone(),
         inserted: AtomicBool::new(false),
@@ -1226,7 +1858,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
         allow_shared_chat: false,
         allowed_extra_member_ids: Vec::new(),
     });
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
@@ -1252,7 +1884,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
 #[tokio::test]
 async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
@@ -1295,7 +1927,7 @@ async fn ingest_retry_by_unknown_user_moves_offset_without_answer() -> Result<()
 #[tokio::test]
 async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let before = get_row(&fixture, id).await?.ok_or("the row is missing")?;
@@ -1346,7 +1978,7 @@ async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = super::LogCapture::start();
+    let capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);

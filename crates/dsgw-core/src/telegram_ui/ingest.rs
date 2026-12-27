@@ -6,7 +6,7 @@
 //! outbound row; the replies to a conversation follow in the next steps.
 
 use alloc::sync::Arc;
-use core::fmt::Debug;
+use core::{fmt::Debug, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dsgw_sms::SmsText;
@@ -15,10 +15,16 @@ use dsgw_store::{
     OutboundRecord, OutboundState, RateCheckOutcome, RateScope, RetryCasRequest, SCHEMA_VERSION,
     StoreError, TgOutboxRecord,
 };
-use dsgw_telegram::{CallbackQuery, Message, Update};
+use dsgw_telegram::{
+    AnswerCallbackQuery, BotClient, BotCommand, CallbackQuery, EditMessageReplyMarkup,
+    InlineKeyboardMarkup, Message, SetMyCommands, TelegramError, Update,
+};
 use jiff::Timestamp;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::TelegramMessenger;
 use crate::{
     audit::{audit_send_attempt, audit_send_denied},
     authz::{CountersView, authorize_outbound, authorize_target},
@@ -156,6 +162,19 @@ pub struct CallbackAnswer {
     /// The chat and message id of the message with the button, when the
     /// button is removed.
     pub remove_button: Option<(i64, i64)>,
+}
+
+/// The wait durations of the polling loop (plan todo 31).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Waits {
+    /// The wait after a store error (offset read and batch ingest).
+    pub store: Duration,
+    /// The wait after a `409` conflict.
+    pub conflict: Duration,
+    /// The initial error wait; it doubles up to [`Waits::error_max`].
+    pub error_first: Duration,
+    /// The maximum error wait.
+    pub error_max: Duration,
 }
 
 /// Ingests Telegram updates (plan todo 31, §R6.4).
@@ -698,6 +717,189 @@ impl UpdateIngest {
             RateCheckOutcome::Denied(_) => Some(Denial::RateLimitPerDayLine),
         };
         Ok(rate_denial)
+    }
+
+    /// Runs the polling loop until `cancel` (plan todo 31): registers the
+    /// commands, reads the offset, then polls `getUpdates` and ingests every
+    /// update.
+    #[inline]
+    pub async fn run(
+        self,
+        bot: Arc<BotClient>,
+        messenger: Arc<TelegramMessenger>,
+        poll_timeout: Duration,
+        cancel: CancellationToken,
+    ) {
+        self.run_with(
+            bot,
+            messenger,
+            poll_timeout,
+            cancel,
+            Waits {
+                store: Duration::from_secs(5),
+                conflict: Duration::from_secs(60),
+                error_first: Duration::from_secs(1),
+                error_max: Duration::from_secs(60),
+            },
+        )
+        .await;
+    }
+
+    /// The polling loop with injected waits (plan todo 31, tests).
+    pub(crate) async fn run_with(
+        self,
+        bot: Arc<BotClient>,
+        messenger: Arc<TelegramMessenger>,
+        poll_timeout: Duration,
+        cancel: CancellationToken,
+        waits: Waits,
+    ) {
+        set_my_commands(&bot).await;
+        let Some(mut offset) = self.load_offset(&waits, &cancel).await else {
+            return;
+        };
+        let timeout_secs = u32::try_from(poll_timeout.as_secs()).unwrap_or(u32::MAX);
+        let mut error_wait = waits.error_first;
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let polled = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                result = bot.get_updates(Some(offset), Some(timeout_secs), None) => result,
+            };
+            let updates = match polled {
+                Ok(polled_updates) => {
+                    error_wait = waits.error_first;
+                    polled_updates
+                }
+                Err(err) => {
+                    if matches!(err, TelegramError::Conflict409) {
+                        tracing::error!("telegram: getUpdates conflict");
+                        wait_cancel(&cancel, waits.conflict).await;
+                    } else {
+                        tracing::warn!(%err, "telegram: getUpdates failed");
+                        wait_cancel(&cancel, error_wait).await;
+                        error_wait = error_wait.saturating_mul(2).min(waits.error_max);
+                    }
+                    continue;
+                }
+            };
+            match self
+                .process_batch(&bot, &messenger, &updates, offset, &cancel, &waits)
+                .await
+            {
+                Some(next) => offset = next,
+                None => break,
+            }
+        }
+    }
+
+    /// Reads the stored offset (plan todo 31): a store error logs, waits
+    /// `waits.store` and reads again; `None` counts as 0. Returns `None`
+    /// when `cancel` fires first.
+    async fn load_offset(&self, waits: &Waits, cancel: &CancellationToken) -> Option<i64> {
+        loop {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            match self.store.send(Command::TgOffset).await {
+                Ok(CommandResult::TgOffset(offset)) => return Some(offset.unwrap_or(0)),
+                Ok(_) => {
+                    tracing::warn!("telegram: TgOffset answered otherwise");
+                    wait_cancel(cancel, waits.store).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "telegram: TgOffset failed");
+                    wait_cancel(cancel, waits.store).await;
+                }
+            }
+        }
+    }
+
+    /// Ingests one batch of updates (plan todo 31): every update in the
+    /// order of the answer, `update_id < offset` skipped; a `process` error
+    /// logs, waits `waits.store` and returns the old offset so the batch is
+    /// asked again. Returns `None` when `cancel` fires between two updates.
+    async fn process_batch(
+        &self,
+        bot: &BotClient,
+        messenger: &TelegramMessenger,
+        updates: &[Update],
+        mut offset: i64,
+        cancel: &CancellationToken,
+        waits: &Waits,
+    ) -> Option<i64> {
+        for update in updates {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            if update.update_id < offset {
+                continue;
+            }
+            match self.process(update).await {
+                Ok(processed) => {
+                    offset = update.update_id.saturating_add(1);
+                    messenger.outbox_wake();
+                    answer_callback(bot, processed.callback.as_ref()).await;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "telegram: ingest failed");
+                    wait_cancel(cancel, waits.store).await;
+                    return Some(offset);
+                }
+            }
+        }
+        Some(offset)
+    }
+}
+
+/// Registers the bot commands (plan todo 31); an error is logged and does
+/// not stop anything.
+async fn set_my_commands(bot: &BotClient) {
+    let commands = vec![
+        BotCommand::new("start".to_owned(), "Start the bot".to_owned()),
+        BotCommand::new("help".to_owned(), "Show the usage".to_owned()),
+        BotCommand::new("sms".to_owned(), "Send an SMS".to_owned()),
+        BotCommand::new("lines".to_owned(), "Show the lines".to_owned()),
+        BotCommand::new("whoami".to_owned(), "Show your settings".to_owned()),
+    ];
+    let request = SetMyCommands::new(commands, None);
+    if let Err(err) = bot.set_my_commands(&request).await {
+        tracing::warn!(%err, "telegram: setMyCommands failed");
+    }
+}
+
+/// Answers one callback (plan todo 31): `answerCallbackQuery`, and when the
+/// button is removed, `editMessageReplyMarkup` with an empty markup. Errors
+/// are only logged as a warning.
+async fn answer_callback(bot: &BotClient, callback: Option<&CallbackAnswer>) {
+    let Some(answer) = callback else {
+        return;
+    };
+    let request = AnswerCallbackQuery::new(answer.id.clone(), Some(answer.text.clone()), None);
+    if let Err(err) = bot.answer_callback_query(&request).await {
+        tracing::warn!(%err, "telegram: answerCallbackQuery failed");
+    }
+    if let Some((chat, message_id)) = answer.remove_button {
+        let markup = EditMessageReplyMarkup::new(
+            chat,
+            message_id,
+            Some(InlineKeyboardMarkup::new(Vec::new())),
+        );
+        if let Err(err) = bot.edit_message_reply_markup(&markup).await {
+            tracing::warn!(%err, "telegram: editMessageReplyMarkup failed");
+        }
+    }
+}
+
+/// Waits `duration`, ending early when `cancel` fires (plan todo 31).
+async fn wait_cancel(cancel: &CancellationToken, duration: Duration) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        () = sleep(duration) => {}
     }
 }
 

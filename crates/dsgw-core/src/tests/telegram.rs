@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// The fixture bot token (never appears in a logged URL).
-const TOKEN: &str = "123456:TEST-TOKEN-abcdef";
+pub(super) const TOKEN: &str = "123456:TEST-TOKEN-abcdef";
 
 /// The chat id of the tests.
 const CHAT: i64 = 500;
@@ -55,14 +55,14 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// deadline (no real time passes). The `BotClient` rate limiter moves this
 /// clock, so the per-chat waits never block real time.
 #[derive(Debug)]
-struct BotClock {
+pub(super) struct BotClock {
     /// The current instant.
     now: Mutex<Instant>,
 }
 
 impl BotClock {
     /// A clock at `now`.
-    fn new(now: Instant) -> Self {
+    pub(super) fn new(now: Instant) -> Self {
         Self {
             now: Mutex::new(now),
         }
@@ -93,7 +93,10 @@ impl KxObserver for NoopObserver {
 /// # Errors
 ///
 /// Propagates the TLS-config and client-build errors.
-fn build_client(api_base_url: &str, clock: &Arc<dyn Clock>) -> Result<BotClient, TelegramError> {
+pub(super) fn build_client(
+    api_base_url: &str,
+    clock: &Arc<dyn Clock>,
+) -> Result<BotClient, TelegramError> {
     let observer: Arc<dyn KxObserver> = Arc::new(NoopObserver);
     let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))
         .map_err(|source| TelegramError::Decode(DeError::custom(source.to_string())))?;
@@ -117,7 +120,10 @@ fn build_client(api_base_url: &str, clock: &Arc<dyn Clock>) -> Result<BotClient,
 }
 
 /// Runs an outbox sender until `cancel`.
-fn run_outbox(sender: OutboxSender, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
+pub(super) fn run_outbox(
+    sender: OutboxSender,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         sender.run(cancel).await;
     })
@@ -125,13 +131,13 @@ fn run_outbox(sender: OutboxSender, cancel: CancellationToken) -> tokio::task::J
 
 /// A test fixture: the pipeline fixture plus a `FakeBotApi` and a
 /// `TelegramMessenger` over it.
-struct TgFixture {
+pub(super) struct TgFixture {
     /// The pipeline fixture.
-    fixture: PipelineFixture,
+    pub fixture: PipelineFixture,
     /// The fake Bot API.
-    api: FakeBotApi,
+    pub api: FakeBotApi,
     /// The bot client.
-    bot: Arc<BotClient>,
+    pub bot: Arc<BotClient>,
 }
 
 impl TgFixture {
@@ -140,7 +146,7 @@ impl TgFixture {
     /// # Errors
     ///
     /// Propagates the fake spawn and client-build errors.
-    async fn new() -> Result<Self, Box<dyn Error>> {
+    pub(super) async fn new() -> Result<Self, Box<dyn Error>> {
         let fixture = PipelineFixture::new();
         let api = FakeBotApi::spawn().await?;
         let clock: Arc<dyn Clock> = Arc::new(BotClock::new(Instant::now()));
@@ -149,23 +155,26 @@ impl TgFixture {
     }
 
     /// Builds a messenger and an outbox sender over the fixture's store.
-    fn messenger(&self) -> (TelegramMessenger, OutboxSender) {
+    pub(super) fn messenger(&self) -> (TelegramMessenger, OutboxSender) {
         TelegramMessenger::new(Arc::clone(&self.bot), self.fixture.port())
     }
 
     /// Builds a messenger and an outbox sender over a wrapped store port.
-    fn messenger_on(&self, store: Arc<dyn StorePort>) -> (TelegramMessenger, OutboxSender) {
+    pub(super) fn messenger_on(
+        &self,
+        store: Arc<dyn StorePort>,
+    ) -> (TelegramMessenger, OutboxSender) {
         TelegramMessenger::new(Arc::clone(&self.bot), store)
     }
 
     /// The inner store port of the fixture.
-    fn inner_port(&self) -> Arc<dyn StorePort> {
+    pub(super) fn inner_port(&self) -> Arc<dyn StorePort> {
         self.fixture.port()
     }
 
     /// Waits until the fake recorded `count` requests (the hang guard),
     /// then panics with the recorded count.
-    async fn wait_requests(&self, count: usize) {
+    pub(super) async fn wait_requests(&self, count: usize) {
         let deadline = Instant::now()
             .checked_add(TEST_TIMEOUT)
             .unwrap_or_else(|| unreachable!());
@@ -184,7 +193,7 @@ impl TgFixture {
 
     /// Waits until the fake recorded a `method` request at index `>= from`
     /// (the hang guard), then panics with the recorded methods.
-    async fn wait_method_after(&self, from: usize, method: &str) {
+    pub(super) async fn wait_method_after(&self, from: usize, method: &str) {
         let deadline = Instant::now()
             .checked_add(TEST_TIMEOUT)
             .unwrap_or_else(|| unreachable!());
@@ -211,7 +220,7 @@ impl TgFixture {
     }
 
     /// Reads every `tg_outbox` row.
-    async fn tg_outbox_rows(&self) -> Vec<TgOutboxRecord> {
+    pub(super) async fn tg_outbox_rows(&self) -> Vec<TgOutboxRecord> {
         let db = Arc::clone(self.fixture.handle.db());
         let keyring = Arc::clone(self.fixture.handle.keyring());
         tokio::task::spawn_blocking(move || {
@@ -242,7 +251,7 @@ impl TgFixture {
 
     /// Waits until `tg_outbox` holds `count` rows (the hang guard), then
     /// panics with the row count.
-    async fn wait_outbox_rows(&self, count: usize) -> Vec<TgOutboxRecord> {
+    pub(super) async fn wait_outbox_rows(&self, count: usize) -> Vec<TgOutboxRecord> {
         let deadline = Instant::now()
             .checked_add(TEST_TIMEOUT)
             .unwrap_or_else(|| unreachable!());
