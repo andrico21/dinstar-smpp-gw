@@ -1438,12 +1438,246 @@ async fn fakebotapi_real_result_true_for_ack_methods() -> Result<(), Box<dyn Err
         "editMessageReplyMarkup",
     ] {
         let mut stream = TcpStream::connect(fake.addr()).await?;
-        let (status, body) = post_json(&mut stream, "123", method, &json!({})).await?;
+        let (status, body) = post_json(
+            &mut stream,
+            "123",
+            method,
+            &json!({
+                "chat_id": 1_i32,
+                "message_id": 2_i32,
+                "reaction": [{ "type": "emoji", "emoji": "x" }],
+            }),
+        )
+        .await?;
         assert_eq!(status, 200_u16, "{method} answers 200 OK");
+        if method == "editMessageReplyMarkup" {
+            assert_eq!(
+                body.get("result"),
+                Some(&json!({
+                    "message_id": 2_i32,
+                    "date": 0_i32,
+                    "chat": { "id": 1_i32, "type": "private" },
+                })),
+                "editMessageReplyMarkup answers a real message object"
+            );
+        } else {
+            assert_eq!(
+                body.get("result"),
+                Some(&json!(true)),
+                "{method} answers a real true result, not the empty-array fallback"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Pins that the fake refuses what the real Bot API refuses.
+///
+/// A `null` parameter gives 400 `can't parse parameters`, a reaction
+/// entry without `type` gives 400 `can't parse reaction type`, and the
+/// well-formed variants answer 200.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn the_fake_refuses_what_telegram_refuses() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+
+    let mut null_stream = TcpStream::connect(fake.addr()).await?;
+    let (null_status, null_body) = post_json(
+        &mut null_stream,
+        "123",
+        "sendMessage",
+        &json!({
+            "chat_id": 1_i32,
+            "text": "x",
+            "reply_markup": null,
+        }),
+    )
+    .await?;
+    assert_eq!(
+        null_status, 400_u16,
+        "a null parameter is refused with 400 Bad Request"
+    );
+    assert_eq!(
+        null_body.get("description"),
+        Some(&json!("Bad Request: can't parse parameters")),
+        "the refusal names the parse problem"
+    );
+
+    let mut bad_reaction_stream = TcpStream::connect(fake.addr()).await?;
+    let (bad_reaction_status, bad_reaction_body) = post_json(
+        &mut bad_reaction_stream,
+        "123",
+        "setMessageReaction",
+        &json!({
+            "chat_id": 1_i32,
+            "message_id": 2_i32,
+            "reaction": [{ "Emoji": { "emoji": "x" } }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        bad_reaction_status, 400_u16,
+        "a reaction entry without `type` is refused with 400 Bad Request"
+    );
+    assert_eq!(
+        bad_reaction_body.get("description"),
+        Some(&json!("Bad Request: can't parse reaction type")),
+        "the refusal names the reaction problem"
+    );
+
+    let mut good_reaction_stream = TcpStream::connect(fake.addr()).await?;
+    let (good_reaction_status, _good_reaction_body) = post_json(
+        &mut good_reaction_stream,
+        "123",
+        "setMessageReaction",
+        &json!({
+            "chat_id": 1_i32,
+            "message_id": 2_i32,
+            "reaction": [{ "type": "emoji", "emoji": "x" }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        good_reaction_status, 200_u16,
+        "a well-formed emoji reaction answers 200 OK"
+    );
+
+    let mut empty_reaction_stream = TcpStream::connect(fake.addr()).await?;
+    let (empty_reaction_status, _empty_reaction_body) = post_json(
+        &mut empty_reaction_stream,
+        "123",
+        "setMessageReaction",
+        &json!({
+            "chat_id": 1_i32,
+            "message_id": 2_i32,
+            "reaction": [],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        empty_reaction_status, 200_u16,
+        "an empty reaction array answers 200 OK"
+    );
+    Ok(())
+}
+
+/// Pins that a refused request does not use up a scripted answer.
+///
+/// The fake answers 400 before it consumes the script, so the next,
+/// well-formed request still gets the scripted answer instead of the
+/// real result.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn a_refused_request_does_not_use_up_a_script() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response(
+        "setMessageReaction",
+        ScriptedResponse::Fixed {
+            body: json!({ "ok": true, "result": "scripted" }),
+            status: 200_u16,
+        },
+    );
+
+    let mut bad_stream = TcpStream::connect(fake.addr()).await?;
+    let (bad_status, bad_body) = post_json(
+        &mut bad_stream,
+        "123",
+        "setMessageReaction",
+        &json!({
+            "chat_id": 1_i32,
+            "message_id": 2_i32,
+            "reaction": [{ "Emoji": { "emoji": "x" } }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        bad_status, 400_u16,
+        "a bad reaction is refused with 400 Bad Request"
+    );
+    assert_eq!(
+        bad_body.get("description"),
+        Some(&json!("Bad Request: can't parse reaction type")),
+        "the refusal names the reaction problem"
+    );
+
+    let mut good_stream = TcpStream::connect(fake.addr()).await?;
+    let (good_status, good_body) = post_json(
+        &mut good_stream,
+        "123",
+        "setMessageReaction",
+        &json!({
+            "chat_id": 1_i32,
+            "message_id": 2_i32,
+            "reaction": [{ "type": "emoji", "emoji": "x" }],
+        }),
+    )
+    .await?;
+    assert_eq!(
+        good_status, 200_u16,
+        "a well-formed reaction answers 200 OK"
+    );
+    assert_eq!(
+        &good_body,
+        &json!({ "ok": true, "result": "scripted" }),
+        "the refused request left the scripted answer for the good one"
+    );
+    Ok(())
+}
+
+/// Pins that the parse refusal covers the whole body: a `null` nested
+/// in arrays and objects is refused, and a body that is not a JSON
+/// object is refused too.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn the_fake_refuses_nested_nulls_and_non_object_bodies() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+
+    let mut nested_stream = TcpStream::connect(fake.addr()).await?;
+    let (nested_status, nested_body) = post_json(
+        &mut nested_stream,
+        "123",
+        "sendMessage",
+        &json!({
+            "chat_id": 1_i32,
+            "text": "x",
+            "reply_markup": { "inline_keyboard": [[null]] },
+        }),
+    )
+    .await?;
+    assert_eq!(
+        nested_status, 400_u16,
+        "a null nested in an array is refused with 400 Bad Request"
+    );
+    assert_eq!(
+        nested_body.get("description"),
+        Some(&json!("Bad Request: can't parse parameters")),
+        "the refusal names the parse problem"
+    );
+
+    for (label, body) in [
+        ("null", json!(null)),
+        ("an array", json!([])),
+        ("a string", json!("x")),
+    ] {
+        let mut stream = TcpStream::connect(fake.addr()).await?;
+        let (status, response_body) = post_json(&mut stream, "123", "sendMessage", &body).await?;
         assert_eq!(
-            body.get("result"),
-            Some(&json!(true)),
-            "{method} answers a real true result, not the empty-array fallback"
+            status, 400_u16,
+            "a body of {label} is refused with 400 Bad Request"
+        );
+        assert_eq!(
+            response_body.get("description"),
+            Some(&json!("Bad Request: can't parse parameters")),
+            "the body of {label} is refused as unparseable parameters"
         );
     }
     Ok(())

@@ -504,6 +504,13 @@ async fn handle(
         "fake Bot API recorded a request"
     );
 
+    if let Some(problem) = request_problem(&method, &parsed) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({ "ok": false, "error_code": 400, "description": problem }),
+        );
+    }
+
     let scripted = lock(&state.shared.responses).remove(&method);
     if let Some(response) = scripted {
         let (status, response_body) = response.render();
@@ -724,6 +731,54 @@ fn with_thread_id(message: &mut Value, thread_id: &Value) {
     }
 }
 
+/// Whether a `null` sits anywhere in `request` (objects and arrays recurse).
+fn has_null(request: &Value) -> bool {
+    match request {
+        Value::Null => true,
+        Value::Array(items) => items.iter().any(has_null),
+        Value::Object(entries) => entries.values().any(has_null),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+    }
+}
+
+/// Why the real Bot API would refuse `request`, if it would.
+fn request_problem(method: &str, request: &Value) -> Option<&'static str> {
+    if !request.is_object() || has_null(request) {
+        return Some("Bad Request: can't parse parameters");
+    }
+    if method == "setMessageReaction" {
+        let Some(reaction) = request.get("reaction") else {
+            return Some("Bad Request: can't parse reaction type");
+        };
+        let Some(entries) = reaction.as_array() else {
+            return Some("Bad Request: can't parse reaction type");
+        };
+        for entry in entries {
+            let Some(entry_type) = entry.get("type").and_then(Value::as_str) else {
+                return Some("Bad Request: can't parse reaction type");
+            };
+            match entry_type {
+                "emoji" => {
+                    if entry.get("emoji").and_then(Value::as_str).is_none() {
+                        return Some("Bad Request: can't parse reaction type");
+                    }
+                }
+                "custom_emoji" => {
+                    if entry
+                        .get("custom_emoji_id")
+                        .and_then(Value::as_str)
+                        .is_none()
+                    {
+                        return Some("Bad Request: can't parse reaction type");
+                    }
+                }
+                _ => return Some("Bad Request: can't parse reaction type"),
+            }
+        }
+    }
+    None
+}
+
 /// The real Telegram-like answer of `method`, when the fake answers it.
 ///
 /// Used only when the method has no script and no default response was set.
@@ -763,12 +818,24 @@ fn real_result(shared: &Shared, method: &str, request: &Value) -> Option<Value> 
             "first_name": "bot",
             "username": "dsgw_bot",
         })),
+        "editMessageReplyMarkup" => {
+            let chat_id = request
+                .get("chat")
+                .and_then(|chat| chat.get("id"))
+                .or_else(|| request.get("chat_id"))?
+                .clone();
+            let message_id = request.get("message_id")?.clone();
+            Some(json!({
+                "message_id": message_id,
+                "date": 0,
+                "chat": { "id": chat_id, "type": "private" },
+            }))
+        }
         "setMessageReaction"
         | "answerCallbackQuery"
         | "setMyCommands"
         | "deleteWebhook"
-        | "unbanChatMember"
-        | "editMessageReplyMarkup" => Some(json!(true)),
+        | "unbanChatMember" => Some(json!(true)),
         _ => None,
     }
 }
