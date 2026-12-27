@@ -5,11 +5,18 @@
 
 use alloc::sync::Arc;
 use core::{error::Error, time::Duration};
-use std::{fs, os::unix::fs::PermissionsExt as _, path::Path};
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock, PoisonError},
+};
 
 use bytes::Bytes;
 use dinstar_smpp_gw::{ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon};
 use dsgw_core::{Config, InterfaceVersion, ValidConfig, validate};
+use dsgw_observe::{LogFormat, LoggingConfig, build_logging};
 use dsgw_smpp_codec::{
     Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus, MessageFields,
     Pdu,
@@ -24,6 +31,8 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
+use tracing::dispatcher;
+use tracing_subscriber::fmt::MakeWriter;
 
 /// The hang guard of every real-time test (10 s).
 pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,7 +44,7 @@ const SMPP_PASSWORD: &str = "smpp-pw7";
 const BOT_TOKEN: &str = "42:test-token";
 
 /// The storage keys of the test keyring.
-const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
+pub(crate) const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
 
 /// The MSISDN of line A, the fixture line.
 pub(crate) const LINE_A: &str = "+79990000001";
@@ -51,6 +60,85 @@ pub(crate) const IN_ONE: &str = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{4
 
 /// The second inbound fixture text.
 pub(crate) const IN_TWO: &str = "Second inbound fixture sentence";
+
+/// The numbers the audit looks for: the name of the constant and its value.
+const ALL_NUMBERS: [(&str, &str); 2] = [("LINE_A", LINE_A), ("ANNA", ANNA)];
+
+/// The texts the audit looks for: the name of the constant and its value.
+const ALL_TEXTS: [(&str, &str); 2] = [("IN_ONE", IN_ONE), ("IN_TWO", IN_TWO)];
+
+/// The secrets the audit looks for: the name of the constant and its value.
+const ALL_SECRETS: [(&str, &str); 3] = [
+    ("BOT_TOKEN", BOT_TOKEN),
+    ("SMPP_PASSWORD", SMPP_PASSWORD),
+    ("STORAGE_KEYS", STORAGE_KEYS),
+];
+
+/// The one log buffer of the whole test binary.
+static LOGS: OnceLock<LogBuffer> = OnceLock::new();
+
+/// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl LogBuffer {
+    /// The bytes written so far.
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The bytes written from `start` on, the tail of [`bytes`](Self::bytes)
+    /// that a world did not yet see.
+    fn bytes_from(&self, start: usize) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .skip(start)
+            .copied()
+            .collect()
+    }
+}
+
+impl Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.extend_from_slice(buf);
+        drop(guard);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'writer> MakeWriter<'writer> for LogBuffer {
+    type Writer = Self;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The log buffer. The first call installs it as the GLOBAL default
+/// (JSON, filter `debug`), so the store thread is captured too. When that
+/// fails the buffer stays empty and `World::audit` fails on it.
+pub(crate) fn logs() -> &'static LogBuffer {
+    LOGS.get_or_init(|| {
+        let buffer = LogBuffer::default();
+        let mut logging = LoggingConfig::default();
+        logging.format = LogFormat::Json;
+        logging.filter = "debug".to_owned();
+        if let Ok((dispatch, _handle)) = build_logging(&logging, None, buffer.clone()) {
+            let _installed = dispatcher::set_global_default(dispatch);
+        }
+        buffer
+    })
+}
 
 /// The test secrets.
 fn secrets() -> Secrets {
@@ -95,6 +183,10 @@ impl Daemon {
 pub(crate) struct World {
     /// The fresh data dir and the secret files.
     dir: TempDir,
+    /// The log buffer length when the world was built: the audit only
+    /// reads the bytes written after this point, so the log of another
+    /// world never leaks into this one.
+    log_offset: usize,
     /// The self-answering fake SMSC.
     smsc: SmscServer,
     /// The fake Bot API.
@@ -104,12 +196,6 @@ pub(crate) struct World {
 }
 
 impl World {
-    /// The fresh data dir and the secret files.
-    #[must_use]
-    pub(crate) const fn dir(&self) -> &TempDir {
-        &self.dir
-    }
-
     /// The self-answering fake SMSC.
     #[must_use]
     pub(crate) const fn smsc(&self) -> &SmscServer {
@@ -146,6 +232,7 @@ impl World {
     where
         F: FnOnce(&mut ValidConfig),
     {
+        let log_offset = logs().bytes().len();
         let dir = TempDir::new()?;
         let smsc = SmscServer::spawn().await?;
         let api = FakeBotApi::spawn().await?;
@@ -165,6 +252,7 @@ impl World {
         change(&mut config);
         Ok(Self {
             dir,
+            log_offset,
             smsc,
             api,
             config,
@@ -316,6 +404,40 @@ impl World {
         });
         found.ok_or_else(|| -> Box<dyn Error> { "the recorded request vanished".into() })
     }
+
+    /// The log audit: requires the log buffer and every file below the
+    /// data dir to carry no fixture number, text or secret.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the data dir walk and the file reads, and fails when
+    /// the log buffer is empty, when `sent` and the log has no `sms_`
+    /// event, or when a fixture value leaked into the log or the data
+    /// dir.
+    pub(crate) fn audit(&self, sent: bool) -> Result<(), Box<dyn Error>> {
+        let log_bytes = logs().bytes_from(self.log_offset);
+        if log_bytes.is_empty() {
+            return Err("the log buffer is empty".into());
+        }
+        if sent && !contains(&log_bytes, b"sms_") {
+            return Err("the log has no sms_ event".into());
+        }
+        let log_hits = find(&log_bytes);
+        if !log_hits.is_empty() {
+            return Err(format!("the log leaked: {log_hits:?}").into());
+        }
+        let files = walk_files(&self.dir.path().join("data"))?;
+        if files.is_empty() {
+            return Err("the data dir has no file".into());
+        }
+        for path in files {
+            let file_hits = find(&fs::read(&path)?);
+            if !file_hits.is_empty() {
+                return Err(format!("{} leaked: {file_hits:?}", path.display()).into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The chat id of a recorded request (`chat` object or `chat_id` field).
@@ -335,6 +457,63 @@ fn ucs2_bytes(text: &str) -> Vec<u8> {
         out.extend_from_slice(&unit.to_be_bytes());
     }
     out
+}
+
+/// The NAMES of all fixtures that `haystack` contains, never their content:
+/// numbers as `+7..`, `7..` and `8..`, texts as UTF-8 and UTF-16BE, secrets.
+pub(crate) fn find(haystack: &[u8]) -> Vec<&'static str> {
+    let mut hits: Vec<&'static str> = Vec::new();
+    for (name, number) in ALL_NUMBERS {
+        // The digits without `+7` are part of all three forms.
+        let digits = number.trim_start_matches("+7");
+        let national = format!("8{digits}");
+        let international = format!("7{digits}");
+        if contains(haystack, national.as_bytes()) || contains(haystack, international.as_bytes()) {
+            hits.push(name);
+        }
+    }
+    for (name, text) in ALL_TEXTS {
+        if contains(haystack, text.as_bytes()) || contains(haystack, &ucs2_bytes(text)) {
+            hits.push(name);
+        }
+    }
+    for (name, secret) in ALL_SECRETS {
+        if contains(haystack, secret.as_bytes()) {
+            hits.push(name);
+        }
+    }
+    hits
+}
+
+/// Whether `haystack` contains `needle`.
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// Every file below `root`; an empty list when `root` is not a directory.
+///
+/// # Errors
+///
+/// Propagates the directory read errors.
+fn walk_files(root: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    if !root.is_dir() {
+        return Ok(files);
+    }
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let found = entry?;
+            if found.file_type()?.is_dir() {
+                folders.push(found.path());
+            } else {
+                files.push(found.path());
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Builds the validated config of the world.

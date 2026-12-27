@@ -16,11 +16,13 @@ mod support;
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 mod tests {
     use core::error::Error;
+    use std::fs;
 
     use dsgw_core::InterfaceVersion;
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
+    use serde_json::json;
 
-    use super::support::{ANNA, IN_ONE, IN_TWO, LINE_A, OWNER, World};
+    use super::support::{ANNA, IN_ONE, IN_TWO, LINE_A, OWNER, STORAGE_KEYS, World, find, logs};
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
     ///
@@ -35,7 +37,6 @@ mod tests {
         })
         .await?;
         let daemon = world.start().await?;
-        let _data_dir = world.dir().path();
         world.sms(ANNA, LINE_A, IN_ONE)?;
         let first = world.wait_text(OWNER, IN_ONE).await?;
         let first_text = first
@@ -123,6 +124,142 @@ mod tests {
         );
         assert_eq!(texts.get(1), Some(&second_expected), "the second text");
         daemon.stop().await?;
+        world.audit(false)?;
+        Ok(())
+    }
+
+    /// Pins that an outbound `/sms` update is submitted to the SMSC and
+    /// the audit of the world passes with `sent = true`: the `sms_` event
+    /// is in the log and no fixture value leaked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outbound_sms_is_submitted_and_audited() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        let update = json!({
+            "update_id": 1_i64,
+            "message": {
+                "message_id": 1_i64,
+                "chat": { "id": OWNER, "type": "private" },
+                "from": { "id": OWNER, "first_name": "owner", "is_bot": false },
+                "text": format!("/sms {ANNA} {IN_ONE}"),
+            },
+        });
+        world.api().push_update(update);
+        let submitted = world
+            .smsc()
+            .wait_for(
+                |server| !server.submits().is_empty(),
+                super::support::TEST_TIMEOUT,
+            )
+            .await;
+        assert!(submitted, "the submit_sm never arrived");
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that the audit of a world reads only the data dir of that
+    /// world: a fixture value written into the data dir of one world
+    /// leaks into its own audit and not into the audit of the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_ignores_the_data_dir_of_another_world() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        daemon.stop().await?;
+        fs::write(world.config().instance.data_dir.join("foreign.txt"), IN_TWO)?;
+        let second = World::new(|_config| {}).await?;
+        let second_daemon = second.start().await?;
+        second_daemon.stop().await?;
+        assert_eq!(
+            world.audit(false).err().map(|error| error.to_string()),
+            Some(format!(
+                "{} leaked: [\"IN_TWO\"]",
+                world
+                    .config()
+                    .instance
+                    .data_dir
+                    .join("foreign.txt")
+                    .display()
+            )),
+            "the foreign IN_TWO leaks into the first world"
+        );
+        second.audit(false)?;
+        Ok(())
+    }
+
+    /// Pins that the audit of a world whose data dir is gone reports
+    /// "the data dir has no file" instead of the raw OS error, and that
+    /// `audit(true)` without an outbound SMS reports the missing `sms_`
+    /// event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_reports_a_missing_data_dir() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        daemon.stop().await?;
+        assert_eq!(
+            world.audit(true).err().map(|error| error.to_string()),
+            Some("the log has no sms_ event".to_owned()),
+            "the sent check without an outbound SMS"
+        );
+        fs::remove_dir_all(world.config().instance.data_dir.clone())?;
+        assert_eq!(
+            world.audit(false).err().map(|error| error.to_string()),
+            Some("the data dir has no file".to_owned()),
+            "the missing data dir"
+        );
+        Ok(())
+    }
+
+    /// Pins that `find` reports the fixture names hidden in a haystack
+    /// (a number in national form, a text in UTF-16BE) and nothing in a
+    /// haystack without fixtures.
+    #[test]
+    fn audit_finds_a_leak() {
+        let mut haystack = b"prefix".to_vec();
+        haystack.extend_from_slice(b"89991234512");
+        haystack.extend(IN_ONE.encode_utf16().flat_map(u16::to_be_bytes));
+        haystack.extend_from_slice(b"suffix");
+        assert_eq!(find(&haystack), vec!["ANNA", "IN_ONE"]);
+        assert_eq!(find(b"nothing to see here"), Vec::<&str>::new());
+    }
+
+    /// Pins that `find` reports the storage key secret hidden in a
+    /// haystack and nothing in a haystack without fixtures.
+    #[test]
+    fn audit_finds_the_storage_key_leak() {
+        let mut haystack = b"keyring ".to_vec();
+        haystack.extend_from_slice(STORAGE_KEYS.as_bytes());
+        haystack.extend_from_slice(b" end");
+        assert_eq!(find(&haystack), vec!["STORAGE_KEYS"]);
+        assert_eq!(find(b"nothing to see here"), Vec::<&str>::new());
+    }
+
+    /// Pins that `logs()` installs the global default and the buffer
+    /// carries every event written after it, so `World::audit` can read
+    /// the world's own log.
+    #[test]
+    fn logs_capture_the_events_of_the_world() -> Result<(), Box<dyn Error>> {
+        let before = logs().bytes().len();
+        tracing::info!(event = "audit_probe", "audit probe");
+        let after = logs().bytes();
+        assert!(
+            after.len() > before,
+            "the buffer did not grow: {before} -> {}",
+            after.len()
+        );
+        let tail = after.get(before..).ok_or("the buffer shrank")?;
+        assert!(
+            tail.windows(b"audit probe".len())
+                .any(|window| window == b"audit probe"),
+            "the probe message is missing: {}",
+            String::from_utf8_lossy(tail)
+        );
+        assert!(
+            tail.windows(b"audit_probe".len())
+                .any(|window| window == b"audit_probe"),
+            "the probe event field is missing: {}",
+            String::from_utf8_lossy(tail)
+        );
         Ok(())
     }
 }
