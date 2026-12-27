@@ -16,9 +16,10 @@ mod tests {
     use alloc::sync::Arc;
     use core::{error::Error, net::SocketAddr, str::FromStr as _, time::Duration};
     use std::{
-        fs,
+        fs, io,
         os::unix::fs::PermissionsExt as _,
         path::Path,
+        sync::{Mutex, PoisonError},
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
 
@@ -30,7 +31,7 @@ mod tests {
         ChatMode, Config, GuardError, InterfaceVersion, LineId, SyslogTransport, TgUserId,
         ValidConfig, validate,
     };
-    use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, init_logging};
+    use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, build_logging, init_logging};
     use dsgw_smpp_codec::{
         Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus,
         MessageFields, Pdu,
@@ -50,6 +51,8 @@ mod tests {
         task::JoinHandle,
         time::{sleep, timeout},
     };
+    use tracing::dispatcher;
+    use tracing_subscriber::fmt::MakeWriter;
 
     /// The hang guard of every real-time test (10 s).
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -121,6 +124,7 @@ mod tests {
             fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
             text = text.replace(marker, &secret.to_string_lossy());
         }
+        fs::write(dir.path().join("config.toml"), &text)?;
         let config: Config = toml::from_str(&text)?;
         let violations = validate(&config);
         let mut valid = match violations {
@@ -943,6 +947,129 @@ mod tests {
         daemon.stop().await?;
         timeout(TEST_TIMEOUT, second.done()).await??;
         assert_eq!(count(&second, KnownCommand::Unbind), 1, "the unbind count");
+        Ok(())
+    }
+
+    /// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
+    #[derive(Clone, Debug, Default)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedWriter {
+        /// The text written so far.
+        fn text(&self) -> String {
+            let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+    }
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.extend_from_slice(buf);
+            drop(guard);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> MakeWriter<'writer> for SharedWriter {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Polls the shared writer every 10 ms until its text contains
+    /// `needle`; panics with the last text when the 10 s hang guard runs
+    /// out.
+    async fn wait_for_text(writer: &SharedWriter, needle: &str) {
+        let started = Instant::now();
+        loop {
+            let text = writer.text();
+            if text.contains(needle) {
+                return;
+            }
+            assert!(
+                started.elapsed() < TEST_TIMEOUT,
+                "the text never contained {needle}, last: {text}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Pins that SIGHUP reloads the running daemon: the reloaded filter
+    /// lets the `debug!` events through, the WARN names the non-reloadable
+    /// `gateway` section that changed, and no secret leaks into the log.
+    #[tokio::test]
+    async fn a_reload_changes_the_filter_and_names_the_gateway() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config_path = dir.path().join("config.toml");
+        let writer = SharedWriter::default();
+        let mut logging = LoggingConfig::default();
+        logging.format = LogFormat::Text;
+        logging.filter = "info".to_owned();
+        let (dispatch, handle) = build_logging(&logging, None, writer.clone())?;
+        let _guard = dispatcher::set_default(&dispatch);
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        let mut config = config_in(&dir)?;
+        config.telegram.api_base_url = api.base_url();
+        let (signals_tx, signals_rx) = mpsc::unbounded_channel();
+        let (mut run_deps, ready_rx) = deps(signals_rx);
+        run_deps.log = Some(handle);
+        run_deps.config_path = Some(config_path.clone());
+        let task = tokio::spawn(run_daemon(config, secrets(), run_deps));
+        let _addr = timeout(TEST_TIMEOUT, ready_rx)
+            .await
+            .map_err(|_elapsed| "the daemon did not become ready in time")??;
+        tracing::debug!("probe-before");
+        let before = fs::read_to_string(&config_path)?;
+        let with_debug = before.replace("filter = \"info\"", "filter = \"debug\"");
+        assert_ne!(before, with_debug, "the filter replacement changed nothing");
+        let with_window = with_debug.replace("window = 1", "window = 2");
+        assert_ne!(
+            with_debug, with_window,
+            "the window replacement changed nothing"
+        );
+        fs::write(&config_path, with_window)?;
+        let _reload = signals_tx.send(Signal::Reload);
+        wait_for_text(&writer, "restart required").await;
+        tracing::debug!("probe-after");
+        let text = writer.text();
+        assert!(
+            !text.contains("probe-before"),
+            "probe-before leaked: {text}"
+        );
+        assert!(text.contains("probe-after"), "probe-after missing: {text}");
+        let restart_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("restart required"))
+            .collect();
+        assert_eq!(
+            restart_lines.len(),
+            1,
+            "the restart lines: {restart_lines:?}"
+        );
+        let restart_line = restart_lines.first().ok_or("no restart line")?;
+        assert!(
+            restart_line.contains("gateway"),
+            "the restart line does not name the gateway: {restart_line}"
+        );
+        assert!(
+            !text.contains("42:test-token"),
+            "the bot token leaked: {text}"
+        );
+        assert!(!text.contains("pw"), "the password leaked: {text}");
+        let _stop = signals_tx.send(Signal::Stop);
+        let joined = timeout(TEST_TIMEOUT, task)
+            .await
+            .map_err(|_elapsed| "the daemon did not stop in time")?;
+        joined??;
+        api.shutdown();
         Ok(())
     }
 }
