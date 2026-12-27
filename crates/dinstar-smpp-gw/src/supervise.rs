@@ -167,7 +167,7 @@ impl Supervisor {
     }
 
     /// Runs until the root is cancelled or a task fails, then stops every
-    /// stage in [`ORDER`].
+    /// stage in the fixed `ORDER`.
     ///
     /// The stop is bounded: it gets `grace + 4 s`, and when that is over
     /// every token is cancelled, every task is aborted and the rest is

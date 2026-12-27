@@ -145,7 +145,7 @@ impl HealthState {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// True when the beat is younger than [`BEAT_WINDOW`].
+    /// True when the beat is younger than `BEAT_WINDOW` (30 s).
     #[must_use]
     #[inline]
     pub fn alive(&self, now: Instant) -> bool {
@@ -154,7 +154,7 @@ impl HealthState {
     }
 
     /// True when the store is open AND a poll happened within
-    /// [`POLL_WINDOW`]; the SMPP session never decides.
+    /// `POLL_WINDOW` (120 s); the SMPP session never decides.
     #[must_use]
     #[inline]
     pub fn ready(&self, now: Instant) -> bool {
