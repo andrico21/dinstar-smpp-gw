@@ -390,7 +390,7 @@ async fn retry_after_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let user = result??;
-    assert_eq!(user.id, 0_i64, "the retry succeeds with the default body");
+    assert_eq!(user.id, 42_i64, "the retry succeeds with the default body");
 
     let sleeps = fake_clock.sleeps();
     assert_eq!(
