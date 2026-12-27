@@ -191,6 +191,23 @@ fn notice_count(messenger: &FakeMessenger) -> usize {
         .count()
 }
 
+/// The `dsgw_destination_paused` value of `line` as a number; 0 when the
+/// family has no sample for the line yet.
+fn paused_gauge_value(metrics: &Metrics, line: &str) -> i64 {
+    let text = metrics.encode_text().unwrap_or_else(|_| unreachable!());
+    text.lines()
+        .find(|entry| {
+            entry.starts_with("dsgw_destination_paused")
+                && entry.contains(&format!("line=\"{line}\""))
+        })
+        .map_or(0, |entry| {
+            entry
+                .rsplit_once(' ')
+                .and_then(|(_, value)| value.parse::<i64>().ok())
+                .unwrap_or_else(|| unreachable!())
+        })
+}
+
 /// The paused key of the forum chat `chat` (the base line and owner).
 fn forum_key(chat: i64) -> DestinationKey {
     DestinationKey {
@@ -313,6 +330,90 @@ async fn guard_missing_can_restrict_members_is_a_named_error() -> Result<(), Box
         Some(GuardError::MissingBotRight("can_restrict_members", FORUM)),
         "the start must name the missing right"
     );
+    Ok(())
+}
+
+/// Pins the bot status check: the bot is only a `member` of the forum
+/// (not `administrator`, not `creator`): the start fails with exactly
+/// `NotAnAdministrator(chat)`, the destination is not paused and the gauge
+/// stays 0.
+#[tokio::test]
+async fn guard_bot_not_administrator_is_a_named_error() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member(
+        FORUM,
+        BOT_ID,
+        json!({
+            "status": "member",
+            "user": { "id": BOT_ID, "first_name": "bot", "is_bot": true },
+        }),
+    );
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let started = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused,
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    assert_eq!(
+        started.err(),
+        Some(GuardError::NotAnAdministrator(FORUM)),
+        "the start must name the bot as not an administrator"
+    );
+    assert_eq!(
+        paused_gauge_value(&metrics, LINE_ID),
+        0,
+        "the gauge must stay 0"
+    );
+    Ok(())
+}
+
+/// Pins the accepted `creator` status: the bot is the `creator` of the
+/// forum with both rights and the member count is 2: the start succeeds,
+/// the destination is not paused and the gauge is 0.
+#[tokio::test]
+async fn guard_bot_creator_is_not_a_violation() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member(
+        FORUM,
+        BOT_ID,
+        json!({
+            "status": "creator",
+            "user": { "id": BOT_ID, "first_name": "bot", "is_bot": true },
+            "can_manage_topics": true,
+            "can_restrict_members": true,
+        }),
+    );
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert!(
+        started_guard.paused_keys().is_empty(),
+        "the destination must not be paused"
+    );
+    assert!(
+        paused_gauge(&metrics, LINE_ID).ends_with(" 0"),
+        "the gauge must be 0: {}",
+        paused_gauge(&metrics, LINE_ID)
+    );
+    assert_eq!(notice_count(&messenger), 0, "no paused notice");
     Ok(())
 }
 
