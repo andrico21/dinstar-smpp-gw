@@ -1969,7 +1969,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(daemon): wire pipelines, health and metrics listener, signals and source guards
   Recommended task executor category: unspecified-high.
 
-- [ ] 48. End-to-end suite (T2): the whole daemon in-process against FakeSmsc and FakeBotApi, plus the PII log audit
+- [x] 48. End-to-end suite (T2): the whole daemon in-process against FakeSmsc and FakeBotApi, plus the PII log audit
   What to do / Must NOT do:
   - `crates/dinstar-smpp-gw/tests/e2e.rs`: start the daemon in-process through the **post-hardening** entry `dinstar_smpp_gw::run_daemon(ValidConfig, Secrets, RunDeps)` (created by todo 33; `cli_main` is never called here, so no privilege drop or Landlock touches the test process) ( temp data_dir, temp secret files, config pointing to FakeSmsc on TCP loopback and FakeBotApi on loopback) with a capturing log writer. Real time; every wait is a `wait_for` with a 10s hang-guard timeout.
   - Scenarios:
