@@ -41,6 +41,7 @@ use crate::{
     secrets::Secrets,
     signals::{Signal, Signals},
     supervise::{Stage, SuperviseError, Supervisor},
+    syslog::{prepare_syslog, spawn_syslog},
 };
 
 /// The heartbeat interval of the run loop (5 s).
@@ -564,6 +565,7 @@ pub async fn run_daemon(
         ready,
     } = deps;
     let metrics = metrics_for(syslog.as_ref());
+    let syslog_task = prepare_syslog(&config, syslog.as_ref(), &metrics)?;
     let health = Arc::new(HealthState::new(Arc::clone(&metrics)));
     let listener = TcpListener::bind(&config.health.listen)
         .await
@@ -622,6 +624,7 @@ pub async fn run_daemon(
         Stage::Rest,
         heartbeat(Arc::clone(&core), heartbeat_token),
     );
+    spawn_syslog(syslog_task, &mut supervisor);
 
     let started = tokio::select! {
         biased;

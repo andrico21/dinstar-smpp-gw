@@ -36,6 +36,7 @@ mod secrets;
 mod signals;
 mod startup;
 mod supervise;
+mod syslog;
 mod version;
 mod warnings;
 
