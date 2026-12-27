@@ -323,7 +323,27 @@ impl World {
     ///
     /// When the SMSC server does not accept the `deliver_sm`.
     pub(crate) fn sms(&self, from: &str, to: &str, text: &str) -> Result<(), Box<dyn Error>> {
-        let user_data = ucs2_bytes(text);
+        self.deliver(from, to, 0_u8, 8_u8, ucs2_bytes(text))
+    }
+
+    /// Delivers one inbound `deliver_sm` (addresses without `+`, TON 1,
+    /// NPI 1) through the fake SMSC and requires the server to accept it.
+    ///
+    /// # Errors
+    ///
+    /// When the user data needs more than 255 octets.
+    ///
+    /// # Panics
+    ///
+    /// When the SMSC server does not accept the `deliver_sm`.
+    pub(crate) fn deliver(
+        &self,
+        from: &str,
+        to: &str,
+        esm_class: u8,
+        data_coding: u8,
+        user_data: Vec<u8>,
+    ) -> Result<(), Box<dyn Error>> {
         let sm_length = u8::try_from(user_data.len())?;
         let fields = MessageFields::new(
             Bytes::new(),
@@ -333,14 +353,14 @@ impl World {
             1_u8,
             1_u8,
             Bytes::from(to.trim_start_matches('+').to_owned()),
-            0_u8,
+            esm_class,
             0_u8,
             0_u8,
             Bytes::new(),
             Bytes::new(),
             0_u8,
             0_u8,
-            8_u8,
+            data_coding,
             0_u8,
             sm_length,
             Bytes::from(user_data),
@@ -457,6 +477,46 @@ impl World {
         self.submits()
     }
 
+    /// Waits until the SMSC saw `count` answers to its `deliver_sm`.
+    ///
+    /// # Panics
+    ///
+    /// When the SMSC never saw `count` `deliver_sm_resp` within the hang
+    /// guard.
+    pub(crate) async fn wait_deliver_resps(&self, count: usize) {
+        let seen = self
+            .smsc()
+            .wait_for(
+                |server| {
+                    server
+                        .received()
+                        .iter()
+                        .filter(|pdu| {
+                            pdu.command
+                                .as_ref()
+                                .is_some_and(|command| matches!(command.pdu, Pdu::DeliverSmResp(_)))
+                        })
+                        .count()
+                        >= count
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(
+            seen,
+            "{count} deliver_sm_resp expected, seen: {}",
+            self.smsc()
+                .received()
+                .iter()
+                .filter(|seen_pdu| {
+                    seen_pdu.command.as_ref().is_some_and(|seen_command| {
+                        matches!(seen_command.pdu, Pdu::DeliverSmResp(_))
+                    })
+                })
+                .count()
+        );
+    }
+
     /// Waits until the bot reacted with `emoji` to `message_id` in `chat`.
     ///
     /// # Panics
@@ -521,6 +581,11 @@ impl World {
         }
         Ok(())
     }
+}
+
+/// The text of a delivery receipt for `message_id` in the state `stat`.
+pub(crate) fn receipt_text(message_id: &str, stat: &str) -> Vec<u8> {
+    format!("id:{message_id} sub:001 dlvrd:001 submit date:2612270900 done date:2612270901 stat:{stat} err:000 text:").into_bytes()
 }
 
 /// The chat id of a recorded request (`chat` object or `chat_id` field).

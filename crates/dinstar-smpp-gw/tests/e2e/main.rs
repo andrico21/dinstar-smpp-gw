@@ -25,7 +25,7 @@ mod tests {
 
     use super::support::{
         ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_LONG, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS,
-        World, command_update, find, logs, reply_update,
+        World, command_update, find, logs, receipt_text, reply_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -251,6 +251,56 @@ mod tests {
         let expected: Vec<u8> = OUT_LONG.encode_utf16().flat_map(u16::to_be_bytes).collect();
         assert_eq!(payloads, expected, "the joined part payloads");
         assert_eq!(OUT_LONG.chars().count(), 100, "the fixture length");
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that the reaction of an outbound row changes only when ALL
+    /// parts are delivered.
+    ///
+    /// The receipt for "e2e-1" alone keeps the U+1F44D reaction, a later
+    /// inbound SMS proves no U+1F44C request happened yet, and the
+    /// receipt for "e2e-2" brings U+1F44C.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receipts_of_all_parts_change_the_reaction() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world
+            .api()
+            .push_sticky_update(reply_update(720, OWNER, 1000, OUT_LONG));
+        let _submits = world.wait_submits(2).await;
+        world.wait_reaction(OWNER, 5720, "\u{1f44d}").await;
+        world.deliver(ANNA, LINE_A, 0x04, 1, receipt_text("e2e-1", "DELIVRD"))?;
+        world.wait_deliver_resps(2).await;
+        world.sms(ANNA, LINE_A, IN_TWO)?;
+        let _second = world.wait_text(OWNER, IN_TWO).await?;
+        let early_thumbs_up = world
+            .api()
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method == "setMessageReaction"
+                    && request
+                        .body
+                        .get("message_id")
+                        .and_then(serde_json::Value::as_i64)
+                        == Some(5720)
+                    && request
+                        .body
+                        .pointer("/reaction/0/Emoji/emoji")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("\u{1f44c}")
+            })
+            .count();
+        assert_eq!(
+            early_thumbs_up, 0,
+            "the reaction changed before every part was delivered"
+        );
+        world.deliver(ANNA, LINE_A, 0x04, 1, receipt_text("e2e-2", "DELIVRD"))?;
+        world.wait_reaction(OWNER, 5720, "\u{1f44c}").await;
         daemon.stop().await?;
         world.audit(true)?;
         Ok(())
