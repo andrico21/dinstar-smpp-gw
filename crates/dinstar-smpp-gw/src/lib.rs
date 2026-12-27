@@ -29,8 +29,10 @@ mod health;
 mod healthcheck;
 mod import;
 mod probe;
+mod reload;
 mod run;
 mod secrets;
+mod signals;
 mod startup;
 mod version;
 mod warnings;
@@ -39,6 +41,8 @@ pub use env::{
     Env, FakeHarden, Harden, HardenDrop, HardenError, HardenLandlock, RealEnv, RealHarden, TestEnv,
 };
 pub use health::{HealthState, router, serve};
+pub use reload::reload;
 pub use secrets::{SecretReadError, Secrets};
+pub use signals::{ChannelSignals, Signal, Signals, UnixSignals};
 pub use startup::cli_main;
 pub use warnings::StartupWarning;

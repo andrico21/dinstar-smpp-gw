@@ -21,7 +21,7 @@ use std::{
 };
 
 use config::{Config as ConfigCrate, Environment, File, FileFormat};
-use dsgw_core::{Config, TelegramConfig, validate};
+use dsgw_core::{Config, TelegramConfig, ValidConfig, validate};
 
 use crate::{
     secrets::{SecretReadError, Secrets},
@@ -42,6 +42,41 @@ pub(crate) const EXIT_SECRET: u8 = 3_u8;
 /// [`LoadError`] when the config file cannot be read, the env overlay
 /// cannot be applied, a secret file cannot be read, or validation fails.
 pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
+    let valid = load_valid(path)?;
+
+    let secrets = Secrets::load(
+        &valid.gateway.password_file,
+        &valid.telegram.bot_token_file,
+        &valid.crypto.storage_keys_file,
+        valid.telegram.proxy_url_file.as_deref(),
+    )
+    .map_err(|error| LoadError::SecretRead {
+        path: valid.gateway.password_file.clone(),
+        source: error,
+    })?;
+
+    let warnings = collect_warnings(&valid);
+    let telegram = valid.telegram.clone();
+
+    Ok(LoadedConfig {
+        valid,
+        telegram,
+        secrets,
+        warnings,
+    })
+}
+
+/// Loads, merges the `DSGW__` overlay and validates the config at `path`,
+/// WITHOUT reading any secret (§R12, §R10.3).
+///
+/// This is the part of [`load_config`] that reads the file, applies the env
+/// overlay and validates; the secret files are read only by [`load_config`].
+///
+/// # Errors
+///
+/// [`LoadError`] when the config file cannot be read, the env overlay
+/// cannot be applied, or validation fails.
+pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
     let raw = fs::read_to_string(path).map_err(|source| LoadError::ConfigRead {
         path: path.to_path_buf(),
         source,
@@ -102,25 +137,7 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
         }
     })?;
 
-    let secrets = Secrets::load(
-        &config.gateway.password_file,
-        &config.telegram.bot_token_file,
-        &config.crypto.storage_keys_file,
-        config.telegram.proxy_url_file.as_deref(),
-    )
-    .map_err(|error| LoadError::SecretRead {
-        path: config.gateway.password_file.clone(),
-        source: error,
-    })?;
-
-    let warnings = collect_warnings(&config);
-
-    Ok(LoadedConfig {
-        valid,
-        telegram: config.telegram,
-        secrets,
-        warnings,
-    })
+    Ok(valid)
 }
 
 /// The first secret file that validation found missing (§R12).
@@ -136,7 +153,7 @@ fn missing_secret(violations: &[dsgw_core::ConfigViolation]) -> Option<PathBuf> 
 /// The successfully loaded configuration (§R12).
 pub(crate) struct LoadedConfig {
     /// The validated configuration.
-    valid: dsgw_core::ValidConfig,
+    valid: ValidConfig,
     /// The telegram configuration (the probe reads `api_base_url`, `min_tls`
     /// and `pq_mode` from it; `ValidConfig` carries the section too).
     telegram: TelegramConfig,
@@ -150,7 +167,7 @@ impl LoadedConfig {
     /// The validated configuration.
     #[must_use]
     #[inline]
-    pub(crate) const fn valid(&self) -> &dsgw_core::ValidConfig {
+    pub(crate) const fn valid(&self) -> &ValidConfig {
         &self.valid
     }
 
@@ -177,7 +194,7 @@ impl LoadedConfig {
 }
 
 /// Collects the non-fatal startup warnings (§R12).
-fn collect_warnings(config: &Config) -> Vec<StartupWarning> {
+fn collect_warnings(config: &ValidConfig) -> Vec<StartupWarning> {
     let mut warnings = Vec::new();
     let secret_files = [
         config.crypto.storage_keys_file.clone(),
