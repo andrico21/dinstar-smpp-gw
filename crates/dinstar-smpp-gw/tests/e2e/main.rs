@@ -425,6 +425,55 @@ mod tests {
         Ok(())
     }
 
+    /// Pins that a stop during a submit is unknown and never sent again.
+    ///
+    /// The SMSC holds the answer, the stop ends Ok although it never
+    /// comes, the restart shows the unknown notice and the submit of
+    /// `OUT_ONE` stays single over both runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_a_submit_is_never_sent_again() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.smsc().queue_submit_answer(SubmitAnswer::Hold);
+        world.api().push_sticky_update(command_update(
+            820,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_ONE}"),
+        ));
+        let _first = world.wait_submits(1).await;
+        daemon.stop().await?;
+        let second = world.start().await?;
+        let _notice = world.wait_text(OWNER, "Outcome unknown").await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world.api().push_sticky_update(command_update(
+            821,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_TWO}"),
+        ));
+        let all = world.wait_submits(2).await;
+        assert_eq!(
+            all,
+            vec![
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+                (BORIS.trim_start_matches('+').to_owned(), OUT_TWO.to_owned()),
+            ],
+            "the submits of the world"
+        );
+        let texts = world.sent_texts(OWNER);
+        let unknown_count = texts
+            .iter()
+            .filter(|text| text.contains("Outcome unknown"))
+            .count();
+        assert_eq!(
+            unknown_count, 1,
+            "the unknown notices sent to the owner: {unknown_count}"
+        );
+        second.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
     /// Pins that the Retry button sends once, also after a restart.
     ///
     /// The dropped answer shows the unknown notice, the restart keeps
