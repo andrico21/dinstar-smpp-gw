@@ -189,7 +189,7 @@ pub enum SmsKind {
 }
 
 /// The final state of an outbound SMS (`dsgw_sms_outbound_total`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
 #[non_exhaustive]
 pub enum FinalState {
     /// The delivery receipt reported `DELIVRD`.
@@ -775,6 +775,17 @@ impl Metrics {
             final_state,
         });
         let _: u64 = counter.inc();
+    }
+
+    /// Increments `dsgw_sms_outbound_total` by `count` for one outbound
+    /// final state (the `ExpireNoReport` bulk path, §R7.1).
+    #[inline]
+    pub fn add_outbound_sms(&self, line: &str, final_state: FinalState, count: u64) {
+        let counter = self.sms_outbound.get_or_create(&OutboundSmsLabels {
+            line: line.to_owned(),
+            final_state,
+        });
+        let _: u64 = counter.inc_by(count);
     }
 
     /// Increments `dsgw_telegram_requests_total` for one Bot API request.

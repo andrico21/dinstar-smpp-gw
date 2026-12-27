@@ -24,6 +24,7 @@ pub use crate::{
         reassembly_timeout_ticker, reassembly_timeout_ticker_with, resolve_line, route_inbound,
     },
     messenger::{Messenger, Reaction, RetryButton, TopicId},
+    metered::MeteredStore,
     model::{
         AckHandle, ChatMode, Conversation, DeliverError, DeliveryIds, Destination, DestinationKey,
         InboundRender, Line, ModelError, MsisdnE164, OutboundSms, RawDeliver, SubmitError,

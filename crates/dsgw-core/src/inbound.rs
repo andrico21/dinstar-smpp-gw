@@ -123,11 +123,11 @@ pub fn route_inbound(
 // ---------------------------------------------------------------------------
 
 /// The boxed future of [`StorePort::send`].
-type SendFuture<'future> =
+pub(crate) type SendFuture<'future> =
     Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + 'future>>;
 
 /// The boxed future of [`StorePort::due_inbound`].
-type DueInboundFuture<'future> =
+pub(crate) type DueInboundFuture<'future> =
     Pin<Box<dyn Future<Output = Result<Vec<(Uuid, InboundRecord)>, StoreError>> + Send + 'future>>;
 
 /// The store port of the inbound pipeline (todo 28): the writer command

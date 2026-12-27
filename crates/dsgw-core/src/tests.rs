@@ -99,6 +99,7 @@ mod bridge;
 mod dlr;
 mod guard;
 mod ingest;
+mod metered;
 mod outbound;
 mod telegram;
 

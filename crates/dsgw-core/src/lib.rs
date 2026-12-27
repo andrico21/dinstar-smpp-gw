@@ -33,6 +33,7 @@ mod facade;
 mod guard;
 mod inbound;
 mod messenger;
+mod metered;
 mod model;
 mod outbound;
 mod paused;
