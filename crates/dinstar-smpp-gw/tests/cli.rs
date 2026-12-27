@@ -509,3 +509,40 @@ fn healthcheck_accepts_and_never_answers() -> Result<(), Box<dyn Error>> {
     let _ready = ready_rx.recv_timeout(Duration::from_secs(10_u64));
     Ok(())
 }
+
+/// The healthcheck against a loopback thread that writes a 200 status line
+/// in two TCP writes exits 0.
+///
+/// The first write is only `HTTP/1.1 2`, shorter than the `HTTP/1.1 200`
+/// prefix, so a read loop that stops at the first chunk would answer 1
+/// instead of 0.
+#[test]
+fn healthcheck_reads_status_line_across_two_writes() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let _thread = thread::spawn(move || {
+        let Ok((mut stream, _addr)) = listener.accept() else {
+            return;
+        };
+        let _ready = ready_tx.send(());
+        let _first = stream.write_all(b"HTTP/1.1 2");
+        let _gate = gate_rx.recv_timeout(Duration::from_millis(5_000_u64));
+        let _second = stream.write_all(b"00 OK\r\nContent-Length: 0\r\n\r\n");
+        let _hold = stream.read(&mut [0_u8; 256]);
+    });
+    let _gate_thread = thread::spawn(move || {
+        let _ready = ready_rx.recv_timeout(Duration::from_millis(10_000_u64));
+        let _send = gate_tx.send(());
+    });
+    let (code, _out, err) =
+        run_cli_capture(BARE_HOST, &["healthcheck", "--port", &port.to_string()]);
+    assert_eq!(code, ExitCode::SUCCESS, "healthcheck must exit 0");
+    assert!(
+        err.is_empty(),
+        "stderr must be empty on success: {}",
+        String::from_utf8_lossy(&err)
+    );
+    Ok(())
+}
