@@ -1677,7 +1677,7 @@ async fn the_fake_refuses_nested_nulls_and_non_object_bodies() -> Result<(), Box
         assert_eq!(
             response_body.get("description"),
             Some(&json!("Bad Request: can't parse parameters")),
-            "the body of {label} is refused as unparseable parameters"
+            "the body of {label} is refused as unparsable parameters"
         );
     }
     Ok(())

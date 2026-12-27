@@ -134,7 +134,7 @@ impl SmscServer {
     ///
     /// # Errors
     ///
-    /// Returns [`FakeSmscError::Server`] when the loopback listener cannot
+    /// Returns [`FakeSmscError::Io`] when the loopback listener cannot
     /// be bound.
     #[inline]
     pub async fn spawn() -> Result<Self, FakeSmscError> {
