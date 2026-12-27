@@ -1879,7 +1879,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): delivery receipt correlation and aggregation
   Recommended task executor category: unspecified-high.
 
-- [ ] 31. Telegram ingestion, commands, rendering, reactions and Retry (`dsgw-core/src/telegram_ui.rs`, `TelegramMessenger`)
+- [x] 31. Telegram ingestion, commands, rendering, reactions and Retry (`dsgw-core/src/telegram_ui.rs`, `TelegramMessenger`)
   What to do / Must NOT do:
   - TDD:
     - `TelegramMessenger` implementing `Messenger` over `dsgw_telegram::BotClient` (render per §R6.6; topics via `createForumTopic` with "thread not found" -> recreate and remap; reactions with the 400 fallback to a reply; inline Retry keyboard);
