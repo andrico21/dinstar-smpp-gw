@@ -278,3 +278,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
 tempfile = { version = "3.27.0", default-features = false }
+tracing-subscriber = { workspace = true }
