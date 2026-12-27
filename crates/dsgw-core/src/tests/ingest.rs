@@ -1,0 +1,398 @@
+//! UpdateIngest tests (todo 31): every update that sends no SMS is one
+//! `IngestUpdate` with the right reply, the stored offset and the reply
+//! record (plan §R6.4, §R6.6).
+
+use std::{error::Error, sync::Arc};
+
+use dsgw_store::{
+    Command as StoreCommand, CommandResult, IngestOutcome, OutboundRecord, TgOutboxRecord,
+};
+use dsgw_telegram::{Chat, Message, Update, User};
+use jiff::Timestamp;
+
+use super::{OWNER, PipelineFixture};
+use crate::{
+    config::LineId,
+    model::TransportState,
+    telegram_ui::{LineStatus, UpdateIngest},
+    transport::Shared,
+};
+
+/// A fixed [`LineStatus`]: every line reports the same state and bound
+/// time.
+#[derive(Debug)]
+struct FixedStatus {
+    /// The state every line reports.
+    state: TransportState,
+    /// The last bound time every line reports.
+    bound: Option<Timestamp>,
+}
+
+impl LineStatus for FixedStatus {
+    fn line_status(&self, _line: &LineId) -> (TransportState, Option<Timestamp>) {
+        (self.state, self.bound)
+    }
+}
+
+/// Builds the ingester on the fixture store and config.
+fn ingest(fixture: &PipelineFixture) -> UpdateIngest {
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(fixture.config.clone())),
+        status,
+    )
+}
+
+/// Builds a text update from the owner in the owner's chat.
+fn text_update(update_id: i64, message_id: i64, text: &str) -> Update {
+    let mut update = Update::default();
+    update.update_id = update_id;
+    let mut message = Message::default();
+    message.message_id = message_id;
+    let mut chat = Chat::default();
+    chat.id = OWNER;
+    message.chat = chat;
+    let mut from = User::default();
+    from.id = OWNER;
+    message.from = Some(from);
+    message.text = Some(text.to_owned());
+    update.message = Some(message);
+    update
+}
+
+/// Reads every Telegram outbox row.
+async fn outbox(fixture: &PipelineFixture) -> Result<Vec<TgOutboxRecord>, Box<dyn Error>> {
+    let CommandResult::TgOutbox(rows) = fixture.port().send(StoreCommand::ListTgOutbox).await?
+    else {
+        return Err("ListTgOutbox answered otherwise".into());
+    };
+    Ok(rows)
+}
+
+/// Reads the stored Telegram offset.
+async fn offset(fixture: &PipelineFixture) -> Result<Option<i64>, Box<dyn Error>> {
+    let CommandResult::TgOffset(offset) = fixture.port().send(StoreCommand::TgOffset).await? else {
+        return Err("TgOffset answered otherwise".into());
+    };
+    Ok(offset)
+}
+
+/// Reads every outbound row.
+async fn rows(fixture: &PipelineFixture) -> Result<Vec<OutboundRecord>, Box<dyn Error>> {
+    let CommandResult::OutboundRows(rows) = fixture
+        .port()
+        .send(StoreCommand::ListOutbound {
+            now: Timestamp::now(),
+        })
+        .await?
+    else {
+        return Err("ListOutbound answered otherwise".into());
+    };
+    Ok(rows)
+}
+
+/// Pins that an unknown user (999) gets no reply and no row, the offset
+/// moves and the log names the unknown user without the message text.
+#[tokio::test]
+async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let mut update = text_update(7, 100, "secret text");
+    let mut from = User::default();
+    from.id = 999;
+    let mut message = update.message.take().ok_or("message missing")?;
+    message.from = Some(from);
+    update.message = Some(message);
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done, "the offset moves");
+    assert!(
+        outbox(&fixture).await?.is_empty(),
+        "no reply for a stranger"
+    );
+    assert!(rows(&fixture).await?.is_empty(), "no row for a stranger");
+    assert_eq!(offset(&fixture).await?, Some(8), "the offset moved");
+    let log = capture.text();
+    assert!(
+        log.contains("unknown user"),
+        "the log names the unknown user: {log}"
+    );
+    assert!(
+        !log.contains("secret text"),
+        "the log carries no text: {log}"
+    );
+    Ok(())
+}
+
+/// Pins that a bot sender and an update with only `update_id` ingest as
+/// `None` with no reply and move the offset.
+#[tokio::test]
+async fn ingest_bot_and_empty_update_do_nothing() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut bot_update = text_update(11, 100, "/help");
+    let mut bot = User::default();
+    bot.is_bot = Some(true);
+    let mut message = bot_update.message.take().ok_or("message missing")?;
+    message.from = Some(bot);
+    bot_update.message = Some(message);
+    let outcome = ingest(&fixture).process(&bot_update).await?;
+    assert_eq!(outcome, IngestOutcome::Done, "the bot update is Done");
+    assert_eq!(offset(&fixture).await?, Some(12), "the offset moved");
+
+    let mut bare = Update::default();
+    bare.update_id = 20;
+    let bare_outcome = ingest(&fixture).process(&bare).await?;
+    assert_eq!(bare_outcome, IngestOutcome::Done, "the bare update is Done");
+    assert!(outbox(&fixture).await?.is_empty(), "no reply");
+    assert_eq!(offset(&fixture).await?, Some(21), "the offset moved");
+    Ok(())
+}
+
+/// Pins that an edited message answers `EditedMessage` and a message
+/// without text answers `NoText`, each with the exact text.
+#[tokio::test]
+async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut edited = text_update(31, 100, "/help");
+    let message = edited.message.take().ok_or("message missing")?;
+    edited.edited_message = Some(message);
+    let outcome = ingest(&fixture).process(&edited).await?;
+    assert_eq!(outcome, IngestOutcome::Done, "the edited update is Done");
+    let rows = outbox(&fixture).await?;
+    let row = rows.first().ok_or("the edited reply is missing")?;
+    assert_eq!(row.text, "Edits are not sent; send a new message");
+    assert_eq!(row.reply_to, Some(100));
+    assert_eq!(row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(32));
+
+    let mut textless = text_update(41, 101, "");
+    let mut textless_message = textless.message.take().ok_or("message missing")?;
+    textless_message.text = None;
+    textless.message = Some(textless_message);
+    let textless_outcome = ingest(&fixture).process(&textless).await?;
+    assert_eq!(
+        textless_outcome,
+        IngestOutcome::Done,
+        "the textless update is Done"
+    );
+    let textless_rows = outbox(&fixture).await?;
+    let textless_row = textless_rows
+        .last()
+        .ok_or("the textless reply is missing")?;
+    assert_eq!(
+        textless_row.text,
+        "Not sent: only text messages are supported"
+    );
+    assert_eq!(textless_row.reply_to, Some(101));
+    assert_eq!(textless_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(42));
+    Ok(())
+}
+
+/// Pins the exact `/whoami` text of the base config owner.
+#[tokio::test]
+async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = text_update(51, 100, "/whoami");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let rows = outbox(&fixture).await?;
+    let row = rows.first().ok_or("the whoami reply is missing")?;
+    assert_eq!(
+        row.text,
+        "User id: 111111111\nLines: personal\nMay select a line: no\nAllowed prefixes: +7"
+    );
+    assert_eq!(row.reply_to, Some(100));
+    assert_eq!(row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(52));
+    Ok(())
+}
+
+/// Pins the `/lines` rows: bound without a time, connecting, and down
+/// with the last bound time.
+#[tokio::test]
+async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = text_update(61, 100, "/lines");
+
+    let bound = FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    };
+    let bound_status: Arc<dyn LineStatus> = Arc::new(bound);
+    let bound_ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(fixture.config.clone())),
+        bound_status,
+    );
+    let bound_outcome = bound_ingester.process(&update).await?;
+    assert_eq!(bound_outcome, IngestOutcome::Done);
+    let bound_rows = outbox(&fixture).await?;
+    let bound_row = bound_rows.first().ok_or("the lines reply is missing")?;
+    assert_eq!(bound_row.text, "personal (Personal SIM): bound");
+    assert_eq!(bound_row.reply_to, Some(100));
+    assert_eq!(bound_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(62));
+
+    let connecting = FixedStatus {
+        state: TransportState::Connecting,
+        bound: None,
+    };
+    let connecting_status: Arc<dyn LineStatus> = Arc::new(connecting);
+    let connecting_ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(fixture.config.clone())),
+        connecting_status,
+    );
+    let connecting_update = text_update(63, 101, "/lines");
+    let connecting_outcome = connecting_ingester.process(&connecting_update).await?;
+    assert_eq!(connecting_outcome, IngestOutcome::Done);
+    let connecting_rows = outbox(&fixture).await?;
+    let connecting_row = connecting_rows.last().ok_or("the lines reply is missing")?;
+    assert_eq!(connecting_row.text, "personal (Personal SIM): connecting");
+    assert_eq!(connecting_row.reply_to, Some(101));
+    assert_eq!(connecting_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(64));
+
+    let bound_at = Timestamp::from_second(1_800_000_000)?;
+    let down = FixedStatus {
+        state: TransportState::Disconnected,
+        bound: Some(bound_at),
+    };
+    let down_status: Arc<dyn LineStatus> = Arc::new(down);
+    let down_ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(fixture.config.clone())),
+        down_status,
+    );
+    let down_update = text_update(65, 102, "/lines");
+    let down_outcome = down_ingester.process(&down_update).await?;
+    assert_eq!(down_outcome, IngestOutcome::Done);
+    let down_rows = outbox(&fixture).await?;
+    let down_row = down_rows.last().ok_or("the lines reply is missing")?;
+    assert!(
+        down_row
+            .text
+            .starts_with("personal (Personal SIM): down, last bound "),
+        "the down row: {}",
+        down_row.text
+    );
+    assert_eq!(down_row.reply_to, Some(102));
+    assert_eq!(down_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(66));
+    Ok(())
+}
+
+/// Pins that `/help@some_bot` answers the usage text, `/foo` answers the
+/// unknown command with no row, and plain text answers the `/sms` hint.
+#[tokio::test]
+async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+
+    let help = text_update(71, 100, "/help@some_bot");
+    let outcome = ingester.process(&help).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let help_replies = outbox(&fixture).await?;
+    let help_row = help_replies.first().ok_or("the help reply is missing")?;
+    assert_eq!(
+        help_row.text,
+        "/sms <number> <text> - send an SMS\n\
+/sms @<line-id> <number> <text> - send on another line\n\
+/lines - lines of this chat\n\
+/whoami - your settings\n\
+/help - this text"
+    );
+    assert_eq!(help_row.reply_to, Some(100));
+    assert_eq!(help_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(72));
+
+    let foo = text_update(73, 101, "/foo +79991234567 hi");
+    let foo_outcome = ingester.process(&foo).await?;
+    assert_eq!(foo_outcome, IngestOutcome::Done);
+    let foo_replies = outbox(&fixture).await?;
+    let foo_row = foo_replies.last().ok_or("the foo reply is missing")?;
+    assert_eq!(foo_row.text, "Unknown command. Send /help");
+    assert_eq!(foo_row.reply_to, Some(101));
+    assert_eq!(foo_row.chat, OWNER);
+    let foo_outbound = rows(&fixture).await?;
+    assert!(foo_outbound.is_empty(), "no outbound row: {foo_outbound:?}");
+    assert_eq!(offset(&fixture).await?, Some(74));
+
+    let hello = text_update(75, 102, "hello");
+    let hello_outcome = ingester.process(&hello).await?;
+    assert_eq!(hello_outcome, IngestOutcome::Done);
+    let hello_rows = outbox(&fixture).await?;
+    let hello_row = hello_rows.last().ok_or("the hello reply is missing")?;
+    assert_eq!(
+        hello_row.text,
+        "Use /sms <number> <text>, or reply to a message"
+    );
+    assert_eq!(hello_row.reply_to, Some(102));
+    assert_eq!(hello_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(76));
+    Ok(())
+}
+
+/// Pins that `/whoami` in a chat that is not a destination of the user
+/// answers `ChatNotDestination`.
+#[tokio::test]
+async fn ingest_whoami_in_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut update = text_update(81, 100, "/whoami");
+    let mut message = update.message.take().ok_or("message missing")?;
+    let mut chat = Chat::default();
+    chat.id = -100;
+    message.chat = chat;
+    update.message = Some(message);
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let rows = outbox(&fixture).await?;
+    let row = rows.first().ok_or("the denial reply is missing")?;
+    assert_eq!(row.text, "This chat is not bound to you");
+    assert_eq!(row.reply_to, Some(100));
+    assert_eq!(row.chat, -100);
+    assert_eq!(offset(&fixture).await?, Some(82));
+    Ok(())
+}
+
+/// Pins that `message_thread_id` becomes the reply thread only when
+/// `is_topic_message` is true.
+#[tokio::test]
+async fn ingest_thread_only_for_topic_messages() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut update = text_update(91, 100, "/help");
+    let mut message = update.message.take().ok_or("message missing")?;
+    message.message_thread_id = Some(5);
+    update.message = Some(message);
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let rows = outbox(&fixture).await?;
+    let row = rows.first().ok_or("the reply is missing")?;
+    assert_eq!(row.thread, None, "a thread id without a topic is dropped");
+    assert_eq!(row.reply_to, Some(100));
+    assert_eq!(row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(92));
+
+    let mut topic_update = text_update(93, 101, "/help");
+    let mut topic_message = topic_update.message.take().ok_or("message missing")?;
+    topic_message.message_thread_id = Some(5);
+    topic_message.is_topic_message = Some(true);
+    topic_update.message = Some(topic_message);
+    let topic_outcome = ingest(&fixture).process(&topic_update).await?;
+    assert_eq!(topic_outcome, IngestOutcome::Done);
+    let topic_rows = outbox(&fixture).await?;
+    let topic_row = topic_rows.last().ok_or("the reply is missing")?;
+    assert_eq!(
+        topic_row.thread,
+        Some(5),
+        "a topic message keeps its thread"
+    );
+    assert_eq!(topic_row.reply_to, Some(101));
+    assert_eq!(topic_row.chat, OWNER);
+    assert_eq!(offset(&fixture).await?, Some(94));
+    Ok(())
+}

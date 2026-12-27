@@ -96,6 +96,7 @@ use crate::{
 };
 
 mod dlr;
+mod ingest;
 mod outbound;
 mod telegram;
 
