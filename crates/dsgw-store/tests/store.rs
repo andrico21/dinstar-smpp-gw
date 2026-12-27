@@ -3450,3 +3450,227 @@ async fn read_meta_i64(handle: &StoreHandle, key: &str) -> Result<Option<i64>, S
     .map_err(|error| StoreError::Writer(error.to_string()))?;
     value
 }
+
+/// Pins that an `Unknown` row keeps its text until `unknown_body_ttl_secs`
+/// passes, then becomes `Expired` with the text gone, the Retry CAS refused
+/// and the row removed by a later sweep.
+#[tokio::test]
+async fn unknown_becomes_expired_after_its_time() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Unknown);
+    record.final_at = Some(Timestamp::now());
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    let policy = SweepPolicy::default();
+
+    // + 6 days: unchanged, the text is there.
+    let early =
+        Timestamp::now() + jiff::SignedDuration::from_secs(6_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: early,
+            policy: policy.clone(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.unknown_expired, 0_u64, "nothing may expire yet");
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Unknown, "the row must stay");
+    assert_eq!(stored.text, FIXTURE_TEXT, "the text must stay");
+
+    // + 8 days: Expired, the text gone, the Retry CAS refused.
+    let late = Timestamp::now() + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: policy.clone(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.unknown_expired, 1_u64, "one row must expire");
+    assert_eq!(report.outbound_deleted, 0_u64, "no row may be removed");
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Expired, "the row must expire");
+    assert_eq!(stored.text, "", "the text must be gone");
+    let retry = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: id,
+                user: 7_i64,
+                now: Timestamp::now(),
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            retry,
+            CommandResult::IngestUpdate(IngestOutcome::RetryRefused)
+        ),
+        "the Retry must be refused: {retry:?}"
+    );
+
+    // + 16 days: the row is removed.
+    let removed_at =
+        Timestamp::now() + jiff::SignedDuration::from_secs(16_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: removed_at,
+            policy,
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.outbound_deleted, 1_u64, "the row must be removed");
+    let stored = read_outbound(&handle, id).await?;
+    assert!(stored.is_none(), "the row must be gone: {stored:?}");
+    Ok(())
+}
+
+/// Pins that a delivered inbound row with the body deleted is removed by the
+/// sweep once `metadata_ttl_secs` passed, and kept before that.
+#[tokio::test]
+async fn metadata_is_deleted_after_its_time() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let id = store_row(&handle, base, b"METADATA").await?;
+    deliver_row(&handle, id, 7_i64, true).await?;
+    let row = read_inbound_row(&handle, id).await?;
+    assert_eq!(row.text, "", "the text must be gone at once");
+    let policy = SweepPolicy::default();
+
+    // + 6 days: the row is there.
+    let early = base + jiff::SignedDuration::from_secs(6_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: early,
+            policy: policy.clone(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.inbound_deleted, 0_u64, "the row must stay");
+    let row = read_inbound_row(&handle, id).await?;
+    assert_eq!(row.state, InboundState::Delivered, "the row must stay");
+
+    // + 8 days: the row is gone.
+    let late = base + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: policy.clone(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.inbound_deleted, 1_u64, "the row must be removed");
+    let db = Arc::clone(handle.db());
+    let gone = tokio::task::spawn_blocking(move || {
+        let txn = db
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_read()?;
+        let table = txn.open_table(INBOUND_TABLE)?;
+        Ok::<_, StoreError>(table.get(id)?.is_none())
+    })
+    .await?;
+    assert!(gone?, "the row must be gone");
+    Ok(())
+}
+
+/// Pins that a used conversation is not swept: `ResolveConversation` writes
+/// `last_activity`, a sweep 29 days later keeps it, 31 days later removes it.
+#[tokio::test]
+async fn activity_keeps_the_conversation() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let resolve = || {
+        handle.send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+    };
+    let first = resolve().await?;
+    let CommandResult::Conversation(first) = first else {
+        panic!("expected a conversation, got {first:?}");
+    };
+    let created = first.last_activity;
+    let second = resolve().await?;
+    let CommandResult::Conversation(second) = second else {
+        panic!("expected a conversation, got {second:?}");
+    };
+    assert!(
+        second.last_activity > created,
+        "the activity must move: {} then {}",
+        created.as_second(),
+        second.last_activity.as_second()
+    );
+    assert_eq!(second.owner, 7_i64, "the owner must be unchanged");
+
+    // + 29 days: the conversation is kept.
+    let kept_at =
+        second.last_activity + jiff::SignedDuration::from_secs(29_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: kept_at,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.conversations_deleted, 0_u64, "the row must stay");
+    let lookup = handle
+        .send(StoreCommand::LookupConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+        })
+        .await?;
+    let CommandResult::Lookup(found) = lookup else {
+        panic!("expected a lookup, got {lookup:?}");
+    };
+    assert!(found.is_some(), "the conversation must be found");
+
+    // + 31 days: the conversation is removed.
+    let gone_at =
+        second.last_activity + jiff::SignedDuration::from_secs(31_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: gone_at,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.conversations_deleted, 1_u64,
+        "the row must be removed"
+    );
+    let lookup = handle
+        .send(StoreCommand::LookupConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+        })
+        .await?;
+    let CommandResult::Lookup(found) = lookup else {
+        panic!("expected a lookup, got {lookup:?}");
+    };
+    assert!(found.is_none(), "the conversation must be gone: {found:?}");
+    Ok(())
+}

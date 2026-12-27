@@ -297,7 +297,12 @@ impl StoreWriter {
             Some(existing) if existing.owner != request.record.user => {
                 return Ok(IngestOutcome::OwnerMismatch);
             }
-            Some(_) => {}
+            Some(existing) => {
+                let mut active = existing;
+                active.last_activity = jiff::Timestamp::now();
+                let sealed = seal(self, "conversations", &conv_blind, &active)?;
+                drop(conversations.insert(conv_blind.as_slice(), sealed.as_slice())?);
+            }
             None => {
                 let record = ConversationRecord {
                     schema: SCHEMA_VERSION,
@@ -1123,7 +1128,11 @@ impl StoreWriter {
         if let Some(existing) =
             read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?
         {
-            return Ok(CommandResult::Conversation(existing));
+            let mut active = existing;
+            active.last_activity = jiff::Timestamp::now();
+            let sealed = seal(self, "conversations", &blind, &active)?;
+            drop(conversations.insert(blind.as_slice(), sealed.as_slice())?);
+            return Ok(CommandResult::Conversation(active));
         }
         let record = ConversationRecord {
             schema: SCHEMA_VERSION,
@@ -1705,9 +1714,7 @@ impl StoreWriter {
         drop(pending_dlr);
 
         let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
-        let quarantine_cutoff = now_secs.saturating_sub(i64::from(
-            policy.quarantine_ttl_days.saturating_mul(86_400_u32),
-        ));
+        let quarantine_cutoff = cutoff(now_secs, policy.quarantine_ttl_secs);
         let quarantine_keys: Vec<Uuid> = quarantine
             .range(..)
             .map_err(StoreError::from)?
@@ -1752,7 +1759,7 @@ impl StoreWriter {
         let mut history = txn.open_table(HISTORY_TABLE)?;
         let mut history_keys: Vec<Uuid> = Vec::new();
         for rule in &policy.history {
-            let cutoff =
+            let history_cutoff =
                 now_secs.saturating_sub(i64::from(rule.keep_days.saturating_mul(86_400_u32)));
             history_keys.extend(
                 history
@@ -1763,7 +1770,7 @@ impl StoreWriter {
                         let record: crate::records::HistoryRecord =
                             open_record(self, "history", key.value().as_ref(), value.value())
                                 .ok()?;
-                        (record.created_at.as_second() < cutoff
+                        (record.created_at.as_second() < history_cutoff
                             && (rule.line.is_empty() || rule.line == record.line)
                             && (rule.numbers.is_empty() || rule.numbers.contains(&record.remote)))
                         .then(|| uuid_from_slice(key.value().as_ref()))
@@ -1782,15 +1789,9 @@ impl StoreWriter {
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
 
-        let metadata_cutoff = now_secs.saturating_sub(i64::from(
-            policy.metadata_ttl_days.saturating_mul(86_400_u32),
-        ));
-        let unknown_cutoff = now_secs.saturating_sub(i64::from(
-            policy.unknown_body_ttl_days.saturating_mul(86_400_u32),
-        ));
-        let conversation_cutoff = now_secs.saturating_sub(i64::from(
-            policy.conversation_ttl_days.saturating_mul(86_400_u32),
-        ));
+        let metadata_cutoff = cutoff(now_secs, policy.metadata_ttl_secs);
+        let unknown_cutoff = cutoff(now_secs, policy.unknown_body_ttl_secs);
+        let conversation_cutoff = cutoff(now_secs, policy.conversation_ttl_secs);
 
         let inbound_keys: Vec<Uuid> = inbound
             .range(..)
@@ -1811,27 +1812,44 @@ impl StoreWriter {
         report.inbound_deleted =
             u64::try_from(inbound_keys.len()).unwrap_or_else(|_| unreachable!());
 
-        let outbound_keys: Vec<Uuid> = outbound
+        let outbound_rows: Vec<(Uuid, OutboundRecord)> = outbound
             .range(..)
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
                 let record: OutboundRecord =
                     open_record(self, "outbound", key.value().as_ref(), value.value()).ok()?;
-                let cutoff = if record.state == OutboundState::Unknown {
-                    unknown_cutoff
-                } else {
-                    metadata_cutoff
-                };
-                record
-                    .final_at
-                    .is_some_and(|final_at| final_at.as_second() < cutoff)
-                    .then(|| uuid_from_slice(key.value().as_ref()))
+                Some((uuid_from_slice(key.value().as_ref()), record))
             })
             .collect();
+        let mut unknown_expired = 0_u64;
+        let mut outbound_keys: Vec<Uuid> = Vec::new();
+        for (id, record) in &outbound_rows {
+            let Some(final_at) = record.final_at else {
+                continue;
+            };
+            if record.state == OutboundState::Unknown && final_at.as_second() < unknown_cutoff {
+                let mut expired = record.clone();
+                expired.state = OutboundState::Expired;
+                finish_outbound(&mut expired, now);
+                let sealed = seal(self, "outbound", id.as_bytes(), &expired)?;
+                drop(outbound.insert(*id, sealed.as_slice())?);
+                unknown_expired = unknown_expired.saturating_add(1_u64);
+                continue;
+            }
+            let row_cutoff = if record.state == OutboundState::Unknown {
+                unknown_cutoff
+            } else {
+                metadata_cutoff
+            };
+            if final_at.as_second() < row_cutoff {
+                outbound_keys.push(*id);
+            }
+        }
         for key in &outbound_keys {
             drop(outbound.remove(*key)?);
         }
+        report.unknown_expired = unknown_expired;
         report.outbound_deleted =
             u64::try_from(outbound_keys.len()).unwrap_or_else(|_| unreachable!());
 
@@ -1864,6 +1882,11 @@ fn finish_outbound(record: &mut OutboundRecord, now: jiff::Timestamp) {
     if record.state.is_final() {
         record.text.clear();
     }
+}
+
+/// The sweep cutoff: the seconds before `now_secs` that a TTL allows.
+fn cutoff(now_secs: i64, ttl_secs: u64) -> i64 {
+    now_secs.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX))
 }
 
 /// Seals `value` (postcard-encoded) under the active kid with the

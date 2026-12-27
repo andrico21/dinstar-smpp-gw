@@ -3649,15 +3649,21 @@ fn ucs2_text_decodes() {
 #[test]
 fn default_sweep_policy_builds() {
     let policy = dsgw_store::default_sweep_policy();
-    assert_eq!(policy.unknown_body_ttl_days, 7, "unknown_body_ttl mismatch");
-    assert_eq!(policy.metadata_ttl_days, 7, "metadata_ttl mismatch");
     assert_eq!(
-        policy.conversation_ttl_days, 30,
+        policy.unknown_body_ttl_secs, 604_800,
+        "unknown_body_ttl mismatch"
+    );
+    assert_eq!(policy.metadata_ttl_secs, 604_800, "metadata_ttl mismatch");
+    assert_eq!(
+        policy.conversation_ttl_secs, 2_592_000,
         "conversation_ttl mismatch"
     );
     assert_eq!(policy.dedup_ttl_secs, 600, "dedup_ttl mismatch");
     assert_eq!(policy.pending_dlr_ttl_secs, 3600, "pending_dlr mismatch");
-    assert_eq!(policy.quarantine_ttl_days, 7, "quarantine_ttl mismatch");
+    assert_eq!(
+        policy.quarantine_ttl_secs, 604_800,
+        "quarantine_ttl mismatch"
+    );
     assert_eq!(policy.rate_counter_ttl_days, 2, "rate_counter mismatch");
     assert!(policy.history.is_empty(), "history must be empty");
 }

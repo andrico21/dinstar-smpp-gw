@@ -386,18 +386,18 @@ pub struct HistoryPolicy {
 /// The sweep policy (§R8.7).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SweepPolicy {
-    /// The unknown body TTL in days.
-    pub unknown_body_ttl_days: u32,
-    /// The metadata TTL in days.
-    pub metadata_ttl_days: u32,
-    /// The conversation TTL in days.
-    pub conversation_ttl_days: u32,
+    /// The unknown body TTL in seconds.
+    pub unknown_body_ttl_secs: u64,
+    /// The metadata TTL in seconds.
+    pub metadata_ttl_secs: u64,
+    /// The conversation TTL in seconds.
+    pub conversation_ttl_secs: u64,
     /// The dedup TTL in seconds.
     pub dedup_ttl_secs: u64,
     /// The pending DLR TTL in seconds.
     pub pending_dlr_ttl_secs: u64,
-    /// The quarantine TTL in days.
-    pub quarantine_ttl_days: u32,
+    /// The quarantine TTL in seconds.
+    pub quarantine_ttl_secs: u64,
     /// The rate counter TTL in days.
     pub rate_counter_ttl_days: u32,
     /// The history rules.
@@ -407,12 +407,12 @@ pub struct SweepPolicy {
 impl Default for SweepPolicy {
     fn default() -> Self {
         Self {
-            unknown_body_ttl_days: 7_u32,
-            metadata_ttl_days: 7_u32,
-            conversation_ttl_days: 30_u32,
+            unknown_body_ttl_secs: 604_800_u64,
+            metadata_ttl_secs: 604_800_u64,
+            conversation_ttl_secs: 2_592_000_u64,
             dedup_ttl_secs: 600_u64,
             pending_dlr_ttl_secs: 3600_u64,
-            quarantine_ttl_days: 7_u32,
+            quarantine_ttl_secs: 604_800_u64,
             rate_counter_ttl_days: 2_u32,
             history: Vec::new(),
         }
@@ -426,6 +426,8 @@ pub struct SweepReport {
     pub inbound_deleted: u64,
     /// The number of outbound rows deleted.
     pub outbound_deleted: u64,
+    /// The number of unknown outbound rows turned Expired.
+    pub unknown_expired: u64,
     /// The number of conversations deleted.
     pub conversations_deleted: u64,
     /// The number of dedup rows deleted.

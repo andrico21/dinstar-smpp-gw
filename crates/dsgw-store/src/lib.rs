@@ -81,10 +81,6 @@
     reason = "writer commands carry their full parameter set"
 )]
 #![expect(
-    clippy::struct_field_names,
-    reason = "the sweep report counts one class per field"
-)]
-#![expect(
     clippy::needless_pass_by_value,
     reason = "owned command payloads move into the transaction"
 )]
