@@ -25,8 +25,9 @@ mod tests {
     use serde_json::json;
 
     use super::support::{
-        ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_LONG, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS,
-        World, callback_update, check_log, command_update, find, logs, receipt_text, reply_update,
+        ANNA, BORIS, FORUM, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_LONG, OUT_ONE, OUT_TWO, OWNER,
+        STORAGE_KEYS, World, add_work_line, callback_update, check_log, command_update, find, logs,
+        receipt_text, reply_update, request_chat_id,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -39,6 +40,7 @@ mod tests {
     async fn inbound_unicode_sms_reaches_the_owner_once() -> Result<(), Box<dyn Error>> {
         let world = World::new(|config| {
             config.gateway.interface_version = InterfaceVersion::V34;
+            Ok(())
         })
         .await?;
         let daemon = world.start().await?;
@@ -138,7 +140,7 @@ mod tests {
     /// is in the log and no fixture value leaked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outbound_sms_is_submitted_and_audited() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         let update = json!({
             "update_id": 1_i64,
@@ -168,7 +170,7 @@ mod tests {
     /// (and last) submit only after the later update with `OUT_TWO`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_same_update_twice_sends_one_sms() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         let update = command_update(700, OWNER, &format!("/sms {BORIS} {OUT_ONE}"));
         world.api().push_sticky_update(update.clone());
@@ -200,7 +202,7 @@ mod tests {
     /// are exactly the UTF-16BE octets of `OUT_LONG`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_long_reply_goes_out_in_two_parts() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.sms(ANNA, LINE_A, IN_ONE)?;
         let _inbound = world.wait_text(OWNER, IN_ONE).await?;
@@ -265,7 +267,7 @@ mod tests {
     /// receipt for "e2e-2" brings U+1F44C.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipts_of_all_parts_change_the_reaction() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.sms(ANNA, LINE_A, IN_ONE)?;
         let _inbound = world.wait_text(OWNER, IN_ONE).await?;
@@ -312,7 +314,7 @@ mod tests {
     /// same text, and the later inbound SMS proves no further request.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn telegram_429_delays_but_does_not_double() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.api().script_sequence(
             "sendMessage",
@@ -369,7 +371,7 @@ mod tests {
     /// update proves the first SMS was submitted exactly once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_answer_is_unknown_and_not_sent_again() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.smsc().queue_submit_answer(SubmitAnswer::Drop);
         world.api().push_sticky_update(command_update(
@@ -432,7 +434,7 @@ mod tests {
     /// `OUT_ONE` stays single over both runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_during_a_submit_is_never_sent_again() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.smsc().queue_submit_answer(SubmitAnswer::Hold);
         world.api().push_sticky_update(command_update(
@@ -481,7 +483,7 @@ mod tests {
     /// submit and the second press sends nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retry_after_a_restart_sends_once() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let first = world.start().await?;
         world.smsc().queue_submit_answer(SubmitAnswer::Drop);
         world.api().push_sticky_update(command_update(
@@ -560,7 +562,7 @@ mod tests {
     /// to `ANNA` records exactly `ANNA`'s digits and `IN_ONE` as text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_submit_destination_is_the_requested_number() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         world.api().push_sticky_update(command_update(
             820,
@@ -578,16 +580,63 @@ mod tests {
         Ok(())
     }
 
+    /// Pins that two lines and two users never cross.
+    ///
+    /// The SMS to line A reaches the owner chat, the SMS to line B
+    /// reaches the forum of the second user, and every `sendMessage` of
+    /// the world carries the text and the chat of its own line, exactly
+    /// once each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_lines_two_users_never_cross() -> Result<(), Box<dyn Error>> {
+        let world = World::new(add_work_line).await?;
+        let daemon = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        world.sms(BORIS, LINE_B, IN_TWO)?;
+        let _personal = world.wait_text(OWNER, IN_ONE).await?;
+        let work = world.wait_text(FORUM, IN_TWO).await?;
+        assert!(
+            work.body.get("message_thread_id").is_some(),
+            "the forum delivery carries no message_thread_id: {:?}",
+            work.body
+        );
+        let mut owner_count = 0_usize;
+        let mut forum_count = 0_usize;
+        for request in world.api().requests() {
+            if request.method != "sendMessage" {
+                continue;
+            }
+            let text = request
+                .body
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("a sendMessage carries no text")?;
+            let chat = request_chat_id(&request).ok_or("a sendMessage carries no chat id")?;
+            if text.contains(IN_ONE) {
+                assert_eq!(chat, OWNER, "the chat of the IN_ONE text: {chat}");
+                owner_count += 1;
+            }
+            if text.contains(IN_TWO) {
+                assert_eq!(chat, FORUM, "the chat of the IN_TWO text: {chat}");
+                forum_count += 1;
+            }
+        }
+        assert_eq!(owner_count, 1, "the IN_ONE texts sent to the owner");
+        assert_eq!(forum_count, 1, "the IN_TWO texts sent to the forum");
+        daemon.stop().await?;
+        world.audit(false)?;
+        Ok(())
+    }
+
     /// Pins that the audit of a world reads only the data dir of that
     /// world: a fixture value written into the data dir of one world
     /// leaks into its own audit and not into the audit of the other.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audit_ignores_the_data_dir_of_another_world() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         daemon.stop().await?;
         fs::write(world.config().instance.data_dir.join("foreign.txt"), IN_TWO)?;
-        let second = World::new(|_config| {}).await?;
+        let second = World::new(|_config| Ok(())).await?;
         let second_daemon = second.start().await?;
         second_daemon.stop().await?;
         assert_eq!(
@@ -611,7 +660,7 @@ mod tests {
     /// "the data dir has no file" instead of the raw OS error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audit_reports_a_missing_data_dir() -> Result<(), Box<dyn Error>> {
-        let world = World::new(|_config| {}).await?;
+        let world = World::new(|_config| Ok(())).await?;
         let daemon = world.start().await?;
         daemon.stop().await?;
         fs::remove_dir_all(world.config().instance.data_dir.clone())?;

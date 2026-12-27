@@ -16,7 +16,7 @@ use std::{
 
 use bytes::Bytes;
 use dinstar_smpp_gw::{ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon};
-use dsgw_core::{Config, InterfaceVersion, ValidConfig, validate};
+use dsgw_core::{ChatMode, Config, InboundLineResolution, InterfaceVersion, ValidConfig, validate};
 use dsgw_observe::{LogFormat, LoggingConfig, build_logging};
 use dsgw_smpp_codec::{
     Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus, MessageFields,
@@ -59,6 +59,18 @@ pub(crate) const BORIS: &str = "+79997654321";
 /// The owner Telegram user id.
 pub(crate) const OWNER: i64 = 111_111_111;
 
+/// The MSISDN of line B.
+pub(crate) const LINE_B: &str = "+79990000002";
+
+/// The owner of line B.
+pub(crate) const SECOND: i64 = 222_222_222;
+
+/// The forum of line B.
+pub(crate) const FORUM: i64 = -1_001_234_567_890;
+
+/// The id of the bot (`getMe` of the fake).
+const BOT_ID: i64 = 42;
+
 /// The first inbound fixture text.
 pub(crate) const IN_ONE: &str = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{438}\u{437} \u{41a}\u{430}\u{437}\u{430}\u{43d}\u{438}, \u{44d}\u{442}\u{43e} \u{43f}\u{435}\u{440}\u{432}\u{43e}\u{435} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435} \u{1f642}";
 
@@ -72,7 +84,12 @@ pub(crate) const OUT_ONE: &str = "\u{41e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{
 pub(crate) const OUT_TWO: &str = "\u{412}\u{442}\u{43e}\u{440}\u{43e}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442}: \u{43a}\u{43b}\u{44e}\u{447}\u{438} \u{43b}\u{435}\u{436}\u{430}\u{442} \u{443} \u{441}\u{43e}\u{441}\u{435}\u{434}\u{430}";
 
 /// The numbers the audit looks for: the name of the constant and its value.
-const ALL_NUMBERS: [(&str, &str); 3] = [("LINE_A", LINE_A), ("ANNA", ANNA), ("BORIS", BORIS)];
+const ALL_NUMBERS: [(&str, &str); 4] = [
+    ("LINE_A", LINE_A),
+    ("ANNA", ANNA),
+    ("BORIS", BORIS),
+    ("LINE_B", LINE_B),
+];
 
 /// An outbound fixture text of 100 characters (two parts).
 pub(crate) const OUT_LONG: &str = "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{44b}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{432}\u{441}\u{442}\u{440}\u{435}\u{447}\u{430}\u{435}\u{43c}\u{441}\u{44f} \u{437}\u{430}\u{432}\u{442}\u{440}\u{430} \u{443} \u{433}\u{43b}\u{430}\u{432}\u{43d}\u{43e}\u{433}\u{43e} \u{432}\u{445}\u{43e}\u{434}\u{430}, \u{432}\u{43e}\u{437}\u{44c}\u{43c}\u{438} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b} \u{438} \u{43d}\u{435} \u{437}\u{430}\u{431}\u{443}\u{434}\u{44c} \u{437}\u{430}\u{440}\u{44f}\u{434}\u{43a}\u{443} \u{43e}";
@@ -246,16 +263,19 @@ impl World {
     ///
     /// # Errors
     ///
-    /// Propagates the fake spawns, the I/O and the validation errors.
+    /// Propagates the fake spawns, the I/O, the validation and the
+    /// `change` errors.
     pub(crate) async fn new<F>(change: F) -> Result<Self, Box<dyn Error>>
     where
-        F: FnOnce(&mut ValidConfig),
+        F: FnOnce(&mut ValidConfig) -> Result<(), Box<dyn Error>>,
     {
         let log_offset = logs().bytes().len();
         let dir = TempDir::new()?;
         let smsc = SmscServer::spawn().await?;
         let api = FakeBotApi::spawn().await?;
         api.private_fixture(OWNER);
+        api.private_fixture(SECOND);
+        api.forum_fixture(FORUM, BOT_ID, SECOND);
         let smsc_addr = smsc.addr();
         let mut config = base_config(&dir)?;
         config.gateway.host = "127.0.0.1".to_owned();
@@ -268,7 +288,7 @@ impl World {
         config.gateway.shutdown_grace = "1s".parse()?;
         config.telegram.poll_timeout = "0s".parse()?;
         config.telegram.api_base_url = api.base_url();
-        change(&mut config);
+        change(&mut config)?;
         Ok(Self {
             dir,
             log_offset,
@@ -579,7 +599,7 @@ pub(crate) fn receipt_text(message_id: &str, stat: &str) -> Vec<u8> {
 }
 
 /// The chat id of a recorded request (`chat` object or `chat_id` field).
-fn request_chat_id(request: &RecordedRequest) -> Option<i64> {
+pub(crate) fn request_chat_id(request: &RecordedRequest) -> Option<i64> {
     request
         .body
         .get("chat")
@@ -790,4 +810,31 @@ fn base_config(dir: &TempDir) -> Result<ValidConfig, Box<dyn Error>> {
     line.msisdn = Some(LINE_A.to_owned());
     valid.display_time_zone = "UTC".to_owned();
     Ok(valid)
+}
+
+/// Adds line B ("work", port 1, owner SECOND, forum FORUM) to a config.
+///
+/// # Errors
+/// When the example config has no line, user or destination to copy.
+pub(crate) fn add_work_line(config: &mut ValidConfig) -> Result<(), Box<dyn Error>> {
+    config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    let mut line = config.lines.first().ok_or("no line")?.clone();
+    line.id = "work".parse()?;
+    line.port = "1".parse()?;
+    line.label = "Work SIM".to_owned();
+    line.msisdn = Some(LINE_B.to_owned());
+    line.owner = "222222222".parse()?;
+    config.lines.push(line);
+    let mut user = config.users.first().ok_or("no user")?.clone();
+    user.id = SECOND.to_string().parse()?;
+    user.name = "second".to_owned();
+    user.lines = vec!["work".parse()?];
+    config.users.push(user);
+    let mut destination = config.destinations.first().ok_or("no destination")?.clone();
+    destination.user = SECOND.to_string().parse()?;
+    destination.line = "work".parse()?;
+    destination.chat_id = FORUM;
+    destination.mode = ChatMode::Forum;
+    config.destinations.push(destination);
+    Ok(())
 }
