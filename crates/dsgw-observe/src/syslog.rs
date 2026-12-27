@@ -100,6 +100,12 @@ pub const RFC5424_BOM: u32 = 0xFEFF_u32;
 /// The whole cancel flush of the queued frames (plan §R11.2).
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1_u64);
 
+/// The TCP connect and TLS handshake timeout (plan §R11.2).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10_u64);
+
+/// The write timeout of one syslog frame (plan §R11.2).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10_u64);
+
 /// The syslog facility (RFC 5424 section 6.2.1; `logging.syslog.facility`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -582,10 +588,35 @@ where
             let framed: Vec<u8> = octet_counting_frame(&queued);
             stream.write_all(&framed).await?;
         }
+        stream.flush().await?;
         Ok(())
     })
     .await
     .unwrap_or(Ok(()));
+}
+
+/// Opens the UDP socket of the sender: resolves `address` first and binds
+/// the matching family, so a host name works like an IP literal.
+///
+/// # Errors
+///
+/// The lookup, bind or connect failure, or an empty resolution.
+async fn open_udp(address: &str) -> Result<UdpSocket, IoError> {
+    let resolved: Vec<SocketAddr> = lookup_host(address).await?.collect();
+    let Some(target) = resolved.first() else {
+        return Err(IoError::new(
+            IoErrorKind::NotFound,
+            "syslog address resolved to nothing",
+        ));
+    };
+    let local: &str = if target.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket: UdpSocket = UdpSocket::bind(local).await?;
+    socket.connect(*target).await?;
+    Ok(socket)
 }
 
 /// The UDP sender: one datagram per message (RFC 5426 section 3.2).
@@ -597,28 +628,14 @@ async fn run_udp(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Ended {
-    let resolved: Vec<SocketAddr> = match lookup_host(address).await {
-        Ok(resolved) => resolved.collect(),
-        Err(error) => return lost(&error, false),
+    let socket = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ended::Cancelled,
+        ready = open_udp(address) => match ready {
+            Ok(socket) => socket,
+            Err(error) => return lost(&error, false),
+        },
     };
-    let Some(target) = resolved.first() else {
-        return lost(
-            &IoError::new(IoErrorKind::NotFound, "syslog address resolved to nothing"),
-            false,
-        );
-    };
-    let local: &str = if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let socket: UdpSocket = match UdpSocket::bind(local).await {
-        Ok(bound) => bound,
-        Err(error) => return lost(&error, false),
-    };
-    if let Err(error) = socket.connect(*target).await {
-        return lost(&error, false);
-    }
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
@@ -652,9 +669,13 @@ async fn run_tcp(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Ended {
-    let stream: TcpStream = match connect_stream(address).await {
-        Ok(connected) => connected,
-        Err(error) => return lost(&error, false),
+    let stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ended::Cancelled,
+        ready = connect_stream(address) => match ready {
+            Ok(stream) => stream,
+            Err(error) => return lost(&error, false),
+        },
     };
     forward(stream, rx, cancel).await
 }
@@ -670,34 +691,56 @@ async fn run_tls(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     cancel: &CancellationToken,
 ) -> Ended {
+    let stream = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ended::Cancelled,
+        ready = open_tls(address, tls, server_name) => match ready {
+            Ok(stream) => stream,
+            Err(error) => return lost(&error, false),
+        },
+    };
+    forward(stream, rx, cancel).await
+}
+
+/// Opens the TLS connection of the sender: connects to `address`, checks the
+/// certificate against `server_name` (else the host part of `address`) and
+/// runs the handshake under [`CONNECT_TIMEOUT`].
+///
+/// # Errors
+///
+/// The connect, name or handshake failure, or a [`IoErrorKind::TimedOut`]
+/// after 10 s.
+async fn open_tls(
+    address: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+    server_name: Option<&str>,
+) -> Result<ClientTlsStream<TcpStream>, IoError> {
     let Some(config) = tls else {
-        return lost(
-            &IoError::other("syslog TLS transport without a client config"),
-            false,
-        );
+        return Err(IoError::other(
+            "syslog TLS transport without a client config",
+        ));
     };
-    let stream: TcpStream = match connect_stream(address).await {
-        Ok(connected) => connected,
-        Err(error) => return lost(&error, false),
-    };
+    let stream: TcpStream = connect_stream(address).await?;
     let checked: ServerName<'static> = match tls_server_name(address, server_name) {
         Some(name) => name,
         None => {
-            return lost(
-                &IoError::new(
-                    IoErrorKind::InvalidInput,
-                    "syslog TLS server name is not a valid name",
-                ),
-                false,
-            );
+            return Err(IoError::new(
+                IoErrorKind::InvalidInput,
+                "syslog TLS server name is not a valid name",
+            ));
         }
     };
     let connector: TlsConnector = TlsConnector::from(Arc::clone(config));
-    let tls_stream: ClientTlsStream<TcpStream> = match connector.connect(checked, stream).await {
-        Ok(handshaken) => handshaken,
-        Err(error) => return lost(&error, false),
-    };
-    forward(tls_stream, rx, cancel).await
+    let tls_stream: ClientTlsStream<TcpStream> =
+        timeout(CONNECT_TIMEOUT, connector.connect(checked, stream))
+            .await
+            .map_err(|_elapsed| {
+                IoError::new(
+                    IoErrorKind::TimedOut,
+                    "syslog TLS handshake timed out after 10 s",
+                )
+            })??;
+    Ok(tls_stream)
 }
 
 /// Connects to `address` (`host:port`, a name or an IP) with a 10 s timeout;
@@ -707,7 +750,7 @@ async fn run_tls(
 ///
 /// The connect failure, or a [`IoErrorKind::TimedOut`] after 10 s.
 async fn connect_stream(address: &str) -> Result<TcpStream, IoError> {
-    timeout(Duration::from_secs(10_u64), TcpStream::connect(address))
+    timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
         .map_err(|_elapsed| {
             IoError::new(IoErrorKind::TimedOut, "syslog connect timed out after 10 s")
@@ -722,6 +765,26 @@ fn tls_server_name(address: &str, server_name: Option<&str>) -> Option<ServerNam
         host.trim_start_matches('[').trim_end_matches(']')
     });
     ServerName::try_from(name.to_owned()).ok()
+}
+
+/// Writes one frame with octet counting and flushes it, under
+/// [`WRITE_TIMEOUT`]: tokio-rustls may keep bytes in its own buffer until
+/// the flush.
+///
+/// # Errors
+///
+/// The write or flush failure, or a [`IoErrorKind::TimedOut`] after 10 s.
+async fn write_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), IoError>
+where
+    S: AsyncWrite + Unpin,
+{
+    timeout(WRITE_TIMEOUT, async {
+        stream.write_all(&octet_counting_frame(frame)).await?;
+        stream.flush().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_elapsed| IoError::new(IoErrorKind::TimedOut, "syslog write timed out after 10 s"))?
 }
 
 /// Forwards frames from `rx` to the stream with octet counting, until the
@@ -761,9 +824,12 @@ where
             },
             frame = rx.recv() => match frame {
                 Some(queued) => {
-                    let framed: Vec<u8> = octet_counting_frame(&queued);
-                    if stream.write_all(&framed).await.is_err() {
-                        return Ended::Lost { connected: true };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Ended::Cancelled,
+                        written = write_frame(&mut stream, &queued) => {
+                            if let Err(error) = written { return lost(&error, true); }
+                        }
                     }
                 }
                 None => return Ended::Closed,

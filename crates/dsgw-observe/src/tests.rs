@@ -1040,6 +1040,16 @@ async fn tls_sender_checks_server_name_against_the_certificate() -> Result<(), B
         .map_err(|error| IoError::other(format!("handshake timed out: {error}")))??
         .map_err(|error| IoError::other(error.to_string()))?;
     assert!(sender.try_send(b"tls-by-name".to_vec()), "send failed");
+    // The sender is inside the forward loop once it holds a frame: only
+    // then can a cancel reach the write phase (the connect phase ends on
+    // cancel before the handshake).
+    let mut passes: u32 = 0_u32;
+    while passes < 64_u32 {
+        tokio::task::yield_now().await;
+        passes = passes
+            .checked_add(1_u32)
+            .ok_or("the pass counter overflowed")?;
+    }
     cancel.cancel();
 
     let received: Vec<u8> = tokio::time::timeout(Duration::from_secs(10_u64), frame_rx)
@@ -1136,9 +1146,21 @@ async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
         tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
             .await
             .map_err(|error| IoError::other(format!("accept timed out: {error}")))??;
+    // The sender is connected and forwarding: only now can a cancel reach
+    // the forward loop (the connect phase ends on cancel before connecting).
     assert!(sender.try_send(b"one".to_vec()), "first send failed");
     assert!(sender.try_send(b"two".to_vec()), "second send failed");
     assert!(sender.try_send(b"three".to_vec()), "third send failed");
+    // The sender is inside the forward loop once it holds a frame: only
+    // then can a cancel reach the write phase (the connect phase ends on
+    // cancel before connecting).
+    let mut passes: u32 = 0_u32;
+    while passes < 64_u32 {
+        tokio::task::yield_now().await;
+        passes = passes
+            .checked_add(1_u32)
+            .ok_or("the pass counter overflowed")?;
+    }
     cancel.cancel();
 
     let mut expected: Vec<u8> = Vec::new();
@@ -1154,6 +1176,107 @@ async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
     tokio::time::timeout(Duration::from_secs(10_u64), task)
         .await
         .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    Ok(())
+}
+
+/// Pins that a cancel ends the task while the peer accepts the TCP
+/// connection and reads the `ClientHello` but never answers the TLS handshake:
+/// the task ends within 5 s of the cancel.
+#[tokio::test]
+async fn cancel_ends_a_silent_tls_handshake() -> Result<(), Box<dyn Error>> {
+    let ca: TestCa = TestCa::generate();
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let address: String = listener.local_addr()?.to_string();
+    let (accept_tx, accept_rx) = oneshot::channel::<std::io::Result<TcpStream>>();
+    let accept_task: tokio::task::JoinHandle<()> = tokio::spawn(async move {
+        let result: std::io::Result<TcpStream> = async {
+            let (mut stream, _addr) = listener.accept().await?;
+            let mut first: [u8; 1] = [0_u8; 1];
+            let _read: usize = stream.read_exact(&mut first).await?;
+            Ok(stream)
+        }
+        .await;
+        accept_tx
+            .send(result)
+            .unwrap_or_else(|error| panic!("accept send failed: {error:?}"));
+    });
+
+    let mut policy: TlsPolicy = TlsPolicy::new();
+    policy.roots = Roots::File(ca.ca_pem_file());
+    let observer: Arc<dyn KxObserver> = RecordingObserver::new();
+    let client_config: Arc<rustls::ClientConfig> = client_config(&policy, "syslog", observer)?;
+
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tls,
+        address,
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::new();
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> =
+        spawn_sender(config, Some(client_config), rx, cancel.clone());
+
+    // The sender is inside the handshake once the ClientHello arrived.
+    tokio::time::timeout(Duration::from_secs(10_u64), accept_task)
+        .await
+        .map_err(|error| IoError::other(format!("accept task timed out: {error}")))?
+        .map_err(|error| IoError::other(error.to_string()))?;
+    let silent: TcpStream = tokio::time::timeout(Duration::from_secs(10_u64), accept_rx)
+        .await
+        .map_err(|error| IoError::other(format!("accept receive timed out: {error}")))?
+        .map_err(|error| IoError::other(format!("accept send failed: {error}")))?
+        .map_err(|error| IoError::other(error.to_string()))?;
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    drop(silent);
+    Ok(())
+}
+
+/// Pins that a cancel ends the task while a frame write is blocked.
+///
+/// The peer reads one byte of the first frame and never reads again, the
+/// sender queues 32 MiB (more than the loopback socket buffers hold), and
+/// the task ends within 5 s of the cancel.
+#[tokio::test]
+async fn cancel_ends_a_blocked_write() -> Result<(), Box<dyn Error>> {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
+    let config: SyslogConfig = SyslogConfig {
+        transport: SyslogTransport::Tcp,
+        address: listener.local_addr()?.to_string(),
+        ..SyslogConfig::default()
+    };
+    let sender: SyslogSender = SyslogSender::with_capacity(64_usize);
+    let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    let cancel: CancellationToken = CancellationToken::new();
+    let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
+
+    let (mut socket, _addr) = tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+        .await
+        .map_err(|error| IoError::other(format!("accept timed out: {error}")))??;
+
+    // Queue the first frame, then let the sender start writing it.
+    let first: Vec<u8> = octet_counting_frame(&vec![b'x'; 0x0010_0000_usize]);
+    assert!(sender.try_send(first), "first send failed");
+    let mut one: [u8; 1] = [0_u8; 1];
+    let _read: usize = socket.read_exact(&mut one).await?;
+
+    // 31 more 1 MiB frames: 32 MiB in total, more than the loopback socket
+    // buffers hold, so the sender blocks on the write.
+    let frame: Vec<u8> = vec![b'x'; 0x0010_0000_usize];
+    for _ in 0_usize..31_usize {
+        let queued: Vec<u8> = octet_counting_frame(&frame);
+        assert!(sender.try_send(queued), "a queued frame was dropped");
+    }
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5_u64), task)
+        .await
+        .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
+    drop(socket);
     Ok(())
 }
 
