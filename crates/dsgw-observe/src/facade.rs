@@ -10,7 +10,7 @@ pub use crate::{
         SubmitLabels, SubmitResult, TelegramLabels, TelegramMethod, TelegramResult,
         command_from_known, command_from_raw,
     },
-    pii::MaskedNumber,
+    pii::{MaskedNumber, NumberHasher, set_number_hasher, set_pii_mode},
     syslog::{
         APP_NAME, DEFAULT_MAX_MESSAGE_LEN, DEFAULT_SYSLOG_CHANNEL_CAPACITY, EventField,
         EventFields, Facility, MAX_MSGID_LEN, RFC5424_BOM, Severity, SyslogConfig, SyslogSender,

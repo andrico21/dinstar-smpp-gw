@@ -3148,11 +3148,11 @@ fn masked_number_masks() {
     assert_eq!(masked, DEST_MASKED, "masked mismatch");
 }
 
-/// `MaskedNumber` masks a short number.
+/// `MaskedNumber` masks a short number: no digit is shown.
 #[test]
 fn masked_number_masks_short() {
     let masked = format!("{:?}", dsgw_observe::MaskedNumber::new("+12"));
-    assert_eq!(masked, "+12", "short number must not be masked");
+    assert_eq!(masked, "+**", "short number must not be masked");
 }
 
 /// `format_rfc5424` renders the header.

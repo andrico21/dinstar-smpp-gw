@@ -550,7 +550,7 @@ fn masked_number_renders() {
     assert_eq!(rendered, "+7********12", "masked number mismatch");
     let short: MaskedNumber<'static> = MaskedNumber::new("+12");
     let short_rendered: String = format!("{:?}", DebugWrapper(&short));
-    assert_eq!(short_rendered, "+12", "short number mismatch");
+    assert_eq!(short_rendered, "+**", "short number mismatch");
 }
 
 /// Every §R11.4 family is registered, incremented once, and rendered with
