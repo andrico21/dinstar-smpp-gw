@@ -335,6 +335,52 @@ mod tests {
         Ok(())
     }
 
+    /// Pins that the reloadable parts of every telegram user are applied to
+    /// the user with the SAME id: with two users and changed values the
+    /// values must land on the right user.
+    ///
+    /// A `!=` in the `find` predicate would swap them and list `telegram`
+    /// as restart-required.
+    #[test]
+    fn merge_applies_telegram_user_parts_by_id() -> Result<(), Box<dyn Error>> {
+        let mut old = base_config()?;
+        let mut second = old.telegram.users.first().ok_or("no tg user")?.clone();
+        second.id = "222222222".parse::<dsgw_core::TgUserId>()?;
+        second.name = "second".to_owned();
+        second.per_minute = 5;
+        old.telegram.users.push(second);
+        let mut new = old.clone();
+        new.telegram
+            .users
+            .first_mut()
+            .ok_or("no tg user")?
+            .per_minute = 9;
+        let (merged, restart) = merge(&old, &new);
+        assert_eq!(merged.telegram.users.len(), 2, "user count");
+        assert_eq!(
+            merged
+                .telegram
+                .users
+                .first()
+                .ok_or("no tg user")?
+                .per_minute,
+            9,
+            "first user per_minute not applied"
+        );
+        assert_eq!(
+            merged
+                .telegram
+                .users
+                .get(1)
+                .ok_or("no second tg user")?
+                .per_minute,
+            5,
+            "second user per_minute not applied"
+        );
+        assert!(restart.is_empty(), "restart list not empty: {restart:?}");
+        Ok(())
+    }
+
     /// Pins that a changed reloadable value AND a changed gateway are both
     /// handled: the value is applied, the gateway is listed.
     #[test]
