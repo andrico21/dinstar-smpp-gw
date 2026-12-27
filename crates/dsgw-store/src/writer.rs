@@ -381,8 +381,8 @@ impl StoreWriter {
             return Ok(CommandResult::Transition(TransitionOutcome::Conflict));
         }
         record.state = to;
-        if to.is_final() {
-            record.final_at = Some(jiff::Timestamp::now());
+        if to.is_final() || to == OutboundState::Unknown {
+            finish_outbound(&mut record, jiff::Timestamp::now());
         }
         if to == OutboundState::Submitted {
             record.submitted_at = Some(jiff::Timestamp::now());
@@ -439,7 +439,7 @@ impl StoreWriter {
         }
         if let Some(_status) = status {
             record.state = OutboundState::Rejected;
-            record.final_at = Some(jiff::Timestamp::now());
+            finish_outbound(&mut record, jiff::Timestamp::now());
         }
         let _ = segment;
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
@@ -729,7 +729,7 @@ impl StoreWriter {
             };
         }
         if record.state.is_final() {
-            record.final_at = Some(jiff::Timestamp::now());
+            finish_outbound(&mut record, jiff::Timestamp::now());
         }
         let sealed = seal(self, "outbound", outbound_id.as_bytes(), &record)?;
         drop(outbound.insert(outbound_id, sealed.as_slice())?);
@@ -849,7 +849,7 @@ impl StoreWriter {
             }
             let mut expired_record = record;
             expired_record.state = OutboundState::NoReport;
-            expired_record.final_at = Some(before);
+            finish_outbound(&mut expired_record, jiff::Timestamp::now());
             let sealed = seal(self, "outbound", id.as_bytes(), &expired_record)?;
             drop(outbound.insert(id, sealed.as_slice())?);
             expired = expired.saturating_add(1_u64);
@@ -1853,6 +1853,16 @@ impl StoreWriter {
             u64::try_from(conversation_keys.len()).unwrap_or_else(|_| unreachable!());
 
         Ok(CommandResult::Sweep(report))
+    }
+}
+
+/// Sets `final_at` and, when the state is final, deletes the text (§R8.7).
+///
+/// `Unknown` keeps the text: Retry needs it.
+fn finish_outbound(record: &mut OutboundRecord, now: jiff::Timestamp) {
+    record.final_at = Some(now);
+    if record.state.is_final() {
+        record.text.clear();
     }
 }
 

@@ -2741,7 +2741,8 @@ async fn intermediate_receipt_is_not_final() -> Result<(), Box<dyn Error>> {
 /// cutoff.
 ///
 /// The old Submitted row becomes `NoReport`, the count is 1 and the new
-/// Submitted, Delivered and Unknown rows are untouched.
+/// Submitted, Delivered and Unknown rows are untouched. The expired row
+/// loses its text and its `final_at` is not earlier than the command start.
 #[tokio::test]
 async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
     let (_data, store) = open_store(&TempDir::new()?)?;
@@ -2769,6 +2770,7 @@ async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
     ] {
         ingest_outbound(&handle, record, chat, tg_message).await?;
     }
+    let before_expire = Timestamp::now();
     let expired = handle
         .send(StoreCommand::ExpireNoReport { before: cutoff })
         .await?;
@@ -2780,7 +2782,13 @@ async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
         .await?
         .unwrap_or_else(|| panic!("outbound row {old_submitted_id} must exist"));
     assert_eq!(stored.state, OutboundState::NoReport);
-    assert_eq!(stored.final_at, Some(cutoff));
+    assert_eq!(stored.text, "");
+    assert!(
+        stored
+            .final_at
+            .is_some_and(|final_at| final_at >= before_expire),
+        "the final_at must not be earlier than the command start"
+    );
     let stored = read_outbound(&handle, new_submitted_id)
         .await?
         .unwrap_or_else(|| panic!("outbound row {new_submitted_id} must exist"));
@@ -2795,6 +2803,159 @@ async fn no_report_after_the_wait() -> Result<(), Box<dyn Error>> {
     assert_eq!(stored.state, OutboundState::Unknown);
     Ok(())
 }
+
+/// Pins that a final `Transition` deletes the text of the row: after
+/// Pending -> Submitting -> Failed the row exists, its text is "" and its
+/// `final_at` is Some.
+#[tokio::test]
+async fn final_transition_deletes_the_text() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(id, OutboundState::Pending),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let failed = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Failed,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            failed,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {failed:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Failed);
+    assert_eq!(stored.text, "");
+    assert!(stored.final_at.is_some());
+    Ok(())
+}
+
+/// Pins that an `Unknown` row keeps its text for the Retry: Submitting ->
+/// Unknown leaves the text unchanged and sets `final_at`; the Retry CAS
+/// then gives state Pending, the unchanged text and `final_at` None.
+#[tokio::test]
+async fn unknown_keeps_the_text_for_retry() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    ingest_outbound(
+        &handle,
+        fixture_outbound(id, OutboundState::Submitting),
+        11_i64,
+        22_i64,
+    )
+    .await?;
+    let unknown = handle
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Unknown,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            unknown,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {unknown:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Unknown);
+    assert_eq!(stored.text, FIXTURE_TEXT);
+    assert!(stored.final_at.is_some());
+    let retry = handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 1_i64,
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: id,
+                user: 7_i64,
+                now: Timestamp::now(),
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await?;
+    assert!(
+        matches!(retry, CommandResult::IngestUpdate(IngestOutcome::Retried)),
+        "got {retry:?}"
+    );
+    let retried = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(retried.state, OutboundState::Pending);
+    assert_eq!(retried.text, FIXTURE_TEXT);
+    assert_eq!(retried.final_at, None);
+    Ok(())
+}
+
+/// Pins that a Delivered receipt deletes the text of the row: after
+/// `ApplyReceipt` -> Delivered the text is "".
+#[tokio::test]
+async fn receipt_makes_final_and_deletes_the_text() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let id = Uuid::now_v7();
+    let mut record = fixture_outbound(id, OutboundState::Submitted);
+    record.message_ids = vec!["a".to_owned()];
+    record.receipts = vec![None];
+    ingest_outbound(&handle, record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "a", ReceiptState::Delivered).await?;
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"a").to_vec(),
+            outbound_id: id,
+            segment: 1_u16,
+            failed_reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            applied,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {applied:?}"
+    );
+    let stored = read_outbound(&handle, id)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {id} must exist"));
+    assert_eq!(stored.state, OutboundState::Delivered);
+    assert_eq!(stored.text, "");
+    assert!(stored.final_at.is_some());
+    Ok(())
+}
+
 /// Pins that `ExpireNoReport` counts from the submit time.
 ///
 /// A row with a very old `pending_since` but a fresh `submitted_at` (set by
@@ -2843,6 +3004,7 @@ async fn no_report_counts_from_the_submit() -> Result<(), Box<dyn Error>> {
     let after_submit = Timestamp::now()
         .checked_add(Duration::from_secs(60_u64))
         .unwrap_or_else(|_| panic!("timestamp plus one minute"));
+    let before_expire = Timestamp::now();
     let expired = handle
         .send(StoreCommand::ExpireNoReport {
             before: after_submit,
@@ -2856,7 +3018,18 @@ async fn no_report_counts_from_the_submit() -> Result<(), Box<dyn Error>> {
         .await?
         .unwrap_or_else(|| panic!("outbound row {id} must exist"));
     assert_eq!(stored.state, OutboundState::NoReport);
-    assert_eq!(stored.final_at, Some(after_submit));
+    assert!(
+        stored
+            .final_at
+            .is_some_and(|final_at| final_at >= before_expire),
+        "the final_at must not be earlier than the command start"
+    );
+    assert!(
+        stored
+            .final_at
+            .is_some_and(|final_at| final_at < after_submit),
+        "the final_at must be the command time, not the `before` cutoff"
+    );
     Ok(())
 }
 
