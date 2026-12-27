@@ -1000,6 +1000,14 @@ pub enum ConfigViolation {
         /// The second line id.
         second: String,
     },
+    /// Two lines have the same MSISDN.
+    #[error("lines {first} and {second} have the same msisdn")]
+    LineMsisdnConflict {
+        /// The first line id.
+        first: String,
+        /// The second line id.
+        second: String,
+    },
     /// Two routing prefixes are equal.
     #[error("routing prefix {prefix:?} is used by lines {first} and {second}")]
     RoutingPrefixConflict {
@@ -1825,6 +1833,12 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
             if first.port == second.port {
                 violations.push(ConfigViolation::PortConflict {
                     port: first.port.get(),
+                    first: first.id.to_string(),
+                    second: second.id.to_string(),
+                });
+            }
+            if first.msisdn.is_some() && first.msisdn == second.msisdn {
+                violations.push(ConfigViolation::LineMsisdnConflict {
                     first: first.id.to_string(),
                     second: second.id.to_string(),
                 });

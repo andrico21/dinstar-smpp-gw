@@ -673,6 +673,84 @@ fn port_conflict() {
     );
 }
 
+/// Two lines sharing the same MSISDN.
+#[test]
+fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {
+    let violations = base_violations(|config| {
+        config.lines[0].msisdn = Some("+79991234567".to_owned());
+        config.lines.push(crate::config::LineConfig {
+            id: "second"
+                .parse::<LineId>()
+                .unwrap_or_else(|_| unreachable!()),
+            port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+            label: "Second SIM".to_owned(),
+            msisdn: Some("+79991234567".to_owned()),
+            routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
+            owner: owner_id(),
+            send_enabled: true,
+            daily_send_cap: 100,
+            national_prefix_8_to_plus7: false,
+        });
+    });
+    assert!(
+        violations.contains(&ConfigViolation::LineMsisdnConflict {
+            first: LINE_ID.to_owned(),
+            second: "second".to_owned(),
+        }),
+        "must report LineMsisdnConflict: {violations:?}"
+    );
+    let conflict = violations
+        .iter()
+        .find(|violation| {
+            matches!(
+                violation,
+                ConfigViolation::LineMsisdnConflict {
+                    first: _,
+                    second: _
+                }
+            )
+        })
+        .ok_or("LineMsisdnConflict is missing")?;
+    assert!(
+        !conflict.to_string().contains("79991234567"),
+        "the msisdn must not appear in the message: {conflict}"
+    );
+    Ok(())
+}
+
+/// Two lines without any MSISDN do not conflict.
+#[test]
+fn lines_without_msisdn_do_not_conflict() {
+    let violations = base_violations(|config| {
+        config.lines[0].msisdn = None;
+        config.lines.push(crate::config::LineConfig {
+            id: "second"
+                .parse::<LineId>()
+                .unwrap_or_else(|_| unreachable!()),
+            port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+            label: "Second SIM".to_owned(),
+            msisdn: None,
+            routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
+            owner: owner_id(),
+            send_enabled: true,
+            daily_send_cap: 100,
+            national_prefix_8_to_plus7: false,
+        });
+    });
+    assert!(
+        !violations.iter().any(|violation| {
+            matches!(
+                violation,
+                ConfigViolation::LineMsisdnConflict {
+                    first: _,
+                    second: _
+                }
+            )
+        }),
+        "no LineMsisdnConflict expected: {violations:?}"
+    );
+}
+
 /// Two routing prefixes that are equal.
 #[test]
 fn routing_prefix_conflict() {
