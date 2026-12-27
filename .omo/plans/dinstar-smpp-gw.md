@@ -1934,7 +1934,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 5 - daemon assembly, end-to-end proof, backup, retention, device defaults
 
-- [ ] 33. `run` daemon: wiring, supervision, health/metrics listener, signals, reload, source guards
+- [x] 33. `run` daemon: wiring, supervision, health/metrics listener, signals, reload, source guards
   What to do / Must NOT do:
   - TDD in `crates/dinstar-smpp-gw/src/{run,health,signals,supervise}.rs`:
     - replace the placeholder `run` body from todo 24 with a call to the new public post-hardening entry `pub async fn run_daemon(config: ValidConfig, secrets: Secrets, deps: RunDeps) -> Result<(), RunError>` (`RunDeps` carries the clock, the log handle, the `Signals` implementation and optional overrides for tests); `cli_main` calls it after §R10.1 step 10, and the e2e suite (todo 48) calls it directly;
