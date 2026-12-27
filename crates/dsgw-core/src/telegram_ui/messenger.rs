@@ -467,7 +467,10 @@ impl OutboxSender {
             }
             let row = self.send_row(&record, acked_ids).await;
             if row == Round::Failed {
+                // The rest waits until the next round: a failed row ends
+                // the round, the rows behind it are not sent now.
                 round = Round::Failed;
+                break;
             }
         }
         round

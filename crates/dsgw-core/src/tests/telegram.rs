@@ -568,8 +568,6 @@ async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>>
 async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
-    let cancel = CancellationToken::new();
-    let outbox = run_outbox(sender, cancel.clone());
 
     // The first sendMessage answers 500 (the second and later succeed).
     fixture.api.script_sequence(
@@ -580,7 +578,10 @@ async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>
     );
 
     // Two rows: the first one is sent first (the store sorts by id, and
-    // the ids are v7: the first queued row has the smaller id).
+    // the ids are v7: the first queued row has the smaller id). Both
+    // rows are queued BEFORE the sender starts: its first round is then
+    // exactly the round over these two rows, never a round over an
+    // empty outbox.
     let first = TgOutboxRecord {
         schema: SCHEMA_VERSION,
         id: Uuid::now_v7(),
@@ -609,10 +610,14 @@ async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>
         .handle
         .send(StoreCommand::QueueTgOutbox { record: second })
         .await;
-    messenger.outbox_wake();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
 
     // The first round: exactly one request (the first row, answered 500;
-    // the round ends Failed and the second row waits).
+    // the round ends Failed and the second row waits). A failed row ends
+    // the round, so once this request is recorded the round is over and
+    // no further request can come until the next wake: the count is read
+    // after the round, never during it.
     fixture.wait_method_after(0, "sendMessage").await;
     let round_requests = fixture.api.requests();
     let round_sends: Vec<_> = round_requests
