@@ -73,6 +73,11 @@ impl ListCounter {
         panic!("the counter must reach {target} passes, passes: {passes}");
     }
 
+    /// The number of FINISHED passes so far.
+    fn passes(&self) -> usize {
+        self.passes.load(Ordering::SeqCst)
+    }
+
     /// Wakes the processor and waits for two finished passes. The first
     /// pass may have started before the test changed something, the second
     /// one has not.
@@ -432,6 +437,36 @@ impl DlrFixture {
                 | MessengerCall::NotifyPaused { destination: _ } => None,
             })
             .collect()
+    }
+}
+
+/// Builds one `DeliverRequest` carrying a DELIVRD receipt for `message_id`.
+fn receipt_delivery(fixture: &PipelineFixture, message_id: &str) -> DeliverRequest {
+    DeliverRequest {
+        line: LINE_ID.to_owned(),
+        source: DEST_NUMBER.to_owned(),
+        destination: DEST_NUMBER.to_owned(),
+        data_coding: 0,
+        esm_class: 0x04,
+        udh_ref: None,
+        udh_total: None,
+        udh_seq: None,
+        user_data: Vec::new(),
+        text: None,
+        receipt: Some(ReceiptRecord {
+            schema: SCHEMA_VERSION,
+            state: ReceiptState::Delivered,
+            message_id: Some(message_id.to_owned()),
+            err: None,
+            network_error_code: None,
+            received_at: fixture.time.now(),
+        }),
+        raw_pdu: None,
+        quarantine_reason: None,
+        backlog_max: 10_000,
+        dedup_ttl_secs: 600,
+        received_at: fixture.time.now(),
+        segments_missing: None,
     }
 }
 
@@ -1150,9 +1185,10 @@ async fn dlr_two_sent_segments_need_two_receipts() {
 }
 
 /// Pins that a failed `ApplyReceipt` does not block the other receipts of
-/// the same pass: after the FIRST finished pass exactly one of the two rows
-/// is Delivered (the injected failure hit the first `ApplyReceipt`), after
-/// a `full_pass` both are.
+/// the same pass: BOTH receipts are stored (and both `RecordDeliver`
+/// commands returned `Ok`) BEFORE the processor makes its first pass, then
+/// exactly the first `ApplyReceipt` fails; after that ONE pass the second
+/// message is final, without another wake and without a second pass.
 #[tokio::test]
 async fn dlr_failed_apply_does_not_block_the_others() {
     let harness = DlrFixture::new();
@@ -1177,6 +1213,32 @@ async fn dlr_failed_apply_does_not_block_the_others() {
         )
         .await;
     }
+    // Both receipts are stored BEFORE the processor starts: the first
+    // `ApplyReceipt` of the first pass fails, the second one delivers.
+    let first_receipt = harness
+        .fixture
+        .handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: receipt_delivery(&harness.fixture, "one"),
+        })
+        .await
+        .unwrap_or_else(|err| unreachable!("the first receipt is stored: {err}"));
+    assert!(
+        matches!(first_receipt, CommandResult::Deliver(_)),
+        "the first receipt is stored: {first_receipt:?}"
+    );
+    let second_receipt = harness
+        .fixture
+        .handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: receipt_delivery(&harness.fixture, "two"),
+        })
+        .await
+        .unwrap_or_else(|err| unreachable!("the second receipt is stored: {err}"));
+    assert!(
+        matches!(second_receipt, CommandResult::Deliver(_)),
+        "the second receipt is stored: {second_receipt:?}"
+    );
     let scripted = Arc::new(super::ScriptedStore::new(harness.fixture.handle.clone()));
     scripted.add_fail(|command| {
         matches!(
@@ -1195,13 +1257,8 @@ async fn dlr_failed_apply_does_not_block_the_others() {
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let processor = harness.processor_on(port, cancel.clone());
-    // The startup pass runs first: no receipt is stored yet.
-    counting.wait_passes(1).await;
-    // Record the first receipt and wake: the next pass fails its
-    // ApplyReceipt and ends the pass.
-    harness
-        .record_receipt("one", ReceiptState::Delivered, None)
-        .await;
+    // The startup pass is the failed one: the first `ApplyReceipt` fails,
+    // the second one delivers the second row, the pass still ends.
     counting.wait_passes(1).await;
     let first_row = harness
         .row(first)
@@ -1212,13 +1269,6 @@ async fn dlr_failed_apply_does_not_block_the_others() {
         OutboundState::Submitted,
         "the first row is still Submitted after the failed pass"
     );
-    assert_eq!(scripted.failures_left(), 0, "the injected failure was used");
-    // Record the second receipt and wake: the next pass delivers it and
-    // goes on with the first one (the failure is used up).
-    harness
-        .record_receipt("two", ReceiptState::Delivered, None)
-        .await;
-    counting.wait_passes(1).await;
     let second_row = harness
         .row(second)
         .await
@@ -1226,19 +1276,22 @@ async fn dlr_failed_apply_does_not_block_the_others() {
     assert_eq!(
         second_row.state,
         OutboundState::Delivered,
-        "the second row is Delivered after the next pass"
+        "the second row is Delivered after the ONE failed pass"
     );
-    let first_row_after = harness
-        .row(first)
-        .await
-        .unwrap_or_else(|| unreachable!("the row"));
+    assert_eq!(scripted.failures_left(), 0, "the injected failure was used");
+    // The second row is final after ONE pass: no second pass ran (the
+    // startup pass is the only one), so no other wake happened.
     assert_eq!(
-        first_row_after.state,
-        OutboundState::Delivered,
-        "the first row is Delivered after the next pass"
+        counting.passes(),
+        1_usize,
+        "exactly one pass ran: the second message is final without another pass"
     );
     let pending = harness.fixture.pending_receipts().await;
-    assert!(pending.is_empty(), "no receipt is pending: {pending:?}");
+    assert_eq!(
+        pending.len(),
+        1_usize,
+        "only the failed receipt is pending: {pending:?}"
+    );
     cancel.cancel();
     drop(processor);
 }

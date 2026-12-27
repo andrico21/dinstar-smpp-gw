@@ -3,7 +3,7 @@
 
 pub use crate::{
     codec::{CodecError, SmppFrameCodec},
-    connector::{BoxedStream, Connector, Stream, TcpConnector, TlsConnector},
+    connector::{BoxedStream, Connector, HostConnector, Stream, TcpConnector, TlsConnector},
     error::{SessionError, SubmitError},
     jitter::{JitterSource, SystemJitter, equal_jitter_wait},
     session::{Session, SessionConfig, SessionHandle, SessionTimers},

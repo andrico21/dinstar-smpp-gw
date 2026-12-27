@@ -77,7 +77,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt as tracing_fmt;
 
 use crate::{
-    Connector, Session, SessionConfig, SessionHandle, SessionState,
+    Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState,
     types::{Outbound, SessionEvent},
 };
 
@@ -3576,5 +3576,95 @@ async fn answered_enquire_link_keeps_the_connection() -> Result<(), Box<dyn Erro
         "exactly 1 connect was counted"
     );
     drop(handle);
+    Ok(())
+}
+
+/// Pins that `SessionHandle::closed()` is NOT ready while the session is
+/// bound: the 50 ms timeout resolves to `Err`.
+#[tokio::test(start_paused = true)]
+async fn closed_is_not_ready_while_bound() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    let closed = timeout(Duration::from_millis(50), handle.closed()).await;
+    assert!(
+        closed.is_err(),
+        "closed() is not ready while the session is bound: {closed:?}"
+    );
+    cancel.cancel();
+    drop(handle);
+    let _done = fake.done().await;
+    Ok(())
+}
+
+/// Pins that `SessionHandle::closed()` IS ready after the graceful stop:
+/// the fake recorded the `unbind` and the task has ended.
+#[tokio::test(start_paused = true)]
+async fn closed_is_ready_after_the_graceful_stop() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    cancel.cancel();
+    wait_received(&fake, 2).await?;
+    let closed = timeout(TEST_TIMEOUT, handle.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "closed() is ready after the graceful stop: {closed:?}"
+    );
+    let received = fake.received();
+    let unbind = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the fake recorded the unbind: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that `HostConnector` connects to a loopback listener by name
+/// ("localhost") and fails with an `Err` for a name that does not exist.
+///
+/// Real time: the name lookup is a blocking resolver call, the paused clock
+/// cannot drive it.
+#[tokio::test]
+async fn host_connector_connects_by_name() -> Result<(), Box<dyn Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(io::Error::other)?;
+    let address = listener.local_addr().map_err(io::Error::other)?;
+    let port = address.port();
+    let connector = HostConnector::new("localhost".to_owned(), port, None);
+    let connected = timeout(TEST_TIMEOUT, connector.connect()).await?;
+    let accepted = timeout(TEST_TIMEOUT, listener.accept()).await?;
+    let (_stream, _peer) = accepted?;
+    drop(connected);
+    let missing = HostConnector::new("no-such-host.invalid".to_owned(), port, None);
+    let failed = timeout(TEST_TIMEOUT, missing.connect()).await?;
+    assert!(failed.is_err(), "the missing name fails: {failed:?}");
     Ok(())
 }

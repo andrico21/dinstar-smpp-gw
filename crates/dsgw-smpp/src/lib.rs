@@ -50,8 +50,8 @@ mod types;
 mod tests;
 
 pub use facade::{
-    Acker, BoxedStream, CodecError, Connector, DisconnectReason, JitterSource, Session,
-    SessionConfig, SessionError, SessionEvent, SessionHandle, SessionState, SessionTimers,
+    Acker, BoxedStream, CodecError, Connector, DisconnectReason, HostConnector, JitterSource,
+    Session, SessionConfig, SessionError, SessionEvent, SessionHandle, SessionState, SessionTimers,
     SmppFrameCodec, Stream, SubmitError, SubmitOk, SystemJitter, TcpConnector, TlsConnector,
     equal_jitter_wait, session_state_gauge,
 };

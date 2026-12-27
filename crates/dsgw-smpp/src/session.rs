@@ -447,6 +447,17 @@ impl SessionHandle {
     pub fn state(&self) -> watch::Receiver<SessionState> {
         self.shared.state.subscribe()
     }
+
+    /// Resolves when the session task has ended.
+    ///
+    /// The session task owns the only receiver of the submit channel, so
+    /// this future is ready when the task has ended: after a graceful stop,
+    /// but also after a panic. The event channel does not show it, because
+    /// the shared state holds a sender.
+    #[inline]
+    pub async fn closed(&self) {
+        self.submit_tx.closed().await;
+    }
 }
 
 /// The ESME session (plan §R4.8).
