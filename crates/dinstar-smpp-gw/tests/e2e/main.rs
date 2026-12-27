@@ -21,6 +21,7 @@ mod tests {
     use bytes::Bytes;
     use dsgw_core::InterfaceVersion;
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
+    use dsgw_testkit::ScriptedResponse;
     use serde_json::json;
 
     use super::support::{
@@ -303,6 +304,60 @@ mod tests {
         world.wait_reaction(OWNER, 5720, "\u{1f44c}").await;
         daemon.stop().await?;
         world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that a 429 of Telegram delays an inbound SMS but does not
+    /// double it: the refused `sendMessage` and its retry carry the
+    /// same text, and the later inbound SMS proves no further request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn telegram_429_delays_but_does_not_double() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.api().script_sequence(
+            "sendMessage",
+            vec![ScriptedResponse::RetryAfter {
+                retry_after: 1_u64,
+                description: "Too Many Requests".to_owned(),
+            }],
+        );
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let two_in_one = world
+            .api()
+            .wait_for(
+                |api| {
+                    api.iter()
+                        .filter(|request| {
+                            request.method == "sendMessage"
+                                && request
+                                    .body
+                                    .get("text")
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|text| text.contains(IN_ONE))
+                        })
+                        .count()
+                        >= 2
+                },
+                super::support::TEST_TIMEOUT,
+            )
+            .await;
+        assert!(
+            two_in_one,
+            "the two sendMessage requests with IN_ONE never arrived"
+        );
+        world.sms(ANNA, LINE_A, IN_TWO)?;
+        let _second = world.wait_text(OWNER, IN_TWO).await?;
+        let texts = world.sent_texts(OWNER);
+        assert_eq!(texts.len(), 3, "the texts sent to the owner: {texts:?}");
+        let refused = texts.first().ok_or("the first text")?;
+        let good = texts.get(1).ok_or("the second text")?;
+        let later = texts.get(2).ok_or("the third text")?;
+        assert!(refused.contains(IN_ONE), "the refused text: {refused}");
+        assert!(good.contains(IN_ONE), "the good text: {good}");
+        assert_eq!(refused, good, "the refused and the good text");
+        assert!(later.contains(IN_TWO), "the later text: {later}");
+        daemon.stop().await?;
+        world.audit(false)?;
         Ok(())
     }
 
