@@ -61,7 +61,8 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, BotClient, Clock, SendMessage, SystemClock, TelegramError, limiter::RateLimiter,
+    ApiError, BotClient, ChatMember, Clock, SendMessage, SystemClock, TelegramError,
+    limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1047,5 +1048,65 @@ async fn proxy_task(listener: TcpListener) -> Result<String, Box<dyn Error + Sen
 )]
 async fn _imports_guard() -> Result<(), Box<dyn Error>> {
     drop(Value::Null);
+    Ok(())
+}
+
+/// [`ChatMember::is_in_chat`]: `creator`, `administrator` and `member`
+/// are in the chat; `restricted` follows `is_member` (`true`, `false`
+/// and `None`); `left` and `kicked` are not.
+#[tokio::test]
+async fn is_in_chat_maps_every_status() -> Result<(), Box<dyn Error>> {
+    let creator = ChatMember {
+        status: "creator".to_owned(),
+        ..Default::default()
+    };
+    assert!(creator.is_in_chat(), "creator is in the chat");
+    let administrator = ChatMember {
+        status: "administrator".to_owned(),
+        ..Default::default()
+    };
+    assert!(administrator.is_in_chat(), "administrator is in the chat");
+    let member = ChatMember {
+        status: "member".to_owned(),
+        ..Default::default()
+    };
+    assert!(member.is_in_chat(), "member is in the chat");
+    let restricted_true = ChatMember {
+        status: "restricted".to_owned(),
+        is_member: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        restricted_true.is_in_chat(),
+        "restricted with is_member true is in the chat"
+    );
+    let restricted_false = ChatMember {
+        status: "restricted".to_owned(),
+        is_member: Some(false),
+        ..Default::default()
+    };
+    assert!(
+        !restricted_false.is_in_chat(),
+        "restricted with is_member false is not in the chat"
+    );
+    let restricted_none = ChatMember {
+        status: "restricted".to_owned(),
+        is_member: None,
+        ..Default::default()
+    };
+    assert!(
+        !restricted_none.is_in_chat(),
+        "restricted with is_member None is not in the chat"
+    );
+    let left = ChatMember {
+        status: "left".to_owned(),
+        ..Default::default()
+    };
+    assert!(!left.is_in_chat(), "left is not in the chat");
+    let kicked = ChatMember {
+        status: "kicked".to_owned(),
+        ..Default::default()
+    };
+    assert!(!kicked.is_in_chat(), "kicked is not in the chat");
     Ok(())
 }

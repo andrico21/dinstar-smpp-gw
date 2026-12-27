@@ -160,6 +160,13 @@ struct Shared {
     sequences: Mutex<HashMap<String, VecDeque<ScriptedResponse>>>,
     /// The default response set with `set_default_response`, if any.
     default_response: Mutex<Option<Value>>,
+    /// The chats known to `getChat`, `getChatMemberCount` and
+    /// `getChatMember` (set with `set_chat`).
+    chats: Mutex<HashMap<i64, Value>>,
+    /// The member counts per chat (set with `set_member_count`).
+    member_counts: Mutex<HashMap<i64, i64>>,
+    /// The members per chat and user id (set with `set_member`).
+    members: Mutex<HashMap<i64, HashMap<i64, Value>>>,
     /// The next `message_id` handed out by `sendMessage`.
     next_message_id: AtomicU64,
     /// The next `message_thread_id` handed out by `createForumTopic`.
@@ -235,6 +242,9 @@ impl FakeBotApi {
             responses: Mutex::new(HashMap::new()),
             sequences: Mutex::new(HashMap::new()),
             default_response: Mutex::new(None),
+            chats: Mutex::new(HashMap::new()),
+            member_counts: Mutex::new(HashMap::new()),
+            members: Mutex::new(HashMap::new()),
             next_message_id: AtomicU64::new(1000),
             next_thread_id: AtomicU64::new(500),
             recorded: Notify::new(),
@@ -299,6 +309,77 @@ impl FakeBotApi {
     #[inline]
     pub fn set_default_response(&self, body: Value) {
         *lock(&self.shared.default_response) = Some(body);
+    }
+
+    /// Registers `chat` as the answer of `getChat` for `chat_id`.
+    #[inline]
+    pub fn set_chat(&self, chat_id: i64, chat: Value) {
+        let _insert = lock(&self.shared.chats).insert(chat_id, chat);
+    }
+
+    /// Sets the member count `getChatMemberCount` answers for `chat_id`.
+    #[inline]
+    pub fn set_member_count(&self, chat_id: i64, count: i64) {
+        let _insert = lock(&self.shared.member_counts).insert(chat_id, count);
+    }
+
+    /// Registers `member` as the answer of `getChatMember` for `user_id`
+    /// in `chat_id`.
+    #[inline]
+    pub fn set_member(&self, chat_id: i64, user_id: i64, member: Value) {
+        let _insert = lock(&self.shared.members)
+            .entry(chat_id)
+            .or_default()
+            .insert(user_id, member);
+    }
+
+    /// Sets the forum fixture for `chat_id`: type `supergroup`,
+    /// `is_forum` true, member count 2, the bot (`bot_id`) as
+    /// administrator with `can_manage_topics` and `can_restrict_members`,
+    /// the user (`user_id`) as `member`.
+    #[inline]
+    pub fn forum_fixture(&self, chat_id: i64, bot_id: i64, user_id: i64) {
+        self.set_chat(
+            chat_id,
+            json!({
+                "id": chat_id,
+                "type": "supergroup",
+                "title": "Forum",
+                "is_forum": true,
+            }),
+        );
+        self.set_member_count(chat_id, 2_i64);
+        self.set_member(
+            chat_id,
+            bot_id,
+            json!({
+                "status": "administrator",
+                "user": { "id": bot_id, "first_name": "bot", "is_bot": true },
+                "can_manage_topics": true,
+                "can_restrict_members": true,
+            }),
+        );
+        self.set_member(
+            chat_id,
+            user_id,
+            json!({
+                "status": "member",
+                "user": { "id": user_id, "first_name": "user" },
+            }),
+        );
+    }
+
+    /// Sets a private chat of type `private` for `user_id`.
+    #[inline]
+    pub fn private_fixture(&self, user_id: i64) {
+        self.set_chat(
+            user_id,
+            json!({
+                "id": user_id,
+                "type": "private",
+                "first_name": "user",
+            }),
+        );
     }
 
     /// Every request received so far, in arrival order.
@@ -464,7 +545,143 @@ async fn handle(
         return json_response(StatusCode::OK, &json!({ "ok": true, "result": result }));
     }
 
+    if method == "getChat" || method == "getChatMemberCount" || method == "getChatMember" {
+        let (status, response_body) = chat_method_response(&state.shared, &method, &parsed);
+        return json_response(status, &response_body);
+    }
+
+    if method == "banChatMember" {
+        let (status, response_body) = ban_chat_member_response(&state.shared, &parsed);
+        return json_response(status, &response_body);
+    }
+
     json_response(StatusCode::OK, &json!({ "ok": true, "result": [] }))
+}
+
+/// The chat id of a request (`chat` object or `chat_id` field).
+fn request_chat_id(request: &Value) -> Option<i64> {
+    request
+        .get("chat")
+        .and_then(|chat| chat.get("id"))
+        .or_else(|| request.get("chat_id"))
+        .and_then(Value::as_i64)
+}
+
+/// The user id of a `getChatMember` or `banChatMember` request.
+fn request_user_id(request: &Value) -> Option<i64> {
+    request.get("user_id").and_then(Value::as_i64)
+}
+
+/// Answers `getChat`, `getChatMemberCount` and `getChatMember` from the
+/// chat tables; an unknown chat gives `400 chat not found`, an unknown
+/// member a `left` member object.
+fn chat_method_response(shared: &Shared, method: &str, request: &Value) -> (StatusCode, Value) {
+    let Some(chat_id) = request_chat_id(request) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: chat_id is empty",
+            }),
+        );
+    };
+    match method {
+        "getChat" => lock(&shared.chats)
+            .get(&chat_id)
+            .map_or_else(chat_not_found, |chat| {
+                (StatusCode::OK, json!({ "ok": true, "result": chat }))
+            }),
+        "getChatMemberCount" => lock(&shared.member_counts)
+            .get(&chat_id)
+            .copied()
+            .map_or_else(chat_not_found, |count| {
+                (StatusCode::OK, json!({ "ok": true, "result": count }))
+            }),
+        "getChatMember" => {
+            let Some(user_id) = request_user_id(request) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "ok": false,
+                        "error_code": 400,
+                        "description": "Bad Request: user_id is empty",
+                    }),
+                );
+            };
+            let member = lock(&shared.members)
+                .get(&chat_id)
+                .and_then(|members| members.get(&user_id))
+                .cloned();
+            match member {
+                Some(found) => (StatusCode::OK, json!({ "ok": true, "result": found })),
+                None if lock(&shared.chats).contains_key(&chat_id) => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "result": {
+                            "status": "left",
+                            "user": { "id": user_id, "first_name": "" },
+                        },
+                    }),
+                ),
+                None => chat_not_found(),
+            }
+        }
+        _ => chat_not_found(),
+    }
+}
+
+/// The `400 Bad Request: chat not found` response.
+fn chat_not_found() -> (StatusCode, Value) {
+    (
+        StatusCode::BAD_REQUEST,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: chat not found",
+        }),
+    )
+}
+
+/// A successful `banChatMember`: the member becomes `kicked` and the
+/// member count drops by one.
+fn ban_chat_member_response(shared: &Shared, request: &Value) -> (StatusCode, Value) {
+    let Some(chat_id) = request_chat_id(request) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: chat_id is empty",
+            }),
+        );
+    };
+    let Some(user_id) = request_user_id(request) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: user_id is empty",
+            }),
+        );
+    };
+    if !lock(&shared.chats).contains_key(&chat_id) {
+        return chat_not_found();
+    }
+    let kicked = json!({
+        "status": "kicked",
+        "user": { "id": user_id, "first_name": "" },
+    });
+    let _insert = lock(&shared.members)
+        .entry(chat_id)
+        .or_default()
+        .insert(user_id, kicked);
+    if let Some(count) = lock(&shared.member_counts).get_mut(&chat_id) {
+        *count = count.saturating_sub(1);
+    }
+    (StatusCode::OK, json!({ "ok": true, "result": true }))
 }
 
 /// Takes the updates one `getUpdates` call returns.
@@ -550,7 +767,6 @@ fn real_result(shared: &Shared, method: &str, request: &Value) -> Option<Value> 
         | "answerCallbackQuery"
         | "setMyCommands"
         | "deleteWebhook"
-        | "banChatMember"
         | "unbanChatMember"
         | "editMessageReplyMarkup" => Some(json!(true)),
         _ => None,

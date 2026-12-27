@@ -147,6 +147,28 @@ pub struct ChatMember {
     pub is_anonymous: Option<bool>,
     /// The custom title of an administrator.
     pub custom_title: Option<String>,
+    /// Whether the member can manage topics (forum supergroups).
+    pub can_manage_topics: Option<bool>,
+    /// Whether the member can restrict members.
+    pub can_restrict_members: Option<bool>,
+    /// Whether the member is still in the chat (only for status
+    /// "restricted").
+    pub is_member: Option<bool>,
+}
+
+impl ChatMember {
+    /// Whether the member is in the chat: `creator`, `administrator` and
+    /// `member` always are, `restricted` only when `is_member` is
+    /// `Some(true)`, every other state (`left`, `kicked`, ...) is not.
+    #[must_use]
+    #[inline]
+    pub fn is_in_chat(&self) -> bool {
+        match self.status.as_str() {
+            "creator" | "administrator" | "member" => true,
+            "restricted" => matches!(self.is_member, Some(true)),
+            _ => false,
+        }
+    }
 }
 
 /// A forum topic (§R6.6).

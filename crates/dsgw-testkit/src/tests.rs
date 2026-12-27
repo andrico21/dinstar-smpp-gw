@@ -1166,3 +1166,151 @@ fn response_builders_encode() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+/// The forum fixture answers `getChat`, `getChatMemberCount` and
+/// `getChatMember` from the chat tables.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_forum_fixture_answers_chat_methods() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.forum_fixture(100_i64, 42_i64, 7_i64);
+    fake.set_member_count(100_i64, 3_i64);
+
+    let mut chat_stream = TcpStream::connect(fake.addr()).await?;
+    let (chat_status, chat_body) = post_json(
+        &mut chat_stream,
+        "123",
+        "getChat",
+        &json!({"chat_id": 100_i64}),
+    )
+    .await?;
+    assert_eq!(chat_status, 200_u16, "getChat answers 200 OK");
+    assert_eq!(
+        chat_body
+            .get("result")
+            .and_then(|result| result.get("type")),
+        Some(&json!("supergroup")),
+        "getChat answers the forum supergroup"
+    );
+    assert_eq!(
+        chat_body
+            .get("result")
+            .and_then(|result| result.get("is_forum")),
+        Some(&json!(true)),
+        "getChat answers is_forum true"
+    );
+
+    let mut count_stream = TcpStream::connect(fake.addr()).await?;
+    let (count_status, count_body) = post_json(
+        &mut count_stream,
+        "123",
+        "getChatMemberCount",
+        &json!({"chat_id": 100_i64}),
+    )
+    .await?;
+    assert_eq!(count_status, 200_u16, "getChatMemberCount answers 200 OK");
+    assert_eq!(
+        count_body.get("result"),
+        Some(&json!(3_i64)),
+        "getChatMemberCount answers the set count"
+    );
+
+    let mut member_stream = TcpStream::connect(fake.addr()).await?;
+    let (member_status, member_body) = post_json(
+        &mut member_stream,
+        "123",
+        "getChatMember",
+        &json!({"chat_id": 100_i64, "user_id": 42_i64}),
+    )
+    .await?;
+    assert_eq!(member_status, 200_u16, "getChatMember answers 200 OK");
+    assert_eq!(
+        member_body
+            .get("result")
+            .and_then(|result| result.get("status")),
+        Some(&json!("administrator")),
+        "getChatMember answers the bot as administrator"
+    );
+    assert_eq!(
+        member_body
+            .get("result")
+            .and_then(|result| result.get("can_manage_topics")),
+        Some(&json!(true)),
+        "getChatMember answers can_manage_topics true"
+    );
+    assert_eq!(
+        member_body
+            .get("result")
+            .and_then(|result| result.get("can_restrict_members")),
+        Some(&json!(true)),
+        "getChatMember answers can_restrict_members true"
+    );
+    Ok(())
+}
+
+/// A successful `banChatMember` in the fake sets the member to `kicked`
+/// and lowers the member count from 3 to 2.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_ban_kicks_member_and_lowers_count() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.forum_fixture(100_i64, 42_i64, 7_i64);
+    fake.set_member_count(100_i64, 3_i64);
+
+    let mut ban_stream = TcpStream::connect(fake.addr()).await?;
+    let (ban_status, ban_body) = post_json(
+        &mut ban_stream,
+        "123",
+        "banChatMember",
+        &json!({"chat_id": 100_i64, "user_id": 7_i64}),
+    )
+    .await?;
+    assert_eq!(ban_status, 200_u16, "banChatMember answers 200 OK");
+    assert_eq!(
+        ban_body.get("result"),
+        Some(&json!(true)),
+        "banChatMember succeeds"
+    );
+
+    let mut kicked_stream = TcpStream::connect(fake.addr()).await?;
+    let (kicked_status, kicked_body) = post_json(
+        &mut kicked_stream,
+        "123",
+        "getChatMember",
+        &json!({"chat_id": 100_i64, "user_id": 7_i64}),
+    )
+    .await?;
+    assert_eq!(
+        kicked_status, 200_u16,
+        "getChatMember answers 200 OK after the ban"
+    );
+    assert_eq!(
+        kicked_body
+            .get("result")
+            .and_then(|result| result.get("status")),
+        Some(&json!("kicked")),
+        "the banned member is kicked"
+    );
+
+    let mut after_stream = TcpStream::connect(fake.addr()).await?;
+    let (after_status, after_body) = post_json(
+        &mut after_stream,
+        "123",
+        "getChatMemberCount",
+        &json!({"chat_id": 100_i64}),
+    )
+    .await?;
+    assert_eq!(after_status, 200_u16, "getChatMemberCount answers 200 OK");
+    assert_eq!(
+        after_body.get("result"),
+        Some(&json!(2_i64)),
+        "the member count dropped from 3 to 2 after the ban"
+    );
+    Ok(())
+}
