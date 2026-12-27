@@ -20,8 +20,10 @@ mod tests {
     use dinstar_smpp_gw::{
         ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon,
     };
-    use dsgw_core::{ChatMode, Config, GuardError, LineId, TgUserId, ValidConfig, validate};
-    use dsgw_observe::{LogFormat, LoggingConfig, init_logging};
+    use dsgw_core::{
+        ChatMode, Config, GuardError, LineId, SyslogTransport, TgUserId, ValidConfig, validate,
+    };
+    use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, init_logging};
     use dsgw_store::{KeyRing, Store};
     use dsgw_telegram::{Clock, SystemClock};
     use dsgw_testkit::{FakeBotApi, ScriptedResponse};
@@ -30,7 +32,7 @@ mod tests {
     use tempfile::TempDir;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
-        net::{TcpListener, TcpStream},
+        net::{TcpListener, TcpStream, UdpSocket},
         sync::{mpsc, oneshot},
         task::JoinHandle,
         time::timeout,
@@ -119,6 +121,9 @@ mod tests {
         fs::create_dir_all(&data_dir)?;
         valid.instance.data_dir = data_dir;
         valid.health.listen = "127.0.0.1:0".to_owned();
+        valid.gateway.host = "127.0.0.1".to_owned();
+        valid.gateway.port = 1;
+        valid.gateway.tls = None;
         Ok(valid)
     }
 
@@ -177,13 +182,25 @@ mod tests {
     /// # Errors
     ///
     /// Propagates the ready timeout and the receive error.
-    async fn start_with(
+    async fn start_with(config: ValidConfig, api: FakeBotApi) -> Result<Daemon, Box<dyn Error>> {
+        start_with_syslog(config, api, None).await
+    }
+
+    /// Spawns the daemon over a prepared fake with an optional syslog
+    /// sender and waits until the health address is published.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the ready timeout and the receive error.
+    async fn start_with_syslog(
         mut config: ValidConfig,
         api: FakeBotApi,
+        syslog: Option<SyslogSender>,
     ) -> Result<Daemon, Box<dyn Error>> {
         config.telegram.api_base_url = api.base_url();
         let (signals_tx, signals_rx) = mpsc::unbounded_channel();
-        let (run_deps, ready_rx) = deps(signals_rx);
+        let (mut run_deps, ready_rx) = deps(signals_rx);
+        run_deps.syslog = syslog;
         let task = tokio::spawn(run_daemon(config, secrets(), run_deps));
         let addr = timeout(TEST_TIMEOUT, ready_rx)
             .await
@@ -376,6 +393,46 @@ mod tests {
             .map_err(|_elapsed| "the daemon did not stop in time")?;
         joined??;
         api.shutdown();
+        Ok(())
+    }
+
+    /// Pins that a syslog frame queued on the sender leaves the daemon as
+    /// a UDP datagram, and that the queued lines still go out at the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn syslog_lines_leave_the_daemon() -> Result<(), Box<dyn Error>> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let socket_addr = socket.local_addr()?;
+        let dir = TempDir::new()?;
+        let mut config = config_in(&dir)?;
+        let section = config.logging.syslog.as_mut().ok_or("no syslog section")?;
+        section.enabled = true;
+        section.transport = SyslogTransport::Udp;
+        section.address = socket_addr.to_string();
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        let sender = SyslogSender::new();
+        let probe = sender.clone();
+        let daemon = start_with_syslog(config, api, Some(sender)).await?;
+        assert!(
+            probe.try_send(b"probe-frame".to_vec()),
+            "the probe frame was dropped"
+        );
+        let mut buffer = [0_u8; 2048];
+        let (probe_count, _probe_from) = timeout(TEST_TIMEOUT, socket.recv_from(&mut buffer))
+            .await
+            .map_err(|_elapsed| "the probe datagram did not arrive in time")??;
+        let (probe_datagram, _probe_rest) = buffer.split_at(probe_count);
+        assert_eq!(probe_datagram, b"probe-frame", "the probe datagram");
+        assert!(
+            probe.try_send(b"last-frame".to_vec()),
+            "the last frame was dropped"
+        );
+        daemon.stop().await?;
+        let (last_count, _last_from) = timeout(TEST_TIMEOUT, socket.recv_from(&mut buffer))
+            .await
+            .map_err(|_elapsed| "the last datagram did not arrive in time")??;
+        let (last_datagram, _last_rest) = buffer.split_at(last_count);
+        assert_eq!(last_datagram, b"last-frame", "the last datagram");
         Ok(())
     }
 
