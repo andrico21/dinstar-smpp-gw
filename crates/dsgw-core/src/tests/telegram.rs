@@ -251,6 +251,7 @@ impl TgFixture {
 
     /// Waits until `tg_outbox` holds `count` rows (the hang guard), then
     /// panics with the row count.
+    /// Call it only while no outbox sender runs: a sender deletes the rows it has sent.
     pub(super) async fn wait_outbox_rows(&self, count: usize) -> Vec<TgOutboxRecord> {
         let deadline = Instant::now()
             .checked_add(TEST_TIMEOUT)
@@ -381,7 +382,6 @@ async fn transition_status_reply_sends_the_retry_button() -> Result<(), Box<dyn 
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
     let cancel = CancellationToken::new();
-    let outbox = run_outbox(sender, cancel.clone());
 
     // Insert an outbound row.
     let row_id = Uuid::now_v7();
@@ -447,6 +447,10 @@ async fn transition_status_reply_sends_the_retry_button() -> Result<(), Box<dyn 
         rows[0].text, "transition reply",
         "must have the transition reply text"
     );
+
+    // The sender starts only now: before, it could send and delete the row
+    // before the check above.
+    let outbox = run_outbox(sender, cancel.clone());
 
     // Call reply_queued to wake the sender.
     messenger.reply_queued(CHAT, 42, SmsText::new("transition reply"), None);
@@ -893,7 +897,6 @@ async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
     let cancel = CancellationToken::new();
-    let outbox = run_outbox(sender, cancel.clone());
 
     // Insert an outbound row.
     let row_id = Uuid::now_v7();
@@ -955,6 +958,10 @@ async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
         rows[0].text, "transition reply",
         "must have the transition reply text"
     );
+
+    // The sender starts only now: before, it could send and delete the row
+    // before the check above.
+    let outbox = run_outbox(sender, cancel.clone());
 
     // Call reply_queued to wake the sender.
     messenger.reply_queued(CHAT, 42, SmsText::new("transition reply"), None);
