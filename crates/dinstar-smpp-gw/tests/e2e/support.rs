@@ -74,12 +74,16 @@ pub(crate) const OUT_TWO: &str = "\u{412}\u{442}\u{43e}\u{440}\u{43e}\u{439} \u{
 /// The numbers the audit looks for: the name of the constant and its value.
 const ALL_NUMBERS: [(&str, &str); 3] = [("LINE_A", LINE_A), ("ANNA", ANNA), ("BORIS", BORIS)];
 
+/// An outbound fixture text of 100 characters (two parts).
+pub(crate) const OUT_LONG: &str = "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{44b}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{432}\u{441}\u{442}\u{440}\u{435}\u{447}\u{430}\u{435}\u{43c}\u{441}\u{44f} \u{437}\u{430}\u{432}\u{442}\u{440}\u{430} \u{443} \u{433}\u{43b}\u{430}\u{432}\u{43d}\u{43e}\u{433}\u{43e} \u{432}\u{445}\u{43e}\u{434}\u{430}, \u{432}\u{43e}\u{437}\u{44c}\u{43c}\u{438} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b} \u{438} \u{43d}\u{435} \u{437}\u{430}\u{431}\u{443}\u{434}\u{44c} \u{437}\u{430}\u{440}\u{44f}\u{434}\u{43a}\u{443} \u{43e}";
+
 /// The texts the audit looks for: the name of the constant and its value.
-const ALL_TEXTS: [(&str, &str); 4] = [
+const ALL_TEXTS: [(&str, &str); 5] = [
     ("IN_ONE", IN_ONE),
     ("IN_TWO", IN_TWO),
     ("OUT_ONE", OUT_ONE),
     ("OUT_TWO", OUT_TWO),
+    ("OUT_LONG", OUT_LONG),
 ];
 
 /// The secrets the audit looks for: the name of the constant and its value.
@@ -453,6 +457,37 @@ impl World {
         self.submits()
     }
 
+    /// Waits until the bot reacted with `emoji` to `message_id` in `chat`.
+    ///
+    /// # Panics
+    ///
+    /// When the reaction never arrived within the hang guard.
+    pub(crate) async fn wait_reaction(&self, chat: i64, message_id: i64, emoji: &str) {
+        let seen = self
+            .api()
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        request.method == "setMessageReaction"
+                            && request_chat_id(request) == Some(chat)
+                            && request.body.get("message_id").and_then(Value::as_i64)
+                                == Some(message_id)
+                            && request
+                                .body
+                                .pointer("/reaction/0/Emoji/emoji")
+                                .and_then(Value::as_str)
+                                == Some(emoji)
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(
+            seen,
+            "no reaction {emoji} on message {message_id} in chat {chat}"
+        );
+    }
+
     /// The log audit: requires the log buffer and every file below the
     /// data dir to carry no fixture number, text or secret.
     ///
@@ -534,6 +569,25 @@ pub(crate) fn command_update(update_id: i64, user: i64, text: &str) -> Value {
             "text": text,
         },
     })
+}
+
+/// A reply of `user` in the private chat to the message `reply_to`.
+pub(crate) fn reply_update(update_id: i64, user: i64, reply_to: i64, text: &str) -> Value {
+    let mut update = command_update(update_id, user, text);
+    if let Some(message) = update
+        .pointer_mut("/message")
+        .and_then(Value::as_object_mut)
+    {
+        let _previous = message.insert(
+            "reply_to_message".to_owned(),
+            json!({
+                "message_id": reply_to,
+                "date": 0_i64,
+                "chat": { "id": user, "type": "private" },
+            }),
+        );
+    }
+    update
 }
 
 /// The NAMES of all fixtures that `haystack` contains, never their content:

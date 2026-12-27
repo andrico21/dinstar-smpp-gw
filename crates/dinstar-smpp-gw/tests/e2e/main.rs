@@ -18,13 +18,14 @@ mod tests {
     use core::error::Error;
     use std::fs;
 
+    use bytes::Bytes;
     use dsgw_core::InterfaceVersion;
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
     use serde_json::json;
 
     use super::support::{
-        ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS, World,
-        command_update, find, logs,
+        ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_LONG, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS,
+        World, command_update, find, logs, reply_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -186,6 +187,70 @@ mod tests {
             ],
             "the submits of the world"
         );
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that a long reply goes out in two parts with one reference.
+    ///
+    /// The reply update targets the inbound message, both submits carry
+    /// the UDH header with the same reference, and the joined payloads
+    /// are exactly the UTF-16BE octets of `OUT_LONG`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_reply_goes_out_in_two_parts() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world
+            .api()
+            .push_sticky_update(reply_update(710, OWNER, 1000, OUT_LONG));
+        let _submits = world.wait_submits(2).await;
+        world.wait_reaction(OWNER, 5710, "\u{1f44d}").await;
+        let submits = world.smsc().submits();
+        assert_eq!(submits.len(), 2, "the submits of the world");
+        let mut payloads: Vec<u8> = Vec::new();
+        let mut reference: Option<u8> = None;
+        for (index, submit) in submits.iter().enumerate() {
+            let fields = &submit.fields;
+            assert_eq!(
+                fields.destination_addr,
+                Bytes::from_static(b"79991234512"),
+                "the destination of part {index}"
+            );
+            assert_eq!(
+                fields.esm_class & 0x40,
+                0x40,
+                "the UDH bit of esm_class in part {index}"
+            );
+            assert_eq!(fields.data_coding, 8, "the data_coding of part {index}");
+            let (header, rest) = fields
+                .short_message
+                .split_first_chunk::<6>()
+                .ok_or("the short_message carries no UDH header")?;
+            let [udhl, iei, udh_len, part_ref, total, sequence] = header;
+            assert_eq!(udhl, &0x05, "the UDHL of part {index}");
+            assert_eq!(iei, &0x00, "the IEI of part {index}");
+            assert_eq!(udh_len, &0x03, "the UDH length of part {index}");
+            assert_eq!(total, &0x02, "the total of part {index}");
+            let expected_sequence = u8::try_from(index)
+                .map_err(|_error| "the part index does not fit")?
+                .checked_add(1)
+                .ok_or("the part sequence overflows")?;
+            assert_eq!(sequence, &expected_sequence, "the sequence of part {index}");
+            match reference {
+                Some(known) => assert_eq!(&known, part_ref, "the reference of part {index}"),
+                None => reference = Some(*part_ref),
+            }
+            if index == 0 {
+                assert_eq!(rest.len(), 134, "the first part payload");
+            }
+            payloads.extend_from_slice(rest);
+        }
+        let expected: Vec<u8> = OUT_LONG.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(payloads, expected, "the joined part payloads");
+        assert_eq!(OUT_LONG.chars().count(), 100, "the fixture length");
         daemon.stop().await?;
         world.audit(true)?;
         Ok(())
