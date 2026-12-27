@@ -440,6 +440,8 @@ pub struct SweepReport {
     pub rate_deleted: u64,
     /// The number of history rows deleted.
     pub history_deleted: u64,
+    /// The number of index rows deleted.
+    pub index_deleted: u64,
 }
 
 /// The Retry compare-and-set payload (§R6.7).

@@ -1662,6 +1662,133 @@ impl StoreWriter {
         Ok(CommandResult::RecordHistoryIfOptedIn)
     }
 
+    /// Removes every `outbound_by_tg` and `smpp_msgid` row whose outbound
+    /// id is gone (§R8.7). The two tables follow different dead-row rules:
+    /// an `outbound_by_tg` value that is not the 16 plain bytes of a uuid
+    /// is removed, while an `smpp_msgid` row that cannot be decrypted
+    /// stays: another key may open it later. Returns the removed row count.
+    fn sweep_outbound_index(
+        &self,
+        txn: &WriteTransaction,
+        live_outbound: &HashSet<Uuid>,
+        removed_outbound: &[Uuid],
+    ) -> Result<u64, StoreError> {
+        let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
+        let mut smpp_msgid = txn.open_table(SMPP_MSGID_TABLE)?;
+        let mut removed = 0_u64;
+        let tg_keys: Vec<Vec<u8>> = outbound_by_tg
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let dead = Uuid::from_slice(value.value()).ok().is_none_or(|id| {
+                    removed_outbound.contains(&id) || !live_outbound.contains(&id)
+                });
+                dead.then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &tg_keys {
+            drop(outbound_by_tg.remove(key.as_slice())?);
+            removed = removed.saturating_add(1_u64);
+        }
+        let msgid_keys: Vec<Vec<u8>> = smpp_msgid
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let decoded: MsgIdEntry =
+                    open_record(self, "smpp_msgid", key.value(), value.value()).ok()?;
+                (removed_outbound.contains(&decoded.outbound_id)
+                    || !live_outbound.contains(&decoded.outbound_id))
+                .then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &msgid_keys {
+            drop(smpp_msgid.remove(key.as_slice())?);
+            removed = removed.saturating_add(1_u64);
+        }
+        Ok(removed)
+    }
+
+    /// Removes every `tg_msg_map` and `tg_topic_map` row whose conversation
+    /// is gone (§R8.7). A row that cannot be decrypted stays: another key
+    /// may open it later. Returns the removed row count.
+    fn sweep_conversation_index(
+        &self,
+        txn: &WriteTransaction,
+        live_conversations: &HashSet<Vec<u8>>,
+        removed_conversations: &[Vec<u8>],
+    ) -> Result<u64, StoreError> {
+        let mut tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
+        let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+        let mut removed = 0_u64;
+        let msg_keys: Vec<Vec<u8>> = tg_msg_map
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let conversation: Vec<u8> =
+                    open_record(self, "tg_msg_map", key.value(), value.value()).ok()?;
+                let blind = self.keyring.blind(DOMAIN_CONV, &conversation);
+                (removed_conversations
+                    .iter()
+                    .any(|key| key.as_slice() == blind.as_slice())
+                    || !live_conversations.contains(blind.as_slice()))
+                .then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &msg_keys {
+            drop(tg_msg_map.remove(key.as_slice())?);
+            removed = removed.saturating_add(1_u64);
+        }
+        let topic_keys: Vec<Vec<u8>> = tg_topic_map
+            .range(..)
+            .map_err(StoreError::from)?
+            .filter_map(|entry| {
+                let (key, value) = entry.map_err(StoreError::from).ok()?;
+                let conversation: Vec<u8> =
+                    open_record(self, "tg_topic_map", key.value(), value.value()).ok()?;
+                let blind = self.keyring.blind(DOMAIN_CONV, &conversation);
+                (removed_conversations
+                    .iter()
+                    .any(|key| key.as_slice() == blind.as_slice())
+                    || !live_conversations.contains(blind.as_slice()))
+                .then(|| key.value().to_vec())
+            })
+            .collect();
+        for key in &topic_keys {
+            drop(tg_topic_map.remove(key.as_slice())?);
+            removed = removed.saturating_add(1_u64);
+        }
+        Ok(removed)
+    }
+
+    /// The outbound ids that are still in the outbound table.
+    fn live_outbound_ids(&self, txn: &WriteTransaction) -> Result<HashSet<Uuid>, StoreError> {
+        let outbound = txn.open_table(OUTBOUND_TABLE)?;
+        let mut ids = HashSet::new();
+        for entry in outbound.range(..).map_err(StoreError::from)? {
+            let (key, _value) = entry.map_err(StoreError::from)?;
+            let _ = ids.insert(uuid_from_slice(key.value().as_ref()));
+        }
+        Ok(ids)
+    }
+
+    /// The conversation blind keys that are still in the conversations
+    /// table.
+    fn live_conversation_keys(
+        &self,
+        txn: &WriteTransaction,
+    ) -> Result<HashSet<Vec<u8>>, StoreError> {
+        let conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+        let mut keys = HashSet::new();
+        for entry in conversations.range(..).map_err(StoreError::from)? {
+            let (key, _value) = entry.map_err(StoreError::from)?;
+            let _ = keys.insert(key.value().to_vec());
+        }
+        Ok(keys)
+    }
+
     /// Runs the retention sweep (§R8.7).
     fn sweep(
         &self,
@@ -1786,6 +1913,8 @@ impl StoreWriter {
 
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
         let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
+        let live_outbound = self.live_outbound_ids(txn)?;
+        let live_conversations = self.live_conversation_keys(txn)?;
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
 
@@ -1869,6 +1998,15 @@ impl StoreWriter {
         }
         report.conversations_deleted =
             u64::try_from(conversation_keys.len()).unwrap_or_else(|_| unreachable!());
+
+        drop(outbound);
+        drop(conversations);
+
+        let outbound_index_deleted =
+            self.sweep_outbound_index(txn, &live_outbound, &outbound_keys)?;
+        let conversation_index_deleted =
+            self.sweep_conversation_index(txn, &live_conversations, &conversation_keys)?;
+        report.index_deleted = outbound_index_deleted.saturating_add(conversation_index_deleted);
 
         Ok(CommandResult::Sweep(report))
     }

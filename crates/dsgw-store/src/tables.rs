@@ -20,7 +20,7 @@ pub const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("m
 pub const OUTBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("outbound");
 
 /// The outbound-by-Telegram table (§R8.6).
-pub(crate) const OUTBOUND_BY_TG_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const OUTBOUND_BY_TG_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("outbound_by_tg");
 
 /// The SMPP message id table (§R8.6).

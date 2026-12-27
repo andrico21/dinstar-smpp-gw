@@ -70,10 +70,11 @@ use dsgw_store::{
     ApplyOutcome, Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome,
     DeliverRequest, Envelope, HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE,
     INBOUND_TABLE, InboundRecord, InboundState, IngestAction, IngestOutcome, KeyRing, META_TABLE,
-    NewOutboundRequest, OUTBOUND_TABLE, OutboundRecord, OutboundState, PENDING_DLR_TABLE,
-    REASSEMBLY_TABLE, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest,
-    SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy,
-    SweepReport, TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome, open_envelope_for_test,
+    NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, OutboundRecord, OutboundState,
+    PENDING_DLR_TABLE, REASSEMBLY_TABLE, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState,
+    RetryCasRequest, SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle,
+    SweepPolicy, SweepReport, TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome,
+    open_envelope_for_test,
 };
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
@@ -983,6 +984,7 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
         pending_dlr_deleted: 1_u64,
         dedup_deleted: 1_u64,
         history_deleted: 1_u64,
+        index_deleted: 1_u64,
         ..SweepReport::default()
     };
     assert_eq!(report, expected, "the sweep report must match");
@@ -2326,6 +2328,7 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
             "inbound" => txn.open_table(INBOUND_TABLE)?.len()?,
             "pending_dlr" => txn.open_table(PENDING_DLR_TABLE)?.len()?,
             "smpp_msgid" => txn.open_table(SMPP_MSGID_TABLE)?.len()?,
+            "outbound_by_tg" => txn.open_table(OUTBOUND_BY_TG_TABLE)?.len()?,
             "tg_outbox" => txn.open_table(TG_OUTBOX_TABLE)?.len()?,
             other => panic!("unknown table {other}"),
         };
@@ -3535,6 +3538,390 @@ async fn unknown_becomes_expired_after_its_time() -> Result<(), Box<dyn Error>> 
     assert_eq!(report.outbound_deleted, 1_u64, "the row must be removed");
     let stored = read_outbound(&handle, id).await?;
     assert!(stored.is_none(), "the row must be gone: {stored:?}");
+    Ok(())
+}
+
+/// Pins that a sweep removes the index rows of a deleted SMS.
+///
+/// The outbound row, its `outbound_by_tg` row and its `smpp_msgid` row
+/// are gone and the report counts two index rows; a still Pending SMS
+/// keeps its `outbound_by_tg` row. The transition to `Delivered` is
+/// final, so the row is removed by the sweep 8 days later.
+#[tokio::test]
+async fn sweep_removes_the_index_of_a_deleted_sms() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let deleted = Uuid::now_v7();
+    let mut deleted_record = fixture_outbound(deleted, OutboundState::Pending);
+    deleted_record.created_at = base;
+    deleted_record.pending_since = base;
+    ingest_outbound(&handle, deleted_record, 11_i64, 22_i64).await?;
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id: deleted,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let recorded = handle
+        .send(StoreCommand::RecordMessageIds {
+            id: deleted,
+            segment: 1_u16,
+            message_id: "gone-1".to_owned(),
+        })
+        .await?;
+    assert!(
+        matches!(recorded, CommandResult::RecordMessageIds),
+        "got {recorded:?}"
+    );
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id: deleted,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Delivered,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+    let kept = Uuid::now_v7();
+    let mut kept_record = fixture_outbound(kept, OutboundState::Pending);
+    kept_record.created_at = base;
+    kept_record.pending_since = base;
+    ingest_outbound(&handle, kept_record, 11_i64, 23_i64).await?;
+    let count = count_rows(&handle, "outbound_by_tg").await?;
+    assert_eq!(count, 2_u64, "both index rows must exist");
+
+    let late = Timestamp::now() + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.outbound_deleted, 1_u64, "the row must be removed");
+    assert_eq!(report.index_deleted, 2_u64, "two index rows must go");
+    assert_eq!(
+        count_rows(&handle, "outbound").await?,
+        1_u64,
+        "the Pending row must stay"
+    );
+    assert_eq!(
+        count_rows(&handle, "outbound_by_tg").await?,
+        1_u64,
+        "the Pending index row must stay"
+    );
+    assert_eq!(
+        count_rows(&handle, "smpp_msgid").await?,
+        0_u64,
+        "the message id index row must be gone"
+    );
+    Ok(())
+}
+
+/// Pins that a sweep removes the `tg_msg_map` and `tg_topic_map` rows of a
+/// deleted conversation: after 31 days both lookups give None and the
+/// report counts two index rows; after 29 days both still find it.
+#[tokio::test]
+async fn sweep_removes_the_maps_of_a_deleted_conversation() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(conversation) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    let mut key = conversation.line.as_bytes().to_vec();
+    key.push(0_u8);
+    key.extend_from_slice(conversation.remote.as_bytes());
+    map_message(&handle, 11_i64, 22_i64, key.clone()).await?;
+    map_topic(&handle, 11_i64, 1_i32, key).await?;
+
+    let kept_at = conversation.last_activity
+        + jiff::SignedDuration::from_secs(29_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: kept_at,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.conversations_deleted, 0_u64, "the row must stay");
+    assert_eq!(report.index_deleted, 0_u64, "the maps must stay");
+    let found = lookup_message(&handle, 11_i64, 22_i64).await?;
+    assert_eq!(found.remote, FIXTURE_NUMBER);
+    let found = lookup_topic(&handle, 11_i64, 1_i32).await?;
+    assert_eq!(found.remote, FIXTURE_NUMBER);
+
+    let gone_at = conversation.last_activity
+        + jiff::SignedDuration::from_secs(31_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: gone_at,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.conversations_deleted, 1_u64, "the row must go");
+    assert_eq!(report.index_deleted, 2_u64, "both maps must go");
+    let message = handle
+        .send(StoreCommand::LookupTgMessage {
+            chat: 11_i64,
+            msg_id: 22_i64,
+        })
+        .await?;
+    let CommandResult::Lookup(message) = message else {
+        panic!("expected a lookup, got {message:?}");
+    };
+    assert!(message.is_none(), "the message map must be gone");
+    let topic = handle
+        .send(StoreCommand::LookupTgTopic {
+            chat: 11_i64,
+            topic_id: 1_i32,
+        })
+        .await?;
+    let CommandResult::Lookup(topic) = topic else {
+        panic!("expected a lookup, got {topic:?}");
+    };
+    assert!(topic.is_none(), "the topic map must be gone");
+    Ok(())
+}
+
+/// Pins that ONE sweep removes both index families: the `outbound_by_tg`
+/// row of a deleted SMS and the `tg_msg_map` row of a deleted conversation,
+/// counted together as `index_deleted == 2`.
+///
+/// Deleting only `sweep_outbound_index` or only `sweep_conversation_index`
+/// leaves the other family's row behind and fails this test.
+#[tokio::test]
+async fn sweep_removes_both_index_families() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    // A final outbound row: its `outbound_by_tg` row is swept.
+    let deleted = Uuid::now_v7();
+    let mut deleted_record = fixture_outbound(deleted, OutboundState::Pending);
+    deleted_record.created_at = base;
+    deleted_record.pending_since = base;
+    ingest_outbound(&handle, deleted_record, 11_i64, 22_i64).await?;
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id: deleted,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Delivered,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+    // A conversation with one `tg_msg_map` row: it is swept too.
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(conversation) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    let mut key = conversation.line.as_bytes().to_vec();
+    key.push(0_u8);
+    key.extend_from_slice(conversation.remote.as_bytes());
+    map_message(&handle, 11_i64, 22_i64, key).await?;
+
+    let late = conversation.last_activity
+        + jiff::SignedDuration::from_secs(31_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.outbound_deleted, 1_u64, "the SMS must go");
+    assert_eq!(
+        report.conversations_deleted, 1_u64,
+        "the conversation must go"
+    );
+    assert_eq!(report.index_deleted, 2_u64, "both index rows must go");
+    assert_eq!(
+        count_rows(&handle, "outbound_by_tg").await?,
+        0_u64,
+        "the outbound index row must be gone"
+    );
+    let message = handle
+        .send(StoreCommand::LookupTgMessage {
+            chat: 11_i64,
+            msg_id: 22_i64,
+        })
+        .await?;
+    let CommandResult::Lookup(message) = message else {
+        panic!("expected a lookup, got {message:?}");
+    };
+    assert!(message.is_none(), "the conversation map must be gone");
+    Ok(())
+}
+
+/// Pins the two dead-row rules of `sweep_outbound_index`.
+#[tokio::test]
+async fn sweep_keeps_an_undecryptable_smpp_msgid_row() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    // The key check is sealed under kid 2, the `smpp_msgid` row under
+    // kid 1: the final keyring holds kid 2 only, so the message id row
+    // is no longer decryptable while the key check still opens.
+    let kid2 = keys_file(
+        &dir,
+        "kid2.txt",
+        &[("2", "u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=")],
+    );
+    let kid1_first = keys_file(
+        &dir,
+        "kid1-first.txt",
+        &[
+            ("1", "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo="),
+            ("2", "u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s="),
+        ],
+    );
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid2)?))?;
+    drop(store);
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid1_first)?))?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let deleted = Uuid::now_v7();
+    let mut deleted_record = fixture_outbound(deleted, OutboundState::Pending);
+    deleted_record.created_at = base;
+    deleted_record.pending_since = base;
+    ingest_outbound(&handle, deleted_record, 11_i64, 22_i64).await?;
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id: deleted,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let recorded = handle
+        .send(StoreCommand::RecordMessageIds {
+            id: deleted,
+            segment: 1_u16,
+            message_id: "gone-1".to_owned(),
+        })
+        .await?;
+    assert!(
+        matches!(recorded, CommandResult::RecordMessageIds),
+        "got {recorded:?}"
+    );
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id: deleted,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Delivered,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+    drop(handle);
+    drop(store);
+    // Reopen with kid 2 only: the `smpp_msgid` row sealed under kid 1 is
+    // no longer decryptable, so the sweep must keep it.
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&kid2)?))?;
+    let handle = store.handle();
+    corrupt_outbound_by_tg(&handle).await?;
+    let late = Timestamp::now() + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.index_deleted, 1_u64,
+        "only the corrupt outbound_by_tg row must be removed"
+    );
+    assert_eq!(
+        count_rows(&handle, "outbound_by_tg").await?,
+        0_u64,
+        "the corrupt index row must be gone"
+    );
+    assert_eq!(
+        count_rows(&handle, "smpp_msgid").await?,
+        1_u64,
+        "the undecryptable message id row must stay"
+    );
+    Ok(())
+}
+
+/// Corrupts the one `outbound_by_tg` row: 20 bytes, not 16.
+async fn corrupt_outbound_by_tg(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+        let txn = db
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_write()?;
+        {
+            let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
+            let key = {
+                let mut rows = outbound_by_tg.iter()?;
+                let Some(entry) = rows.next() else {
+                    return Ok(());
+                };
+                let (key, _value) = entry?;
+                key.value().to_vec()
+            };
+            drop(outbound_by_tg.insert(key.as_slice(), b"twenty-bytes-long-value".as_slice())?);
+        }
+        txn.commit()?;
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
