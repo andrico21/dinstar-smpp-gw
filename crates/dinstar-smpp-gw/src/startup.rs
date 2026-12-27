@@ -41,7 +41,7 @@ use crate::{
     healthcheck::run_healthcheck,
     import::run_import,
     probe::run_probe_dispatch,
-    run::run_placeholder,
+    start::{StartFacts, start_run},
     version::run_version,
 };
 
@@ -188,6 +188,9 @@ fn run_subcommand(
         }
     }
 
+    // The hostname is read before Landlock, so the read is not restricted.
+    let hostname = read_hostname();
+
     // Step 4: GID-0 check.
     let status = match env.read_status() {
         Ok(status) => status,
@@ -223,19 +226,27 @@ fn run_subcommand(
 
     // Step 7: apply Landlock.
     let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config, out);
-    if let Err(error) = enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
+    let landlock = match enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+            return ExitCode::from(EXIT_PRIVILEGE);
+        }
+    };
 
     // Steps 8-10: logging, runtime, run. Placeholder until the real bodies
-    // land (todo 25 for probe, todo 33 for run, todo 34 for export/import).
+    // land (todo 25 for probe, todo 34 for export/import).
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "Subcommand is #[non_exhaustive]; the wildcard covers future variants"
     )]
     match harden_subcommand {
-        HardenSubcommand::Run => run_placeholder(env),
+        HardenSubcommand::Run => start_run(
+            config_path,
+            loaded,
+            &StartFacts::new(landlock, hostname),
+            env,
+        ),
         HardenSubcommand::Probe => probe_kind.map_or(ExitCode::SUCCESS, |kind| {
             run_probe_dispatch(kind, &loaded, env)
         }),
@@ -243,6 +254,15 @@ fn run_subcommand(
         HardenSubcommand::Import => run_import(env),
         _ => ExitCode::SUCCESS,
     }
+}
+
+/// Reads `/etc/hostname`, trimmed; `None` on an error or when empty. This runs
+/// before Landlock, so the read is not restricted.
+fn read_hostname() -> Option<String> {
+    fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
 }
 
 /// Runs the `check-config` subcommand through steps 3-7 (§R10.1).

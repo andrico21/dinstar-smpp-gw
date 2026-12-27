@@ -2,16 +2,11 @@
 //!
 //! [`run_daemon`] opens the store, serves `/healthz`, `/readyz` and
 //! `/metrics`, reacts to the stop and the reload signals and shuts the
-//! store down cleanly. [`run_placeholder`] is the old placeholder that
-//! [`crate::startup`] calls until a later step wires the real daemon in.
+//! store down cleanly.
 
 use alloc::sync::Arc;
 use core::{convert::Infallible, fmt, net::SocketAddr, time::Duration};
-use std::{
-    io::{self, Write as _},
-    path::PathBuf,
-    process::ExitCode,
-};
+use std::{io, path::PathBuf};
 
 use dsgw_core::{
     DeliveryWorker, DeviceTransport as _, DlrProcessor, DlrWake, Guard, GuardError,
@@ -35,7 +30,6 @@ use tracing::{debug, warn};
 
 use crate::{
     device::{DeviceError, DeviceStatus, start_device},
-    env::Env,
     health::{HealthState, serve},
     reload::{pii_mode, reload},
     secrets::Secrets,
@@ -672,11 +666,4 @@ async fn close_store(handle: StoreHandle, store: Store) {
         Err(_elapsed) => warn!("the store shutdown did not finish in time"),
     }
     let _joined = spawn_blocking(move || drop(store)).await;
-}
-
-/// Runs the `run` subcommand (placeholder until a later step wires the real
-/// daemon into [`crate::startup`]).
-pub(crate) fn run_placeholder(env: &dyn Env) -> ExitCode {
-    let _write = env.stderr().write_all(b"daemon not built yet\n");
-    ExitCode::from(1_u8)
 }

@@ -191,6 +191,13 @@ impl LoadedConfig {
     pub(crate) fn warnings(&self) -> &[StartupWarning] {
         &self.warnings
     }
+
+    /// Takes the parts apart: the validated configuration, the secret
+    /// material and the startup warnings.
+    #[inline]
+    pub(crate) fn into_parts(self) -> (ValidConfig, Secrets, Vec<StartupWarning>) {
+        (self.valid, self.secrets, self.warnings)
+    }
 }
 
 /// Collects the non-fatal startup warnings (§R12).

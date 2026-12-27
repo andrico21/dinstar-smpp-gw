@@ -374,22 +374,45 @@ fn landlock_off_records_no_apply() -> Result<(), Box<dyn Error>> {
 }
 
 /// The recorded plan of `run` contains the bot token file.
+///
+/// `run` starts the real daemon, so it must fail early and never connect: a
+/// taken health port (bound before the store is opened and before Telegram)
+/// gives exit 1.
 #[test]
 fn run_plan_contains_bot_token_file() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
     let config = example_config(&dir);
     let bot_token = secret_path(&dir, "telegram_bot_token");
+    // A taken health port: the daemon fails before it opens the store or
+    // contacts Telegram.
+    let taken = TcpListener::bind("127.0.0.1:0")?;
+    let taken_addr = taken.local_addr()?;
     let text = fs::read_to_string(&config)?;
-    let rewritten = text.replace(
-        "/var/lib/dinstar-smpp-gw",
-        &dir.path().join("data").display().to_string(),
-    );
+    let rewritten = text
+        .replace(
+            "/var/lib/dinstar-smpp-gw",
+            &dir.path().join("data").display().to_string(),
+        )
+        .replace(
+            "listen = \"0.0.0.0:9464\"",
+            &format!("listen = \"{taken_addr}\""),
+        );
     fs::write(&config, rewritten)?;
-    let (code, _out, _err, _calls, rules) = run_cli_capture_env(
+    // The storage key file: a valid 32-byte key, so the store would open.
+    fs::write(
+        dir.path().join("storage_keys"),
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=",
+    )?;
+    let (code, _out, err, _calls, rules) = run_cli_capture_env(
         BARE_HOST,
         &["run", "--config", &config.display().to_string()],
     );
-    assert_eq!(code, ExitCode::from(1_u8), "run placeholder must exit 1");
+    assert_eq!(code, ExitCode::from(1_u8), "run must exit 1");
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(
+        stderr.contains("health listener"),
+        "stderr must name the health listener: {stderr}"
+    );
     let paths: Vec<&Path> = rules.iter().map(|rule| rule.path.as_path()).collect();
     assert!(
         paths.contains(&bot_token.as_path()),

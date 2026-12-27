@@ -34,6 +34,7 @@ mod reload;
 mod run;
 mod secrets;
 mod signals;
+mod start;
 mod startup;
 mod supervise;
 mod syslog;
