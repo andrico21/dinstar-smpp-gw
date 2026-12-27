@@ -21,7 +21,7 @@ mod tests {
     use bytes::Bytes;
     use dsgw_core::InterfaceVersion;
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
-    use dsgw_testkit::ScriptedResponse;
+    use dsgw_testkit::{ScriptedResponse, SubmitAnswer};
     use serde_json::json;
 
     use super::support::{
@@ -358,6 +358,93 @@ mod tests {
         assert!(later.contains(IN_TWO), "the later text: {later}");
         daemon.stop().await?;
         world.audit(false)?;
+        Ok(())
+    }
+
+    /// Pins that a lost answer is unknown and not sent again.
+    ///
+    /// The SMSC takes the SMS and closes the connection without an
+    /// answer, the owner gets exactly one "Outcome unknown" notice
+    /// with a button, the daemon reconnects, and the later `/sms`
+    /// update proves the first SMS was submitted exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_answer_is_unknown_and_not_sent_again() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.smsc().queue_submit_answer(SubmitAnswer::Drop);
+        world.api().push_sticky_update(command_update(
+            800,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_ONE}"),
+        ));
+        let _first = world.wait_submits(1).await;
+        let unknown = world.wait_text(OWNER, "Outcome unknown").await?;
+        let callback = unknown
+            .body
+            .pointer("/reply_markup/inline_keyboard/0/0/callback_data")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("the unknown notice carries no callback_data")?;
+        assert!(
+            !callback.is_empty(),
+            "the callback_data of the unknown notice is empty"
+        );
+        world.wait_reaction(OWNER, 5800, "\u{1f914}").await;
+        let reconnected = world
+            .smsc()
+            .wait_for(
+                |server| server.bind_count() >= 2,
+                super::support::TEST_TIMEOUT,
+            )
+            .await;
+        assert!(reconnected, "the daemon never connected again");
+        world.api().push_sticky_update(command_update(
+            801,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_TWO}"),
+        ));
+        let all = world.wait_submits(2).await;
+        assert_eq!(
+            all,
+            vec![
+                (BORIS.trim_start_matches('+').to_owned(), OUT_ONE.to_owned()),
+                (BORIS.trim_start_matches('+').to_owned(), OUT_TWO.to_owned()),
+            ],
+            "the submits of the world"
+        );
+        let texts = world.sent_texts(OWNER);
+        let unknown_count = texts
+            .iter()
+            .filter(|text| text.contains("Outcome unknown"))
+            .count();
+        assert_eq!(
+            unknown_count, 1,
+            "the unknown notices sent to the owner: {unknown_count}"
+        );
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that the `submit_sm` destination is the digits of the number
+    /// the owner requested, never a value the test invents: the `/sms`
+    /// to `ANNA` records exactly `ANNA`'s digits and `IN_ONE` as text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_submit_destination_is_the_requested_number() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        world.api().push_sticky_update(command_update(
+            820,
+            OWNER,
+            &format!("/sms {ANNA} {IN_ONE}"),
+        ));
+        let submits = world.wait_submits(1).await;
+        assert_eq!(
+            submits,
+            vec![(ANNA.trim_start_matches('+').to_owned(), IN_ONE.to_owned())],
+            "the submits of the world"
+        );
+        daemon.stop().await?;
+        world.audit(true)?;
         Ok(())
     }
 
