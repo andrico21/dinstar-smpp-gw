@@ -1156,3 +1156,75 @@ async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
         .map_err(|error| IoError::other(format!("task join timed out: {error}")))??;
     Ok(())
 }
+
+/// Pins that `encode_text` mirrors the sender drop counter: three drops
+/// render as `dsgw_syslog_dropped_total 3`, a second call still 3, and one
+/// more drop renders as 4.
+#[test]
+fn encode_text_mirrors_the_syslog_drop_counter() -> Result<(), Box<dyn Error>> {
+    let sender: SyslogSender = SyslogSender::new();
+    let clone: SyslogSender = sender.clone();
+    let metrics: Metrics = Metrics::with_syslog("0.1.0-test", sender);
+    clone.increment_dropped();
+    clone.increment_dropped();
+    clone.increment_dropped();
+    let encoded: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(
+        encoded.contains("dsgw_syslog_dropped_total 3"),
+        "three drops missing from the exposition"
+    );
+    let encoded_again: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(
+        encoded_again.contains("dsgw_syslog_dropped_total 3"),
+        "the counter counted the same drops twice"
+    );
+    clone.increment_dropped();
+    let encoded_more: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    assert!(
+        encoded_more.contains("dsgw_syslog_dropped_total 4"),
+        "the fourth drop missing from the exposition"
+    );
+    Ok(())
+}
+
+/// Pins that every `FinalState` variant renders as its own
+/// `final_state` label with the line first and the value 1.
+#[test]
+fn every_final_state_has_a_label() -> Result<(), Box<dyn Error>> {
+    let metrics: Metrics = Metrics::new("0.1.0-test");
+    for final_state in [
+        FinalState::Delivered,
+        FinalState::Failed,
+        FinalState::Rejected,
+        FinalState::Unknown,
+        FinalState::NoReport,
+        FinalState::Expired,
+    ] {
+        metrics.record_outbound_sms("personal", final_state);
+    }
+    let encoded: String = metrics
+        .encode_text()
+        .map_err(|error| IoError::other(error.to_string()))?;
+    for final_state in [
+        "Delivered",
+        "Failed",
+        "Rejected",
+        "Unknown",
+        "NoReport",
+        "Expired",
+    ] {
+        assert!(
+            encoded.contains(&format!(
+                "dsgw_sms_outbound_total{{line=\"personal\",final_state=\"{final_state}\"}} 1"
+            )),
+            "final_state {final_state} missing from the exposition"
+        );
+    }
+    Ok(())
+}
