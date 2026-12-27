@@ -26,9 +26,9 @@ mod tests {
 
     use super::support::{
         ANNA, BORIS, CLARA, FORUM, IN_LONG, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG,
-        OUT_ONE, OUT_TWO, OWNER, SECOND, STORAGE_KEYS, World, add_work_line, callback_update,
-        check_log, command_update, find, logs, long_part, receipt_text, reply_update,
-        request_chat_id, topic_update,
+        OUT_ONE, OUT_TWO, OWNER, SECOND, STORAGE_KEYS, STRANGER, World, add_work_line,
+        callback_update, check_log, command_update, find, logs, long_part, member_update,
+        receipt_text, reply_update, request_chat_id, topic_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -742,6 +742,71 @@ mod tests {
             "no missing notice: {first}"
         );
         assert_eq!(IN_LONG.chars().count(), 150, "the fixture length");
+        daemon.stop().await?;
+        world.audit(false)?;
+        Ok(())
+    }
+
+    /// Pins that a stranger in the forum stops the delivery of line B.
+    ///
+    /// The stranger joins, the bot cannot ban it (no rights), the forum
+    /// destination pauses with one "Delivery paused" notice and the
+    /// inbound SMS is stored instead of delivered. The later SMS on line
+    /// A proves the stored one never went out. When the stranger leaves,
+    /// the held SMS reaches the forum exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stranger_in_the_forum_stops_the_delivery() -> Result<(), Box<dyn Error>> {
+        let world = World::new(add_work_line).await?;
+        let daemon = world.start().await?;
+        world.api().script_response(
+            "banChatMember",
+            ScriptedResponse::BadRequest {
+                description: "not enough rights".to_owned(),
+            },
+        );
+        world.api().set_member_count(FORUM, 3);
+        world
+            .api()
+            .push_sticky_update(member_update(840, "left", "member"));
+        let banned = world
+            .api()
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        request.method == "banChatMember"
+                            && request.body.get("user_id").and_then(Value::as_i64) == Some(STRANGER)
+                    })
+                },
+                super::support::TEST_TIMEOUT,
+            )
+            .await;
+        assert!(banned, "the banChatMember for STRANGER never arrived");
+        let _paused = world.wait_text(FORUM, "Delivery paused").await?;
+        world.sms(ANNA, LINE_B, IN_ONE)?;
+        world.wait_deliver_resps(1).await;
+        world.sms(BORIS, LINE_A, IN_TWO)?;
+        let _later = world.wait_text(OWNER, IN_TWO).await?;
+        let paused_texts = world.sent_texts(FORUM);
+        for text in &paused_texts {
+            assert!(
+                !text.contains(IN_ONE),
+                "IN_ONE went out while the forum was paused: {text}"
+            );
+        }
+        world.api().set_member_count(FORUM, 2);
+        world
+            .api()
+            .push_sticky_update(member_update(841, "member", "left"));
+        let _resumed = world.wait_text(FORUM, IN_ONE).await?;
+        let resumed_texts = world.sent_texts(FORUM);
+        let delivered = resumed_texts
+            .iter()
+            .filter(|text| text.contains(IN_ONE))
+            .count();
+        assert_eq!(
+            delivered, 1,
+            "the texts of the forum after the resume: {resumed_texts:?}"
+        );
         daemon.stop().await?;
         world.audit(false)?;
         Ok(())

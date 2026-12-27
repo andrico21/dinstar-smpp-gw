@@ -71,6 +71,9 @@ pub(crate) const SECOND: i64 = 222_222_222;
 /// The forum of line B.
 pub(crate) const FORUM: i64 = -1_001_234_567_890;
 
+/// A user who does not belong to the forum.
+pub(crate) const STRANGER: i64 = 333_333_333;
+
 /// The id of the bot (`getMe` of the fake).
 const BOT_ID: i64 = 42;
 
@@ -753,6 +756,21 @@ pub(crate) fn callback_update(update_id: i64, user: i64, message_id: i64, data: 
                 "chat": { "id": user, "type": "private" },
             },
             "data": data,
+        },
+    })
+}
+
+/// The membership of STRANGER in FORUM changes from `old` to `new`
+/// ("member" or "left").
+pub(crate) fn member_update(update_id: i64, old: &str, new: &str) -> Value {
+    json!({
+        "update_id": update_id,
+        "chat_member": {
+            "chat": { "id": FORUM, "type": "supergroup", "title": "Forum", "is_forum": true },
+            "from": { "id": STRANGER, "first_name": "stranger" },
+            "date": 0,
+            "new_chat_member": { "status": new, "user": { "id": STRANGER, "first_name": "stranger" } },
+            "old_chat_member": { "status": old, "user": { "id": STRANGER, "first_name": "stranger" } },
         },
     })
 }
