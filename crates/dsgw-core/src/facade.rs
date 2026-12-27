@@ -36,6 +36,7 @@ pub use crate::{
     },
     paused::PausedDestinations,
     resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
+    retention::{RetentionSweeper, SWEEP_INTERVAL, history_rules, sweep_policy},
     telegram_ui::{
         CallbackAnswer, IngestLinks, LineStatus, OutboxSender, Processed, TelegramMessenger,
         UpdateIngest, deliver_error,

@@ -11,8 +11,8 @@ use std::{io, path::PathBuf};
 use dsgw_core::{
     DeliveryWorker, DeviceTransport as _, DlrProcessor, DlrWake, Guard, GuardError,
     InboundPipeline, IngestLinks, LineStatus, Messenger, MeteredStore, OutboundPipeline,
-    PausedDestinations, Shared, SmppTransport, StorePort, TelegramMessenger, TimeSource,
-    UpdateIngest, ValidConfig, reassembly_timeout_ticker,
+    PausedDestinations, RetentionSweeper, Shared, SmppTransport, StorePort, TelegramMessenger,
+    TimeSource, UpdateIngest, ValidConfig, history_rules, reassembly_timeout_ticker,
 };
 use dsgw_observe::{LogHandle, Metrics, SyslogSender, set_number_hasher, set_pii_mode};
 use dsgw_store::{Command, KeyRing, Store, StoreError, StoreHandle};
@@ -203,6 +203,8 @@ async fn signals_task(
                     if let Some(path) = config_path.as_deref() {
                         reload(path, &core.shared, log.as_ref());
                     }
+                    let rules = history_rules(&core.shared.load());
+                    core.handle.set_history_rules(rules);
                 }
                 None => {
                     token.cancelled().await;
@@ -575,6 +577,7 @@ pub async fn run_daemon(
 
     let metered: Arc<dyn StorePort> =
         Arc::new(MeteredStore::new(store.handle(), Arc::clone(&metrics)));
+    store.handle().set_history_rules(history_rules(&config));
     let core = Arc::new(Core {
         config: Arc::clone(&shared_config),
         shared: Arc::clone(&shared),
@@ -618,6 +621,7 @@ pub async fn run_daemon(
         Stage::Rest,
         heartbeat(Arc::clone(&core), heartbeat_token),
     );
+    spawn_retention(&mut supervisor, &core);
     spawn_syslog(syslog_task, &mut supervisor);
 
     let started = tokio::select! {
@@ -654,6 +658,24 @@ pub async fn run_daemon(
     drop(telegram);
     close_store(core.handle.clone(), store).await;
     failure.or(gateway_failure).map_or(result, Err)
+}
+
+/// Spawns the retention sweeper task (§R8.7).
+fn spawn_retention(supervisor: &mut Supervisor, core: &Arc<Core>) {
+    let retention_token = supervisor.token(Stage::Rest);
+    let retention_store = Arc::clone(&core.store);
+    let retention_shared = Arc::clone(&core.shared);
+    let retention_time = TimeSource::new(Arc::clone(&core.clock));
+    supervisor.spawn("retention", Stage::Rest, async move {
+        RetentionSweeper::run(
+            retention_store,
+            retention_shared,
+            retention_time,
+            retention_token,
+        )
+        .await;
+        Ok::<(), Infallible>(())
+    });
 }
 
 /// Sends the store shutdown command and drops the store on a blocking

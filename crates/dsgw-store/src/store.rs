@@ -21,12 +21,12 @@ use crate::{
     error::StoreError,
     keyring::KeyRing,
     records::{
-        ConversationRecord, InboundRecord, InboundState, OutboundRecord, OutboundState,
-        ReceiptRecord, SCHEMA_VERSION, StatusReply,
+        ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
+        OutboundState, ReceiptRecord, SCHEMA_VERSION, StatusReply,
     },
     tables::{
-        DB_FILE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK, META_SCHEMA,
-        META_TABLE, open_key_check, seal_key_check,
+        DB_FILE, HISTORY_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK,
+        META_SCHEMA, META_TABLE, open_key_check, seal_key_check,
     },
 };
 
@@ -277,7 +277,7 @@ pub enum Command {
     /// Record a history row when opted in (§R8.7).
     RecordHistoryIfOptedIn {
         /// The history record.
-        record: crate::records::HistoryRecord,
+        record: HistoryRecord,
         /// The retention policy.
         policy: HistoryPolicy,
     },
@@ -982,6 +982,63 @@ impl StoreHandle {
         .await
         .map_err(|err| StoreError::writer(format!("spawn_blocking: {err}")))?
     }
+
+    /// Every inbound row, sealed and decoded (§R8.6).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    pub async fn inbound_rows(&self) -> Result<Vec<InboundRecord>, StoreError> {
+        read_all_rows::<InboundRecord>(
+            Arc::clone(&self.db),
+            Arc::clone(&self.keyring),
+            INBOUND_TABLE,
+            "inbound".to_owned(),
+        )
+        .await
+    }
+
+    /// Every history row, sealed and decoded (§R8.7).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    pub async fn history_rows(&self) -> Result<Vec<HistoryRecord>, StoreError> {
+        read_all_rows::<HistoryRecord>(
+            Arc::clone(&self.db),
+            Arc::clone(&self.keyring),
+            HISTORY_TABLE,
+            "history".to_owned(),
+        )
+        .await
+    }
+}
+
+/// Reads and decodes every sealed row of `table` (§R8.5).
+async fn read_all_rows<T>(
+    db: Arc<Mutex<Database>>,
+    keyring: Arc<KeyRing>,
+    table: redb::TableDefinition<'static, Uuid, &'static [u8]>,
+    name: String,
+) -> Result<Vec<T>, StoreError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+        let txn = guard.begin_read()?;
+        let table = txn.open_table(table)?;
+        let mut rows = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let plaintext = open_bytes(&keyring, &name, key.value().as_ref(), value.value())?;
+            rows.push(postcard::from_bytes::<T>(&plaintext)?);
+        }
+        drop(guard);
+        Ok(rows)
+    })
+    .await
+    .map_err(|err| StoreError::writer(format!("spawn_blocking: {err}")))?
 }
 
 impl Drop for Store {

@@ -29,15 +29,15 @@ mod tests {
         ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon,
     };
     use dsgw_core::{
-        ChatMode, Config, GuardError, InterfaceVersion, LineId, SyslogTransport, TgUserId,
-        ValidConfig, validate,
+        ChatMode, Config, GuardError, InterfaceVersion, LineId, RetentionConfig, SyslogTransport,
+        TgUserId, ValidConfig, validate,
     };
     use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, build_logging, init_logging};
     use dsgw_smpp_codec::{
         Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus,
         MessageFields, Pdu,
     };
-    use dsgw_store::{KeyRing, Store};
+    use dsgw_store::{HistoryDirection, KeyRing, Store};
     use dsgw_telegram::{Clock, SystemClock};
     use dsgw_testkit::{
         FakeBotApi, FakeSmsc, ScriptStep, ScriptedResponse, sc_interface_version_tlv,
@@ -451,6 +451,79 @@ mod tests {
             "the deliver_sm count"
         );
         assert_eq!(count(&fake, KnownCommand::Unbind), 1, "the unbind count");
+        Ok(())
+    }
+
+    /// Pins that the daemon keeps the history of the test line.
+    ///
+    /// One inbound SMS arrives and is delivered to Telegram; after the
+    /// stop the store of the data dir holds exactly one history row of
+    /// line "personal" whose source inbound row has an empty text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn history_is_kept_by_the_daemon() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let mut config = config_in(&dir)?;
+        let retention: RetentionConfig = toml::from_str(
+            "metadata_ttl = \"7d\"\nunknown_body_ttl = \"7d\"\n\
+             conversation_ttl = \"30d\"\nquarantine_ttl = \"7d\"\n\n\
+             [[history]]\nline = \"personal\"\nnumbers = []\nkeep_days = 90\n",
+        )?;
+        config.retention = retention;
+        let data_dir = config.instance.data_dir.clone();
+        let middle = vec![
+            ScriptStep::InjectDeliver(deliver_cmd(101_u32, "hello-history")),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+        ];
+        let (daemon, fake) = start_bound(config, middle).await?;
+        let got_send = daemon
+            .api
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        request.method == "sendMessage"
+                            && request
+                                .body
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| text.contains("hello-history"))
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(got_send, "the sendMessage was never recorded");
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, fake.done()).await??;
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let store = Store::open(&data_dir, keyring)?;
+        let handle = store.handle();
+        let history = handle.history_rows().await?;
+        assert_eq!(
+            history.len(),
+            1_usize,
+            "exactly one history row: {history:?}"
+        );
+        let row = history.first().ok_or("the history row is missing")?;
+        assert_eq!(row.line, "personal", "the history line: {row:?}");
+        assert_eq!(
+            row.direction,
+            HistoryDirection::Inbound,
+            "the history direction: {row:?}"
+        );
+        assert_eq!(row.text, "hello-history", "the history text: {row:?}");
+        let inbound = handle.inbound_rows().await?;
+        assert_eq!(
+            inbound.len(),
+            1_usize,
+            "exactly one inbound row: {inbound:?}"
+        );
+        let inbound_row = inbound.first().ok_or("the inbound row is missing")?;
+        assert_eq!(
+            inbound_row.text, "",
+            "the inbound text must be gone: {inbound_row:?}"
+        );
         Ok(())
     }
 

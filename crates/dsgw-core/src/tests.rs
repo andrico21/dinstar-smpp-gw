@@ -102,6 +102,7 @@ mod guard;
 mod ingest;
 mod metered;
 mod outbound;
+mod retention;
 mod telegram;
 
 /// The canonical example config path (plan §R12).
