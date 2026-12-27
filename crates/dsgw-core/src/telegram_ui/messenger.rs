@@ -454,26 +454,26 @@ impl OutboxSender {
     async fn run_outbox_round(&self, acked_ids: &mut Vec<Uuid>) -> Round {
         let rows = match self.store.send(Command::ListTgOutbox).await {
             Ok(CommandResult::TgOutbox(rows)) => rows,
-            Ok(_) => Vec::new(),
+            Ok(_) => {
+                tracing::error!("telegram: unexpected answer to ListTgOutbox");
+                return Round::Failed;
+            }
             Err(err) => {
                 tracing::error!(%err, "telegram: list outbox failed");
                 return Round::Failed;
             }
         };
-        let mut round = Round::Clean;
         for record in rows {
             if acked_ids.contains(&record.id) {
                 continue;
             }
-            let row = self.send_row(&record, acked_ids).await;
-            if row == Round::Failed {
+            if self.send_row(&record, acked_ids).await == Round::Failed {
                 // The rest waits until the next round: a failed row ends
                 // the round, the rows behind it are not sent now.
-                round = Round::Failed;
-                break;
+                return Round::Failed;
             }
         }
-        round
+        Round::Clean
     }
 
     /// Sends one outbox row (plan todo 31).

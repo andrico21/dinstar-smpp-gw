@@ -600,16 +600,18 @@ async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>
         reply_to: None,
         keyboard: None,
     };
-    let _queue_first = fixture
+    let queue_first = fixture
         .fixture
         .handle
         .send(StoreCommand::QueueTgOutbox { record: first })
-        .await;
-    let _queue_second = fixture
+        .await?;
+    let queue_second = fixture
         .fixture
         .handle
         .send(StoreCommand::QueueTgOutbox { record: second })
-        .await;
+        .await?;
+    assert!(matches!(queue_first, CommandResult::AckTgOutbox));
+    assert!(matches!(queue_second, CommandResult::AckTgOutbox));
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
 
@@ -644,14 +646,13 @@ async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>
         .iter()
         .filter(|request| request.method == "sendMessage")
         .collect();
-    assert_eq!(sends.len(), 3, "must send each row once more");
     assert_eq!(
-        sends[1].body["text"], "first row",
-        "must retry the first row"
-    );
-    assert_eq!(
-        sends[2].body["text"], "second row",
-        "must send the second row"
+        sends
+            .iter()
+            .map(|request| request.body["text"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["first row", "first row", "second row"],
+        "must send the rows in order, retrying the first"
     );
 
     cancel.cancel();
