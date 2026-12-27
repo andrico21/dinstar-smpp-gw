@@ -16,7 +16,10 @@ use dsgw_telegram::{
     ApiError, BanChatMember, BotClient, Chat, ChatMember, ChatMemberUpdated, GetChat,
     GetChatMember, GetChatMemberCount, TelegramError, UnbanChatMember,
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, MissedTickBehavior, interval_at},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -547,25 +550,42 @@ impl Guard {
     ///
     /// Never fails; the loop ends with `cancel` or with the membership
     /// channel.
-    async fn run_with(
+    pub(crate) async fn run_with(
         self,
         mut changes: mpsc::UnboundedReceiver<ChatMemberUpdated>,
         cancel: CancellationToken,
         tick: Duration,
     ) -> Result<(), GuardError> {
+        let start = Instant::now()
+            .checked_add(tick)
+            .unwrap_or_else(Instant::now);
+        let mut timer = interval_at(start, tick);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break Ok(()),
+                _tick = timer.tick() => {
+                    // A Bot API call can take 30 s: the check ends on
+                    // cancel, not after it.
+                    match cancel.run_until_cancelled(self.check_all()).await {
+                        Some(()) => {}
+                        None => break Ok(()),
+                    }
+                }
                 change = changes.recv() => {
                     match change {
-                        Some(received) => self.on_chat_member(&received).await,
+                        Some(received) => {
+                            match cancel.run_until_cancelled(self.on_chat_member(&received)).await {
+                                Some(()) => {}
+                                None => break Ok(()),
+                            }
+                        }
                         // The channel is closed: the arm is disabled and
                         // the loop must not spin.
                         None => break Ok(()),
                     }
                 }
-                () = sleep(tick) => self.check_all().await,
             }
         }
     }

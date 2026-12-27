@@ -14,7 +14,7 @@ use dsgw_testkit::ScriptedResponse;
 use serde_json::json;
 use tokio::{
     sync::{mpsc, watch},
-    time::timeout,
+    time::{interval, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1135,21 +1135,219 @@ async fn guard_ingest_chat_member_reaches_the_guard() -> Result<(), Box<dyn Erro
         .await
         .map_err(|_elapsed| "the polled counter never changed")?;
     assert!(polled.is_ok(), "the polled counter changed");
-    assert_eq!(*polled_rx.borrow_and_update(), 1, "polled counts 1");
-
-    tg.api.script_response(
-        "getUpdates",
-        ScriptedResponse::ServerError {
-            description: "Bad Gateway".to_owned(),
-        },
+    assert!(
+        *polled_rx.borrow_and_update() >= 1,
+        "polled counts at least 1"
     );
-    wait_get_updates(&tg.api, 2).await;
-    assert_eq!(*polled_rx.borrow_and_update(), 1, "polled stays 1 on 500");
+
+    // A sequence: one scripted answer serves one request, and the loop
+    // asks again after every answer.
+    tg.api.script_sequence(
+        "getUpdates",
+        vec![
+            ScriptedResponse::ServerError {
+                description: "Bad Gateway".to_owned(),
+            };
+            6
+        ],
+    );
+    let sent = tg
+        .api
+        .requests()
+        .iter()
+        .filter(|request| request.method == "getUpdates")
+        .count();
+    wait_get_updates(&tg.api, sent.saturating_add(2)).await;
+    let before = *polled_rx.borrow_and_update();
+    wait_get_updates(&tg.api, sent.saturating_add(4)).await;
+    assert_eq!(
+        *polled_rx.borrow_and_update(),
+        before,
+        "polled stays {before} on 500"
+    );
 
     cancel.cancel();
     drop(timeout(TEST_TIMEOUT, ingester_task).await);
     drop(timeout(TEST_TIMEOUT, outbox).await);
     Ok(())
+}
+
+/// The loop re-checks on its own timer: after the change to count 2 the
+/// destination resumes and after the change back to count 3 it pauses
+/// again, and cancel ends the loop at once.
+#[tokio::test]
+async fn guard_loop_checks_again_by_itself() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert!(
+        started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the destination must be paused"
+    );
+
+    let (changes_tx, changes_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let task =
+        tokio::spawn(started_guard.run_with(changes_rx, cancel.clone(), Duration::from_millis(20)));
+
+    tg.api.set_member_count(FORUM, 2);
+    wait_paused(&paused, &forum_key(FORUM), false).await;
+    tg.api.set_member_count(FORUM, 3);
+    wait_paused(&paused, &forum_key(FORUM), true).await;
+
+    cancel.cancel();
+    let joined = timeout(TEST_TIMEOUT, task)
+        .await
+        .map_err(|_elapsed| "the guard task never ended")?;
+    let outcome = joined.map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+    assert_eq!(outcome, Ok(()), "the loop ends Ok on cancel");
+    drop(changes_tx);
+    Ok(())
+}
+
+/// The loop handles a membership change that arrives while the timer is
+/// far away: the stranger is banned and unbanned without any tick.
+#[tokio::test]
+async fn guard_loop_handles_a_join() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 2);
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+
+    let (changes_tx, changes_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let task =
+        tokio::spawn(started_guard.run_with(changes_rx, cancel.clone(), Duration::from_secs(3600)));
+
+    changes_tx
+        .send(member_change(FORUM, STRANGER, "member"))
+        .map_err(|_send| "the membership channel closed")?;
+    assert!(
+        tg.api
+            .wait_for(
+                |requests| requests
+                    .iter()
+                    .any(|request| request.method == "unbanChatMember"),
+                TEST_TIMEOUT,
+            )
+            .await,
+        "the stranger must be unbanned"
+    );
+
+    cancel.cancel();
+    let joined = timeout(TEST_TIMEOUT, task)
+        .await
+        .map_err(|_elapsed| "the guard task never ended")?;
+    let outcome = joined.map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+    assert_eq!(outcome, Ok(()), "the loop ends Ok on cancel");
+    drop(changes_tx);
+    Ok(())
+}
+
+/// A stream of membership changes of an unconfigured chat does not
+/// postpone the periodic check: the configured destination still resumes
+/// on its own tick.
+#[tokio::test]
+async fn guard_loop_check_is_not_postponed_by_changes() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert!(
+        started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the destination must be paused"
+    );
+
+    let (changes_tx, changes_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let task =
+        tokio::spawn(started_guard.run_with(changes_rx, cancel.clone(), Duration::from_millis(50)));
+    let spam_cancel = cancel.clone();
+    let spam_changes_tx = changes_tx.clone();
+    let spammer = tokio::spawn(async move {
+        let mut ticker = interval(Duration::from_millis(5));
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let _sent = spam_changes_tx.send(member_change(FORUM2, STRANGER, "member"));
+                }
+                () = spam_cancel.cancelled() => break,
+            }
+        }
+    });
+
+    tg.api.set_member_count(FORUM, 2);
+    wait_paused(&paused, &forum_key(FORUM), false).await;
+
+    cancel.cancel();
+    let joined = timeout(TEST_TIMEOUT, task)
+        .await
+        .map_err(|_elapsed| "the guard task never ended")?;
+    let outcome = joined.map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+    assert_eq!(outcome, Ok(()), "the loop ends Ok on cancel");
+    let spam_joined = timeout(TEST_TIMEOUT, spammer)
+        .await
+        .map_err(|_elapsed| "the spammer task never ended")?;
+    spam_joined.map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+    drop(changes_tx);
+    Ok(())
+}
+
+/// Waits until `paused` holds `key` exactly as `wanted`, then panics.
+async fn wait_paused(paused: &PausedDestinations, key: &DestinationKey, wanted: bool) {
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        if paused.is_paused(key) == wanted {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "paused({key:?}) must become {wanted}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Waits until the fake recorded `count` `getUpdates` requests (the hang
