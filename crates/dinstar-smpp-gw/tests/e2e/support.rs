@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -24,7 +25,7 @@ use dsgw_smpp_codec::{
 use dsgw_telegram::{Clock, SystemClock};
 use dsgw_testkit::{FakeBotApi, RecordedRequest, SmscServer};
 use secrecy::SecretString;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     sync::{mpsc, oneshot},
@@ -52,6 +53,9 @@ pub(crate) const LINE_A: &str = "+79990000001";
 /// The number of Anna, the fixture correspondent.
 pub(crate) const ANNA: &str = "+79991234512";
 
+/// The number of Boris, the second fixture correspondent.
+pub(crate) const BORIS: &str = "+79997654321";
+
 /// The owner Telegram user id.
 pub(crate) const OWNER: i64 = 111_111_111;
 
@@ -61,11 +65,22 @@ pub(crate) const IN_ONE: &str = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{4
 /// The second inbound fixture text.
 pub(crate) const IN_TWO: &str = "Second inbound fixture sentence";
 
+/// The first outbound fixture text.
+pub(crate) const OUT_ONE: &str = "\u{41e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{43f}\u{440}\u{438}\u{435}\u{437}\u{436}\u{430}\u{439} \u{43a} \u{441}\u{435}\u{43c}\u{438} \u{432}\u{435}\u{447}\u{435}\u{440}\u{430}";
+
+/// The second outbound fixture text.
+pub(crate) const OUT_TWO: &str = "\u{412}\u{442}\u{43e}\u{440}\u{43e}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442}: \u{43a}\u{43b}\u{44e}\u{447}\u{438} \u{43b}\u{435}\u{436}\u{430}\u{442} \u{443} \u{441}\u{43e}\u{441}\u{435}\u{434}\u{430}";
+
 /// The numbers the audit looks for: the name of the constant and its value.
-const ALL_NUMBERS: [(&str, &str); 2] = [("LINE_A", LINE_A), ("ANNA", ANNA)];
+const ALL_NUMBERS: [(&str, &str); 3] = [("LINE_A", LINE_A), ("ANNA", ANNA), ("BORIS", BORIS)];
 
 /// The texts the audit looks for: the name of the constant and its value.
-const ALL_TEXTS: [(&str, &str); 2] = [("IN_ONE", IN_ONE), ("IN_TWO", IN_TWO)];
+const ALL_TEXTS: [(&str, &str); 4] = [
+    ("IN_ONE", IN_ONE),
+    ("IN_TWO", IN_TWO),
+    ("OUT_ONE", OUT_ONE),
+    ("OUT_TWO", OUT_TWO),
+];
 
 /// The secrets the audit looks for: the name of the constant and its value.
 const ALL_SECRETS: [(&str, &str); 3] = [
@@ -310,10 +325,10 @@ impl World {
             Bytes::new(),
             1_u8,
             1_u8,
-            Bytes::from(from.to_owned()),
+            Bytes::from(from.trim_start_matches('+').to_owned()),
             1_u8,
             1_u8,
-            Bytes::from(to.to_owned()),
+            Bytes::from(to.trim_start_matches('+').to_owned()),
             0_u8,
             0_u8,
             0_u8,
@@ -405,6 +420,39 @@ impl World {
         found.ok_or_else(|| -> Box<dyn Error> { "the recorded request vanished".into() })
     }
 
+    /// The destination and the text of every `submit_sm` without UDH, in
+    /// arrival order.
+    pub(crate) fn submits(&self) -> Vec<(String, String)> {
+        self.smsc()
+            .submits()
+            .iter()
+            .map(|submit| {
+                (
+                    String::from_utf8_lossy(&submit.fields.destination_addr).into_owned(),
+                    ucs2_text(&submit.fields.short_message),
+                )
+            })
+            .collect()
+    }
+
+    /// Waits until the SMSC saw `count` submits and returns them all.
+    ///
+    /// # Panics
+    ///
+    /// When the SMSC never saw `count` submits within the hang guard.
+    pub(crate) async fn wait_submits(&self, count: usize) -> Vec<(String, String)> {
+        let seen = self
+            .smsc()
+            .wait_for(|server| server.submits().len() >= count, TEST_TIMEOUT)
+            .await;
+        assert!(
+            seen,
+            "{count} submits expected, seen: {}",
+            self.submits().len()
+        );
+        self.submits()
+    }
+
     /// The log audit: requires the log buffer and every file below the
     /// data dir to carry no fixture number, text or secret.
     ///
@@ -457,6 +505,35 @@ fn ucs2_bytes(text: &str) -> Vec<u8> {
         out.extend_from_slice(&unit.to_be_bytes());
     }
     out
+}
+
+/// Decodes UCS-2 (UTF-16 big-endian) octets.
+fn ucs2_text(octets: &[u8]) -> String {
+    let units: Vec<u16> = octets
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_be_bytes(*pair))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// A `/sms`-like message of `user` in the private chat, dated now.
+pub(crate) fn command_update(update_id: i64, user: i64, text: &str) -> Value {
+    let date = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 5_000_i64.saturating_add(update_id),
+            "date": date,
+            "chat": { "id": user, "type": "private" },
+            "from": { "id": user, "is_bot": false, "first_name": "user" },
+            "text": text,
+        },
+    })
 }
 
 /// The NAMES of all fixtures that `haystack` contains, never their content:

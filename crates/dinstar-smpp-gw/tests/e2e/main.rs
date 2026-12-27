@@ -22,7 +22,10 @@ mod tests {
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
     use serde_json::json;
 
-    use super::support::{ANNA, IN_ONE, IN_TWO, LINE_A, OWNER, STORAGE_KEYS, World, find, logs};
+    use super::support::{
+        ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS, World,
+        command_update, find, logs,
+    };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
     ///
@@ -153,6 +156,36 @@ mod tests {
             )
             .await;
         assert!(submitted, "the submit_sm never arrived");
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that the same update delivered twice sends one SMS: the
+    /// first `submit_sm` goes to Boris with `OUT_ONE`, and the second
+    /// (and last) submit only after the later update with `OUT_TWO`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_same_update_twice_sends_one_sms() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| {}).await?;
+        let daemon = world.start().await?;
+        let update = command_update(700, OWNER, &format!("/sms {BORIS} {OUT_ONE}"));
+        world.api().push_sticky_update(update.clone());
+        let _first = world.wait_submits(1).await;
+        world.api().push_update(update);
+        world.api().push_sticky_update(command_update(
+            701,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_TWO}"),
+        ));
+        let all = world.wait_submits(2).await;
+        assert_eq!(
+            all,
+            vec![
+                ("79997654321".to_owned(), OUT_ONE.to_owned()),
+                ("79997654321".to_owned(), OUT_TWO.to_owned()),
+            ],
+            "the submits of the world"
+        );
         daemon.stop().await?;
         world.audit(true)?;
         Ok(())
