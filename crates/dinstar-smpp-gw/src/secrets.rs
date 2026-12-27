@@ -53,6 +53,23 @@ pub struct Secrets {
 }
 
 impl Secrets {
+    /// Builds [`Secrets`] from values already in memory.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        smpp_password: SecretString,
+        telegram_bot_token: SecretString,
+        storage_keys: SecretString,
+        telegram_proxy_url: Option<SecretString>,
+    ) -> Self {
+        Self {
+            smpp_password,
+            telegram_bot_token,
+            storage_keys,
+            telegram_proxy_url,
+        }
+    }
+
     /// Reads every secret file listed in `config` into a [`Secrets`].
     ///
     /// # Errors

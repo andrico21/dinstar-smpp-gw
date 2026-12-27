@@ -45,6 +45,7 @@ pub use env::{
 };
 pub use health::{HealthState, router, serve};
 pub use reload::reload;
+pub use run::{RunDeps, RunError, run_daemon};
 pub use secrets::{SecretReadError, Secrets};
 pub use signals::{ChannelSignals, Signal, Signals, UnixSignals};
 pub use startup::cli_main;

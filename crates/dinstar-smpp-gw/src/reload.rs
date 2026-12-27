@@ -145,7 +145,7 @@ pub fn reload(path: &Path, shared: &Shared<ValidConfig>, log: Option<&LogHandle>
 
 /// Maps the core [`dsgw_core::PiiMode`] onto the observability
 /// [`PiiMode`] (the two enums are distinct types, §R11.3).
-const fn pii_mode(mode: dsgw_core::PiiMode) -> PiiMode {
+pub(crate) const fn pii_mode(mode: dsgw_core::PiiMode) -> PiiMode {
     match mode {
         dsgw_core::PiiMode::Hashed => PiiMode::Hashed,
         dsgw_core::PiiMode::Masked | _ => PiiMode::Masked,

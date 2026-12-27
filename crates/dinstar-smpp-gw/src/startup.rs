@@ -41,7 +41,7 @@ use crate::{
     healthcheck::run_healthcheck,
     import::run_import,
     probe::run_probe_dispatch,
-    run::run_daemon,
+    run::run_placeholder,
     version::run_version,
 };
 
@@ -235,7 +235,7 @@ fn run_subcommand(
         reason = "Subcommand is #[non_exhaustive]; the wildcard covers future variants"
     )]
     match harden_subcommand {
-        HardenSubcommand::Run => run_daemon(env),
+        HardenSubcommand::Run => run_placeholder(env),
         HardenSubcommand::Probe => probe_kind.map_or(ExitCode::SUCCESS, |kind| {
             run_probe_dispatch(kind, &loaded, env)
         }),
