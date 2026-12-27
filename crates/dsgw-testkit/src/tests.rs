@@ -19,9 +19,9 @@ use core::{error::Error, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSmResponse, EncodeOptions,
-    HEADER_LEN, Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm, SubmitSmSpecific,
-    Tlv, decode_pdu, encode_pdu, esm_class_udhi,
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm, DeliverSmResponse,
+    EncodeOptions, HEADER_LEN, Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm,
+    SubmitSmSpecific, Tlv, decode_pdu, encode_pdu, esm_class_udhi,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -31,9 +31,10 @@ use tokio::{
 };
 
 use crate::{
-    FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, alert_notification,
-    concat_udh_bit, decode_fixture, fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2,
-    receipt_acceptd, receipt_delivrd, sc_interface_version_tlv, script::bind_response_command,
+    FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, SmscServer, SubmitAnswer,
+    alert_notification, concat_udh_bit, decode_fixture, fixture_header_len, mo_concatenated,
+    mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd, sc_interface_version_tlv,
+    script::bind_response_command,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -58,6 +59,41 @@ fn bind_transmitter(sequence_number: u32) -> Command {
             0_u8,
             Bytes::new(),
         )),
+    )
+}
+
+/// Builds a `deliver_sm` command with the given sequence number and
+/// `short_message`.
+#[must_use]
+fn deliver_command(sequence_number: u32) -> Command {
+    let fields = MessageFields::new(
+        Bytes::new(),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"56982337484"),
+        1_u8,
+        1_u8,
+        Bytes::from_static(b"00000000000"),
+        0_u8,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+        Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        4_u8,
+        Bytes::from_static(b"ping"),
+    );
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence_number,
+        ),
+        Pdu::DeliverSm(DeliverSm::new(fields, Vec::new())),
     )
 }
 
@@ -1410,5 +1446,200 @@ async fn fakebotapi_real_result_true_for_ack_methods() -> Result<(), Box<dyn Err
             "{method} answers a real true result, not the empty-array fallback"
         );
     }
+    Ok(())
+}
+
+/// Pins that `SmscServer` accepts a bind (0x34) and answers it OK, and
+/// that `bind_count` counts the successful bind.
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn smscserver_bind_answered_ok_and_counted() -> Result<(), Box<dyn Error>> {
+    let server = SmscServer::spawn().await?;
+    let mut client = TcpStream::connect(server.addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let bind_resp_frame = read_frame(&mut client).await?;
+    let bind_resp = decode_frame(&bind_resp_frame)?;
+    assert_eq!(
+        bind_resp.header.command_id,
+        CommandId::Known(KnownCommand::BindTransmitter),
+        "the bind response carries the bind command id"
+    );
+    assert_eq!(
+        bind_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the bind response is ESME_ROK"
+    );
+    assert_eq!(
+        bind_resp.header.sequence_number, 1_u32,
+        "the bind response echoes the request sequence number"
+    );
+    let Pdu::BindTransmitterResp(bind_response) = &bind_resp.pdu else {
+        panic!("the bind response body is a bind response");
+    };
+    assert_eq!(
+        bind_response.system_id.as_ref(),
+        b"mc",
+        "the bind response carries the system_id mc"
+    );
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            server.wait_for(|smsc| smsc.bind_count() == 1, Duration::from_secs(5))
+        )
+        .await?,
+        "the server counts the bind"
+    );
+    assert_eq!(server.bind_count(), 1, "bind_count is 1");
+    Ok(())
+}
+
+/// Pins that the scripted submit answers walk in order: `Reject` answers
+/// the status (0x58) and `Accept` answers `e2e-1`.
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn smscserver_submit_answers_walk_the_script() -> Result<(), Box<dyn Error>> {
+    let server = SmscServer::spawn().await?;
+    server.queue_submit_answer(SubmitAnswer::Reject(KnownStatus::EsmeRthrottled));
+    server.queue_submit_answer(SubmitAnswer::Accept);
+    let mut client = TcpStream::connect(server.addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let reject_frame = frame_of(&submit_sm(2_u32))?;
+    client.write_all(&reject_frame).await?;
+    let reject_resp_frame = read_frame(&mut client).await?;
+    let reject_resp = decode_frame(&reject_resp_frame)?;
+    assert_eq!(
+        reject_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRthrottled),
+        "the first submit is rejected with 0x58"
+    );
+    let Pdu::SubmitSmResp(reject_body) = &reject_resp.pdu else {
+        panic!("the rejected submit carries a submit_sm_resp body");
+    };
+    assert!(
+        reject_body.message_id.is_empty(),
+        "the rejected submit carries an empty message_id"
+    );
+    let accept_frame = frame_of(&submit_sm(3_u32))?;
+    client.write_all(&accept_frame).await?;
+    let accept_resp_frame = read_frame(&mut client).await?;
+    let accept_resp = decode_frame(&accept_resp_frame)?;
+    assert_eq!(
+        accept_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the second submit is accepted"
+    );
+    let Pdu::SubmitSmResp(accept_body) = &accept_resp.pdu else {
+        panic!("the accepted submit carries a submit_sm_resp body");
+    };
+    assert_eq!(
+        accept_body.message_id.as_ref(),
+        b"e2e-1",
+        "the accepted submit carries the message_id e2e-1"
+    );
+    assert_eq!(server.submits().len(), 2, "both submits are recorded");
+    Ok(())
+}
+
+/// Pins that a `Drop` answer closes the connection at once (the client
+/// reads 0 bytes) and the submit is still recorded.
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn smscserver_drop_answer_closes_the_connection() -> Result<(), Box<dyn Error>> {
+    let server = SmscServer::spawn().await?;
+    server.queue_submit_answer(SubmitAnswer::Drop);
+    let mut client = TcpStream::connect(server.addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let drop_frame = frame_of(&submit_sm(2_u32))?;
+    client.write_all(&drop_frame).await?;
+    let mut closed = [0_u8; 1];
+    let closed_read = client.read(&mut closed).await?;
+    assert_eq!(closed_read, 0, "the Drop answer closes the connection");
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            server.wait_for(|smsc| smsc.submits().len() == 1, Duration::from_secs(5))
+        )
+        .await?,
+        "the dropped submit is recorded"
+    );
+    assert_eq!(server.submits().len(), 1, "the submit is recorded");
+    Ok(())
+}
+
+/// Pins that `deliver` writes on the CURRENT bound connection: after a
+/// second connection and bind the delivered command arrives at the SECOND
+/// client, and `deliver` without a connection is `false`.
+///
+/// # Errors
+///
+/// Propagates the I/O and codec errors.
+#[tokio::test]
+async fn smscserver_deliver_reaches_the_second_client() -> Result<(), Box<dyn Error>> {
+    let server = SmscServer::spawn().await?;
+    assert!(
+        !server.deliver(deliver_command(1_u32)),
+        "deliver without a connection is false"
+    );
+    let mut first = TcpStream::connect(server.addr()).await?;
+    let first_bind = frame_of(&bind_transmitter(1_u32))?;
+    first.write_all(&first_bind).await?;
+    let _first_resp = read_frame(&mut first).await?;
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            server.wait_for(|smsc| smsc.bind_count() == 1, Duration::from_secs(5))
+        )
+        .await?,
+        "the first bind is counted"
+    );
+    let mut second = TcpStream::connect(server.addr()).await?;
+    let second_bind = frame_of(&bind_transmitter(2_u32))?;
+    second.write_all(&second_bind).await?;
+    let _second_resp = read_frame(&mut second).await?;
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            server.wait_for(|smsc| smsc.bind_count() == 2, Duration::from_secs(5))
+        )
+        .await?,
+        "the second bind is counted"
+    );
+    assert!(
+        server.deliver(deliver_command(3_u32)),
+        "deliver on the bound connection is true"
+    );
+    let delivered_frame = read_frame(&mut second).await?;
+    let delivered = decode_frame(&delivered_frame)?;
+    assert_eq!(
+        delivered.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the delivered command is a deliver_sm"
+    );
+    assert_eq!(
+        delivered.header.sequence_number, 1_u32,
+        "deliver gives the command a fresh server-wide sequence number"
+    );
+    let Pdu::DeliverSm(delivered_body) = &delivered.pdu else {
+        panic!("the delivered command is a deliver_sm body");
+    };
+    assert_eq!(
+        delivered_body.fields.short_message.as_ref(),
+        b"ping",
+        "the delivered command carries its short message"
+    );
     Ok(())
 }

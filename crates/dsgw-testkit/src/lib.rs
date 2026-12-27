@@ -41,6 +41,7 @@ mod fakebotapi;
 mod fakesmsc;
 mod fixtures;
 mod script;
+mod smscserver;
 
 #[cfg(test)]
 mod tests;

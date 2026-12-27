@@ -1116,7 +1116,7 @@ fn bump_sequence(shared: &Arc<Shared>) {
 
 /// Builds the response command for a request: the same sequence number,
 /// the response command id, and the response body.
-const fn response_command(
+pub(crate) const fn response_command(
     request: &Command,
     command_id: CommandId,
     status: KnownStatus,
@@ -1212,7 +1212,7 @@ fn command_length_of(raw: &Bytes) -> u32 {
 /// # Errors
 ///
 /// Propagates the transport I/O errors.
-async fn read_frame<S>(
+pub(crate) async fn read_frame<S>(
     stream: &mut S,
     buffer: &mut BytesMut,
     max_pdu_len: u32,
@@ -1292,7 +1292,7 @@ where
 /// # Errors
 ///
 /// Propagates the encode and transport I/O errors.
-async fn write_command<S>(stream: &mut S, command: &Command) -> Result<(), FakeSmscError>
+pub(crate) async fn write_command<S>(stream: &mut S, command: &Command) -> Result<(), FakeSmscError>
 where
     S: AsyncWrite + Unpin,
 {

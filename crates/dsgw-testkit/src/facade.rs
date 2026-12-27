@@ -11,4 +11,5 @@ pub use crate::{
         receipt_acceptd, receipt_delivrd, sc_interface_version_tlv,
     },
     script::ScriptStep,
+    smscserver::{SmscServer, SubmitAnswer},
 };
