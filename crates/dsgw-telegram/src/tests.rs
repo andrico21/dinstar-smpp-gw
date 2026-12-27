@@ -62,8 +62,8 @@ use tokio::{
 
 use crate::{
     ApiError, BanChatMember, BotClient, ChatMember, Clock, GetChat, GetChatMember,
-    GetChatMemberCount, SendMessage, SystemClock, TelegramError, UnbanChatMember,
-    limiter::RateLimiter,
+    GetChatMemberCount, ReactionType, SendMessage, SetMessageReaction, SystemClock, TelegramError,
+    UnbanChatMember, limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1175,5 +1175,29 @@ async fn is_in_chat_maps_every_status() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     assert!(!kicked.is_in_chat(), "kicked is not in the chat");
+    Ok(())
+}
+
+/// Pins that a reaction serialises in the Bot API format: the tag
+/// `type` with the snake_case variant name, `emoji` for an emoji
+/// reaction and `custom_emoji_id` for a custom-emoji reaction, and
+/// that `setMessageReaction` carries the same object at
+/// `/reaction/0`.
+#[tokio::test]
+async fn a_reaction_has_the_format_of_the_bot_api() -> Result<(), Box<dyn Error>> {
+    let emoji = serde_json::to_value(ReactionType::emoji("\u{1f44d}".to_owned()))?;
+    assert_eq!(emoji, json!({"type": "emoji", "emoji": "\u{1f44d}"}));
+    let custom = serde_json::to_value(ReactionType::custom_emoji("5".to_owned()))?;
+    assert_eq!(
+        custom,
+        json!({"type": "custom_emoji", "custom_emoji_id": "5"})
+    );
+    let request = serde_json::to_value(SetMessageReaction::new(
+        100_i64,
+        7_i64,
+        vec![ReactionType::emoji("\u{1f44d}".to_owned())],
+        None,
+    ))?;
+    assert_eq!(request.pointer("/reaction/0"), Some(&emoji));
     Ok(())
 }

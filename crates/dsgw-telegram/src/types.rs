@@ -186,6 +186,7 @@ pub struct ForumTopic {
 
 /// A reaction type (emoji or custom-emoji id).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ReactionType {
     /// An emoji reaction (e.g. `\u{1F44D}`).
@@ -196,6 +197,7 @@ pub enum ReactionType {
     /// A custom-emoji reaction.
     CustomEmoji {
         /// The custom-emoji identifier.
+        #[serde(rename = "custom_emoji_id")]
         id: String,
     },
 }

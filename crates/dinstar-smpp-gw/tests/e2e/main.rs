@@ -291,7 +291,7 @@ mod tests {
                         == Some(5720)
                     && request
                         .body
-                        .pointer("/reaction/0/Emoji/emoji")
+                        .pointer("/reaction/0/emoji")
                         .and_then(serde_json::Value::as_str)
                         == Some("\u{1f44c}")
             })

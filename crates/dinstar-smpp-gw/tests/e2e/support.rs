@@ -534,7 +534,7 @@ impl World {
                                 == Some(message_id)
                             && request
                                 .body
-                                .pointer("/reaction/0/Emoji/emoji")
+                                .pointer("/reaction/0/emoji")
                                 .and_then(Value::as_str)
                                 == Some(emoji)
                     })
