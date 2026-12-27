@@ -25,6 +25,7 @@ mod cli;
 mod config_load;
 mod env;
 mod export;
+mod health;
 mod healthcheck;
 mod import;
 mod probe;
@@ -37,6 +38,7 @@ mod warnings;
 pub use env::{
     Env, FakeHarden, Harden, HardenDrop, HardenError, HardenLandlock, RealEnv, RealHarden, TestEnv,
 };
+pub use health::{HealthState, router, serve};
 pub use secrets::{SecretReadError, Secrets};
 pub use startup::cli_main;
 pub use warnings::StartupWarning;

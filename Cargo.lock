@@ -536,11 +536,13 @@ name = "dinstar-smpp-gw"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "axum",
  "bytes",
  "clap",
  "config",
  "dsgw-core",
  "dsgw-harden",
+ "dsgw-observe",
  "dsgw-smpp",
  "dsgw-smpp-codec",
  "dsgw-sms",
@@ -560,6 +562,8 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
+ "tower-http",
+ "tracing",
 ]
 
 [[package]]

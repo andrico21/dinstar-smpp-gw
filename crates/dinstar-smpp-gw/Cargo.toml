@@ -247,11 +247,13 @@ manual_readme = "allow"
 
 [dependencies]
 aws-lc-rs = { workspace = true }
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 bytes = { workspace = true }
 clap = { version = "4.5.53", features = ["derive", "std", "wrap_help"] }
 config = { version = "0.15.19", default-features = false, features = ["toml"] }
 dsgw-core = { version = "0.1.0", path = "../dsgw-core" }
 dsgw-harden = { version = "0.1.0", path = "../dsgw-harden" }
+dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
 dsgw-sms = { version = "0.1.0", path = "../dsgw-sms" }
 dsgw-smpp = { version = "0.1.0", path = "../dsgw-smpp" }
 dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
@@ -268,7 +270,9 @@ thiserror = { version = "2.0.21", features = ["std"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
 tokio-rustls = { workspace = true }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
+tower-http = { version = "0.6.11", default-features = false, features = ["set-header"] }
 toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
+tracing = { workspace = true }
 
 [dev-dependencies]
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
