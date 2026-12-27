@@ -17,6 +17,7 @@ mod tests {
     use core::{error::Error, net::SocketAddr, str::FromStr as _, time::Duration};
     use std::{
         fs, io,
+        net::TcpListener as StdTcpListener,
         os::unix::fs::PermissionsExt as _,
         path::Path,
         sync::{Mutex, PoisonError},
@@ -69,6 +70,9 @@ mod tests {
     /// The storage keys of the test keyring.
     const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
 
+    /// The SMPP password of the test secrets and of the secret file.
+    const SMPP_PASSWORD: &str = "smpp-pw7";
+
     /// A started daemon: the signal sender, the bound health address, the
     /// run task and the fake Bot API.
     struct Daemon {
@@ -112,7 +116,7 @@ mod tests {
         );
         let mut text = fs::read_to_string(example)?;
         for (marker, content) in [
-            ("/run/secrets/dsgw_smpp_password", "pw"),
+            ("/run/secrets/dsgw_smpp_password", SMPP_PASSWORD),
             ("/run/secrets/dsgw_telegram_bot_token", "42:test-token"),
             ("/run/secrets/dsgw_storage_keys", STORAGE_KEYS),
         ] {
@@ -147,7 +151,7 @@ mod tests {
     /// The test secrets.
     fn secrets() -> Secrets {
         Secrets::new(
-            SecretString::from("pw".to_owned()),
+            SecretString::from(SMPP_PASSWORD.to_owned()),
             SecretString::from("42:test-token".to_owned()),
             SecretString::from(STORAGE_KEYS.to_owned()),
             None,
@@ -655,9 +659,26 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that a forum destination whose bot is not an administrator
-    /// ends the daemon with `RunError::Guard(NotAnAdministrator)` and
-    /// exit code 1, and leaves the data dir openable afterwards.
+    /// Binds a nonblocking loopback listener and points the gateway
+    /// config at it (host, port, no TLS).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the bind and the local address errors.
+    fn bind_gateway_listener(config: &mut ValidConfig) -> Result<StdTcpListener, Box<dyn Error>> {
+        let listener = StdTcpListener::bind("127.0.0.1:0")?;
+        let listener_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        config.gateway.host = "127.0.0.1".to_owned();
+        config.gateway.port = listener_addr.port();
+        config.gateway.tls = None;
+        Ok(listener)
+    }
+
+    /// Pins that a failed guard ends the daemon with code 1.
+    ///
+    /// The gateway is never contacted before the start check, and the
+    /// data dir stays openable afterwards.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_guard_failure_ends_the_daemon_with_code_1() -> Result<(), Box<dyn Error>> {
         init_tracing();
@@ -669,6 +690,7 @@ mod tests {
         destination.mode = ChatMode::Forum;
         destination.user = TgUserId::from_str("111111111")?;
         destination.line = LineId::from_str("personal")?;
+        let gateway_listener = bind_gateway_listener(&mut config)?;
         let api = FakeBotApi::spawn().await?;
         api.forum_fixture(-1_001_234_567_890, 42, 111_111_111);
         api.set_member(
@@ -686,6 +708,21 @@ mod tests {
             "the guard error: {error}"
         );
         assert_eq!(error.exit_code(), 1_u8, "the guard failure exit code");
+        let accept = gateway_listener.accept();
+        let accept_error = accept
+            .err()
+            .ok_or("the gateway was contacted although the guard failed")?;
+        assert_eq!(
+            accept_error.kind(),
+            io::ErrorKind::WouldBlock,
+            "the gateway accept error: {accept_error}"
+        );
+        let sends: Vec<_> = api
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "sendMessage")
+            .collect();
+        assert!(sends.is_empty(), "a sendMessage was recorded: {sends:?}");
         let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
         let _store = Store::open(&data_dir, keyring)?;
         api.shutdown();
@@ -778,7 +815,7 @@ mod tests {
         api.private_fixture(111_111_111);
         config.telegram.api_base_url = api.base_url();
         let bad_secrets = Secrets::new(
-            SecretString::from("pw".to_owned()),
+            SecretString::from(SMPP_PASSWORD.to_owned()),
             SecretString::from("42:test-token".to_owned()),
             SecretString::from(STORAGE_KEYS.to_owned()),
             Some(SecretString::from("http://user:pw-secret@[bad".to_owned())),
@@ -950,6 +987,205 @@ mod tests {
         Ok(())
     }
 
+    /// The notice the daemon sends when a submit stayed unanswered across
+    /// a restart.
+    const UNKNOWN_NOTICE: &str = "Outcome unknown: the gateway connection was lost";
+
+    /// The texts of every `sendMessage` and `editMessageText` request of
+    /// `fakes`.
+    fn status_texts(fakes: &[&FakeBotApi]) -> Vec<String> {
+        fakes
+            .iter()
+            .flat_map(|fake| fake.requests())
+            .filter(|request| {
+                request.method == "sendMessage" || request.method == "editMessageText"
+            })
+            .filter_map(|request| {
+                request
+                    .body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// Starts the daemon against a gateway whose submit answer is delayed
+    /// 30 s, pushes the `/sms` update, waits until the `submit_sm` is
+    /// recorded and stops the daemon while the answer is still pending.
+    ///
+    /// Returns the fake Bot API and the first fake SMSC.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the start, the gateway connection and the join errors.
+    async fn start_and_stop_during_submit(
+        mut config: ValidConfig,
+    ) -> Result<(FakeBotApi, FakeSmsc), Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener_addr = listener.local_addr()?;
+        config.gateway.host = "127.0.0.1".to_owned();
+        config.gateway.port = listener_addr.port();
+        config.gateway.tls = None;
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        let daemon = start_with(config, api).await?;
+        let (first_stream, _first_peer) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .map_err(|_elapsed| "the first gateway connection did not arrive in time")??;
+        let first = FakeSmsc::spawn(
+            first_stream,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: 0x34_u8,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+                ScriptStep::RespondSubmit {
+                    status: KnownStatus::EsmeRok,
+                    message_id: Bytes::from_static(b"1"),
+                    tlvs: Vec::new(),
+                    delay: Duration::from_secs(30),
+                },
+            ],
+        );
+        let _readyz = wait_ready(daemon.addr).await?;
+        let date = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let update = json!({
+            "update_id": 201_i32,
+            "message": {
+                "message_id": 52_i32,
+                "date": date,
+                "chat": { "id": 111_111_111_i32, "type": "private" },
+                "from": { "id": 111_111_111_i32, "is_bot": false, "first_name": "owner" },
+                "text": "/sms +79991234567 hello-out",
+            },
+        });
+        daemon.api.push_update(update);
+        let got_submit = first
+            .wait_for(
+                |pdus| {
+                    pdus.iter().any(|pdu| {
+                        pdu.command.as_ref().is_some_and(|command| {
+                            command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+                        })
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(got_submit, "the submit_sm was never recorded");
+        let _sent = daemon.signals.send(Signal::Stop);
+        let joined = timeout(TEST_TIMEOUT, daemon.task)
+            .await
+            .map_err(|_elapsed| "the daemon did not stop in time")?;
+        joined??;
+        Ok((daemon.api, first))
+    }
+
+    /// Restarts the daemon with the cloned config against a second
+    /// gateway, waits for the "Outcome unknown" notice and stops the
+    /// restarted daemon.
+    ///
+    /// Returns the restarted fake Bot API, the second fake SMSC and
+    /// whether the "Outcome unknown" notice was recorded.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the start, the gateway connection and the join errors.
+    async fn restart_and_wait_for_the_notice(
+        mut restart_config: ValidConfig,
+    ) -> Result<(FakeBotApi, FakeSmsc, bool), Box<dyn Error>> {
+        let restart_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let restart_addr = restart_listener.local_addr()?;
+        restart_config.gateway.port = restart_addr.port();
+        let restart_api = FakeBotApi::spawn().await?;
+        restart_api.private_fixture(111_111_111);
+        let restarted = start_with(restart_config, restart_api).await?;
+        let (second_stream, _second_peer) = timeout(TEST_TIMEOUT, restart_listener.accept())
+            .await
+            .map_err(|_elapsed| "the second gateway connection did not arrive in time")??;
+        let second = FakeSmsc::spawn(
+            second_stream,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: 0x34_u8,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+                ScriptStep::ExpectUnbind,
+            ],
+        );
+        let _readyz = wait_ready(restarted.addr).await?;
+        let got_notice = restarted
+            .api
+            .wait_for(
+                |requests| {
+                    requests.iter().any(|request| {
+                        (request.method == "sendMessage" || request.method == "editMessageText")
+                            && request
+                                .body
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| text.contains(UNKNOWN_NOTICE))
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        let _sent = restarted.signals.send(Signal::Stop);
+        let joined = timeout(TEST_TIMEOUT, restarted.task)
+            .await
+            .map_err(|_elapsed| "the restarted daemon did not stop in time")?;
+        joined??;
+        Ok((restarted.api, second, got_notice))
+    }
+
+    /// Pins that a submit whose answer never came in time is Unknown after
+    /// the restart: the daemon replies "Outcome unknown" to the owner and
+    /// never submits the row again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_in_the_middle_of_a_submit_is_unknown_after_the_restart()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let mut config = config_in(&dir)?;
+        config.gateway.shutdown_grace = "1s".parse()?;
+        config.gateway.interface_version = InterfaceVersion::V34;
+        config.gateway.outbound_gsm7 = true;
+        let restart_config = config.clone();
+        let (first_api, first) = start_and_stop_during_submit(config).await?;
+        let _first_requests = first_api.requests();
+        first_api.shutdown();
+        let (restarted_api, second, got_notice) =
+            restart_and_wait_for_the_notice(restart_config).await?;
+        timeout(TEST_TIMEOUT, second.done()).await??;
+        let notices: Vec<String> = status_texts(&[&first_api, &restarted_api])
+            .into_iter()
+            .filter(|text| text.contains(UNKNOWN_NOTICE))
+            .collect();
+        assert_eq!(
+            count(&first, KnownCommand::SubmitSm),
+            1,
+            "the first submit_sm count"
+        );
+        assert_eq!(
+            count(&second, KnownCommand::SubmitSm),
+            0,
+            "the second submit_sm count"
+        );
+        assert!(
+            got_notice,
+            "the unknown notice was never recorded: {notices:?}"
+        );
+        assert_eq!(notices.len(), 1, "the unknown notice count: {notices:?}");
+        Ok(())
+    }
+
     /// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
     #[derive(Clone, Debug, Default)]
     struct SharedWriter(Arc<Mutex<Vec<u8>>>);
@@ -1063,7 +1299,7 @@ mod tests {
             !text.contains("42:test-token"),
             "the bot token leaked: {text}"
         );
-        assert!(!text.contains("pw"), "the password leaked: {text}");
+        assert!(!text.contains(SMPP_PASSWORD), "the password leaked: {text}");
         let _stop = signals_tx.send(Signal::Stop);
         let joined = timeout(TEST_TIMEOUT, task)
             .await
