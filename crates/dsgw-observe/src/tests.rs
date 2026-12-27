@@ -78,10 +78,11 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Command, Direction, EventField, EventFields, Facility, FinalState, MaskedNumber, Metrics,
-    Severity, SmsKind, StoreOp, SubmitResult, SyslogConfig, SyslogSender, SyslogTransport,
-    TelegramMethod, TelegramResult, command_from_raw, format_rfc5424, msgid_from_target,
-    octet_counting_frame, run_syslog_sender, truncate_udp,
+    Command, DEFAULT_MAX_MESSAGE_LEN, Direction, EventField, EventFields, Facility, FinalState,
+    LogFormat, LoggingConfig, MaskedNumber, Metrics, PiiMode, Severity, SmsKind, StoreOp,
+    SubmitResult, SyslogConfig, SyslogSender, SyslogTransport, TelegramMethod, TelegramResult,
+    build_logging, command_from_raw, format_rfc5424, msgid_from_target, octet_counting_frame,
+    run_syslog_sender, truncate_udp,
 };
 
 /// The fixed timestamp of the golden test: 2026-12-16T10:00:00.000000Z.
@@ -663,4 +664,218 @@ fn command_label_mapping() {
         Command::Other,
         "unknown command mapping"
     );
+}
+
+/// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
+#[derive(Clone, Debug, Default)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    /// A fresh shared writer with an empty buffer.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// The bytes written so far.
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl std::io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.extend_from_slice(buf);
+        drop(guard);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The hang guard: waits for `probe` inside a 10 s timeout and panics with
+/// what it saw when the wait runs out. `probe` returns `(ready, observed)`.
+fn wait_until<F>(what: &str, mut probe: F)
+where
+    F: FnMut() -> (bool, String),
+{
+    let started = std::time::Instant::now();
+    let limit = Duration::from_secs(10_u64);
+    loop {
+        let (ready, observed) = probe();
+        if ready {
+            break;
+        }
+        let elapsed = std::time::Instant::now()
+            .checked_duration_since(started)
+            .unwrap_or(limit);
+        assert!(
+            elapsed < limit,
+            "waited 10 s for {what}, last saw: {observed}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// The `[logging]` config of the logging tests: JSON, `info`, no syslog
+/// settings (defaults).
+fn logging_config() -> LoggingConfig {
+    LoggingConfig {
+        format: LogFormat::Json,
+        filter: "info".to_owned(),
+        pii: PiiMode::Masked,
+        syslog: None,
+    }
+}
+
+/// Pins that the reloadable filter decides for stdout and syslog alike:
+/// `debug!` is dropped by both sinks while the filter is `info`, and reaches
+/// both after `reload_filter("debug")`.
+#[test]
+fn filter_decides_for_stdout_and_syslog() -> Result<(), Box<dyn Error>> {
+    let shared = SharedWriter::new();
+    let sender = SyslogSender::new();
+    let mut syslog_receiver = sender.receiver();
+    let config = logging_config();
+    let (dispatch, handle) = build_logging(&config, Some(sender), shared.clone())?;
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::debug!("quiet");
+        tracing::info!("loud");
+    });
+    wait_until("the loud event in the writer", || {
+        let text = String::from_utf8_lossy(&shared.bytes()).into_owned();
+        (text.contains("loud"), text)
+    });
+    let writer_text = String::from_utf8_lossy(&shared.bytes()).into_owned();
+    assert!(
+        writer_text.contains("loud"),
+        "writer missed loud: {writer_text}"
+    );
+    assert!(
+        !writer_text.contains("quiet"),
+        "writer carried quiet: {writer_text}"
+    );
+    let syslog_text: Vec<String> = std::iter::from_fn(|| syslog_receiver.try_recv().ok())
+        .map(|frame| String::from_utf8_lossy(&frame).into_owned())
+        .collect();
+    assert!(
+        syslog_text.iter().any(|line| line.contains("loud")),
+        "syslog missed loud: {syslog_text:?}"
+    );
+    assert!(
+        !syslog_text.iter().any(|line| line.contains("quiet")),
+        "syslog carried quiet: {syslog_text:?}"
+    );
+    handle.reload_filter("debug")?;
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::debug!("quiet2");
+    });
+    wait_until("the debug event in the writer after reload", || {
+        let text = String::from_utf8_lossy(&shared.bytes()).into_owned();
+        (text.contains("quiet2"), text)
+    });
+    let reloaded_writer_text = String::from_utf8_lossy(&shared.bytes()).into_owned();
+    assert!(
+        reloaded_writer_text.contains("quiet2"),
+        "writer missed quiet2: {reloaded_writer_text}"
+    );
+    let reloaded_syslog_text: Vec<String> = std::iter::from_fn(|| syslog_receiver.try_recv().ok())
+        .map(|frame| String::from_utf8_lossy(&frame).into_owned())
+        .collect();
+    assert!(
+        reloaded_syslog_text
+            .iter()
+            .any(|line| line.contains("quiet2")),
+        "syslog missed quiet2: {reloaded_syslog_text:?}"
+    );
+    Ok(())
+}
+
+/// Pins that a syslog line carries every field of the event, in the order of
+/// the event, after the message.
+#[test]
+fn syslog_line_carries_every_field() -> Result<(), Box<dyn Error>> {
+    let shared = SharedWriter::new();
+    let sender = SyslogSender::new();
+    let mut syslog_receiver = sender.receiver();
+    let config = logging_config();
+    let (dispatch, _handle) = build_logging(&config, Some(sender), shared)?;
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(
+            user = 42_i64,
+            line = "personal",
+            reason = "NoText",
+            "denied"
+        );
+    });
+    let frame = syslog_receiver.try_recv()?;
+    let line = String::from_utf8_lossy(&frame).into_owned();
+    assert!(
+        line.ends_with("denied user=42 line=personal reason=NoText"),
+        "syslog line tail mismatch: {line}"
+    );
+    Ok(())
+}
+
+/// Pins that a TCP syslog frame is the bare line: the octet count is added by
+/// the sender, not by the layer.
+#[test]
+fn tcp_syslog_frame_is_bare() -> Result<(), Box<dyn Error>> {
+    let shared = SharedWriter::new();
+    let sender = SyslogSender::new();
+    let mut syslog_receiver = sender.receiver();
+    let config = LoggingConfig {
+        syslog: Some(SyslogConfig {
+            transport: SyslogTransport::Tcp,
+            address: "127.0.0.1:6514".to_owned(),
+            facility: Facility::Daemon,
+            hostname: None,
+            max_message_len: DEFAULT_MAX_MESSAGE_LEN,
+        }),
+        ..logging_config()
+    };
+    let (dispatch, _handle) = build_logging(&config, Some(sender), shared)?;
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!("framed");
+    });
+    let frame = syslog_receiver.try_recv()?;
+    assert!(
+        frame.starts_with(b"<"),
+        "TCP frame was framed twice: {:?}",
+        String::from_utf8_lossy(&frame)
+    );
+    Ok(())
+}
+
+/// Pins that a full syslog channel drops and counts: three events into a
+/// capacity-1 channel drop two.
+#[test]
+fn full_channel_drops_are_counted() -> Result<(), Box<dyn Error>> {
+    let shared = SharedWriter::new();
+    let sender = SyslogSender::with_capacity(1_usize);
+    let config = logging_config();
+    let (dispatch, handle) = build_logging(&config, Some(sender), shared)?;
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!("one");
+        tracing::info!("two");
+        tracing::info!("three");
+    });
+    assert_eq!(handle.syslog_dropped(), 2_u64, "drop count mismatch");
+    Ok(())
 }

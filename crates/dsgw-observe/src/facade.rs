@@ -3,7 +3,7 @@
 
 pub use crate::{
     error::ObserveError,
-    logging::{LogFormat, LogHandle, LoggingConfig, PiiMode, init_logging},
+    logging::{LogFormat, LogHandle, LoggingConfig, PiiMode, build_logging, init_logging},
     metrics::{
         BuildLabels, Command, Direction, EndpointLabels, FinalState, InboundSmsLabels, KxLabels,
         LineLabels, Metrics, OutboundSmsLabels, PduLabels, SmsKind, StoreOp, StoreOpLabels,
