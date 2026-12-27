@@ -469,3 +469,26 @@ fn enforce_landlock(
     };
     env.harden().apply_landlock(plan, landlock_mode).map(Some)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::read_hostname;
+
+    /// Pins that [`read_hostname`] returns the trimmed content of
+    /// `/etc/hostname` and nothing else: `None` when the file is missing or
+    /// trims to empty, otherwise exactly the trimmed text.
+    ///
+    /// # Panics
+    ///
+    /// When `/etc/hostname` disagrees with the trimmed read.
+    #[test]
+    fn read_hostname_returns_the_trimmed_hostname() {
+        let expected = fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        assert_eq!(read_hostname(), expected);
+    }
+}
