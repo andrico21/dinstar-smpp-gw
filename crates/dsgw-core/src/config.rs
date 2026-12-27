@@ -47,6 +47,12 @@ const HEALTH_PORT_MIN: u16 = 1024_u16;
 /// The largest `max_pdu_len` (SMPP v5.0: 16 MiB - 1).
 const MAX_PDU_LEN_LIMIT: u32 = 0x00FF_FFFF_u32;
 
+/// The largest `gateway.window` (§R4.1).
+const WINDOW_MAX: u32 = 16_u32;
+
+/// The smallest `gateway.max_pdu_len` (§R4.1).
+const MAX_PDU_LEN_MIN: u32 = 1024_u32;
+
 /// The loopback hosts allowed an `http` `api_base_url` (§R12).
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
@@ -1150,6 +1156,28 @@ pub enum ConfigViolation {
         /// The value.
         value: u32,
     },
+    /// The `gateway.transport` is not built (§R4.1).
+    #[error("gateway transport \"legacy\" is not built")]
+    TransportNotBuilt,
+    /// The `gateway.bind` is not built (§R4.1).
+    #[error("gateway bind other than \"transceiver\" is not built")]
+    BindNotBuilt,
+    /// The `gateway.window` is over the maximum (§R4.1).
+    #[error("gateway window {value} is over {max}")]
+    WindowTooLarge {
+        /// The value.
+        value: u32,
+        /// The maximum.
+        max: u32,
+    },
+    /// The `gateway.max_pdu_len` is under the minimum (§R4.1).
+    #[error("max_pdu_len {value} is under {min}")]
+    MaxPduLenTooSmall {
+        /// The value.
+        value: u32,
+        /// The minimum.
+        min: u32,
+    },
     /// The `reconnect_min` is over `reconnect_max`.
     #[error("reconnect_min {min} is over reconnect_max {max}")]
     ReconnectRange {
@@ -1655,8 +1683,31 @@ fn validate_gateway_system_id(config: &Config, violations: &mut Vec<ConfigViolat
     }
 }
 
+/// Rejects the settings that pass validation but are not built (§R4.1).
+fn validate_gateway_supported(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    if config.gateway.transport != GatewayTransport::Smpp {
+        violations.push(ConfigViolation::TransportNotBuilt);
+    }
+    if config.gateway.bind != BindMode::Transceiver {
+        violations.push(ConfigViolation::BindNotBuilt);
+    }
+    if config.gateway.window > WINDOW_MAX {
+        violations.push(ConfigViolation::WindowTooLarge {
+            value: config.gateway.window,
+            max: WINDOW_MAX,
+        });
+    }
+    if config.gateway.max_pdu_len < MAX_PDU_LEN_MIN {
+        violations.push(ConfigViolation::MaxPduLenTooSmall {
+            value: config.gateway.max_pdu_len,
+            min: MAX_PDU_LEN_MIN,
+        });
+    }
+}
+
 /// Validates the `[gateway]` section, including the forbidden keys.
 fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    validate_gateway_supported(config, violations);
     validate_gateway_host(config, violations);
     if config.gateway.port == 0_u16 {
         violations.push(ConfigViolation::BadGatewayPort {

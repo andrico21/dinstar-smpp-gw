@@ -34,7 +34,7 @@ use super::{
     telegram::{BotClock, TOKEN, TgFixture, build_client, run_outbox},
 };
 use crate::{
-    config::{LineId, TgUserId, ValidConfig},
+    config::{DurationStr, LineId, TgUserId, ValidConfig},
     inbound::StorePort,
     messenger::RetryButton,
     model::{ChatMode, Destination, TelegramUser, TransportState},
@@ -316,6 +316,55 @@ async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
     cancel.cancel();
     drop(timeout(TEST_TIMEOUT, outbox).await);
     drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    Ok(())
+}
+
+/// Pins that `run` takes the long-poll time from
+/// `telegram.poll_timeout`: with `poll_timeout = "7s"` the first
+/// `getUpdates` request carries `"timeout": 7`.
+#[tokio::test]
+async fn poll_timeout_comes_from_the_config() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let mut config = tg.fixture.config.clone();
+    config.telegram.poll_timeout = "7s".parse::<DurationStr>()?;
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        tg.fixture.port(),
+        Arc::new(Shared::new(config)),
+        status,
+        tg.fixture.time_source(),
+    );
+    let (messenger, _sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run(Arc::clone(&tg.bot), Arc::new(messenger), links, task_cancel)
+            .await;
+    });
+
+    wait_get_updates(&tg.api, 1).await;
+    let requests = tg.api.requests();
+    let first = requests
+        .iter()
+        .find(|request| request.method == "getUpdates")
+        .ok_or("the first getUpdates request is missing")?;
+    assert_eq!(
+        first.body.get("timeout").and_then(Value::as_i64),
+        Some(7),
+        "the getUpdates timeout must come from the config: {:?}",
+        first.body
+    );
+
+    cancel.cancel();
+    timeout(TEST_TIMEOUT, ingester_task)
+        .await
+        .map_err(|_elapsed| "the ingester task did not finish after cancel")?
+        .map_err(|join_error| join_error.to_string())?;
     Ok(())
 }
 

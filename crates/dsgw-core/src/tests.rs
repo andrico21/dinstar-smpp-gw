@@ -76,9 +76,10 @@ use crate::{
     },
     authz::{CountersView, authorize_outbound, denial_message},
     config::{
-        Config, ConfigViolation, InboundLineResolution, LineId, PortIndex, RootsMode,
-        SyslogFacility, SyslogTransport, TgUserId, ValidConfig, api_base_url_is_https,
-        dest_prefix_valid, forbidden_keys_in, is_forbidden_key, listen_port, validate,
+        BindMode, Config, ConfigViolation, GatewayTransport, InboundLineResolution, LineId,
+        PortIndex, RootsMode, SyslogFacility, SyslogTransport, TgUserId, ValidConfig,
+        api_base_url_is_https, dest_prefix_valid, forbidden_keys_in, is_forbidden_key, listen_port,
+        validate,
     },
     fakes::{DeliverScript, FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::{QuarantineReason, Routing, canonical_sender, route_inbound},
@@ -1170,6 +1171,78 @@ fn window_zero() {
         violations.contains(&ConfigViolation::WindowZero { value: 0 }),
         "must report WindowZero: {violations:?}"
     );
+}
+
+/// The `gateway.transport` is not `smpp` (R4.1).
+#[test]
+fn transport_not_built() {
+    let violations = base_violations(|config| {
+        config.gateway.transport = GatewayTransport::Legacy;
+    });
+    assert!(
+        violations.contains(&ConfigViolation::TransportNotBuilt),
+        "must report TransportNotBuilt: {violations:?}"
+    );
+}
+
+/// The `gateway.bind` is not `transceiver` (R4.1).
+#[test]
+fn bind_not_built() {
+    let violations = base_violations(|config| {
+        config.gateway.bind = BindMode::Transmitter;
+    });
+    assert!(
+        violations.contains(&ConfigViolation::BindNotBuilt),
+        "must report BindNotBuilt: {violations:?}"
+    );
+}
+
+/// The `gateway.window` is over 16 (R4.1).
+#[test]
+fn window_too_large() {
+    let violations = base_violations(|config| {
+        config.gateway.window = 17;
+    });
+    assert!(
+        violations.contains(&ConfigViolation::WindowTooLarge { value: 17, max: 16 }),
+        "must report WindowTooLarge: {violations:?}"
+    );
+}
+
+/// The `gateway.max_pdu_len` is under 1024 (R4.1).
+#[test]
+fn max_pdu_len_too_small() {
+    let violations = base_violations(|config| {
+        config.gateway.max_pdu_len = 1023;
+    });
+    assert!(
+        violations.contains(&ConfigViolation::MaxPduLenTooSmall {
+            value: 1023,
+            min: 1024
+        }),
+        "must report MaxPduLenTooSmall: {violations:?}"
+    );
+}
+
+/// The `window` 16 and `max_pdu_len` 1024 give none of the R4.1 violations.
+#[test]
+fn supported_bounds_give_no_violation() {
+    let violations = base_violations(|config| {
+        config.gateway.window = 16;
+        config.gateway.max_pdu_len = 1024;
+    });
+    for violation in &violations {
+        assert!(
+            !matches!(
+                violation,
+                ConfigViolation::WindowTooLarge { value: _, max: _ }
+                    | ConfigViolation::MaxPduLenTooSmall { value: _, min: _ }
+                    | ConfigViolation::TransportNotBuilt
+                    | ConfigViolation::BindNotBuilt
+            ),
+            "must give none of the R4.1 violations: {violations:?}"
+        );
+    }
 }
 
 /// The `reconnect_min` is over `reconnect_max`.

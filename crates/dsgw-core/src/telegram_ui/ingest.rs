@@ -773,6 +773,7 @@ impl UpdateIngest {
         links: IngestLinks,
         cancel: CancellationToken,
     ) {
+        let poll = Duration::from_secs(self.config.load().telegram.poll_timeout.as_secs());
         self.run_with(
             bot,
             messenger,
@@ -783,7 +784,7 @@ impl UpdateIngest {
                 conflict: Duration::from_secs(60),
                 error_first: Duration::from_secs(1),
                 error_max: Duration::from_secs(60),
-                poll: Duration::from_secs(50),
+                poll,
             },
         )
         .await;
