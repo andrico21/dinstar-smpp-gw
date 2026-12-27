@@ -18,7 +18,7 @@ mod tests {
     use core::error::Error;
 
     use dsgw_core::InterfaceVersion;
-    use dsgw_smpp_codec::{CommandId, CommandStatus, KnownCommand, KnownStatus};
+    use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
 
     use super::support::{ANNA, IN_ONE, IN_TWO, LINE_A, OWNER, World};
 
@@ -36,7 +36,7 @@ mod tests {
         .await?;
         let daemon = world.start().await?;
         let _data_dir = world.dir().path();
-        world.sms(ANNA, LINE_A, IN_ONE);
+        world.sms(ANNA, LINE_A, IN_ONE)?;
         let first = world.wait_text(OWNER, IN_ONE).await?;
         let first_text = first
             .body
@@ -81,7 +81,7 @@ mod tests {
                 |server| {
                     server.received().iter().any(|pdu| {
                         pdu.command.as_ref().is_some_and(|command| {
-                            command.header.command_id == CommandId::Known(KnownCommand::DeliverSm)
+                            matches!(command.pdu, Pdu::DeliverSmResp(_))
                                 && command.header.command_status
                                     == CommandStatus::Known(KnownStatus::EsmeRok)
                         })
@@ -91,7 +91,7 @@ mod tests {
             )
             .await;
         assert!(resp_ok, "the deliver_sm_resp with status OK never arrived");
-        world.sms(ANNA, LINE_A, IN_TWO);
+        world.sms(ANNA, LINE_A, IN_TWO)?;
         let second = world.wait_text(OWNER, IN_TWO).await?;
         let second_text = second
             .body

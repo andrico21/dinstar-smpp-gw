@@ -156,8 +156,8 @@ impl World {
         config.gateway.port = smsc_addr.port();
         config.gateway.tls = None;
         config.gateway.interface_version = InterfaceVersion::V34;
-        config.gateway.reconnect_min = "0s".parse()?;
-        config.gateway.reconnect_max = "0s".parse()?;
+        config.gateway.reconnect_min = "1s".parse()?;
+        config.gateway.reconnect_max = "1s".parse()?;
         config.gateway.response_timeout = "5s".parse()?;
         config.gateway.shutdown_grace = "1s".parse()?;
         config.telegram.poll_timeout = "0s".parse()?;
@@ -208,11 +208,16 @@ impl World {
     /// NPI 1, `data_coding` 8, UCS-2) through the fake SMSC and requires
     /// the server to accept it.
     ///
+    /// # Errors
+    ///
+    /// When the text needs more than 255 octets.
+    ///
     /// # Panics
     ///
     /// When the SMSC server does not accept the `deliver_sm`.
-    pub(crate) fn sms(&self, from: &str, to: &str, text: &str) {
+    pub(crate) fn sms(&self, from: &str, to: &str, text: &str) -> Result<(), Box<dyn Error>> {
         let user_data = ucs2_bytes(text);
+        let sm_length = u8::try_from(user_data.len())?;
         let fields = MessageFields::new(
             Bytes::new(),
             1_u8,
@@ -230,7 +235,7 @@ impl World {
             0_u8,
             8_u8,
             0_u8,
-            u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+            sm_length,
             Bytes::from(user_data),
         );
         let command = Command::new(
@@ -243,7 +248,10 @@ impl World {
             Pdu::DeliverSm(DeliverSm::new(fields, Vec::new())),
         );
         let delivered = self.smsc().deliver(command);
-        assert!(delivered, "the SMSC server did not accept the deliver_sm");
+        delivered
+            .then_some(())
+            .ok_or("the SMSC server did not accept the deliver_sm")?;
+        Ok(())
     }
 
     /// The `text` of every `sendMessage` request for `chat`.
