@@ -34,7 +34,10 @@ pub use crate::{
     },
     paused::PausedDestinations,
     resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
-    telegram_ui::{LineStatus, OutboxSender, TelegramMessenger, UpdateIngest, deliver_error},
+    telegram_ui::{
+        CallbackAnswer, LineStatus, OutboxSender, Processed, TelegramMessenger, UpdateIngest,
+        deliver_error,
+    },
     transport::{DeviceTransport, Shared, SharedFlag},
     transport_smpp::{SmppTransport, ack_status, map_session_state, session_state_name},
     wake::DlrWake,

@@ -9,21 +9,26 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, InboundRecord, IngestOutcome, OutboundRecord,
-    OutboundState, StoreError, StoreHandle, TgOutboxRecord,
+    Command as StoreCommand, CommandResult, InboundRecord, IngestAction, IngestOutcome,
+    NewOutboundRequest, OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, StoreHandle,
+    TgOutboxRecord, TransitionOutcome,
 };
-use dsgw_telegram::{Chat, Message, Update, User};
+use dsgw_telegram::{CallbackQuery, Chat, Message, Update, User};
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::{OWNER, PipelineFixture, SECOND, ScriptedStore, advance};
+use super::{
+    DEST_NUMBER, LINE_ID, OWNER, PipelineFixture, SECOND, ScriptedStore, advance, line_id,
+};
 use crate::{
-    config::LineId,
+    config::{LineId, TgUserId, ValidConfig},
     inbound::StorePort,
-    model::TransportState,
+    messenger::RetryButton,
+    model::{ChatMode, Destination, TelegramUser, TransportState},
     telegram_ui::{LineStatus, UpdateIngest},
     transport::Shared,
 };
@@ -282,7 +287,7 @@ async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn 
     let mut message = update.message.take().ok_or("message missing")?;
     message.from = Some(from);
     update.message = Some(message);
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done, "the offset moves");
     assert!(
         outbox(&fixture).await?.is_empty(),
@@ -313,13 +318,13 @@ async fn ingest_bot_and_empty_update_do_nothing() -> Result<(), Box<dyn Error>> 
     let mut message = bot_update.message.take().ok_or("message missing")?;
     message.from = Some(bot);
     bot_update.message = Some(message);
-    let outcome = ingest(&fixture).process(&bot_update).await?;
+    let outcome = ingest(&fixture).process(&bot_update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done, "the bot update is Done");
     assert_eq!(offset(&fixture).await?, Some(12), "the offset moved");
 
     let mut bare = Update::default();
     bare.update_id = 20;
-    let bare_outcome = ingest(&fixture).process(&bare).await?;
+    let bare_outcome = ingest(&fixture).process(&bare).await?.outcome;
     assert_eq!(bare_outcome, IngestOutcome::Done, "the bare update is Done");
     assert!(outbox(&fixture).await?.is_empty(), "no reply");
     assert_eq!(offset(&fixture).await?, Some(21), "the offset moved");
@@ -334,7 +339,7 @@ async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
     let mut edited = text_update(31, 100, "/help");
     let message = edited.message.take().ok_or("message missing")?;
     edited.edited_message = Some(message);
-    let outcome = ingest(&fixture).process(&edited).await?;
+    let outcome = ingest(&fixture).process(&edited).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done, "the edited update is Done");
     let rows = outbox(&fixture).await?;
     let row = rows.first().ok_or("the edited reply is missing")?;
@@ -347,7 +352,7 @@ async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
     let mut textless_message = textless.message.take().ok_or("message missing")?;
     textless_message.text = None;
     textless.message = Some(textless_message);
-    let textless_outcome = ingest(&fixture).process(&textless).await?;
+    let textless_outcome = ingest(&fixture).process(&textless).await?.outcome;
     assert_eq!(
         textless_outcome,
         IngestOutcome::Done,
@@ -372,7 +377,7 @@ async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
 async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(51, 100, "/whoami");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let rows = outbox(&fixture).await?;
     let row = rows.first().ok_or("the whoami reply is missing")?;
@@ -404,7 +409,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         bound_status,
         fixture.time_source(),
     );
-    let bound_outcome = bound_ingester.process(&update).await?;
+    let bound_outcome = bound_ingester.process(&update).await?.outcome;
     assert_eq!(bound_outcome, IngestOutcome::Done);
     let bound_rows = outbox(&fixture).await?;
     let bound_row = bound_rows.first().ok_or("the lines reply is missing")?;
@@ -425,7 +430,10 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         fixture.time_source(),
     );
     let connecting_update = text_update(63, 101, "/lines");
-    let connecting_outcome = connecting_ingester.process(&connecting_update).await?;
+    let connecting_outcome = connecting_ingester
+        .process(&connecting_update)
+        .await?
+        .outcome;
     assert_eq!(connecting_outcome, IngestOutcome::Done);
     let connecting_rows = outbox(&fixture).await?;
     let connecting_row = connecting_rows.last().ok_or("the lines reply is missing")?;
@@ -447,7 +455,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         fixture.time_source(),
     );
     let down_update = text_update(65, 102, "/lines");
-    let down_outcome = down_ingester.process(&down_update).await?;
+    let down_outcome = down_ingester.process(&down_update).await?.outcome;
     assert_eq!(down_outcome, IngestOutcome::Done);
     let down_rows = outbox(&fixture).await?;
     let down_row = down_rows.last().ok_or("the lines reply is missing")?;
@@ -472,7 +480,7 @@ async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
     let ingester = ingest(&fixture);
 
     let help = text_update(71, 100, "/help@some_bot");
-    let outcome = ingester.process(&help).await?;
+    let outcome = ingester.process(&help).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let help_replies = outbox(&fixture).await?;
     let help_row = help_replies.first().ok_or("the help reply is missing")?;
@@ -489,7 +497,7 @@ async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
     assert_eq!(offset(&fixture).await?, Some(72));
 
     let foo = text_update(73, 101, "/foo +79991234567 hi");
-    let foo_outcome = ingester.process(&foo).await?;
+    let foo_outcome = ingester.process(&foo).await?.outcome;
     assert_eq!(foo_outcome, IngestOutcome::Done);
     let foo_replies = outbox(&fixture).await?;
     let foo_row = foo_replies.last().ok_or("the foo reply is missing")?;
@@ -501,7 +509,7 @@ async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
     assert_eq!(offset(&fixture).await?, Some(74));
 
     let hello = text_update(75, 102, "hello");
-    let hello_outcome = ingester.process(&hello).await?;
+    let hello_outcome = ingester.process(&hello).await?.outcome;
     assert_eq!(hello_outcome, IngestOutcome::Done);
     let hello_rows = outbox(&fixture).await?;
     let hello_row = hello_rows.last().ok_or("the hello reply is missing")?;
@@ -526,7 +534,7 @@ async fn ingest_whoami_in_foreign_chat_is_denied() -> Result<(), Box<dyn Error>>
     chat.id = -100;
     message.chat = chat;
     update.message = Some(message);
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let rows = outbox(&fixture).await?;
     let row = rows.first().ok_or("the denial reply is missing")?;
@@ -546,7 +554,7 @@ async fn ingest_thread_only_for_topic_messages() -> Result<(), Box<dyn Error>> {
     let mut message = update.message.take().ok_or("message missing")?;
     message.message_thread_id = Some(5);
     update.message = Some(message);
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let rows = outbox(&fixture).await?;
     let row = rows.first().ok_or("the reply is missing")?;
@@ -560,7 +568,7 @@ async fn ingest_thread_only_for_topic_messages() -> Result<(), Box<dyn Error>> {
     topic_message.message_thread_id = Some(5);
     topic_message.is_topic_message = Some(true);
     topic_update.message = Some(topic_message);
-    let topic_outcome = ingest(&fixture).process(&topic_update).await?;
+    let topic_outcome = ingest(&fixture).process(&topic_update).await?.outcome;
     assert_eq!(topic_outcome, IngestOutcome::Done);
     let topic_rows = outbox(&fixture).await?;
     let topic_row = topic_rows.last().ok_or("the reply is missing")?;
@@ -605,7 +613,7 @@ fn fails_rate_check(command: &StoreCommand) -> bool {
 async fn ingest_sms_inserts_one_row() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(101, 42, "/sms +79991234567 hello  world\nline 2");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
     let outbound = rows(&fixture).await?;
     assert_eq!(outbound.len(), 1, "exactly one row");
@@ -629,9 +637,9 @@ async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Erro
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
     let update = text_update(103, 43, "/sms +79991234567 hi");
-    let first = ingester.process(&update).await?;
+    let first = ingester.process(&update).await?.outcome;
     assert_eq!(first, IngestOutcome::Inserted);
-    let second = ingester.process(&update).await?;
+    let second = ingester.process(&update).await?.outcome;
     assert_eq!(second, IngestOutcome::Duplicate);
     assert_eq!(rows(&fixture).await?.len(), 1, "one row");
     Ok(())
@@ -643,7 +651,7 @@ async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Erro
 async fn ingest_sms_line_selection_disabled() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(105, 44, "/sms @work +79991234567 hi");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
@@ -669,7 +677,7 @@ async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
     ];
     for (update_id, message_id, text, expected) in cases {
         let update = text_update(update_id, message_id, text);
-        let outcome = ingester.process(&update).await?;
+        let outcome = ingester.process(&update).await?.outcome;
         assert_eq!(outcome, IngestOutcome::Done);
         let replies = outbox(&fixture).await?;
         let reply = replies.last().ok_or("the denial reply is missing")?;
@@ -691,7 +699,7 @@ async fn ingest_sms_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
     chat.id = -100;
     message.chat = chat;
     update.message = Some(message);
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
@@ -709,7 +717,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
     let ingester = ingest(&fixture);
     for index in 0..6 {
         let update = text_update(601 + index, 701 + index, "/sms +79991234567 hi");
-        let outcome = ingester.process(&update).await?;
+        let outcome = ingester.process(&update).await?.outcome;
         if index < 5 {
             assert_eq!(outcome, IngestOutcome::Inserted);
         } else {
@@ -722,7 +730,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
     assert_eq!(last.text, "Rate limit: too many messages per minute");
     advance(&fixture, 60);
     let seventh = text_update(610, 710, "/sms +79991234567 hi");
-    let outcome = ingester.process(&seventh).await?;
+    let outcome = ingester.process(&seventh).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
     assert_eq!(rows(&fixture).await?.len(), 6, "six rows");
     Ok(())
@@ -736,7 +744,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
     let fixture = PipelineFixture::new();
     let capture = super::LogCapture::start();
     let update = text_update(801, 800, "/sms +79991234567 sekret");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
 
     let mut denied_config = fixture.config.clone();
@@ -752,7 +760,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
         fixture.time_source(),
     );
     let denied_update = text_update(803, 802, "/sms +79991234567 sekret");
-    let denied_outcome = denied_ingester.process(&denied_update).await?;
+    let denied_outcome = denied_ingester.process(&denied_update).await?.outcome;
     assert_eq!(denied_outcome, IngestOutcome::Done);
 
     let log = capture.text();
@@ -771,7 +779,7 @@ async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let capture = super::LogCapture::start();
     let update = text_update(811, 810, "/sms sekret words here");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let log = capture.text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
@@ -807,7 +815,7 @@ async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error
     assert_eq!(offset(&fixture).await?, Some(0), "the offset did not move");
     let log = capture.text();
     assert!(!log.contains("sms_send_attempt"), "no audit: {log}");
-    let outcome = ingester.process(&update).await?;
+    let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
     assert_eq!(rows(&fixture).await?.len(), 1, "one row");
     Ok(())
@@ -836,7 +844,7 @@ async fn ingest_sms_rate_check_failure_is_not_swallowed() -> Result<(), Box<dyn 
     assert!(failed.is_err(), "the store error leaves");
     assert_eq!(scripted.failures_left(), 0, "the failure was used");
     assert!(rows(&fixture).await?.is_empty(), "no row");
-    let outcome = ingester.process(&update).await?;
+    let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
     assert_eq!(rows(&fixture).await?.len(), 1, "one row");
     Ok(())
@@ -852,10 +860,10 @@ async fn ingest_reply_to_message_targets_its_conversation() -> Result<(), Box<dy
     create_conversation(&fixture, OWNER, "personal", "+79992222222", OWNER, 72, None).await?;
     let ingester = ingest(&fixture);
     let first = user_update(901, 100, OWNER, OWNER, Some(71), None, "answer one");
-    let first_outcome = ingester.process(&first).await?;
+    let first_outcome = ingester.process(&first).await?.outcome;
     assert_eq!(first_outcome, IngestOutcome::Inserted);
     let second = user_update(903, 101, OWNER, OWNER, Some(72), None, "answer two");
-    let second_outcome = ingester.process(&second).await?;
+    let second_outcome = ingester.process(&second).await?.outcome;
     assert_eq!(second_outcome, IngestOutcome::Inserted);
     let outbound = rows(&fixture).await?;
     let made = rows_by_tg_message(&outbound, &[100, 101]);
@@ -905,10 +913,10 @@ async fn ingest_topic_message_targets_its_conversation() -> Result<(), Box<dyn E
     .await?;
     let ingester = ingest(&fixture);
     let first = user_update(911, 100, OWNER, OWNER, Some(999), Some(5), "topic one");
-    let first_outcome = ingester.process(&first).await?;
+    let first_outcome = ingester.process(&first).await?.outcome;
     assert_eq!(first_outcome, IngestOutcome::Inserted);
     let second = user_update(913, 101, OWNER, OWNER, Some(999), Some(6), "topic two");
-    let second_outcome = ingester.process(&second).await?;
+    let second_outcome = ingester.process(&second).await?.outcome;
     assert_eq!(second_outcome, IngestOutcome::Inserted);
     let outbound = rows(&fixture).await?;
     let made = rows_by_tg_message(&outbound, &[100, 101]);
@@ -935,7 +943,7 @@ async fn ingest_reply_in_another_chat_finds_nothing() -> Result<(), Box<dyn Erro
     let fixture = PipelineFixture::new();
     create_conversation(&fixture, OWNER, "personal", "+79991111111", OWNER, 71, None).await?;
     let update = user_update(921, 100, OWNER, -100, Some(71), None, "answer");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the reply is missing")?;
@@ -951,7 +959,7 @@ async fn ingest_reply_in_another_chat_finds_nothing() -> Result<(), Box<dyn Erro
 async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = user_update(931, 100, OWNER, OWNER, Some(77), None, "answer");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the reply is missing")?;
@@ -972,7 +980,7 @@ async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error
     let capture = super::LogCapture::start();
     create_conversation(&fixture, SECOND, "personal", "+79993333333", OWNER, 0, None).await?;
     let update = user_update(941, 100, OWNER, OWNER, None, None, "/sms +79993333333 hi");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
@@ -1000,7 +1008,7 @@ async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn 
     )
     .await?;
     let update = user_update(951, 100, OWNER, OWNER, Some(71), None, "answer");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
@@ -1018,7 +1026,7 @@ async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<
     let fixture = PipelineFixture::new();
     create_conversation(&fixture, OWNER, "personal", "MYBANK", OWNER, 71, None).await?;
     let update = user_update(961, 100, OWNER, OWNER, Some(71), None, "answer");
-    let outcome = ingest(&fixture).process(&update).await?;
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
@@ -1051,7 +1059,7 @@ async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
         fixture.time_source(),
     );
     let update = user_update(971, 100, OWNER, OWNER, None, None, "/sms +79994444444 hi");
-    let outcome = ingester.process(&update).await?;
+    let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done, "the race is committed");
     assert!(race.inserted.load(Ordering::SeqCst), "the race ran");
     let replies = outbox(&fixture).await?;
@@ -1066,5 +1074,402 @@ async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     assert_eq!(offset(&fixture).await?, Some(972));
+    Ok(())
+}
+
+/// The retry tests: the message with the button has message id 900, the
+/// user's own message has id 42.
+const BUTTON_MESSAGE_ID: i64 = 900;
+
+/// Builds a callback update from `user` in `chat` with `data`; the button
+/// lives in the message `BUTTON_MESSAGE_ID` of `chat`.
+fn callback_update(update_id: i64, user: i64, chat: i64, data: Option<&str>) -> Update {
+    let mut update = Update::default();
+    update.update_id = update_id;
+    let mut query = CallbackQuery::default();
+    query.id = format!("cq-{update_id}");
+    let mut from = User::default();
+    from.id = user;
+    query.from = from;
+    let mut message = Message::default();
+    message.message_id = BUTTON_MESSAGE_ID;
+    let mut chat_object = Chat::default();
+    chat_object.id = chat;
+    message.chat = chat_object;
+    query.message = Some(message);
+    query.data = data.map(str::to_owned);
+    update.callback_query = Some(query);
+    update
+}
+
+/// Inserts one outbound row through `IngestUpdate` with `NewOutbound` and
+/// returns its id.
+async fn insert_row(fixture: &PipelineFixture, record: OutboundRecord) -> Uuid {
+    let id = record.id;
+    let tg_message = record.tg_message;
+    let _result = fixture
+        .port()
+        .send(StoreCommand::IngestUpdate {
+            offset: 0,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: OWNER,
+                tg_message,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await;
+    id
+}
+
+/// Moves one row to `Unknown` with `Transition` and waits until the saved
+/// state is `Unknown` (5 s limit), then panics with the last state.
+async fn to_unknown(fixture: &PipelineFixture, id: Uuid) {
+    let CommandResult::Transition(outcome) = fixture
+        .port()
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Unknown,
+            reply: None,
+        })
+        .await
+        .unwrap_or_else(|err| panic!("the Transition failed: {err}"))
+    else {
+        panic!("the Transition answered otherwise");
+    };
+    assert_eq!(outcome, TransitionOutcome::Transitioned, "the row moved");
+    for _ in 0..500 {
+        let CommandResult::Outbound(row) = fixture
+            .port()
+            .send(StoreCommand::GetOutbound { id })
+            .await
+            .unwrap_or_else(|err| panic!("the GetOutbound failed: {err}"))
+        else {
+            panic!("the GetOutbound answered otherwise");
+        };
+        if row.is_some_and(|record| record.state == OutboundState::Unknown) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the row must reach Unknown for {id}");
+}
+
+/// Reads one outbound row with `GetOutbound`.
+async fn get_row(
+    fixture: &PipelineFixture,
+    id: Uuid,
+) -> Result<Option<OutboundRecord>, Box<dyn Error>> {
+    let CommandResult::Outbound(row) = fixture
+        .port()
+        .send(StoreCommand::GetOutbound { id })
+        .await?
+    else {
+        return Err("GetOutbound answered otherwise".into());
+    };
+    Ok(row.map(|boxed| *boxed))
+}
+
+/// Builds the Unknown row of the retry tests: the base line and owner,
+/// `tg_message` 42, [`DEST_NUMBER`], text "retry me".
+fn retry_row() -> OutboundRecord {
+    OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        line: LINE_ID.to_owned(),
+        user: OWNER,
+        chat: OWNER,
+        tg_message: 42,
+        destination: DEST_NUMBER.to_owned(),
+        text: "retry me".to_owned(),
+        state: OutboundState::Pending,
+        created_at: Timestamp::now(),
+        pending_since: Timestamp::now(),
+        submitted_at: None,
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        receipts: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    }
+}
+
+/// Pins (h): another configured user (SECOND, with its own destination)
+/// clicks the Retry button -> "Not allowed", the button stays, the row
+/// stays Unknown and no audit event is logged.
+#[tokio::test]
+async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Error>> {
+    let mut fixture = PipelineFixture::new();
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    fixture.config.users.push(TelegramUser {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![line_id()],
+        may_select_line: false,
+        allowed_destination_prefixes: vec!["+7".to_owned()],
+        per_minute: 5,
+        per_day: 50,
+    });
+    fixture.config.destinations.push(Destination {
+        user: second_id,
+        line: line_id(),
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let capture = super::LogCapture::start();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1101, SECOND, SECOND, Some(button.callback_data()));
+    let processed = ingest(&fixture).process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done, "the offset moves");
+    let answer = processed.callback.ok_or("the callback answer is missing")?;
+    assert_eq!(answer.id, "cq-1101");
+    assert_eq!(answer.text, "Not allowed");
+    assert_eq!(answer.remove_button, None, "the button stays");
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
+    assert_eq!(log.matches("sms_send_denied").count(), 0, "{log}");
+    assert_eq!(offset(&fixture).await?, Some(1102));
+    Ok(())
+}
+
+/// Pins (s): the owner, but the callback message is in another chat ->
+/// "Not allowed", the button stays, the row stays Unknown and no audit
+/// event is logged.
+#[tokio::test]
+async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1111, OWNER, -100, Some(button.callback_data()));
+    let processed = ingest(&fixture).process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done, "the offset moves");
+    let answer = processed.callback.ok_or("the callback answer is missing")?;
+    assert_eq!(answer.text, "Not allowed");
+    assert_eq!(answer.remove_button, None, "the button stays");
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
+    assert_eq!(log.matches("sms_send_denied").count(), 0, "{log}");
+    Ok(())
+}
+
+/// Pins that an unknown user clicking the Retry button gets no callback
+/// answer, the row stays unchanged and the offset moves.
+#[tokio::test]
+async fn ingest_retry_by_unknown_user_moves_offset_without_answer() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1121, 999, OWNER, Some(button.callback_data()));
+    let processed = ingest(&fixture).process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done, "the offset moves");
+    assert!(processed.callback.is_none(), "no answer for a stranger");
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row is unchanged");
+    assert_eq!(offset(&fixture).await?, Some(1122));
+    Ok(())
+}
+
+/// Pins (i): two callbacks with different update ids -> "Retrying" +
+/// remove (OWNER, 900), then "Already retried"; the row is Pending with
+/// the new pending_since and exactly one `sms_send_attempt` with
+/// `retry = true`.
+#[tokio::test]
+async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let before = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    let button = RetryButton::for_outbound(id);
+    let ingester = ingest(&fixture);
+    let first = callback_update(1131, OWNER, OWNER, Some(button.callback_data()));
+    let first_processed = ingester.process(&first).await?;
+    assert_eq!(first_processed.outcome, IngestOutcome::Retried);
+    let first_answer = first_processed
+        .callback
+        .ok_or("the first answer is missing")?;
+    assert_eq!(first_answer.id, "cq-1131");
+    assert_eq!(first_answer.text, "Retrying");
+    assert_eq!(
+        first_answer.remove_button,
+        Some((OWNER, BUTTON_MESSAGE_ID)),
+        "the button is removed"
+    );
+    let second = callback_update(1133, OWNER, OWNER, Some(button.callback_data()));
+    let second_processed = ingester.process(&second).await?;
+    assert_eq!(second_processed.outcome, IngestOutcome::Done);
+    let second_answer = second_processed
+        .callback
+        .ok_or("the second answer is missing")?;
+    assert_eq!(second_answer.text, "Already retried");
+    assert_eq!(
+        second_answer.remove_button,
+        Some((OWNER, BUTTON_MESSAGE_ID)),
+        "the button is removed"
+    );
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Pending, "the row is Pending");
+    assert_ne!(
+        row.pending_since, before.pending_since,
+        "the pending_since is new"
+    );
+    let log = capture.text();
+    let attempts = log.matches("sms_send_attempt").count();
+    assert_eq!(attempts, 1, "exactly one attempt: {log}");
+    assert!(log.contains("retry=true"), "the attempt is a retry: {log}");
+    assert_eq!(offset(&fixture).await?, Some(1134));
+    Ok(())
+}
+
+/// Pins (l): with a config without the prefix the retry answers "Not
+/// sent", the reply names the reason, one `sms_send_denied` is logged and
+/// the row stays Unknown; with the old config again the row is Pending.
+#[tokio::test]
+async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let mut denied_config: ValidConfig = fixture.config.clone();
+    denied_config.users[0].allowed_destination_prefixes = vec!["+56".to_owned()];
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let denied_ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(denied_config)),
+        status,
+        fixture.time_source(),
+    );
+    let denied_update = callback_update(1141, OWNER, OWNER, Some(button.callback_data()));
+    let denied_processed = denied_ingester.process(&denied_update).await?;
+    assert_eq!(denied_processed.outcome, IngestOutcome::Done);
+    let denied_answer = denied_processed.callback.ok_or("the answer is missing")?;
+    assert_eq!(denied_answer.text, "Not sent");
+    assert_eq!(denied_answer.remove_button, None, "the button stays");
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(
+        reply.text,
+        "Destination +7********12 is not allowed for you"
+    );
+    assert_eq!(reply.reply_to, Some(42), "the reply names the row message");
+    assert_eq!(reply.chat, OWNER);
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
+    let allowed = ingest(&fixture);
+    let allowed_update = callback_update(1143, OWNER, OWNER, Some(button.callback_data()));
+    let allowed_processed = allowed.process(&allowed_update).await?;
+    assert_eq!(allowed_processed.outcome, IngestOutcome::Retried);
+    let allowed_answer = allowed_processed.callback.ok_or("the answer is missing")?;
+    assert_eq!(allowed_answer.text, "Retrying");
+    let retried_row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(
+        retried_row.state,
+        OutboundState::Pending,
+        "the row is Pending"
+    );
+    Ok(())
+}
+
+/// Pins that the data "r:xx", "x" and `None` all answer "This message is
+/// not available any more" with the button removed and nothing changes; a
+/// row in Submitted answers "Already retried" and stays unchanged.
+#[tokio::test]
+async fn ingest_retry_bad_data_and_submitted_row() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let id = insert_row(&fixture, retry_row()).await;
+    to_unknown(&fixture, id).await;
+    let ingester = ingest(&fixture);
+    for (update_id, data) in [
+        (1151, Some("r:xx")),
+        (1153, Some("x")),
+        (1155, None::<&str>),
+    ] {
+        let update = callback_update(update_id, OWNER, OWNER, data);
+        let processed = ingester.process(&update).await?;
+        assert_eq!(processed.outcome, IngestOutcome::Done);
+        let answer = processed.callback.ok_or("the answer is missing")?;
+        assert_eq!(answer.text, "This message is not available any more");
+        assert_eq!(
+            answer.remove_button,
+            Some((OWNER, BUTTON_MESSAGE_ID)),
+            "the button is removed"
+        );
+        assert_eq!(offset(&fixture).await?, Some(update_id + 1));
+    }
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "nothing changed");
+    let CommandResult::Transition(first_outcome) = fixture
+        .port()
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Submitted,
+            reply: None,
+        })
+        .await?
+    else {
+        return Err("the Transition answered otherwise".into());
+    };
+    assert_eq!(
+        first_outcome,
+        TransitionOutcome::Conflict,
+        "the row is Unknown"
+    );
+    let CommandResult::Transition(second_outcome) = fixture
+        .port()
+        .send(StoreCommand::Transition {
+            id,
+            from: vec![OutboundState::Unknown],
+            to: OutboundState::Submitted,
+            reply: None,
+        })
+        .await?
+    else {
+        return Err("the Transition answered otherwise".into());
+    };
+    assert_eq!(second_outcome, TransitionOutcome::Transitioned);
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1161, OWNER, OWNER, Some(button.callback_data()));
+    let processed = ingester.process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done);
+    let answer = processed.callback.ok_or("the answer is missing")?;
+    assert_eq!(answer.text, "Already retried");
+    assert_eq!(
+        answer.remove_button,
+        Some((OWNER, BUTTON_MESSAGE_ID)),
+        "the button is removed"
+    );
+    let submitted_row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(
+        submitted_row.state,
+        OutboundState::Submitted,
+        "the row is unchanged"
+    );
     Ok(())
 }

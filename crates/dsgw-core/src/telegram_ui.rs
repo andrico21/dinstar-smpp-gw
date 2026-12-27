@@ -7,5 +7,5 @@
 mod ingest;
 mod messenger;
 
-pub use ingest::{LineStatus, UpdateIngest};
+pub use ingest::{CallbackAnswer, LineStatus, Processed, UpdateIngest};
 pub use messenger::{OutboxSender, TelegramMessenger, deliver_error};

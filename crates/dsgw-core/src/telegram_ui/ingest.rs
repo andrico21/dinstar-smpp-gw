@@ -8,22 +8,23 @@
 use alloc::sync::Arc;
 use core::fmt::Debug;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dsgw_sms::SmsText;
 use dsgw_store::{
     Command, CommandResult, ConversationRecord, IngestAction, IngestOutcome, NewOutboundRequest,
-    OutboundRecord, OutboundState, RateCheckOutcome, RateScope, SCHEMA_VERSION, StoreError,
-    TgOutboxRecord,
+    OutboundRecord, OutboundState, RateCheckOutcome, RateScope, RetryCasRequest, SCHEMA_VERSION,
+    StoreError, TgOutboxRecord,
 };
-use dsgw_telegram::{Message, Update};
+use dsgw_telegram::{CallbackQuery, Message, Update};
 use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::{
     audit::{audit_send_attempt, audit_send_denied},
-    authz::{CountersView, authorize_outbound},
+    authz::{CountersView, authorize_outbound, authorize_target},
     config::{LineId, TgUserId, ValidConfig},
     inbound::{StorePort, TimeSource, format_received},
-    model::{TelegramUser, TransportState},
+    model::{MsisdnE164, TelegramUser, TransportState},
     resolve::{ConversationRef, Denial, MessageContext, ResolvedTarget, resolve_target},
     transport::Shared,
 };
@@ -43,6 +44,21 @@ const USE_SMS: &str = "Use /sms <number> <text>, or reply to a message";
 
 /// The answer of an unknown command (plan §R6.6).
 const UNKNOWN_COMMAND: &str = "Unknown command. Send /help";
+
+/// The answer of a Retry whose row is gone (plan §R6.7).
+const RETRY_UNAVAILABLE: &str = "This message is not available any more";
+
+/// The answer of a Retry by another user (plan §R6.7).
+const RETRY_NOT_ALLOWED: &str = "Not allowed";
+
+/// The answer of a Retry of a row that is not Unknown (plan §R6.7).
+const RETRY_ALREADY_RETRIED: &str = "Already retried";
+
+/// The answer of a Retry that was denied (plan §R6.7).
+const RETRY_NOT_SENT: &str = "Not sent";
+
+/// The answer of a Retry that was committed (plan §R6.7).
+const RETRY_RETRYING: &str = "Retrying";
 
 /// The session state of one line, reported by the transport layer.
 pub trait LineStatus: Send + Sync + Debug {
@@ -72,6 +88,20 @@ struct Planned {
     reply: Option<TgOutboxRecord>,
     /// The audit event, logged after the commit.
     audit: Option<Audit>,
+    /// The callback answer, when the update gets one.
+    callback: Option<PlannedAnswer>,
+}
+
+/// The planned callback answer of one update (plan §R6.7).
+#[derive(Clone, Debug)]
+struct PlannedAnswer {
+    /// The callback-query id.
+    id: String,
+    /// The answer text.
+    text: String,
+    /// The chat and message id of the message with the button, when the
+    /// button is removed.
+    remove_button: Option<(i64, i64)>,
 }
 
 /// The audit event of one planned update (plan §R11.6).
@@ -87,6 +117,8 @@ enum Audit {
         destination: String,
         /// The outbound row id.
         id: Uuid,
+        /// Whether the attempt is a Retry (plan §R6.7).
+        retry: bool,
     },
     /// One send was denied.
     Denied {
@@ -101,6 +133,29 @@ enum Audit {
         /// The denial.
         denial: Denial,
     },
+}
+
+/// The result of one processed update (plan §R6.4, §R6.7).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Processed {
+    /// The ingest outcome.
+    pub outcome: IngestOutcome,
+    /// The callback answer, when the update gets one.
+    pub callback: Option<CallbackAnswer>,
+}
+
+/// The callback answer of one update (plan §R6.7).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct CallbackAnswer {
+    /// The callback-query id.
+    pub id: String,
+    /// The answer text.
+    pub text: String,
+    /// The chat and message id of the message with the button, when the
+    /// button is removed.
+    pub remove_button: Option<(i64, i64)>,
 }
 
 /// Ingests Telegram updates (plan todo 31, §R6.4).
@@ -142,7 +197,7 @@ impl UpdateIngest {
     /// error, so the update is retried. A conversation owner mismatch is
     /// planned and committed once more; a second mismatch is an error.
     #[inline]
-    pub async fn process(&self, update: &Update) -> Result<IngestOutcome, StoreError> {
+    pub async fn process(&self, update: &Update) -> Result<Processed, StoreError> {
         let config = Arc::clone(&self.config.load());
         for _attempt in 0..2_usize {
             let planned = self.plan(update, &config).await?;
@@ -161,7 +216,19 @@ impl UpdateIngest {
                 continue;
             }
             log_audit(planned.audit.as_ref(), outcome);
-            return Ok(outcome);
+            let callback = planned.callback.map(|answer| {
+                let text = if outcome == IngestOutcome::RetryRefused {
+                    RETRY_ALREADY_RETRIED.to_owned()
+                } else {
+                    answer.text
+                };
+                CallbackAnswer {
+                    id: answer.id,
+                    text,
+                    remove_button: answer.remove_button,
+                }
+            });
+            return Ok(Processed { outcome, callback });
         }
         Err(StoreError::Writer("conversation owner mismatch".to_owned()))
     }
@@ -172,11 +239,15 @@ impl UpdateIngest {
     ///
     /// Propagates the store errors of the rate check.
     async fn plan(&self, update: &Update, config: &ValidConfig) -> Result<Planned, StoreError> {
+        if let Some(query) = update.callback_query.as_ref() {
+            return self.plan_callback(config, query).await;
+        }
         let Some(message) = update.message.as_ref().or(update.edited_message.as_ref()) else {
             return Ok(Planned {
                 action: IngestAction::None,
                 reply: None,
                 audit: None,
+                callback: None,
             });
         };
         let Some(sender) = message.from.as_ref() else {
@@ -184,6 +255,7 @@ impl UpdateIngest {
                 action: IngestAction::None,
                 reply: None,
                 audit: None,
+                callback: None,
             });
         };
         if sender.is_bot == Some(true) {
@@ -191,6 +263,7 @@ impl UpdateIngest {
                 action: IngestAction::None,
                 reply: None,
                 audit: None,
+                callback: None,
             });
         }
         let Some(user) = config.users.iter().find(|user| user.id.get() == sender.id) else {
@@ -203,6 +276,7 @@ impl UpdateIngest {
                 action: IngestAction::None,
                 reply: None,
                 audit: None,
+                callback: None,
             });
         };
         let origin = Origin {
@@ -247,6 +321,203 @@ impl UpdateIngest {
         } else {
             self.plan_reply(config, origin, message, text).await
         }
+    }
+
+    /// Plans one Retry callback (plan §R6.7): only the owner of the row in
+    /// the chat of the SMS may retry, and the retry is authorized again
+    /// with the current config.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the row lookup and the rate check.
+    async fn plan_callback(
+        &self,
+        config: &ValidConfig,
+        query: &CallbackQuery,
+    ) -> Result<Planned, StoreError> {
+        if query.from.is_bot == Some(true) {
+            return Ok(Planned {
+                action: IngestAction::None,
+                reply: None,
+                audit: None,
+                callback: None,
+            });
+        }
+        let Some(user) = config
+            .users
+            .iter()
+            .find(|user| user.id.get() == query.from.id)
+        else {
+            return Ok(Planned {
+                action: IngestAction::None,
+                reply: None,
+                audit: None,
+                callback: None,
+            });
+        };
+        let Some(data) = query.data.as_deref() else {
+            return Ok(callback_planned(
+                query,
+                RETRY_UNAVAILABLE,
+                true,
+                IngestAction::None,
+                None,
+            ));
+        };
+        let Some(outbound_id) = retry_id(data) else {
+            return Ok(callback_planned(
+                query,
+                RETRY_UNAVAILABLE,
+                true,
+                IngestAction::None,
+                None,
+            ));
+        };
+        let CommandResult::Outbound(row) = self
+            .store
+            .send(Command::GetOutbound { id: outbound_id })
+            .await?
+        else {
+            return Err(StoreError::Writer(
+                "unexpected answer to GetOutbound".to_owned(),
+            ));
+        };
+        let Some(record) = row else {
+            return Ok(callback_planned(
+                query,
+                RETRY_UNAVAILABLE,
+                true,
+                IngestAction::None,
+                None,
+            ));
+        };
+        if record.user != user.id.get() {
+            return Ok(callback_planned(
+                query,
+                RETRY_NOT_ALLOWED,
+                false,
+                IngestAction::None,
+                None,
+            ));
+        }
+        let Some(message) = query.message.as_ref() else {
+            return Ok(callback_planned(
+                query,
+                RETRY_NOT_ALLOWED,
+                false,
+                IngestAction::None,
+                None,
+            ));
+        };
+        if message.chat.id != record.chat {
+            return Ok(callback_planned(
+                query,
+                RETRY_NOT_ALLOWED,
+                false,
+                IngestAction::None,
+                None,
+            ));
+        }
+        if record.state != OutboundState::Unknown {
+            return Ok(callback_planned(
+                query,
+                RETRY_ALREADY_RETRIED,
+                true,
+                IngestAction::None,
+                None,
+            ));
+        }
+        let origin = callback_origin(user.id, message);
+        if record.text.trim().is_empty() {
+            return Ok(retry_denied(origin, &record, query, Denial::EmptyText));
+        }
+        self.plan_retry(config, origin, &record, query).await
+    }
+
+    /// Plans the retry of one Unknown row (plan §R6.7): authorize again
+    /// with the current config, then one `RetryCas`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the rate check.
+    async fn plan_retry(
+        &self,
+        config: &ValidConfig,
+        origin: Origin,
+        record: &OutboundRecord,
+        query: &CallbackQuery,
+    ) -> Result<Planned, StoreError> {
+        let row_chat = record.chat;
+        let row_line = record.line.as_str();
+        let Some(_destination) = config.destinations.iter().find(|dest| {
+            dest.user == origin.user && dest.chat_id == row_chat && dest.line.as_str() == row_line
+        }) else {
+            return Ok(retry_denied(
+                origin,
+                record,
+                query,
+                Denial::ChatNotDestination,
+            ));
+        };
+        let line: LineId = record
+            .line
+            .parse()
+            .map_err(|_parse_error| StoreError::Writer("unreadable retry line".to_owned()))?;
+        let destination_number =
+            MsisdnE164::parse(&record.destination).map_err(|_parse_error| Denial::NotReplyable);
+        let target = ResolvedTarget {
+            line: line.clone(),
+            conversation: None,
+            destination: match destination_number {
+                Ok(number) => number,
+                Err(denial) => return Ok(retry_denied(origin, record, query, denial)),
+            },
+        };
+        let counters = CountersView {
+            user_per_minute: 0,
+            user_per_day: 0,
+            line_per_day: 0,
+        };
+        if let Err(denial) = authorize_target(
+            config,
+            origin.user,
+            record.chat,
+            target.clone(),
+            &SmsText::new(&record.text),
+            counters,
+        ) {
+            return Ok(retry_denied(origin, record, query, denial));
+        }
+        let now = self.time.now();
+        let rate_denial = self
+            .check_and_increment(config, origin.user, &line, now)
+            .await?;
+        if let Some(denial) = rate_denial {
+            return Ok(retry_denied(origin, record, query, denial));
+        }
+        Ok(Planned {
+            action: IngestAction::RetryCas(Box::new(RetryCasRequest {
+                outbound_id: record.id,
+                user: origin.user.get(),
+                now,
+            })),
+            reply: None,
+            audit: Some(Audit::Attempt {
+                user: origin.user,
+                line: line.clone(),
+                destination: record.destination.clone(),
+                id: record.id,
+                retry: true,
+            }),
+            callback: Some(PlannedAnswer {
+                id: query.id.clone(),
+                text: RETRY_RETRYING.to_owned(),
+                remove_button: query
+                    .message
+                    .as_ref()
+                    .map(|message| (message.chat.id, message.message_id)),
+            }),
+        })
     }
 
     /// Plans a plain text message (plan §R6.4): a topic message or a reply
@@ -361,32 +632,51 @@ impl UpdateIngest {
         {
             return Ok(denied(origin, Some(&target), denial));
         }
-        let Some(user_config) = config.user(origin.user) else {
-            return Ok(denied(origin, Some(&target), Denial::UserNotConfigured));
-        };
-        let Some(line_config) = config.line(&target.line) else {
-            return Ok(denied(
-                origin,
-                Some(&target),
-                Denial::LineNotConfigured {
-                    line: target.line.to_string(),
-                },
-            ));
-        };
         let now = self.time.now();
+        let rate_denial = self
+            .check_and_increment(config, origin.user, &target.line, now)
+            .await?;
+        if let Some(denial) = rate_denial {
+            return Ok(denied(origin, Some(&target), denial));
+        }
+        Ok(new_outbound_plan(origin, &target, &context, now))
+    }
+
+    /// Checks and increments the rate counters of one user and line
+    /// (plan §R6.4): the same `CheckAndIncrement` both a new SMS and a
+    /// Retry use.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn check_and_increment(
+        &self,
+        config: &ValidConfig,
+        user: TgUserId,
+        line: &LineId,
+        now: Timestamp,
+    ) -> Result<Option<Denial>, StoreError> {
+        let Some(user_config) = config.user(user) else {
+            return Ok(Some(Denial::UserNotConfigured));
+        };
+        let Some(line_config) = config.line(line) else {
+            return Ok(Some(Denial::LineNotConfigured {
+                line: line.to_string(),
+            }));
+        };
         let unix_minute = now.as_second().div_euclid(60);
         let day = now.as_second().div_euclid(86_400);
         let scopes = vec![
             RateScope {
-                name: format!("user-minute:{}:{unix_minute}", origin.user),
+                name: format!("user-minute:{user}:{unix_minute}"),
                 day,
             },
             RateScope {
-                name: format!("user-day:{}", origin.user),
+                name: format!("user-day:{user}"),
                 day,
             },
             RateScope {
-                name: format!("line-day:{}", target.line),
+                name: format!("line-day:{line}"),
                 day,
             },
         ];
@@ -407,10 +697,7 @@ impl UpdateIngest {
             RateCheckOutcome::Denied(1) => Some(Denial::RateLimitPerDayUser),
             RateCheckOutcome::Denied(_) => Some(Denial::RateLimitPerDayLine),
         };
-        if let Some(denial) = rate_denial {
-            return Ok(denied(origin, Some(&target), denial));
-        }
-        Ok(new_outbound_plan(origin, &target, &context, now))
+        Ok(rate_denial)
     }
 }
 
@@ -469,7 +756,9 @@ fn new_outbound_plan(
             line: target.line.clone(),
             destination: target.destination.as_str().to_owned(),
             id,
+            retry: false,
         }),
+        callback: None,
     }
 }
 
@@ -483,9 +772,22 @@ fn log_audit(audit: Option<&Audit>, outcome: IngestOutcome) {
                 line,
                 destination,
                 id,
+                retry,
             }) = audit
             {
-                audit_send_attempt(*user, line, destination, *id, false);
+                audit_send_attempt(*user, line, destination, *id, *retry);
+            }
+        }
+        IngestOutcome::Retried => {
+            if let Some(Audit::Attempt {
+                user,
+                line,
+                destination,
+                id,
+                retry: _,
+            }) = audit
+            {
+                audit_send_attempt(*user, line, destination, *id, true);
             }
         }
         IngestOutcome::Done => {
@@ -502,16 +804,14 @@ fn log_audit(audit: Option<&Audit>, outcome: IngestOutcome) {
                     line: _,
                     destination: _,
                     id: _,
+                    retry: _,
                 } => None,
             });
             if let Some((user, chat, line, destination, denial)) = denied {
                 audit_send_denied(*user, *chat, line.as_ref(), destination.as_deref(), denial);
             }
         }
-        IngestOutcome::Duplicate
-        | IngestOutcome::OwnerMismatch
-        | IngestOutcome::Retried
-        | IngestOutcome::RetryRefused => {}
+        IngestOutcome::Duplicate | IngestOutcome::OwnerMismatch | IngestOutcome::RetryRefused => {}
     }
 }
 
@@ -535,6 +835,7 @@ fn denied(origin: Origin, target: Option<&ResolvedTarget>, denial: Denial) -> Pl
             destination,
             denial,
         }),
+        callback: None,
     }
 }
 
@@ -556,7 +857,44 @@ fn answer(config: &ValidConfig, origin: Origin, text: &str) -> Planned {
         action: IngestAction::None,
         reply: Some(reply_record(origin, reply_text)),
         audit: None,
+        callback: None,
     }
+}
+
+/// Builds the planned callback answer (plan §R6.7): the action and the
+/// audit of the update, the answer text, and whether the button is removed.
+#[must_use]
+fn callback_planned(
+    query: &CallbackQuery,
+    text: &str,
+    remove_button: bool,
+    action: IngestAction,
+    audit: Option<Audit>,
+) -> Planned {
+    let remove = query
+        .message
+        .as_ref()
+        .map(|message| (message.chat.id, message.message_id));
+    Planned {
+        action,
+        reply: None,
+        audit,
+        callback: Some(PlannedAnswer {
+            id: query.id.clone(),
+            text: text.to_owned(),
+            remove_button: if remove_button { remove } else { None },
+        }),
+    }
+}
+
+/// Parses the Retry callback data: `"r:"` + base64url without padding of
+/// exactly 16 octets (plan §R6.7).
+#[must_use]
+fn retry_id(data: &str) -> Option<Uuid> {
+    let body = data.strip_prefix("r:")?;
+    let bytes = URL_SAFE_NO_PAD.decode(body).ok()?;
+    let uuid_bytes: [u8; 16] = bytes.try_into().ok()?;
+    Uuid::from_slice(&uuid_bytes).ok()
 }
 
 /// Builds one Telegram outbox reply record for `origin`.
@@ -688,5 +1026,54 @@ const fn state_word(state: TransportState) -> &'static str {
         TransportState::Bound { tlvs_allowed: _ } => "bound",
         TransportState::Connecting | TransportState::Binding => "connecting",
         TransportState::Disconnected | TransportState::Unbinding => "down",
+    }
+}
+
+/// The `Origin` of one callback message: the user, the chat and the
+/// message id of the message with the button.
+#[must_use]
+fn callback_origin(user: TgUserId, message: &Message) -> Origin {
+    Origin {
+        user,
+        chat: message.chat.id,
+        thread: topic_thread(message),
+        msg_id: message.message_id,
+    }
+}
+
+/// Builds the planned denial of one retry (plan §R6.7): the answer
+/// `Not sent`, the button stays, and one `Denied` audit with the line and
+/// the number of the row.
+#[must_use]
+fn retry_denied(
+    origin: Origin,
+    record: &OutboundRecord,
+    query: &CallbackQuery,
+    denial: Denial,
+) -> Planned {
+    let line = record.line.parse::<LineId>().ok();
+    Planned {
+        action: IngestAction::None,
+        reply: Some(TgOutboxRecord {
+            schema: TG_OUTBOX_SCHEMA,
+            id: Uuid::now_v7(),
+            chat: record.chat,
+            thread: None,
+            text: denial.message(),
+            reply_to: Some(record.tg_message),
+            keyboard: None,
+        }),
+        audit: Some(Audit::Denied {
+            user: origin.user,
+            chat: record.chat,
+            line,
+            destination: Some(record.destination.clone()),
+            denial,
+        }),
+        callback: Some(PlannedAnswer {
+            id: query.id.clone(),
+            text: RETRY_NOT_SENT.to_owned(),
+            remove_button: None,
+        }),
     }
 }

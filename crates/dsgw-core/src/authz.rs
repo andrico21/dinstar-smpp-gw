@@ -60,13 +60,36 @@ pub fn authorize_outbound(
     request: &MessageContext,
     counters: CountersView,
 ) -> Result<Authorized, Denial> {
-    let user_config = config.user(user).ok_or(Denial::UserNotConfigured)?;
+    let _user_config = config.user(user).ok_or(Denial::UserNotConfigured)?;
     let _destination: &Destination = config
         .destinations
         .iter()
         .find(|dest| dest.user == user && dest.chat_id == chat)
         .ok_or(Denial::ChatNotDestination)?;
     let target = resolve_target(config, request)?;
+    authorize_target(config, user, chat, target, &request.text, counters)
+}
+
+/// Authorizes one resolved outbound target (plan §R6.4 order).
+///
+/// Holds every check behind `resolve_target`: the user is configured, the
+/// line is in `user.lines` and `send_enabled`, the destination matches one
+/// of `allowed_destination_prefixes`, the rate limits hold, and the text is
+/// non-empty and segments within `max_segments`.
+///
+/// # Errors
+///
+/// The first failing check, as a [`Denial`] with a user-facing message.
+#[inline]
+pub(crate) fn authorize_target(
+    config: &ValidConfig,
+    user: TgUserId,
+    chat: i64,
+    target: ResolvedTarget,
+    text: &SmsText,
+    counters: CountersView,
+) -> Result<Authorized, Denial> {
+    let user_config = config.user(user).ok_or(Denial::UserNotConfigured)?;
     let line = target.line.clone();
     if !user_config.lines.contains(&line) {
         return Err(Denial::LineNotBound {
@@ -103,11 +126,11 @@ pub fn authorize_outbound(
     if counters.line_per_day >= line_config.daily_send_cap {
         return Err(Denial::RateLimitPerDayLine);
     }
-    let text = request.text.clone();
-    if text.expose_for_delivery().trim().is_empty() {
+    let owned_text = text.clone();
+    if owned_text.expose_for_delivery().trim().is_empty() {
         return Err(Denial::EmptyText);
     }
-    match transmission_count(config, text.expose_for_delivery()) {
+    match transmission_count(config, owned_text.expose_for_delivery()) {
         Ok(count) if count > config.limits.max_segments => {
             return Err(Denial::TooManySegments {
                 max: config.limits.max_segments,
@@ -140,7 +163,7 @@ pub fn authorize_outbound(
         line,
         destination,
         conversation: Some(target),
-        text,
+        text: owned_text,
     })
 }
 
