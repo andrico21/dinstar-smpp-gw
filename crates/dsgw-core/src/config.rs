@@ -536,10 +536,10 @@ pub enum RootsMode {
     /// The bundled `webpki-roots` anchors.
     Webpki,
     /// A PEM file that replaces the bundled anchors.
-    File(PathBuf),
+    File,
     /// The bundled anchors plus a PEM file.
     #[serde(rename = "webpki+file")]
-    WebpkiPlusFile(PathBuf),
+    WebpkiPlusFile,
 }
 
 /// The `[instance]` section (§R12).
@@ -1473,10 +1473,11 @@ impl ValidConfig {
     pub fn syslog_tls_policy(&self) -> Option<TlsPolicy> {
         let syslog = self.logging.syslog.as_ref()?;
         let tls = syslog.tls.as_ref()?;
-        let roots = match &tls.roots {
-            RootsMode::Webpki => Roots::Webpki,
-            RootsMode::File(path) => Roots::File(path.clone()),
-            RootsMode::WebpkiPlusFile(path) => Roots::WebpkiPlusFile(path.clone()),
+        let roots = match (&tls.roots, tls.ca_file.as_ref()) {
+            (RootsMode::Webpki, _) => Roots::Webpki,
+            (RootsMode::File, Some(path)) => Roots::File(path.clone()),
+            (RootsMode::WebpkiPlusFile, Some(path)) => Roots::WebpkiPlusFile(path.clone()),
+            (RootsMode::File | RootsMode::WebpkiPlusFile, None) => return None,
         };
         let mut policy = TlsPolicy::new()
             .with_min_tls(tls.min_tls)
@@ -1604,12 +1605,12 @@ fn validate_logging(config: &Config, violations: &mut Vec<ConfigViolation>) {
         if tls.server_name.is_empty() {
             violations.push(ConfigViolation::SyslogServerNameEmpty);
         }
-        let needs_ca = matches!(tls.roots, RootsMode::File(_) | RootsMode::WebpkiPlusFile(_));
+        let needs_ca = matches!(tls.roots, RootsMode::File | RootsMode::WebpkiPlusFile);
         if needs_ca && tls.ca_file.is_none() {
             let roots = match &tls.roots {
                 RootsMode::Webpki => "webpki".to_owned(),
-                RootsMode::File(_) => "file".to_owned(),
-                RootsMode::WebpkiPlusFile(_) => "webpki+file".to_owned(),
+                RootsMode::File => "file".to_owned(),
+                RootsMode::WebpkiPlusFile => "webpki+file".to_owned(),
             };
             violations.push(ConfigViolation::SyslogTlsCaMissing { roots });
         }

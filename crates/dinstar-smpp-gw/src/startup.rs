@@ -27,7 +27,7 @@ use std::{
     process::ExitCode,
 };
 
-use dsgw_core::{RootsMode, ValidConfig};
+use dsgw_core::ValidConfig;
 use dsgw_harden::{
     LandlockMode as HardenLandlockMode, LandlockPlan, Subcommand as HardenSubcommand,
 };
@@ -446,10 +446,6 @@ fn config_files(valid: &ValidConfig) -> Vec<PathBuf> {
         }
         if let Some(client_key_file) = tls.client_key_file.as_ref() {
             files.push(client_key_file.clone());
-        }
-        match &tls.roots {
-            RootsMode::File(path) | RootsMode::WebpkiPlusFile(path) => files.push(path.clone()),
-            RootsMode::Webpki | _ => {}
         }
     }
     files

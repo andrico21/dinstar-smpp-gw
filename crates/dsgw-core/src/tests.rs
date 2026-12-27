@@ -1104,7 +1104,7 @@ fn syslog_tls_ca_missing() {
             hostname: None,
             tls: Some(crate::config::SyslogTlsConfig {
                 server_name: "logs.example.net".to_owned(),
-                roots: RootsMode::File(PathBuf::from("/run/secrets/ca")),
+                roots: RootsMode::File,
                 ca_file: None,
                 client_cert_file: None,
                 client_key_file: None,
@@ -1119,6 +1119,89 @@ fn syslog_tls_ca_missing() {
         }),
         "must report SyslogTlsCaMissing: {violations:?}"
     );
+}
+
+/// `roots = "webpki+file"` without `ca_file` is refused as
+/// `SyslogTlsCaMissing { roots: "webpki+file" }`.
+#[test]
+fn syslog_roots_webpki_plus_file_without_ca_file() {
+    let violations = base_violations(|config| {
+        config.logging.syslog = Some(crate::config::SyslogConfig {
+            enabled: true,
+            transport: SyslogTransport::Tls,
+            address: "logs.example.net:6514".to_owned(),
+            facility: SyslogFacility::Daemon,
+            max_message_len: 2048,
+            hostname: None,
+            tls: Some(crate::config::SyslogTlsConfig {
+                server_name: "logs.example.net".to_owned(),
+                roots: RootsMode::WebpkiPlusFile,
+                ca_file: None,
+                client_cert_file: None,
+                client_key_file: None,
+                min_tls: Tls12::Tls13,
+                pq_mode: PqMode::Prefer,
+            }),
+        });
+    });
+    assert!(
+        violations.contains(&ConfigViolation::SyslogTlsCaMissing {
+            roots: "webpki+file".to_owned(),
+        }),
+        "must report SyslogTlsCaMissing: {violations:?}"
+    );
+}
+
+/// The documented `roots = "file"` plus `ca_file` reaches the TLS policy as
+/// `Roots::File`, and `roots = "webpki+file"` as `Roots::WebpkiPlusFile`.
+#[test]
+fn syslog_ca_file_is_used() -> Result<(), Box<dyn core::error::Error>> {
+    let document = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let temp = TempDir::new()?;
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir)?;
+    let password = secret_file(temp.path(), "smpp_password", "pw\n");
+    let bot_token = secret_file(temp.path(), "bot_token", "token\n");
+    let storage_keys = secret_file(
+        temp.path(),
+        "storage_keys",
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+    );
+    let ca_file = secret_file(temp.path(), "syslog_ca", "ca\n");
+    let substituted = document
+        .replace(
+            "/run/secrets/dsgw_smpp_password",
+            &password.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_telegram_bot_token",
+            &bot_token.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_storage_keys",
+            &storage_keys.display().to_string(),
+        )
+        .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string())
+        .replace("enabled = false", "enabled = true")
+        .replace("roots = \"webpki\" ", "roots = \"file\" ")
+        .replace(
+            "# ca_file = \"/run/secrets/syslog_ca\"",
+            &format!("ca_file = \"{}\"", ca_file.display()),
+        );
+    let config = parse_config(&substituted);
+    let valid = validate(&config).map_err(|errors| format!("{errors:?}"))?;
+    let policy = valid
+        .syslog_tls_policy()
+        .ok_or("the example config with roots = \"file\" must build a policy")?;
+    assert_eq!(policy.roots, Roots::File(ca_file.clone()), "roots");
+    let plus_document = substituted.replace("roots = \"file\" ", "roots = \"webpki+file\" ");
+    let plus_config = parse_config(&plus_document);
+    let plus_valid = validate(&plus_config).map_err(|errors| format!("{errors:?}"))?;
+    let plus_policy = plus_valid
+        .syslog_tls_policy()
+        .ok_or("the example config with roots = \"webpki+file\" must build a policy")?;
+    assert_eq!(plus_policy.roots, Roots::WebpkiPlusFile(ca_file), "roots");
+    Ok(())
 }
 
 /// The syslog TLS mTLS settings are inconsistent.
