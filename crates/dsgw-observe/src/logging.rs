@@ -19,7 +19,9 @@ use std::{io, process, sync::Mutex};
 use jiff::Timestamp;
 use tracing::{
     Event, Level, Metadata, Subscriber,
-    field::{Field, Visit},
+    callsite::{DefaultCallsite, Identifier},
+    field::{Field, FieldSet, Visit},
+    metadata::Kind,
     subscriber::Interest,
 };
 use tracing_subscriber::{
@@ -352,5 +354,73 @@ const fn severity_from_level(level: Level) -> Severity {
         Level::WARN => Severity::Warn,
         Level::INFO => Severity::Info,
         Level::DEBUG | Level::TRACE => Severity::Debug,
+    }
+}
+
+/// Whether `filter` would hide an INFO event of `target` (plan §R11.6).
+///
+/// Builds the registry through [`build_logging`] into a sink writer (no
+/// syslog sink) and asks the dispatch whether an INFO event of `target` is
+/// enabled: the reloadable `EnvFilter` decides, so the answer is exactly
+/// what the running registry would do.
+#[must_use]
+#[inline]
+pub fn hides_target(filter: &str, target: &'static str) -> bool {
+    let config = LoggingConfig {
+        filter: filter.to_owned(),
+        ..LoggingConfig::default()
+    };
+    let built = build_logging(&config, None, SinkWriter);
+    let Ok((dispatch, _handle)) = built else {
+        return true;
+    };
+    let meta = Metadata::new(
+        "audit visibility probe",
+        target,
+        Level::INFO,
+        None,
+        None,
+        None,
+        FieldSet::new(&[], Identifier(&PROBE_CALLSITE)),
+        Kind::EVENT,
+    );
+    !dispatch.enabled(&meta)
+}
+
+/// The dummy callsite the probe `FieldSet` points at; its identity never
+/// matters, only that the `FieldSet` has a valid one.
+static PROBE_CALLSITE: DefaultCallsite = DefaultCallsite::new(&Metadata::new(
+    "audit visibility probe",
+    "",
+    Level::INFO,
+    None,
+    None,
+    None,
+    FieldSet::new(&[], Identifier(&PROBE_CALLSITE)),
+    Kind::EVENT,
+));
+
+/// A [`MakeWriter`] that discards every byte written through it.
+#[derive(Clone, Default)]
+struct SinkWriter;
+
+impl io::Write for SinkWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl MakeWriter<'_> for SinkWriter {
+    type Writer = Self;
+
+    #[inline]
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
     }
 }
