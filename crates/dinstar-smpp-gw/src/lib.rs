@@ -35,6 +35,7 @@ mod run;
 mod secrets;
 mod signals;
 mod startup;
+mod supervise;
 mod version;
 mod warnings;
 
@@ -47,4 +48,5 @@ pub use reload::reload;
 pub use secrets::{SecretReadError, Secrets};
 pub use signals::{ChannelSignals, Signal, Signals, UnixSignals};
 pub use startup::cli_main;
+pub use supervise::{Stage, SuperviseError, Supervisor};
 pub use warnings::StartupWarning;

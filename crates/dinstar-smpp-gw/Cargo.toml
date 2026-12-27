@@ -268,7 +268,7 @@ secrecy = { version = "0.10.3" }
 serde = { version = "1.0.230", features = ["derive", "std"] }
 serde_json = { version = "1.0.157", features = ["std"] }
 thiserror = { version = "2.0.21", features = ["std"] }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "test-util"] }
 tokio-rustls = { workspace = true }
 tokio-util = { version = "0.7.20", features = ["codec", "rt"] }
 tower-http = { version = "0.6.11", default-features = false, features = ["set-header"] }
