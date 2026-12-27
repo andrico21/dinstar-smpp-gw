@@ -56,6 +56,9 @@ pub(crate) const ANNA: &str = "+79991234512";
 /// The number of Boris, the second fixture correspondent.
 pub(crate) const BORIS: &str = "+79997654321";
 
+/// The number of Clara, the stranger to the forum of line B.
+pub(crate) const CLARA: &str = "+79995550123";
+
 /// The owner Telegram user id.
 pub(crate) const OWNER: i64 = 111_111_111;
 
@@ -83,24 +86,29 @@ pub(crate) const OUT_ONE: &str = "\u{41e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{
 /// The second outbound fixture text.
 pub(crate) const OUT_TWO: &str = "\u{412}\u{442}\u{43e}\u{440}\u{43e}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442}: \u{43a}\u{43b}\u{44e}\u{447}\u{438} \u{43b}\u{435}\u{436}\u{430}\u{442} \u{443} \u{441}\u{43e}\u{441}\u{435}\u{434}\u{430}";
 
+/// A text that must never be sent.
+pub(crate) const OUT_CROSS: &str = "\u{427}\u{443}\u{436}\u{430}\u{44f} \u{442}\u{435}\u{43c}\u{430}: \u{44d}\u{442}\u{43e} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435} \u{43d}\u{435} \u{434}\u{43e}\u{43b}\u{436}\u{43d}\u{43e} \u{443}\u{439}\u{442}\u{438}";
+
 /// The numbers the audit looks for: the name of the constant and its value.
-const ALL_NUMBERS: [(&str, &str); 4] = [
+const ALL_NUMBERS: [(&str, &str); 5] = [
     ("LINE_A", LINE_A),
     ("ANNA", ANNA),
     ("BORIS", BORIS),
     ("LINE_B", LINE_B),
+    ("CLARA", CLARA),
 ];
 
 /// An outbound fixture text of 100 characters (two parts).
 pub(crate) const OUT_LONG: &str = "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{44b}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{432}\u{441}\u{442}\u{440}\u{435}\u{447}\u{430}\u{435}\u{43c}\u{441}\u{44f} \u{437}\u{430}\u{432}\u{442}\u{440}\u{430} \u{443} \u{433}\u{43b}\u{430}\u{432}\u{43d}\u{43e}\u{433}\u{43e} \u{432}\u{445}\u{43e}\u{434}\u{430}, \u{432}\u{43e}\u{437}\u{44c}\u{43c}\u{438} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b} \u{438} \u{43d}\u{435} \u{437}\u{430}\u{431}\u{443}\u{434}\u{44c} \u{437}\u{430}\u{440}\u{44f}\u{434}\u{43a}\u{443} \u{43e}";
 
 /// The texts the audit looks for: the name of the constant and its value.
-const ALL_TEXTS: [(&str, &str); 5] = [
+const ALL_TEXTS: [(&str, &str); 6] = [
     ("IN_ONE", IN_ONE),
     ("IN_TWO", IN_TWO),
     ("OUT_ONE", OUT_ONE),
     ("OUT_TWO", OUT_TWO),
     ("OUT_LONG", OUT_LONG),
+    ("OUT_CROSS", OUT_CROSS),
 ];
 
 /// The secrets the audit looks for: the name of the constant and its value.
@@ -628,12 +636,17 @@ fn ucs2_text(octets: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// A `/sms`-like message of `user` in the private chat, dated now.
-pub(crate) fn command_update(update_id: i64, user: i64, text: &str) -> Value {
-    let date = SystemTime::now()
+/// The current UNIX time in seconds.
+fn unix_now() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)
-        .as_secs();
+        .as_secs()
+}
+
+/// A `/sms`-like message of `user` in the private chat, dated now.
+pub(crate) fn command_update(update_id: i64, user: i64, text: &str) -> Value {
+    let date = unix_now();
     json!({
         "update_id": update_id,
         "message": {
@@ -663,6 +676,34 @@ pub(crate) fn reply_update(update_id: i64, user: i64, reply_to: i64, text: &str)
         );
     }
     update
+}
+
+/// A message of `user` in the topic `thread` of FORUM. As the real Telegram
+/// does, it carries a `reply_to_message`: `reply_to`.
+pub(crate) fn topic_update(
+    update_id: i64,
+    user: i64,
+    thread: i64,
+    reply_to: i64,
+    text: &str,
+) -> Value {
+    json!({
+        "update_id": update_id,
+        "message": {
+            "message_id": 5_000_i64.saturating_add(update_id),
+            "date": unix_now(),
+            "chat": { "id": FORUM, "type": "supergroup", "is_forum": true },
+            "from": { "id": user, "is_bot": false, "first_name": "user" },
+            "message_thread_id": thread,
+            "is_topic_message": true,
+            "text": text,
+            "reply_to_message": {
+                "message_id": reply_to,
+                "date": 0,
+                "chat": { "id": FORUM, "type": "supergroup", "is_forum": true },
+            },
+        },
+    })
 }
 
 /// A press of the button with `data` below the message `message_id`.

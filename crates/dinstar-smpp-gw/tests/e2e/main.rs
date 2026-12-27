@@ -22,12 +22,12 @@ mod tests {
     use dsgw_core::InterfaceVersion;
     use dsgw_smpp_codec::{CommandStatus, KnownStatus, Pdu};
     use dsgw_testkit::{ScriptedResponse, SubmitAnswer};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::support::{
-        ANNA, BORIS, FORUM, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_LONG, OUT_ONE, OUT_TWO, OWNER,
-        STORAGE_KEYS, World, add_work_line, callback_update, check_log, command_update, find, logs,
-        receipt_text, reply_update, request_chat_id,
+        ANNA, BORIS, CLARA, FORUM, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG, OUT_ONE,
+        OUT_TWO, OWNER, SECOND, STORAGE_KEYS, World, add_work_line, callback_update, check_log,
+        command_update, find, logs, receipt_text, reply_update, request_chat_id, topic_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -49,7 +49,7 @@ mod tests {
         let first_text = first
             .body
             .get("text")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or("the first sendMessage carries no text")?;
         assert!(
             first_text.starts_with("SMS | Personal SIM (port 0)\n"),
@@ -104,7 +104,7 @@ mod tests {
         let second_text = second
             .body
             .get("text")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or("the second sendMessage carries no text")?;
         let second_received_line = second_text
             .lines()
@@ -286,15 +286,11 @@ mod tests {
             .iter()
             .filter(|request| {
                 request.method == "setMessageReaction"
-                    && request
-                        .body
-                        .get("message_id")
-                        .and_then(serde_json::Value::as_i64)
-                        == Some(5720)
+                    && request.body.get("message_id").and_then(Value::as_i64) == Some(5720)
                     && request
                         .body
                         .pointer("/reaction/0/emoji")
-                        .and_then(serde_json::Value::as_str)
+                        .and_then(Value::as_str)
                         == Some("\u{1f44c}")
             })
             .count();
@@ -334,7 +330,7 @@ mod tests {
                                 && request
                                     .body
                                     .get("text")
-                                    .and_then(serde_json::Value::as_str)
+                                    .and_then(Value::as_str)
                                     .is_some_and(|text| text.contains(IN_ONE))
                         })
                         .count()
@@ -384,7 +380,7 @@ mod tests {
         let callback = unknown
             .body
             .pointer("/reply_markup/inline_keyboard/0/0/callback_data")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or("the unknown notice carries no callback_data")?;
         assert!(
             !callback.is_empty(),
@@ -495,7 +491,7 @@ mod tests {
         let data = notice
             .body
             .pointer("/reply_markup/inline_keyboard/0/0/callback_data")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .ok_or("the unknown notice carries no callback_data")?;
         first.stop().await?;
         let second = world.start().await?;
@@ -608,7 +604,7 @@ mod tests {
             let text = request
                 .body
                 .get("text")
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .ok_or("a sendMessage carries no text")?;
             let chat = request_chat_id(&request).ok_or("a sendMessage carries no chat id")?;
             if text.contains(IN_ONE) {
@@ -624,6 +620,81 @@ mod tests {
         assert_eq!(forum_count, 1, "the IN_TWO texts sent to the forum");
         daemon.stop().await?;
         world.audit(false)?;
+        Ok(())
+    }
+
+    /// Pins that two users answer their own correspondents and a stranger
+    /// to the forum is refused.
+    ///
+    /// The reply of SECOND to the forum message of BORIS submits `OUT_TWO`
+    /// to BORIS, the reply of OWNER to the private message of ANNA submits
+    /// `OUT_ONE` to ANNA, and the `/sms` of OWNER into the forum of SECOND
+    /// with CLARA and `OUT_CROSS` is refused: the later command proves no
+    /// submit carries `OUT_CROSS` or CLARA, and no forum text carries them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_answer_goes_to_its_own_correspondent() -> Result<(), Box<dyn Error>> {
+        let world = World::new(add_work_line).await?;
+        let daemon = world.start().await?;
+        world.sms(ANNA, LINE_A, IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world.sms(BORIS, LINE_B, IN_TWO)?;
+        let work = world.wait_text(FORUM, IN_TWO).await?;
+        let thread = work
+            .body
+            .get("message_thread_id")
+            .and_then(Value::as_i64)
+            .ok_or("the forum delivery carries no message_thread_id")?;
+        world
+            .api()
+            .push_sticky_update(topic_update(830, SECOND, thread, thread, OUT_TWO));
+        let _first = world.wait_submits(1).await;
+        world
+            .api()
+            .push_sticky_update(reply_update(831, OWNER, 1000, OUT_ONE));
+        let two = world.wait_submits(2).await;
+        assert_eq!(
+            two,
+            vec![
+                ("79997654321".to_owned(), OUT_TWO.to_owned()),
+                ("79991234512".to_owned(), OUT_ONE.to_owned()),
+            ],
+            "the submits of the world"
+        );
+        world.api().push_sticky_update(topic_update(
+            832,
+            OWNER,
+            thread,
+            thread,
+            &format!("/sms {CLARA} {OUT_CROSS}"),
+        ));
+        world.api().push_sticky_update(command_update(
+            833,
+            OWNER,
+            &format!("/sms {BORIS} {OUT_ONE}"),
+        ));
+        let all = world.wait_submits(3).await;
+        assert_eq!(
+            all,
+            vec![
+                ("79997654321".to_owned(), OUT_TWO.to_owned()),
+                ("79991234512".to_owned(), OUT_ONE.to_owned()),
+                ("79997654321".to_owned(), OUT_ONE.to_owned()),
+            ],
+            "the submits of the world"
+        );
+        let forum_texts = world.sent_texts(FORUM);
+        for text in &forum_texts {
+            assert!(
+                !text.contains(OUT_CROSS),
+                "the refused text leaked into the forum: {text}"
+            );
+            assert!(
+                !text.contains(CLARA),
+                "the refused destination leaked into the forum: {text}"
+            );
+        }
+        daemon.stop().await?;
+        world.audit(true)?;
         Ok(())
     }
 
