@@ -11,12 +11,7 @@
 //! `react`).
 
 use alloc::sync::Arc;
-use core::{
-    fmt,
-    pin::Pin,
-    task::{Context, Waker},
-    time::Duration,
-};
+use core::{fmt, pin::Pin, time::Duration};
 
 use dsgw_sms::SmsText;
 use dsgw_store::{Command, CommandResult, TgOutboxRecord};
@@ -54,6 +49,51 @@ const OUTBOX_ROUND_MAX: Duration = Duration::from_secs(300);
 
 /// The outbox row schema version.
 const TG_OUTBOX_SCHEMA: u16 = 1;
+
+/// Builds the Retry button markup for `callback_data` (plan §R6.7).
+#[must_use]
+fn retry_markup(callback_data: &str) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::new(
+        "Retry".to_owned(),
+        Some(callback_data.to_owned()),
+    )]])
+}
+
+/// Builds the `sendMessage` request of one outbox row (plan todo 31).
+///
+/// `reply_to` is `None` for the second send of a row (the message may be
+/// deleted); the Retry button markup stays on both sends.
+#[must_use]
+fn outbox_request(record: &TgOutboxRecord, reply_to: Option<i64>) -> SendMessage {
+    let mut request = SendMessage::new(record.chat, record.text.clone())
+        .in_thread(record.thread)
+        .reply_to(reply_to);
+    if let Some(callback_data) = &record.keyboard {
+        request = request.with_keyboard(retry_markup(callback_data));
+    }
+    request
+}
+
+/// The result of one outbox round (plan todo 31).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Round {
+    /// Every row was sent or acked: the wait resets to 5 s.
+    Clean,
+    /// A row (or the list) failed: the wait doubles, at most 5 min.
+    Failed,
+}
+
+/// The next wait after a round (plan todo 31).
+///
+/// `Clean` -> [`OUTBOX_ROUND_INITIAL`] from any value; `Failed` -> the
+/// current wait doubled, at most [`OUTBOX_ROUND_MAX`].
+#[must_use]
+fn next_interval(current: Duration, round: Round) -> Duration {
+    match round {
+        Round::Clean => OUTBOX_ROUND_INITIAL,
+        Round::Failed => current.saturating_mul(2).min(OUTBOX_ROUND_MAX),
+    }
+}
 
 /// The paused notice text (§R6.8).
 const PAUSED_NOTICE: &str = "Delivery paused: unexpected chat members or missing bot rights";
@@ -180,9 +220,12 @@ impl TelegramMessenger {
     /// Wakes the outbox sender so it runs a round immediately (plan todo
     /// 31): the ingest calls this after a `Transition` saved a
     /// `StatusReply` in `tg_outbox`.
+    ///
+    /// `notify_one` stores one permit, so a wake that arrives while a
+    /// round is running wakes the next iteration instead of being lost.
     #[inline]
     pub fn outbox_wake(&self) {
-        self.wake.notify_waiters();
+        self.wake.notify_one();
     }
 }
 
@@ -228,13 +271,9 @@ impl Messenger for TelegramMessenger {
 
     #[inline]
     fn reply(&self, chat: i64, message_id: i32, text: SmsText, retry: Option<RetryButton>) {
-        let keyboard = retry.map(|button| {
-            let markup = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::new(
-                "Retry".to_owned(),
-                Some(button.callback_data().to_owned()),
-            )]]);
-            serde_json::to_string(&markup).unwrap_or_default()
-        });
+        // The field stores the callback data itself; the sender builds
+        // the markup from it (`retry_markup`).
+        let keyboard = retry.map(|button| button.callback_data().to_owned());
         let record = TgOutboxRecord {
             schema: TG_OUTBOX_SCHEMA,
             id: Uuid::now_v7(),
@@ -378,24 +417,20 @@ impl OutboxSender {
     /// in order. Sent -> `AckTgOutbox`. `BadRequest` with a `reply_to` ->
     /// once more without `reply_to`. `ChatNotFound`, `BotBlocked`,
     /// `Forbidden` or a second `BadRequest` -> `AckTgOutbox` and a warning
-    /// with the
-    /// chat id. Any other error -> the rest waits until the next round;
-    /// the wait doubles from 5 s to 5 min. If `AckTgOutbox` fails, the id
-    /// is remembered in memory and not sent again in this process.
+    /// with the chat id. Any other error -> the rest waits until the next
+    /// round. A round that ended `Clean` resets the wait to 5 s; a round
+    /// that ended `Failed` doubles it, at most 5 min. If `AckTgOutbox`
+    /// fails, the id is remembered in memory and not sent again in this
+    /// process.
     #[inline]
     pub async fn run(mut self, cancel: CancellationToken) {
         let mut interval = OUTBOX_ROUND_INITIAL;
         let mut acked_ids: Vec<Uuid> = Vec::new();
-        self.run_outbox_round(&mut acked_ids).await;
+        let first_round = self.run_outbox_round(&mut acked_ids).await;
+        interval = next_interval(interval, first_round);
         loop {
-            // Register the wake waiter BEFORE the round: a `notify_waiters`
-            // that fires during the round must wake the next iteration (a
-            // waiter registered only after the round would miss it).
-            let notified = self.wake.notified();
-            tokio::pin!(notified);
-            // Poll the wake future once so the waiter registers before the
-            // round starts.
-            let _poll = Future::poll(notified.as_mut(), &mut Context::from_waker(Waker::noop()));
+            // `notify_one` stores one permit, so a wake that arrives
+            // during a round wakes the next iteration.
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
@@ -407,98 +442,116 @@ impl OutboxSender {
                         None => break,
                     }
                 }
-                () = &mut notified => {}
+                () = self.wake.notified() => {}
                 () = sleep(interval) => {}
             }
-            self.run_outbox_round(&mut acked_ids).await;
-            interval = interval.saturating_mul(2).min(OUTBOX_ROUND_MAX);
+            let round = self.run_outbox_round(&mut acked_ids).await;
+            interval = next_interval(interval, round);
         }
     }
 
     /// Runs one round of the outbox sender (plan todo 31).
-    async fn run_outbox_round(&self, acked_ids: &mut Vec<Uuid>) {
+    async fn run_outbox_round(&self, acked_ids: &mut Vec<Uuid>) -> Round {
         let rows = match self.store.send(Command::ListTgOutbox).await {
             Ok(CommandResult::TgOutbox(rows)) => rows,
             Ok(_) => Vec::new(),
             Err(err) => {
                 tracing::error!(%err, "telegram: list outbox failed");
-                return;
+                return Round::Failed;
             }
         };
+        let mut round = Round::Clean;
         for record in rows {
             if acked_ids.contains(&record.id) {
                 continue;
             }
-            let mut request = SendMessage::new(record.chat, record.text.clone())
-                .in_thread(record.thread)
-                .reply_to(record.reply_to);
-            if let Some(keyboard_json) = &record.keyboard
-                && let Ok(markup) = serde_json::from_str::<InlineKeyboardMarkup>(keyboard_json)
-            {
-                request = request.with_keyboard(markup);
+            let row = self.send_row(&record, acked_ids).await;
+            if row == Round::Failed {
+                round = Round::Failed;
             }
-            match self.bot.send_message(&request).await {
-                Ok(_) => {
-                    self.ack_outbox(record.id, acked_ids).await;
-                }
-                Err(err) => {
-                    let is_bad_request = matches!(
-                        &err,
-                        TelegramError::Api {
-                            kind: ApiError::BadRequest,
-                            code: _,
-                            description: _,
-                            retry_after: _,
-                            migrate_to_chat_id: _,
+        }
+        round
+    }
+
+    /// Sends one outbox row (plan todo 31).
+    ///
+    /// Sent -> `AckTgOutbox` and [`Round::Clean`]. `BadRequest` with a
+    /// `reply_to` -> once more without `reply_to`. `ChatNotFound`,
+    /// `BotBlocked`, `Forbidden` or a second `BadRequest` ->
+    /// `AckTgOutbox`, a warning with the chat id and [`Round::Clean`].
+    /// Any other error (429, 5xx, network, timeout) -> the row waits
+    /// until the next round and the round ends [`Round::Failed`].
+    async fn send_row(&self, record: &TgOutboxRecord, acked_ids: &mut Vec<Uuid>) -> Round {
+        let request = outbox_request(record, record.reply_to);
+        match self.bot.send_message(&request).await {
+            Ok(_) => {
+                self.ack_outbox(record.id, acked_ids).await;
+                Round::Clean
+            }
+            Err(err) => {
+                let is_bad_request = matches!(
+                    &err,
+                    TelegramError::Api {
+                        kind: ApiError::BadRequest,
+                        code: _,
+                        description: _,
+                        retry_after: _,
+                        migrate_to_chat_id: _,
+                    }
+                );
+                let is_permanent = matches!(
+                    &err,
+                    TelegramError::Api {
+                        kind: ApiError::ChatNotFound | ApiError::BotBlocked | ApiError::Forbidden,
+                        code: _,
+                        description: _,
+                        retry_after: _,
+                        migrate_to_chat_id: _,
+                    }
+                );
+                if is_bad_request && record.reply_to.is_some() {
+                    // The message may be deleted: retry without reply_to.
+                    let retry = outbox_request(record, None);
+                    match self.bot.send_message(&retry).await {
+                        Ok(_) => {
+                            self.ack_outbox(record.id, acked_ids).await;
+                            Round::Clean
                         }
-                    );
-                    let is_permanent = matches!(
-                        &err,
-                        TelegramError::Api {
-                            kind: ApiError::ChatNotFound
-                                | ApiError::BotBlocked
-                                | ApiError::Forbidden,
-                            code: _,
-                            description: _,
-                            retry_after: _,
-                            migrate_to_chat_id: _,
-                        }
-                    );
-                    if is_bad_request && record.reply_to.is_some() {
-                        // The message may be deleted: retry without reply_to.
-                        let retry = SendMessage::new(record.chat, record.text.clone())
-                            .in_thread(record.thread);
-                        match self.bot.send_message(&retry).await {
-                            Ok(_) => self.ack_outbox(record.id, acked_ids).await,
-                            Err(second) => {
-                                let second_bad_request = matches!(
-                                    &second,
-                                    TelegramError::Api {
-                                        kind: ApiError::BadRequest,
-                                        code: _,
-                                        description: _,
-                                        retry_after: _,
-                                        migrate_to_chat_id: _,
-                                    }
-                                );
-                                if is_permanent || second_bad_request {
-                                    self.ack_outbox(record.id, acked_ids).await;
-                                    tracing::warn!(
-                                        chat = record.chat,
-                                        "telegram: outbox send failed permanently"
-                                    );
+                        Err(second) => {
+                            let second_bad_request = matches!(
+                                &second,
+                                TelegramError::Api {
+                                    kind: ApiError::BadRequest,
+                                    code: _,
+                                    description: _,
+                                    retry_after: _,
+                                    migrate_to_chat_id: _,
                                 }
+                            );
+                            if is_permanent || second_bad_request {
+                                self.ack_outbox(record.id, acked_ids).await;
+                                tracing::warn!(
+                                    chat = record.chat,
+                                    "telegram: outbox send failed permanently"
+                                );
+                                Round::Clean
+                            } else {
+                                // Not permanent: the row waits until the
+                                // next round.
+                                Round::Failed
                             }
                         }
-                    } else if is_permanent || is_bad_request {
-                        self.ack_outbox(record.id, acked_ids).await;
-                        tracing::warn!(
-                            chat = record.chat,
-                            "telegram: outbox send failed permanently"
-                        );
-                    } else {
-                        // Any other error: the rest waits until the next round.
                     }
+                } else if is_permanent || is_bad_request {
+                    self.ack_outbox(record.id, acked_ids).await;
+                    tracing::warn!(
+                        chat = record.chat,
+                        "telegram: outbox send failed permanently"
+                    );
+                    Round::Clean
+                } else {
+                    // Any other error: the row waits until the next round.
+                    Round::Failed
                 }
             }
         }
@@ -524,6 +577,47 @@ impl OutboxSender {
 )]
 mod tests {
     use super::*;
+
+    /// Pins that `next_interval` resets to 5 s after a `Clean` round from
+    /// any value and doubles a `Failed` round, at most 300 s.
+    #[test]
+    fn next_interval_resets_on_clean_and_doubles_on_failed() {
+        // Clean -> 5 s from any value.
+        assert_eq!(
+            next_interval(Duration::from_secs(5), Round::Clean),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(300), Round::Clean),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(1_000), Round::Clean),
+            Duration::from_secs(5)
+        );
+
+        // Failed -> 5, 10, 20 .. at most 300 s.
+        assert_eq!(
+            next_interval(Duration::from_secs(5), Round::Failed),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(10), Round::Failed),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(20), Round::Failed),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(160), Round::Failed),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            next_interval(Duration::from_secs(300), Round::Failed),
+            Duration::from_secs(300)
+        );
+    }
 
     #[test]
     fn job_debug_does_not_leak_text() {

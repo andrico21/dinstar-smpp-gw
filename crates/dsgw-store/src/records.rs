@@ -291,7 +291,7 @@ pub struct TgOutboxRecord {
     pub text: String,
     /// The reply-to message id, when a reply.
     pub reply_to: Option<i64>,
-    /// The inline keyboard JSON, when present.
+    /// The callback data of the Retry button, when present.
     pub keyboard: Option<String>,
 }
 
@@ -303,7 +303,7 @@ redact_debug!(TgOutboxRecord);
 pub struct StatusReply {
     /// The reply text.
     pub text: String,
-    /// The inline keyboard JSON, when present.
+    /// The callback data of the Retry button, when present.
     pub keyboard: Option<String>,
 }
 

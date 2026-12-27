@@ -5,14 +5,19 @@
 
 use std::{
     error::Error,
-    sync::{Arc, Mutex, PoisonError},
+    pin::Pin,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use dsgw_sms::SmsText;
 use dsgw_store::{
-    Command as StoreCommand, IngestAction, NewOutboundRequest, OutboundRecord, OutboundState,
-    SCHEMA_VERSION, StatusReply, TG_OUTBOX_TABLE, TgOutboxRecord, open_envelope_for_test,
+    Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OutboundRecord,
+    OutboundState, SCHEMA_VERSION, StatusReply, StoreError, TG_OUTBOX_TABLE, TgOutboxRecord,
+    open_envelope_for_test,
 };
 use dsgw_telegram::{ApiError, BotClient, Clock, SendMessage, TelegramError};
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
@@ -28,6 +33,7 @@ use uuid::Uuid;
 
 use super::{DEST_NUMBER, LogCapture, OWNER, PipelineFixture};
 use crate::{
+    inbound::StorePort,
     messenger::{Messenger as _, Reaction, RetryButton},
     model::{ChatMode, DeliverError, Destination, InboundRender},
     telegram_ui::{OutboxSender, TelegramMessenger, deliver_error},
@@ -145,6 +151,16 @@ impl TgFixture {
     /// Builds a messenger and an outbox sender over the fixture's store.
     fn messenger(&self) -> (TelegramMessenger, OutboxSender) {
         TelegramMessenger::new(Arc::clone(&self.bot), self.fixture.port())
+    }
+
+    /// Builds a messenger and an outbox sender over a wrapped store port.
+    fn messenger_on(&self, store: Arc<dyn StorePort>) -> (TelegramMessenger, OutboxSender) {
+        TelegramMessenger::new(Arc::clone(&self.bot), store)
+    }
+
+    /// The inner store port of the fixture.
+    fn inner_port(&self) -> Arc<dyn StorePort> {
+        self.fixture.port()
     }
 
     /// Waits until the fake recorded `count` requests (the hang guard),
@@ -266,6 +282,367 @@ fn render(text: &str, topic_id: Option<i32>) -> InboundRender {
         topic_id,
         segments_missing: None,
     }
+}
+
+/// A `StorePort` wrapper that, while it answers the SECOND `ListTgOutbox`,
+/// queues one more row in the inner store and calls `outbox_wake`, then
+/// returns the old list (the lost-wake test).
+struct LateWakeStore {
+    /// The inner store.
+    inner: Arc<dyn StorePort>,
+    /// The number of `ListTgOutbox` calls answered so far.
+    lists: AtomicUsize,
+    /// The wake of the messenger (shared with the sender).
+    wake: Arc<tokio::sync::Notify>,
+    /// The row queued on the second list.
+    queued: Mutex<Option<TgOutboxRecord>>,
+}
+
+impl LateWakeStore {
+    /// Wraps `inner` and `wake`; `queued` is the row queued on the second
+    /// list.
+    fn new(
+        inner: Arc<dyn StorePort>,
+        wake: Arc<tokio::sync::Notify>,
+        queued: TgOutboxRecord,
+    ) -> Self {
+        Self {
+            inner,
+            lists: AtomicUsize::new(0),
+            wake,
+            queued: Mutex::new(Some(queued)),
+        }
+    }
+}
+
+impl std::fmt::Debug for LateWakeStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LateWakeStore")
+    }
+}
+
+impl StorePort for LateWakeStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        let lists = &self.lists;
+        let wake = &self.wake;
+        let queued = &self.queued;
+        Box::pin(async move {
+            if matches!(command, StoreCommand::ListTgOutbox) {
+                let count = lists.fetch_add(1, Ordering::SeqCst);
+                if count == 1 {
+                    // The second list: queue one more row and wake, then
+                    // answer with the OLD list (the wake is lost without
+                    // a stored permit).
+                    let extra = queued.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    if let Some(record) = extra {
+                        let _result = inner.send(StoreCommand::QueueTgOutbox { record }).await;
+                        wake.notify_one();
+                    }
+                }
+            }
+            inner.send(command).await
+        })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<(Uuid, dsgw_store::InboundRecord)>, StoreError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
+/// Pins that a `Transition { reply: Some(StatusReply { text, keyboard:
+/// Some(callback_data) }) }` writes a row whose sendMessage carries
+/// `reply_markup.inline_keyboard[0][0].text` = "Retry" and
+/// `.callback_data` = exactly the stored callback data.
+#[tokio::test]
+async fn transition_status_reply_sends_the_retry_button() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Insert an outbound row.
+    let row_id = Uuid::now_v7();
+    let record = OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id: row_id,
+        line: "personal".to_owned(),
+        user: OWNER,
+        chat: CHAT,
+        tg_message: 42,
+        destination: DEST_NUMBER.to_owned(),
+        text: "test".to_owned(),
+        state: OutboundState::Pending,
+        created_at: Timestamp::now(),
+        pending_since: Timestamp::now(),
+        submitted_at: None,
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        receipts: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    };
+    let _insert = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::IngestUpdate {
+            offset: 0,
+            action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                record,
+                chat: CHAT,
+                tg_message: 42,
+            })),
+            tg_replies: Vec::new(),
+        })
+        .await;
+
+    // The retry button of the row: the callback data is stored as-is.
+    let retry = RetryButton::for_outbound(row_id);
+    let callback_data = retry.callback_data().to_owned();
+
+    // Transition with a StatusReply carrying the callback data.
+    let _transition = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::Transition {
+            id: row_id,
+            from: vec![OutboundState::Pending],
+            to: OutboundState::Submitted,
+            reply: Some(StatusReply {
+                text: "transition reply".to_owned(),
+                keyboard: Some(callback_data.clone()),
+            }),
+        })
+        .await;
+
+    // Wait for the outbox row.
+    let rows = fixture.wait_outbox_rows(1).await;
+    assert_eq!(rows.len(), 1, "must have one outbox row");
+    assert_eq!(
+        rows[0].text, "transition reply",
+        "must have the transition reply text"
+    );
+
+    // Call reply_queued to wake the sender.
+    messenger.reply_queued(CHAT, 42, SmsText::new("transition reply"), None);
+
+    // Wait for the sendMessage.
+    fixture.wait_method_after(0, "sendMessage").await;
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 1, "must send exactly one message");
+    assert_eq!(
+        sends[0].body["text"], "transition reply",
+        "must send the transition reply"
+    );
+    assert_eq!(
+        sends[0].body["reply_markup"]["inline_keyboard"][0][0]["text"], "Retry",
+        "must carry the Retry button"
+    );
+    assert_eq!(
+        sends[0].body["reply_markup"]["inline_keyboard"][0][0]["callback_data"], callback_data,
+        "must carry the stored callback data"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that a wake that arrives while a round is running is not lost:
+/// the second `ListTgOutbox` queues one more row and wakes, then returns
+/// the old list; the row is sent within 3 s of real time (the 5 s round
+/// must not be the reason).
+#[tokio::test]
+async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    // The row queued on the second list.
+    let extra = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        chat: CHAT,
+        thread: None,
+        text: "late wake".to_owned(),
+        reply_to: None,
+        keyboard: None,
+    };
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let store = Arc::new(LateWakeStore::new(
+        fixture.inner_port(),
+        Arc::clone(&wake),
+        extra,
+    ));
+    let port: Arc<dyn StorePort> = store;
+    let (messenger, sender) = fixture.messenger_on(port);
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // The first row: the sender's first round lists and sends it.
+    let first = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        chat: CHAT,
+        thread: None,
+        text: "first row".to_owned(),
+        reply_to: None,
+        keyboard: None,
+    };
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox { record: first })
+        .await;
+    messenger.outbox_wake();
+
+    // The first row must be sent (the first round).
+    fixture.wait_method_after(0, "sendMessage").await;
+
+    // The second list happens in the next round: the wrapper queues the
+    // extra row and wakes, then returns the old list. The wake must wake
+    // the next iteration (a stored permit), not be lost.
+    let started = Instant::now();
+    let deadline = started
+        .checked_add(Duration::from_secs(3))
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = fixture.api.requests();
+        let sends: Vec<_> = requests
+            .iter()
+            .filter(|request| request.method == "sendMessage")
+            .collect();
+        if sends.iter().any(|request| {
+            request.body["text"]
+                .as_str()
+                .is_some_and(|text| text == "late wake")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the late wake must send the row within 3 s, sends: {:?}",
+            sends
+                .iter()
+                .map(|request| request.body["text"].clone())
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that two rows with the first sendMessage answered 500: exactly
+/// one request in this round, and after the next wake both texts arrive
+/// in the order of the rows, each successful once.
+#[tokio::test]
+async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // The first sendMessage answers 500 (the second and later succeed).
+    fixture.api.script_sequence(
+        "sendMessage",
+        vec![ScriptedResponse::ServerError {
+            description: "Internal Server Error".to_owned(),
+        }],
+    );
+
+    // Two rows: the first one is sent first (the store sorts by id, and
+    // the ids are v7: the first queued row has the smaller id).
+    let first = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        chat: CHAT,
+        thread: None,
+        text: "first row".to_owned(),
+        reply_to: None,
+        keyboard: None,
+    };
+    let second = TgOutboxRecord {
+        schema: SCHEMA_VERSION,
+        id: Uuid::now_v7(),
+        chat: CHAT,
+        thread: None,
+        text: "second row".to_owned(),
+        reply_to: None,
+        keyboard: None,
+    };
+    let _queue_first = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox { record: first })
+        .await;
+    let _queue_second = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox { record: second })
+        .await;
+    messenger.outbox_wake();
+
+    // The first round: exactly one request (the first row, answered 500;
+    // the round ends Failed and the second row waits).
+    fixture.wait_method_after(0, "sendMessage").await;
+    let round_requests = fixture.api.requests();
+    let round_sends: Vec<_> = round_requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(
+        round_sends.len(),
+        1,
+        "the first round must make exactly one request"
+    );
+    assert_eq!(
+        round_sends[0].body["text"], "first row",
+        "the first round must send the first row"
+    );
+
+    // The next wake: both rows arrive in the order of the rows, each
+    // successful once.
+    messenger.outbox_wake();
+    fixture.wait_method_after(1, "sendMessage").await;
+    fixture.wait_method_after(2, "sendMessage").await;
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 3, "must send each row once more");
+    assert_eq!(
+        sends[1].body["text"], "first row",
+        "must retry the first row"
+    );
+    assert_eq!(
+        sends[2].body["text"], "second row",
+        "must send the second row"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
 }
 
 /// (a) A text of 9000 characters -> 3 sendMessage calls, 3 ids, no
@@ -426,6 +803,11 @@ async fn reply_with_retry_button_sends_keyboard_and_reply_params() -> Result<(),
     assert!(
         second.body["reply_parameters"].is_null(),
         "the retry must not carry reply_parameters"
+    );
+    assert_eq!(
+        second.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        first.body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        "the retry must keep the same callback_data"
     );
 
     cancel.cancel();
