@@ -50,10 +50,7 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
         &valid.crypto.storage_keys_file,
         valid.telegram.proxy_url_file.as_deref(),
     )
-    .map_err(|error| LoadError::SecretRead {
-        path: valid.gateway.password_file.clone(),
-        source: error,
-    })?;
+    .map_err(|source| LoadError::SecretRead { source })?;
 
     let warnings = collect_warnings(&valid);
     let telegram = valid.telegram.clone();
@@ -122,7 +119,6 @@ pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
         // A missing secret file is a key/secret problem (exit 3) too.
         if let Some(missing_path) = missing_secret(&violations) {
             return LoadError::SecretRead {
-                path: config.gateway.password_file.clone(),
                 source: SecretReadError {
                     path: missing_path,
                     source: io::Error::new(io::ErrorKind::NotFound, "secret file is missing"),
@@ -295,11 +291,9 @@ pub(crate) enum LoadError {
         count: usize,
     },
 
-    /// A secret file could not be read (always names the password file).
-    #[error("secret file {path} is unreadable: {source}")]
+    /// A secret file could not be read.
+    #[error("{source}")]
     SecretRead {
-        /// The secret file path.
-        path: PathBuf,
         /// The underlying read failure.
         #[source]
         source: SecretReadError,
@@ -318,9 +312,7 @@ impl LoadError {
     #[must_use]
     pub(crate) const fn exit_code(&self) -> u8 {
         match self {
-            Self::SecretRead { path: _, source: _ } | Self::SecretWorldWritable { path: _ } => {
-                EXIT_SECRET
-            }
+            Self::SecretRead { source: _ } | Self::SecretWorldWritable { path: _ } => EXIT_SECRET,
             Self::Violations {
                 path: _,
                 violations: _,

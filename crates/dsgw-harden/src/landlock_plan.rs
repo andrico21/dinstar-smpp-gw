@@ -345,6 +345,22 @@ fn handled_access() -> BitFlags<AccessFs> {
     AccessFs::from_all(ABI::V1)
 }
 
+/// The access rights of a rule on `path`: the wanted set, narrowed to the
+/// file subset when `path` is not a directory (`AccessFs::ReadDir` is only
+/// valid for a directory).
+fn rule_access(path: &Path, read_write: bool) -> BitFlags<AccessFs> {
+    let wanted = if read_write {
+        AccessFs::from_all(ABI::V1)
+    } else {
+        AccessFs::from_read(ABI::V1)
+    };
+    if path.is_dir() {
+        wanted
+    } else {
+        wanted & AccessFs::from_file(ABI::V1)
+    }
+}
+
 /// Applies `plan` to the calling process (plan §R10.1 step 7).
 ///
 /// Needs `no_new_privs`, which [`crate::drop_privileges`] has already set.
@@ -379,11 +395,7 @@ pub fn apply_landlock(
             let Ok(path_fd) = PathFd::new(&rule.path) else {
                 continue;
             };
-            let access = if rule.read_write {
-                AccessFs::from_all(ABI::V1)
-            } else {
-                AccessFs::from_read(ABI::V1)
-            };
+            let access = rule_access(&rule.path, rule.read_write);
             ruleset = ruleset
                 .add_rule(PathBeneath::new(path_fd, access))
                 .map_err(|source| LandlockError::Ruleset { source })?;

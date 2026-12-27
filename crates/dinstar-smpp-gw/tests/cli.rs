@@ -30,7 +30,7 @@
 use core::{error::Error, iter, time::Duration};
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{Read as _, Write as _},
     net::TcpListener,
@@ -418,6 +418,24 @@ fn run_plan_contains_bot_token_file() -> Result<(), Box<dyn Error>> {
         paths.contains(&bot_token.as_path()),
         "plan must contain the bot token file: {paths:?}"
     );
+    for resolver in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+        let resolver_rules: Vec<&dsgw_harden::LandlockRule> = rules
+            .iter()
+            .filter(|rule| rule.path == Path::new(resolver))
+            .collect();
+        assert_eq!(
+            resolver_rules.len(),
+            1_usize,
+            "plan must contain {resolver} exactly once: {paths:?}"
+        );
+        assert!(
+            !resolver_rules
+                .first()
+                .ok_or("resolver rule missing")?
+                .read_write,
+            "{resolver} must be read-only: {paths:?}"
+        );
+    }
     Ok(())
 }
 
@@ -439,6 +457,7 @@ fn missing_bot_token_file_exit_3() -> Result<(), Box<dyn Error>> {
         );
     fs::write(&config, rewritten)?;
     fs::remove_file(&bot_token)?;
+    let password = secret_path(&dir, "smpp_password");
     let (code, _out, err) = run_cli_capture(
         BARE_HOST,
         &["run", "--config", &config.display().to_string()],
@@ -452,6 +471,20 @@ fn missing_bot_token_file_exit_3() -> Result<(), Box<dyn Error>> {
     assert!(
         stderr.contains("telegram_bot_token"),
         "stderr must name the bot token file: {stderr}"
+    );
+    assert!(
+        !stderr.contains(
+            password
+                .file_name()
+                .and_then(OsStr::to_str)
+                .ok_or("password file name")?
+        ),
+        "stderr must not name the password file: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("is unreadable").count(),
+        1_usize,
+        "stderr must say \"is unreadable\" exactly once: {stderr}"
     );
     Ok(())
 }

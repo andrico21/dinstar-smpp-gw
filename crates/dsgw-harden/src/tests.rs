@@ -42,7 +42,7 @@ use std::{
 };
 
 use crate::{
-    landlock_plan::{LandlockMode, LandlockPlan, Subcommand, apply_landlock},
+    landlock_plan::{LandlockError, LandlockMode, LandlockPlan, Subcommand, apply_landlock},
     privileges::{
         CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, check_gid, held,
         parse_status, refuse_root, verify,
@@ -623,5 +623,54 @@ fn apply_landlock_allows_read_write_open_inside_the_plan() -> Result<(), Box<dyn
             })?;
         let _write = file.write_all(b"x");
     }
+    Ok(())
+}
+
+/// Pins that `landlock = "required"` starts with a rule on a single FILE:
+/// the read set contains `AccessFs::ReadDir`, which is only valid for a
+/// directory, so a file rule must be narrowed to the file subset.
+///
+/// Nextest runs each test in its own process, so this does not disturb the
+/// other tests. A kernel without Landlock returns `Unsupported` and the
+/// assertions are skipped.
+#[test]
+fn landlock_required_accepts_a_rule_on_a_file() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let allowed = temp.path().join("allowed");
+    fs::write(&allowed, "yes")?;
+    let denied = temp.path().join("denied");
+    fs::write(&denied, "no")?;
+    let plan = LandlockPlan {
+        read_only: vec![allowed.clone()],
+        read_write: Vec::new(),
+        no_filesystem: false,
+    };
+    let outcome = apply_landlock(&plan, LandlockMode::Required);
+    if matches!(outcome, Err(LandlockError::Unsupported)) {
+        return Ok(());
+    }
+    let enforced_outcome = outcome?;
+    assert!(
+        enforced_outcome.enforced,
+        "required mode must enforce: {enforced_outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&allowed)?,
+        "yes",
+        "reading the allowed file must succeed"
+    );
+    let deny_error = fs::read_to_string(&denied).err();
+    let Some(read_error) = deny_error else {
+        assert!(
+            deny_error.is_some(),
+            "reading outside the plan must be denied, got Ok"
+        );
+        return Ok(());
+    };
+    assert_eq!(
+        read_error.kind(),
+        ErrorKind::PermissionDenied,
+        "reading outside the plan must be denied: {read_error}"
+    );
     Ok(())
 }

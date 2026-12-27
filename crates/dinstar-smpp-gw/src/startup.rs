@@ -52,6 +52,9 @@ const EXIT_PRIVILEGE: u8 = 4_u8;
 #[expect(dead_code, reason = "used by later todos (33+)")]
 const EXIT_USAGE: u8 = 64_u8;
 
+/// The files that name lookup reads (§R10.2).
+const RESOLVER_FILES: [&str; 3] = ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
+
 /// The main entry point: parses `args`, runs the §R10.1 startup order for the
 /// selected subcommand, and returns the process exit code.
 ///
@@ -402,6 +405,7 @@ fn build_landlock_plan(
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
     read_only.extend(config_files(loaded.valid()));
+    read_only.extend(RESOLVER_FILES.iter().map(PathBuf::from));
     if let Some(probe) = probe_config {
         read_only.push(probe.to_path_buf());
     }
