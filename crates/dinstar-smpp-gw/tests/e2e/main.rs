@@ -25,9 +25,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::support::{
-        ANNA, BORIS, CLARA, FORUM, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG, OUT_ONE,
-        OUT_TWO, OWNER, SECOND, STORAGE_KEYS, World, add_work_line, callback_update, check_log,
-        command_update, find, logs, receipt_text, reply_update, request_chat_id, topic_update,
+        ANNA, BORIS, CLARA, FORUM, IN_LONG, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG,
+        OUT_ONE, OUT_TWO, OWNER, SECOND, STORAGE_KEYS, World, add_work_line, callback_update,
+        check_log, command_update, find, logs, long_part, receipt_text, reply_update,
+        request_chat_id, topic_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -695,6 +696,54 @@ mod tests {
         }
         daemon.stop().await?;
         world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins that three parts over two reconnects arrive once.
+    ///
+    /// The duplicated part 1 does not duplicate the joined text, and
+    /// the owner gets exactly two texts, the first ending with
+    /// `IN_LONG` and carrying no "segments missing" notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn three_parts_over_reconnects_arrive_once() -> Result<(), Box<dyn Error>> {
+        let world = World::new(|_config| Ok(())).await?;
+        let daemon = world.start().await?;
+        world.deliver(ANNA, LINE_A, 0x40, 8, long_part(2))?;
+        world.wait_deliver_resps(1).await;
+        world.reconnect().await;
+        world.deliver(ANNA, LINE_A, 0x40, 8, long_part(1))?;
+        world.wait_deliver_resps(2).await;
+        world.deliver(ANNA, LINE_A, 0x40, 8, long_part(1))?;
+        world.wait_deliver_resps(3).await;
+        world.reconnect().await;
+        world.deliver(ANNA, LINE_A, 0x40, 8, long_part(3))?;
+        let joined = world.wait_text(OWNER, IN_LONG).await?;
+        let joined_text = joined
+            .body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("the joined sendMessage carries no text")?;
+        assert!(
+            joined_text.ends_with(IN_LONG),
+            "the joined text: {joined_text}"
+        );
+        assert!(
+            !joined_text.contains("segments missing"),
+            "no missing notice: {joined_text}"
+        );
+        world.sms(ANNA, LINE_A, IN_TWO)?;
+        let _second = world.wait_text(OWNER, IN_TWO).await?;
+        let texts = world.sent_texts(OWNER);
+        assert_eq!(texts.len(), 2, "the texts sent to the owner: {texts:?}");
+        let first = texts.first().ok_or("the owner got no text")?;
+        assert!(first.ends_with(IN_LONG), "the first text: {first}");
+        assert!(
+            !first.contains("segments missing"),
+            "no missing notice: {first}"
+        );
+        assert_eq!(IN_LONG.chars().count(), 150, "the fixture length");
+        daemon.stop().await?;
+        world.audit(false)?;
         Ok(())
     }
 

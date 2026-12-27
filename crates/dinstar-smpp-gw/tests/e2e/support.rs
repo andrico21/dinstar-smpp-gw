@@ -80,6 +80,24 @@ pub(crate) const IN_ONE: &str = "\u{41f}\u{440}\u{438}\u{432}\u{435}\u{442} \u{4
 /// The second inbound fixture text.
 pub(crate) const IN_TWO: &str = "Second inbound fixture sentence";
 
+/// An inbound fixture text of 150 characters (three parts).
+pub(crate) const IN_LONG: &str = "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{43e}\u{435} \u{432}\u{445}\u{43e}\u{434}\u{44f}\u{449}\u{435}\u{435} \u{441}\u{43e}\u{43e}\u{431}\u{449}\u{435}\u{43d}\u{438}\u{435} \u{438}\u{437} \u{442}\u{440}\u{451}\u{445} \u{447}\u{430}\u{441}\u{442}\u{435}\u{439}: \u{441}\u{43d}\u{430}\u{447}\u{430}\u{43b}\u{430} \u{43f}\u{43e}\u{435}\u{437}\u{434} \u{434}\u{43e} \u{41a}\u{430}\u{437}\u{430}\u{43d}\u{438}, \u{43f}\u{43e}\u{442}\u{43e}\u{43c} \u{430}\u{432}\u{442}\u{43e}\u{431}\u{443}\u{441} \u{43d}\u{43e}\u{43c}\u{435}\u{440} \u{441}\u{435}\u{43c}\u{44c}, \u{437}\u{430}\u{442}\u{435}\u{43c} \u{43f}\u{435}\u{448}\u{43a}\u{43e}\u{43c} \u{447}\u{435}\u{440}\u{435}\u{437} \u{43f}\u{430}\u{440}\u{43a} \u{434}\u{43e} \u{441}\u{438}\u{43d}\u{435}\u{433}\u{43e} \u{434}\u{43e}\u{43c}\u{430}, \u{43a}\u{43e}\u{434} \u{43e}\u{442} \u{434}\u{432}\u{435}\u{440}\u{438} \u{443}\u{437}\u{43d}";
+
+/// Part `number` (1 to 3) of `IN_LONG` with the UDH 05 00 03 2A 03
+/// `<number>`: 67, 67 and 16 UTF-16 units.
+pub(crate) fn long_part(number: u8) -> Vec<u8> {
+    let skip = usize::from(number.saturating_sub(1)).saturating_mul(67);
+    let mut octets = vec![5_u8, 0_u8, 3_u8, 0x2A_u8, 3_u8, number];
+    octets.extend(
+        IN_LONG
+            .encode_utf16()
+            .skip(skip)
+            .take(67)
+            .flat_map(u16::to_be_bytes),
+    );
+    octets
+}
+
 /// The first outbound fixture text.
 pub(crate) const OUT_ONE: &str = "\u{41e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{43f}\u{440}\u{438}\u{435}\u{437}\u{436}\u{430}\u{439} \u{43a} \u{441}\u{435}\u{43c}\u{438} \u{432}\u{435}\u{447}\u{435}\u{440}\u{430}";
 
@@ -102,9 +120,10 @@ const ALL_NUMBERS: [(&str, &str); 5] = [
 pub(crate) const OUT_LONG: &str = "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{44b}\u{439} \u{43e}\u{442}\u{432}\u{435}\u{442} \u{432}\u{43b}\u{430}\u{434}\u{435}\u{43b}\u{44c}\u{446}\u{430}: \u{432}\u{441}\u{442}\u{440}\u{435}\u{447}\u{430}\u{435}\u{43c}\u{441}\u{44f} \u{437}\u{430}\u{432}\u{442}\u{440}\u{430} \u{443} \u{433}\u{43b}\u{430}\u{432}\u{43d}\u{43e}\u{433}\u{43e} \u{432}\u{445}\u{43e}\u{434}\u{430}, \u{432}\u{43e}\u{437}\u{44c}\u{43c}\u{438} \u{434}\u{43e}\u{43a}\u{443}\u{43c}\u{435}\u{43d}\u{442}\u{44b} \u{438} \u{43d}\u{435} \u{437}\u{430}\u{431}\u{443}\u{434}\u{44c} \u{437}\u{430}\u{440}\u{44f}\u{434}\u{43a}\u{443} \u{43e}";
 
 /// The texts the audit looks for: the name of the constant and its value.
-const ALL_TEXTS: [(&str, &str); 6] = [
+const ALL_TEXTS: [(&str, &str); 7] = [
     ("IN_ONE", IN_ONE),
     ("IN_TWO", IN_TWO),
+    ("IN_LONG", IN_LONG),
     ("OUT_ONE", OUT_ONE),
     ("OUT_TWO", OUT_TWO),
     ("OUT_LONG", OUT_LONG),
@@ -543,6 +562,21 @@ impl World {
                 })
                 .count()
         );
+    }
+
+    /// Closes the SMPP connection and waits until the daemon is back.
+    ///
+    /// # Panics
+    ///
+    /// When the SMSC bind never arrives within the hang guard.
+    pub(crate) async fn reconnect(&self) {
+        let before = self.smsc().bind_count();
+        self.smsc().drop_connection();
+        let back = self
+            .smsc()
+            .wait_for(|server| server.bind_count() > before, TEST_TIMEOUT)
+            .await;
+        assert!(back, "the daemon did not rebind after the drop");
     }
 
     /// Waits until the bot reacted with `emoji` to `message_id` in `chat`.
