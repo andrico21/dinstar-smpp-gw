@@ -18,15 +18,15 @@ use dsgw_smpp_codec::{KnownStatus, Pdu, SubmitSm};
 use dsgw_sms::encode_utf16be;
 use dsgw_store::{
     Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OUTBOUND_TABLE,
-    OutboundRecord, OutboundState, RetryCasRequest, SCHEMA_VERSION, StoreError,
-    open_envelope_for_test,
+    OutboundRecord, OutboundState, RetryCasRequest, SCHEMA_VERSION, StoreError, TG_OUTBOX_TABLE,
+    TgOutboxRecord, open_envelope_for_test,
 };
 use dsgw_testkit::{FakeSmsc, ScriptStep};
 use jiff::Timestamp;
 use redb::{ReadableDatabase as _, ReadableTable as _};
 use tokio::{task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
+use uuid::{Uuid, Version};
 
 use super::{
     DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PIPELINE_TIMEOUT, PipelineFixture,
@@ -120,6 +120,36 @@ pub(super) async fn row(fixture: &PipelineFixture, id: Uuid) -> Option<OutboundR
             open_envelope_for_test(&keyring, "outbound", id.as_bytes(), &bytes)
                 .unwrap_or_else(|_| unreachable!());
         postcard::from_bytes::<OutboundRecord>(&plaintext).ok()
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!())
+}
+
+/// Reads every `tg_outbox` row (like `tg_outbox_rows` in dlr.rs).
+async fn tg_outbox_rows(fixture: &PipelineFixture) -> Vec<TgOutboxRecord> {
+    let db = Arc::clone(fixture.handle.db());
+    let keyring = Arc::clone(fixture.handle.keyring());
+    tokio::task::spawn_blocking(move || {
+        let txn = db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_read()
+            .unwrap_or_else(|_| unreachable!());
+        let table = txn
+            .open_table(TG_OUTBOX_TABLE)
+            .unwrap_or_else(|_| unreachable!());
+        let mut rows = Vec::new();
+        for entry in table.range(..).unwrap_or_else(|_| unreachable!()) {
+            let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+            let id = Uuid::from_slice(key.value().as_ref()).unwrap_or_else(|_| unreachable!());
+            let plaintext: Vec<u8> =
+                open_envelope_for_test(&keyring, "tg_outbox", id.as_bytes(), value.value())
+                    .unwrap_or_else(|_| unreachable!());
+            let record: TgOutboxRecord =
+                postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+            rows.push(record);
+        }
+        rows
     })
     .await
     .unwrap_or_else(|_| unreachable!())
@@ -1197,6 +1227,44 @@ fn list_outbound(command: &StoreCommand) -> bool {
     matches!(command, StoreCommand::ListOutbound { now: _ })
 }
 
+/// Fails the `Transition` to Unknown that carries the reply (the one-write
+/// injected failure): the result write is the state and the reply in ONE
+/// command, so a program that saves the state first and the reply later
+/// never sends a command this predicate matches.
+fn transition_to_unknown_with_reply(command: &StoreCommand) -> bool {
+    matches!(
+        command,
+        StoreCommand::Transition {
+            id: _,
+            from: _,
+            to: OutboundState::Unknown,
+            reply: Some(_),
+        }
+    )
+}
+
+/// Fails a standalone `QueueTgOutbox` command (the one-write injected
+/// failure): the one-write implementation never sends one, because the
+/// reply rides inside the `Transition`.
+fn queue_tg_outbox(command: &StoreCommand) -> bool {
+    matches!(command, StoreCommand::QueueTgOutbox { record: _ })
+}
+
+/// Waits until every injected failure is consumed (10 s limit), then
+/// panics with the number that is left.
+async fn wait_failures_consumed(scripted: &ScriptedStore) {
+    for _ in 0..1000 {
+        if scripted.failures_left() == 0_usize {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the injected failure must be consumed, {} left",
+        scripted.failures_left()
+    );
+}
+
 /// Builds an outbound row whose `tg_message` is `tg_message` (the (u)
 /// injected failure): the row is Pending on the base line and owner.
 fn outbound_row_with_tg(text: &str, tg_message: i64) -> OutboundRecord {
@@ -2089,6 +2157,170 @@ async fn ambiguous_answer_ends_as_unknown_with_retry() -> Result<(), Box<dyn std
     advance(&fixture, 3600);
     counting.wait_passes(3).await;
     assert_eq!(transport.calls().len(), 1, "still exactly one call");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// Pins that the result and the reply are ONE store write: the transport
+/// answers Ambiguous, the row ends Unknown and at that moment `tg_outbox`
+/// already has exactly one row for this chat and this message, its text is
+/// the Unknown notice, its `reply_to` is the Telegram message of this row
+/// and its callback data is the one of `RetryButton::for_outbound(id)`.
+/// The reply row id is a fresh v7 uuid, never the outbound row id: the
+/// record key identifies the reply, the row identifies the message.
+///
+/// A standalone `QueueTgOutbox` is injected to fail: the one-write
+/// implementation never sends one (the reply rides inside the
+/// `Transition`), so the failure stays unused and the reply row is there.
+/// A program that saves the state first and the reply later sends the
+/// state-only `Transition` (which succeeds) and then the `QueueTgOutbox`
+/// (which fails): the row ends Unknown but `tg_outbox` stays empty and
+/// this test fails.
+#[tokio::test]
+async fn result_and_reply_are_one_write() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let tg_message = row(&fixture, id).await.ok_or("the row")?.tg_message;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ambiguous("lost".to_owned())]);
+    let scripted: Arc<ScriptedStore> = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(queue_tg_outbox);
+    let dyn_scripted = Arc::clone(&scripted);
+    let counting = Arc::new(PassCounter::new(dyn_scripted));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let outbox = tg_outbox_rows(&fixture).await;
+    assert_eq!(outbox.len(), 1, "exactly one tg_outbox row: {outbox:?}");
+    let reply = outbox.first().ok_or("the reply row")?;
+    assert_eq!(reply.chat, OWNER, "the reply must reach the owner");
+    assert_eq!(
+        reply.text, UNKNOWN_NOTICE,
+        "the queued reply carries the Unknown notice"
+    );
+    assert_eq!(
+        reply.reply_to,
+        Some(tg_message),
+        "the reply targets the Telegram message of this row"
+    );
+    assert_eq!(
+        reply.keyboard,
+        Some(RetryButton::for_outbound(id).callback_data().to_owned()),
+        "the keyboard is the Retry button of this row"
+    );
+    assert_ne!(reply.id, id, "the reply row id is not the outbound row id");
+    assert_eq!(
+        reply.id.get_version(),
+        Some(Version::SortRand),
+        "the reply row id is a v7 uuid"
+    );
+    assert_eq!(
+        scripted.failures_left(),
+        1_usize,
+        "the standalone reply command was never sent: the reply rode inside the Transition"
+    );
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// Pins that a failed result write leaves no reply: the `Transition` to
+/// Unknown WITH the reply fails once (after the submit), the row is still
+/// Submitting and `tg_outbox` is EMPTY; then a new pipeline on the same
+/// store makes the state Unknown with exactly one `tg_outbox` row, and the
+/// transport saw exactly one submit in the whole test.
+///
+/// The injected failure matches the reply-bearing `Transition`, so a
+/// program that saves the state first and the reply later (a state-only
+/// `Transition` plus a standalone `QueueTgOutbox`) never fails: its state
+/// write succeeds, the reply command lands, and the test fails on the
+/// `Submitting` and empty-outbox assertions.
+#[tokio::test]
+async fn a_failed_result_write_leaves_no_reply() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let tg_message = row(&fixture, id).await.ok_or("the row")?.tg_message;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ambiguous("lost".to_owned())]);
+    let scripted: Arc<ScriptedStore> = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(transition_to_unknown_with_reply);
+    let dyn_scripted = Arc::clone(&scripted);
+    let counting = Arc::new(PassCounter::new(dyn_scripted));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_failures_consumed(&scripted).await;
+    let stored = row(&fixture, id).await.ok_or("the row")?;
+    assert_eq!(
+        stored.state,
+        OutboundState::Submitting,
+        "the row is Submitting after the failed result write"
+    );
+    let outbox = tg_outbox_rows(&fixture).await;
+    assert!(outbox.is_empty(), "tg_outbox is empty: {outbox:?}");
+    cancel.cancel();
+    timeout(Duration::from_secs(5), pipeline).await??;
+    let restart_cancel = CancellationToken::new();
+    let restart = start(
+        &fixture,
+        fixture.port(),
+        Arc::clone(&transport),
+        restart_cancel.clone(),
+    );
+    wait_state(&fixture, id, OutboundState::Unknown).await;
+    let second_outbox = tg_outbox_rows(&fixture).await;
+    assert_eq!(
+        second_outbox.len(),
+        1,
+        "exactly one tg_outbox row: {second_outbox:?}"
+    );
+    let second_reply = second_outbox.first().ok_or("the second reply row")?;
+    assert_eq!(
+        second_reply.text, UNKNOWN_NOTICE,
+        "the queued reply carries the Unknown notice"
+    );
+    assert_eq!(
+        second_reply.reply_to,
+        Some(tg_message),
+        "the reply targets the Telegram message of this row"
+    );
+    assert_eq!(
+        second_reply.keyboard,
+        Some(RetryButton::for_outbound(id).callback_data().to_owned()),
+        "the keyboard is the Retry button of this row"
+    );
+    assert_eq!(transport.calls().len(), 1, "exactly one submit in total");
+    restart_cancel.cancel();
+    drop(restart);
+    Ok(())
+}
+
+/// Pins that a sent SMS has no reply row: the transport accepts, the row
+/// ends Submitted and `tg_outbox` is empty.
+#[tokio::test]
+async fn a_sent_sms_has_no_reply_row() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let record = outbound_row("hello", LINE_ID);
+    let id = insert(&fixture, record).await;
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_state(TransportState::Bound { tlvs_allowed: true });
+    transport.script(vec![SubmitScript::Ok("m-1".to_owned())]);
+    let counting = Arc::new(PassCounter::new(fixture.port()));
+    let shared: Arc<PassCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    wait_state(&fixture, id, OutboundState::Submitted).await;
+    let outbox = tg_outbox_rows(&fixture).await;
+    assert!(outbox.is_empty(), "tg_outbox is empty: {outbox:?}");
     cancel.cancel();
     drop(pipeline);
     Ok(())
