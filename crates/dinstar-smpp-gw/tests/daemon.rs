@@ -304,9 +304,9 @@ mod tests {
         )
     }
 
-    /// Starts the daemon against a bound loopback gateway and returns the
-    /// daemon together with the fake SMSC that serves `middle` between the
-    /// bind and the unbind.
+    /// Starts the daemon against a bound loopback gateway over a prepared
+    /// fake and returns the daemon together with the fake SMSC that serves
+    /// `middle` between the bind and the unbind.
     ///
     /// The accept happens after the start: the daemon's connection waits in
     /// the backlog of the listener.
@@ -314,9 +314,10 @@ mod tests {
     /// # Errors
     ///
     /// Propagates the daemon start, the accept timeout and the I/O errors.
-    async fn start_bound(
+    async fn start_bound_with(
         mut config: ValidConfig,
         middle: Vec<ScriptStep>,
+        api: FakeBotApi,
     ) -> Result<(Daemon, FakeSmsc), Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let listener_addr = listener.local_addr()?;
@@ -332,12 +333,28 @@ mod tests {
         }];
         script.extend(middle);
         script.push(ScriptStep::ExpectUnbind);
-        let daemon = start(config).await?;
+        let daemon = start_with(config, api).await?;
         let (stream, _peer) = timeout(TEST_TIMEOUT, listener.accept())
             .await
             .map_err(|_elapsed| "the gateway connection did not arrive in time")??;
         let fake = FakeSmsc::spawn(stream, script);
         Ok((daemon, fake))
+    }
+
+    /// Starts the daemon against a bound loopback gateway over a fresh fake
+    /// and returns the daemon together with the fake SMSC that serves
+    /// `middle` between the bind and the unbind.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the daemon start, the accept timeout and the I/O errors.
+    async fn start_bound(
+        config: ValidConfig,
+        middle: Vec<ScriptStep>,
+    ) -> Result<(Daemon, FakeSmsc), Box<dyn Error>> {
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        start_bound_with(config, middle, api).await
     }
     /// Pins that the daemon binds the gateway with `bind_transceiver`, that
     /// `/readyz` reports the bound session and that the daemon unbinds on
@@ -541,6 +558,27 @@ mod tests {
             assert!(
                 started.elapsed() < TEST_TIMEOUT,
                 "readyz never returned 200, last: {response}"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Polls `/readyz` every 10 ms until the body contains `"smpp":"bound"`
+    /// and returns the response.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the connect and I/O errors.
+    async fn wait_bound(addr: SocketAddr) -> Result<String, Box<dyn Error>> {
+        let started = Instant::now();
+        loop {
+            let response = get(addr, "/readyz").await?;
+            if response.contains("\"smpp\":\"bound\"") {
+                return Ok(response);
+            }
+            assert!(
+                started.elapsed() < TEST_TIMEOUT,
+                "readyz never reported bound, last: {response}"
             );
             sleep(Duration::from_millis(10)).await;
         }
@@ -770,6 +808,141 @@ mod tests {
             "the error variant: {error}"
         );
         api.shutdown();
+        Ok(())
+    }
+
+    /// Pins that `/readyz` stays 503 (with the bound session label) until
+    /// the first good `getUpdates` poll, then reports 200 and that at least
+    /// three `getUpdates` were recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn readyz_waits_for_the_first_good_poll() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config = config_in(&dir)?;
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        api.script_sequence(
+            "getUpdates",
+            vec![
+                ScriptedResponse::ServerError {
+                    description: "down".to_owned(),
+                },
+                ScriptedResponse::ServerError {
+                    description: "down".to_owned(),
+                },
+            ],
+        );
+        let (daemon, fake) = start_bound_with(config, Vec::new(), api).await?;
+        let bound = wait_bound(daemon.addr).await?;
+        assert!(
+            bound.starts_with("HTTP/1.1 503"),
+            "the bound readyz status: {bound}"
+        );
+        let readyz = wait_ready(daemon.addr).await?;
+        assert!(
+            readyz.starts_with("HTTP/1.1 200"),
+            "the readyz status: {readyz}"
+        );
+        assert!(
+            readyz.contains("\"smpp\":\"bound\""),
+            "the readyz body: {readyz}"
+        );
+        let polls = daemon
+            .api
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "getUpdates")
+            .count();
+        assert!(polls >= 3_usize, "the getUpdates count: {polls}");
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, fake.done()).await??;
+        Ok(())
+    }
+
+    /// Pins that `/metrics` answers 200 and carries `dsgw_build_info`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_are_served() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config = config_in(&dir)?;
+        let daemon = start(config).await?;
+        let _readyz = wait_ready(daemon.addr).await?;
+        let metrics = get(daemon.addr, "/metrics").await?;
+        assert!(
+            metrics.starts_with("HTTP/1.1 200"),
+            "the metrics status: {metrics}"
+        );
+        assert!(
+            metrics.contains("dsgw_build_info"),
+            "the metrics body: {metrics}"
+        );
+        daemon.stop().await?;
+        Ok(())
+    }
+
+    /// Pins that a lost gateway connection is bound again: the second
+    /// connection binds, and the graceful stop unbinds exactly once on it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_gateway_connection_is_bound_again() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let mut config = config_in(&dir)?;
+        config.gateway.reconnect_min = "1s".parse()?;
+        config.gateway.reconnect_max = "1s".parse()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let listener_addr = listener.local_addr()?;
+        config.gateway.host = "127.0.0.1".to_owned();
+        config.gateway.port = listener_addr.port();
+        config.gateway.tls = None;
+        config.gateway.interface_version = InterfaceVersion::V34;
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        let daemon = start_with(config, api).await?;
+        let (first_stream, _first_peer) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .map_err(|_elapsed| "the first gateway connection did not arrive in time")??;
+        let _first = FakeSmsc::spawn(
+            first_stream,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: 0x34_u8,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+                ScriptStep::DropConnection,
+            ],
+        );
+        let (second_stream, _second_peer) = timeout(TEST_TIMEOUT, listener.accept())
+            .await
+            .map_err(|_elapsed| "the second gateway connection did not arrive in time")??;
+        let second = FakeSmsc::spawn(
+            second_stream,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: 0x34_u8,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+                ScriptStep::ExpectUnbind,
+            ],
+        );
+        let bound_again = second
+            .wait_for(
+                |pdus| {
+                    pdus.iter().any(|pdu| {
+                        pdu.command.as_ref().is_some_and(|command| {
+                            command.header.command_id
+                                == CommandId::Known(KnownCommand::BindTransceiver)
+                        })
+                    })
+                },
+                TEST_TIMEOUT,
+            )
+            .await;
+        assert!(bound_again, "the second bind was never recorded");
+        let _readyz = wait_ready(daemon.addr).await?;
+        daemon.stop().await?;
+        timeout(TEST_TIMEOUT, second.done()).await??;
+        assert_eq!(count(&second, KnownCommand::Unbind), 1, "the unbind count");
         Ok(())
     }
 }
