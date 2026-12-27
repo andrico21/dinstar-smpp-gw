@@ -5,12 +5,13 @@
 use std::{error::Error, sync::Arc};
 
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, IngestOutcome, OutboundRecord, TgOutboxRecord,
+    Command as StoreCommand, CommandResult, IngestOutcome, OutboundRecord, OutboundState,
+    TgOutboxRecord,
 };
 use dsgw_telegram::{Chat, Message, Update, User};
 use jiff::Timestamp;
 
-use super::{OWNER, PipelineFixture};
+use super::{OWNER, PipelineFixture, ScriptedStore, advance};
 use crate::{
     config::LineId,
     model::TransportState,
@@ -44,6 +45,7 @@ fn ingest(fixture: &PipelineFixture) -> UpdateIngest {
         fixture.port(),
         Arc::new(Shared::new(fixture.config.clone())),
         status,
+        fixture.time_source(),
     )
 }
 
@@ -227,6 +229,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         fixture.port(),
         Arc::new(Shared::new(fixture.config.clone())),
         bound_status,
+        fixture.time_source(),
     );
     let bound_outcome = bound_ingester.process(&update).await?;
     assert_eq!(bound_outcome, IngestOutcome::Done);
@@ -246,6 +249,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         fixture.port(),
         Arc::new(Shared::new(fixture.config.clone())),
         connecting_status,
+        fixture.time_source(),
     );
     let connecting_update = text_update(63, 101, "/lines");
     let connecting_outcome = connecting_ingester.process(&connecting_update).await?;
@@ -267,6 +271,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
         fixture.port(),
         Arc::new(Shared::new(fixture.config.clone())),
         down_status,
+        fixture.time_source(),
     );
     let down_update = text_update(65, 102, "/lines");
     let down_outcome = down_ingester.process(&down_update).await?;
@@ -394,5 +399,272 @@ async fn ingest_thread_only_for_topic_messages() -> Result<(), Box<dyn Error>> {
     assert_eq!(topic_row.reply_to, Some(101));
     assert_eq!(topic_row.chat, OWNER);
     assert_eq!(offset(&fixture).await?, Some(94));
+    Ok(())
+}
+
+/// Fails `IngestUpdate` commands (the scripted store predicate).
+fn fails_ingest(command: &StoreCommand) -> bool {
+    matches!(
+        command,
+        StoreCommand::IngestUpdate {
+            offset: _,
+            action: _,
+            tg_replies: _,
+        }
+    )
+}
+
+/// Fails `CheckAndIncrement` commands (the scripted store predicate).
+fn fails_rate_check(command: &StoreCommand) -> bool {
+    matches!(
+        command,
+        StoreCommand::CheckAndIncrement {
+            scopes: _,
+            limits: _,
+        }
+    )
+}
+
+/// Pins that `/sms +79991234567 hello  world\nline 2` inserts exactly one
+/// Pending row with the data of this message, an empty outbox and the moved
+/// offset.
+#[tokio::test]
+async fn ingest_sms_inserts_one_row() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = text_update(101, 42, "/sms +79991234567 hello  world\nline 2");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+    let outbound = rows(&fixture).await?;
+    assert_eq!(outbound.len(), 1, "exactly one row");
+    let row = outbound.first().ok_or("the outbound row is missing")?;
+    assert_eq!(row.destination, "+79991234567");
+    assert_eq!(row.line, "personal");
+    assert_eq!(row.user, OWNER);
+    assert_eq!(row.chat, OWNER);
+    assert_eq!(row.tg_message, 42);
+    assert_eq!(row.text, "hello  world\nline 2");
+    assert_eq!(row.state, OutboundState::Pending);
+    assert!(outbox(&fixture).await?.is_empty(), "no reply");
+    assert_eq!(offset(&fixture).await?, Some(102));
+    Ok(())
+}
+
+/// Pins that the same `/sms` update twice inserts once and answers
+/// `Duplicate` the second time, with one row.
+#[tokio::test]
+async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+    let update = text_update(103, 43, "/sms +79991234567 hi");
+    let first = ingester.process(&update).await?;
+    assert_eq!(first, IngestOutcome::Inserted);
+    let second = ingester.process(&update).await?;
+    assert_eq!(second, IngestOutcome::Duplicate);
+    assert_eq!(rows(&fixture).await?.len(), 1, "one row");
+    Ok(())
+}
+
+/// Pins that `/sms @work ...` without `may_select_line` answers
+/// `LineSelectionDisabled` with the exact text and inserts no row.
+#[tokio::test]
+async fn ingest_sms_line_selection_disabled() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = text_update(105, 44, "/sms @work +79991234567 hi");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "Line selection is not enabled for you");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins the `/sms` usage and bad-number denials: the exact texts, no rows.
+#[tokio::test]
+async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+    let cases = [
+        (501, 500, "/sms", "Usage: /sms <number> <text>"),
+        (503, 502, "/sms +79991234567", "Usage: /sms <number> <text>"),
+        (
+            505,
+            504,
+            "/sms +7 999 1234567 hi",
+            "Not a valid number: \"+7\"",
+        ),
+    ];
+    for (update_id, message_id, text, expected) in cases {
+        let update = text_update(update_id, message_id, text);
+        let outcome = ingester.process(&update).await?;
+        assert_eq!(outcome, IngestOutcome::Done);
+        let replies = outbox(&fixture).await?;
+        let reply = replies.last().ok_or("the denial reply is missing")?;
+        assert_eq!(reply.text, expected);
+        assert_eq!(reply.reply_to, Some(message_id));
+    }
+    assert!(rows(&fixture).await?.is_empty(), "no rows");
+    Ok(())
+}
+
+/// Pins that `/sms` in a chat that is not a destination answers
+/// `ChatNotDestination` and inserts no row.
+#[tokio::test]
+async fn ingest_sms_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut update = text_update(511, 510, "/sms +79991234567 hi");
+    let mut message = update.message.take().ok_or("message missing")?;
+    let mut chat = Chat::default();
+    chat.id = -100;
+    message.chat = chat;
+    update.message = Some(message);
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This chat is not bound to you");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins the per-minute rate limit: six `/sms` give five rows and the sixth
+/// answers `RateLimitPerMinute`; after `advance(&fixture, 60)` the seventh
+/// is inserted.
+#[tokio::test]
+async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+    for index in 0..6 {
+        let update = text_update(601 + index, 701 + index, "/sms +79991234567 hi");
+        let outcome = ingester.process(&update).await?;
+        if index < 5 {
+            assert_eq!(outcome, IngestOutcome::Inserted);
+        } else {
+            assert_eq!(outcome, IngestOutcome::Done);
+        }
+    }
+    assert_eq!(rows(&fixture).await?.len(), 5, "five rows");
+    let replies = outbox(&fixture).await?;
+    let last = replies.last().ok_or("the rate limit reply is missing")?;
+    assert_eq!(last.text, "Rate limit: too many messages per minute");
+    advance(&fixture, 60);
+    let seventh = text_update(610, 710, "/sms +79991234567 hi");
+    let outcome = ingester.process(&seventh).await?;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+    assert_eq!(rows(&fixture).await?.len(), 6, "six rows");
+    Ok(())
+}
+
+/// Pins the audit privacy of `/sms`: one `sms_send_attempt` and one
+/// `sms_send_denied`, the masked number twice, the text and the full number
+/// never.
+#[tokio::test]
+async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let update = text_update(801, 800, "/sms +79991234567 sekret");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+
+    let mut denied_config = fixture.config.clone();
+    denied_config.users[0].allowed_destination_prefixes = vec!["+56".to_owned()];
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let denied_ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(denied_config)),
+        status,
+        fixture.time_source(),
+    );
+    let denied_update = text_update(803, 802, "/sms +79991234567 sekret");
+    let denied_outcome = denied_ingester.process(&denied_update).await?;
+    assert_eq!(denied_outcome, IngestOutcome::Done);
+
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_attempt").count(), 1, "{log}");
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert_eq!(log.matches("+7********67").count(), 2, "{log}");
+    assert!(!log.contains("sekret"), "no text: {log}");
+    assert!(!log.contains("79991234567"), "no full number: {log}");
+    Ok(())
+}
+
+/// Pins that a denied `/sms` logs one `sms_send_denied` without the message
+/// text.
+#[tokio::test]
+async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let update = text_update(811, 810, "/sms sekret words here");
+    let outcome = ingest(&fixture).process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert!(!log.contains("sekret"), "no text: {log}");
+    Ok(())
+}
+
+/// Pins that a failing `IngestUpdate` leaves `process` as Err with no row,
+/// no reply, the old offset and no audit; the second call inserts one row.
+#[tokio::test]
+async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = super::LogCapture::start();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(fails_ingest);
+    let scripted_port: Arc<ScriptedStore> = Arc::clone(&scripted);
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        scripted_port,
+        Arc::new(Shared::new(fixture.config.clone())),
+        status,
+        fixture.time_source(),
+    );
+    let update = text_update(821, 820, "/sms +79991234567 hi");
+    let failed = ingester.process(&update).await;
+    assert!(failed.is_err(), "the store error leaves");
+    assert_eq!(scripted.failures_left(), 0, "the failure was used");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    assert!(outbox(&fixture).await?.is_empty(), "no reply");
+    assert_eq!(offset(&fixture).await?, Some(0), "the offset did not move");
+    let log = capture.text();
+    assert!(!log.contains("sms_send_attempt"), "no audit: {log}");
+    let outcome = ingester.process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+    assert_eq!(rows(&fixture).await?.len(), 1, "one row");
+    Ok(())
+}
+
+/// Pins that a failing `CheckAndIncrement` leaves `process` as Err with no
+/// row; the second call inserts one row.
+#[tokio::test]
+async fn ingest_sms_rate_check_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
+    scripted.add_fail(fails_rate_check);
+    let scripted_port: Arc<ScriptedStore> = Arc::clone(&scripted);
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        scripted_port,
+        Arc::new(Shared::new(fixture.config.clone())),
+        status,
+        fixture.time_source(),
+    );
+    let update = text_update(831, 830, "/sms +79991234567 hi");
+    let failed = ingester.process(&update).await;
+    assert!(failed.is_err(), "the store error leaves");
+    assert_eq!(scripted.failures_left(), 0, "the failure was used");
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    let outcome = ingester.process(&update).await?;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+    assert_eq!(rows(&fixture).await?.len(), 1, "one row");
     Ok(())
 }

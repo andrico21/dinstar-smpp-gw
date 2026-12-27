@@ -2,23 +2,28 @@
 //!
 //! [`UpdateIngest`] turns every Telegram update that sends no SMS into one
 //! `Command::IngestUpdate` with the right reply: the offset moves and the
-//! reply is queued in the same transaction. The `/sms` commands and the
-//! replies to a conversation follow in the next steps; until then `/sms`
-//! gets the answer of an unknown command.
+//! reply is queued in the same transaction. The `/sms` command plans one
+//! outbound row; the replies to a conversation follow in the next steps.
 
 use alloc::sync::Arc;
 use core::fmt::Debug;
 
-use dsgw_store::{Command, CommandResult, IngestAction, IngestOutcome, StoreError, TgOutboxRecord};
+use dsgw_sms::SmsText;
+use dsgw_store::{
+    Command, CommandResult, IngestAction, IngestOutcome, NewOutboundRequest, OutboundRecord,
+    OutboundState, RateCheckOutcome, RateScope, SCHEMA_VERSION, StoreError, TgOutboxRecord,
+};
 use dsgw_telegram::{Message, Update};
 use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::{
+    audit::{audit_send_attempt, audit_send_denied},
+    authz::{CountersView, authorize_outbound},
     config::{LineId, TgUserId, ValidConfig},
-    inbound::{StorePort, format_received},
+    inbound::{StorePort, TimeSource, format_received},
     model::{TelegramUser, TransportState},
-    resolve::Denial,
+    resolve::{Denial, MessageContext, ResolvedTarget, resolve_target},
     transport::Shared,
 };
 
@@ -64,6 +69,37 @@ struct Planned {
     action: IngestAction,
     /// The Telegram reply, when the update gets one.
     reply: Option<TgOutboxRecord>,
+    /// The audit event, logged after the commit.
+    audit: Option<Audit>,
+}
+
+/// The audit event of one planned update (plan §R11.6).
+#[derive(Clone, Debug)]
+enum Audit {
+    /// One send attempt was committed.
+    Attempt {
+        /// The requesting user.
+        user: TgUserId,
+        /// The resolved line.
+        line: LineId,
+        /// The destination number.
+        destination: String,
+        /// The outbound row id.
+        id: Uuid,
+    },
+    /// One send was denied.
+    Denied {
+        /// The requesting user.
+        user: TgUserId,
+        /// The chat the message arrived in.
+        chat: i64,
+        /// The resolved line, when there is one.
+        line: Option<LineId>,
+        /// The destination number, when there is one.
+        destination: Option<String>,
+        /// The denial.
+        denial: Denial,
+    },
 }
 
 /// Ingests Telegram updates (plan todo 31, §R6.4).
@@ -75,6 +111,8 @@ pub struct UpdateIngest {
     config: Arc<Shared<ValidConfig>>,
     /// The line session states.
     status: Arc<dyn LineStatus>,
+    /// The clock.
+    time: TimeSource,
 }
 
 impl UpdateIngest {
@@ -85,11 +123,13 @@ impl UpdateIngest {
         store: Arc<dyn StorePort>,
         config: Arc<Shared<ValidConfig>>,
         status: Arc<dyn LineStatus>,
+        time: TimeSource,
     ) -> Self {
         Self {
             store,
             config,
             status,
+            time,
         }
     }
 
@@ -98,44 +138,59 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors; the offset does not move on a store
-    /// error, so the update is retried.
+    /// error, so the update is retried. A conversation owner mismatch is
+    /// planned and committed once more; a second mismatch is an error.
     #[inline]
     pub async fn process(&self, update: &Update) -> Result<IngestOutcome, StoreError> {
         let config = Arc::clone(&self.config.load());
-        let planned = self.plan(update, &config);
-        let tg_replies = planned.reply.into_iter().collect::<Vec<_>>();
-        let command = Command::IngestUpdate {
-            offset: update.update_id.saturating_add(1),
-            action: planned.action,
-            tg_replies,
-        };
-        let CommandResult::IngestUpdate(outcome) = self.store.send(command).await? else {
-            return Err(StoreError::Writer(
-                "unexpected answer to IngestUpdate".to_owned(),
-            ));
-        };
-        Ok(outcome)
+        for _attempt in 0..2_usize {
+            let planned = self.plan(update, &config).await?;
+            let tg_replies = planned.reply.into_iter().collect::<Vec<_>>();
+            let command = Command::IngestUpdate {
+                offset: update.update_id.saturating_add(1),
+                action: planned.action,
+                tg_replies,
+            };
+            let CommandResult::IngestUpdate(outcome) = self.store.send(command).await? else {
+                return Err(StoreError::Writer(
+                    "unexpected answer to IngestUpdate".to_owned(),
+                ));
+            };
+            if outcome == IngestOutcome::OwnerMismatch {
+                continue;
+            }
+            log_audit(planned.audit.as_ref(), outcome);
+            return Ok(outcome);
+        }
+        Err(StoreError::Writer("conversation owner mismatch".to_owned()))
     }
 
     /// Plans one update (plan §R6.4, in this order).
-    fn plan(&self, update: &Update, config: &ValidConfig) -> Planned {
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the rate check.
+    async fn plan(&self, update: &Update, config: &ValidConfig) -> Result<Planned, StoreError> {
         let Some(message) = update.message.as_ref().or(update.edited_message.as_ref()) else {
-            return Planned {
+            return Ok(Planned {
                 action: IngestAction::None,
                 reply: None,
-            };
+                audit: None,
+            });
         };
         let Some(sender) = message.from.as_ref() else {
-            return Planned {
+            return Ok(Planned {
                 action: IngestAction::None,
                 reply: None,
-            };
+                audit: None,
+            });
         };
         if sender.is_bot == Some(true) {
-            return Planned {
+            return Ok(Planned {
                 action: IngestAction::None,
                 reply: None,
-            };
+                audit: None,
+            });
         }
         let Some(user) = config.users.iter().find(|user| user.id.get() == sender.id) else {
             tracing::warn!(
@@ -143,10 +198,11 @@ impl UpdateIngest {
                 chat = message.chat.id,
                 "telegram: message from an unknown user"
             );
-            return Planned {
+            return Ok(Planned {
                 action: IngestAction::None,
                 reply: None,
-            };
+                audit: None,
+            });
         };
         let origin = Origin {
             user: user.id,
@@ -155,27 +211,231 @@ impl UpdateIngest {
             msg_id: message.message_id,
         };
         if update.edited_message.is_some() {
-            return answer(config, origin, &Denial::EditedMessage.message());
+            return Ok(answer(config, origin, &Denial::EditedMessage.message()));
         }
         let Some(message_text) = message.text.as_ref() else {
-            return answer(config, origin, &Denial::NoText.message());
+            return Ok(answer(config, origin, &Denial::NoText.message()));
         };
         let text = message_text.trim_start();
         if text.starts_with('/') {
             let command = command_word(text);
+            let (_, rest) = take_word(text);
             match command {
-                "start" | "help" => answer(config, origin, USAGE),
-                "whoami" => answer(config, origin, &whoami_text(user)),
-                "lines" => answer(
+                "start" | "help" => Ok(answer(config, origin, USAGE)),
+                "whoami" => Ok(answer(config, origin, &whoami_text(user))),
+                "lines" => Ok(answer(
                     config,
                     origin,
                     &lines_text(config, origin.chat, user, &*self.status),
-                ),
-                _ => answer(config, origin, UNKNOWN_COMMAND),
+                )),
+                "sms" => {
+                    let (args, sms_text) = parse_sms(rest);
+                    let context = MessageContext {
+                        user: origin.user,
+                        chat: origin.chat,
+                        topic_id: origin.thread,
+                        reply_to: None,
+                        conversation: None,
+                        args,
+                        text: SmsText::new(&sms_text),
+                    };
+                    self.plan_send(config, origin, context).await
+                }
+                _ => Ok(answer(config, origin, UNKNOWN_COMMAND)),
             }
         } else {
-            answer(config, origin, USE_SMS)
+            Ok(answer(config, origin, USE_SMS))
         }
+    }
+
+    /// Plans one `/sms` send (plan §R6.4, §R6.5): resolve, authorize, rate
+    /// limit, then one `NewOutbound` row.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the rate check.
+    async fn plan_send(
+        &self,
+        config: &ValidConfig,
+        origin: Origin,
+        context: MessageContext,
+    ) -> Result<Planned, StoreError> {
+        let resolved = match resolve_target(config, &context) {
+            Ok(resolved) => resolved,
+            Err(denial) => return Ok(denied(origin, None, denial)),
+        };
+        let target = resolved;
+        let counters = CountersView {
+            user_per_minute: 0,
+            user_per_day: 0,
+            line_per_day: 0,
+        };
+        if let Err(denial) =
+            authorize_outbound(config, origin.user, origin.chat, &context, counters)
+        {
+            return Ok(denied(origin, Some(&target), denial));
+        }
+        let Some(user_config) = config.user(origin.user) else {
+            return Ok(denied(origin, Some(&target), Denial::UserNotConfigured));
+        };
+        let Some(line_config) = config.line(&target.line) else {
+            return Ok(denied(
+                origin,
+                Some(&target),
+                Denial::LineNotConfigured {
+                    line: target.line.to_string(),
+                },
+            ));
+        };
+        let now = self.time.now();
+        let unix_minute = now.as_second().div_euclid(60);
+        let day = now.as_second().div_euclid(86_400);
+        let scopes = vec![
+            RateScope {
+                name: format!("user-minute:{}:{unix_minute}", origin.user),
+                day,
+            },
+            RateScope {
+                name: format!("user-day:{}", origin.user),
+                day,
+            },
+            RateScope {
+                name: format!("line-day:{}", target.line),
+                day,
+            },
+        ];
+        let limits = vec![
+            user_config.per_minute,
+            user_config.per_day,
+            line_config.daily_send_cap,
+        ];
+        let command = Command::CheckAndIncrement { scopes, limits };
+        let CommandResult::CheckAndIncrement(outcome) = self.store.send(command).await? else {
+            return Err(StoreError::Writer(
+                "unexpected answer to CheckAndIncrement".to_owned(),
+            ));
+        };
+        let rate_denial = match outcome {
+            RateCheckOutcome::Allowed => None,
+            RateCheckOutcome::Denied(0) => Some(Denial::RateLimitPerMinute),
+            RateCheckOutcome::Denied(1) => Some(Denial::RateLimitPerDayUser),
+            RateCheckOutcome::Denied(_) => Some(Denial::RateLimitPerDayLine),
+        };
+        if let Some(denial) = rate_denial {
+            return Ok(denied(origin, Some(&target), denial));
+        }
+        Ok(new_outbound_plan(origin, &target, &context, now))
+    }
+}
+
+/// Builds the `NewOutbound` plan of one authorized `/sms` (plan §R6.4).
+fn new_outbound_plan(
+    origin: Origin,
+    target: &ResolvedTarget,
+    context: &MessageContext,
+    now: Timestamp,
+) -> Planned {
+    let id = Uuid::now_v7();
+    let record = OutboundRecord {
+        schema: SCHEMA_VERSION,
+        id,
+        line: target.line.as_str().to_owned(),
+        user: origin.user.get(),
+        chat: origin.chat,
+        tg_message: origin.msg_id,
+        destination: target.destination.as_str().to_owned(),
+        text: context.text.expose_for_delivery().to_owned(),
+        state: OutboundState::Pending,
+        created_at: now,
+        pending_since: now,
+        submitted_at: None,
+        final_at: None,
+        not_before: None,
+        message_ids: Vec::new(),
+        receipts: Vec::new(),
+        concat_ref: None,
+        accepted_ids: Vec::new(),
+        next_segment: None,
+        pause_started_at: None,
+    };
+    Planned {
+        action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+            record,
+            chat: origin.chat,
+            tg_message: origin.msg_id,
+        })),
+        reply: None,
+        audit: Some(Audit::Attempt {
+            user: origin.user,
+            line: target.line.clone(),
+            destination: target.destination.as_str().to_owned(),
+            id,
+        }),
+    }
+}
+
+/// Logs the audit event of one committed update (plan §R11.6).
+#[inline]
+fn log_audit(audit: Option<&Audit>, outcome: IngestOutcome) {
+    match outcome {
+        IngestOutcome::Inserted => {
+            if let Some(Audit::Attempt {
+                user,
+                line,
+                destination,
+                id,
+            }) = audit
+            {
+                audit_send_attempt(*user, line, destination, *id, false);
+            }
+        }
+        IngestOutcome::Done => {
+            let denied = audit.and_then(|event| match event {
+                Audit::Denied {
+                    user,
+                    chat,
+                    line,
+                    destination,
+                    denial,
+                } => Some((user, chat, line, destination, denial)),
+                Audit::Attempt {
+                    user: _,
+                    line: _,
+                    destination: _,
+                    id: _,
+                } => None,
+            });
+            if let Some((user, chat, line, destination, denial)) = denied {
+                audit_send_denied(*user, *chat, line.as_ref(), destination.as_deref(), denial);
+            }
+        }
+        IngestOutcome::Duplicate
+        | IngestOutcome::OwnerMismatch
+        | IngestOutcome::Retried
+        | IngestOutcome::RetryRefused => {}
+    }
+}
+
+/// Builds the planned denial of `origin` (plan §R6.4): action `None`, the
+/// denial message as reply, and a `Denied` audit. Line and destination come
+/// only from `target`; without a target both are `None`.
+fn denied(origin: Origin, target: Option<&ResolvedTarget>, denial: Denial) -> Planned {
+    let (line, destination) = target.map_or((None, None), |resolved| {
+        (
+            Some(resolved.line.clone()),
+            Some(resolved.destination.as_str().to_owned()),
+        )
+    });
+    Planned {
+        action: IngestAction::None,
+        reply: Some(reply_record(origin, denial.message())),
+        audit: Some(Audit::Denied {
+            user: origin.user,
+            chat: origin.chat,
+            line,
+            destination,
+            denial,
+        }),
     }
 }
 
@@ -195,15 +455,22 @@ fn answer(config: &ValidConfig, origin: Origin, text: &str) -> Planned {
     };
     Planned {
         action: IngestAction::None,
-        reply: Some(TgOutboxRecord {
-            schema: TG_OUTBOX_SCHEMA,
-            id: Uuid::now_v7(),
-            chat: origin.chat,
-            thread: origin.thread,
-            text: reply_text,
-            reply_to: Some(origin.msg_id),
-            keyboard: None,
-        }),
+        reply: Some(reply_record(origin, reply_text)),
+        audit: None,
+    }
+}
+
+/// Builds one Telegram outbox reply record for `origin`.
+#[must_use]
+fn reply_record(origin: Origin, text: String) -> TgOutboxRecord {
+    TgOutboxRecord {
+        schema: TG_OUTBOX_SCHEMA,
+        id: Uuid::now_v7(),
+        chat: origin.chat,
+        thread: origin.thread,
+        text,
+        reply_to: Some(origin.msg_id),
+        keyboard: None,
     }
 }
 
@@ -216,6 +483,42 @@ fn topic_thread(message: &Message) -> Option<i32> {
     } else {
         None
     }
+}
+
+/// Takes exactly one word: the leading whitespace is cut, the word ends at
+/// the first whitespace, and exactly one whitespace character behind the
+/// word is consumed. Returns the word and the rest behind it.
+#[must_use]
+fn take_word(text: &str) -> (&str, &str) {
+    let trimmed = text.trim_start();
+    trimmed
+        .split_once(char::is_whitespace)
+        .unwrap_or((trimmed, ""))
+}
+
+/// Parses the arguments of `/sms` (plan §R6.5).
+///
+/// The first word; when it starts with `@` it is pushed to the args and
+/// the next word is taken; that word is the number, pushed when it is not
+/// empty; the text is the rest behind it, unchanged. No checks here.
+#[must_use]
+fn parse_sms(rest: &str) -> (Vec<String>, String) {
+    let (word, behind) = take_word(rest);
+    let mut args = Vec::new();
+    let text = if word.starts_with('@') {
+        args.push(word.to_owned());
+        let (number, tail) = take_word(behind);
+        if !number.is_empty() {
+            args.push(number.to_owned());
+        }
+        tail
+    } else {
+        if !word.is_empty() {
+            args.push(word.to_owned());
+        }
+        behind
+    };
+    (args, text.to_owned())
 }
 
 /// The command word of a command text: ends at the first whitespace, the
