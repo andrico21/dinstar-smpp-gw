@@ -558,17 +558,7 @@ impl World {
     /// event, or when a fixture value leaked into the log or the data
     /// dir.
     pub(crate) fn audit(&self, sent: bool) -> Result<(), Box<dyn Error>> {
-        let log_bytes = logs().bytes_from(self.log_offset);
-        if log_bytes.is_empty() {
-            return Err("the log buffer is empty".into());
-        }
-        if sent && !contains(&log_bytes, b"sms_") {
-            return Err("the log has no sms_ event".into());
-        }
-        let log_hits = find(&log_bytes);
-        if !log_hits.is_empty() {
-            return Err(format!("the log leaked: {log_hits:?}").into());
-        }
+        check_log(&logs().bytes_from(self.log_offset), sent)?;
         let files = walk_files(&self.dir.path().join("data"))?;
         if files.is_empty() {
             return Err("the data dir has no file".into());
@@ -670,6 +660,26 @@ pub(crate) fn callback_update(update_id: i64, user: i64, message_id: i64, data: 
             "data": data,
         },
     })
+}
+
+/// The log part of the audit: `log_bytes` is not empty, has an `sms_`
+/// event when `sent`, and carries no fixture value.
+///
+/// # Errors
+///
+/// Names what is missing or what leaked.
+pub(crate) fn check_log(log_bytes: &[u8], sent: bool) -> Result<(), Box<dyn Error>> {
+    if log_bytes.is_empty() {
+        return Err("the log buffer is empty".into());
+    }
+    if sent && !contains(log_bytes, b"sms_") {
+        return Err("the log has no sms_ event".into());
+    }
+    let log_hits = find(log_bytes);
+    if !log_hits.is_empty() {
+        return Err(format!("the log leaked: {log_hits:?}").into());
+    }
+    Ok(())
 }
 
 /// The NAMES of all fixtures that `haystack` contains, never their content:

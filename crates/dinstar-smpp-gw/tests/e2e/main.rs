@@ -26,7 +26,7 @@ mod tests {
 
     use super::support::{
         ANNA, BORIS, IN_ONE, IN_TWO, LINE_A, OUT_LONG, OUT_ONE, OUT_TWO, OWNER, STORAGE_KEYS,
-        World, callback_update, command_update, find, logs, receipt_text, reply_update,
+        World, callback_update, check_log, command_update, find, logs, receipt_text, reply_update,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -608,19 +608,12 @@ mod tests {
     }
 
     /// Pins that the audit of a world whose data dir is gone reports
-    /// "the data dir has no file" instead of the raw OS error, and that
-    /// `audit(true)` without an outbound SMS reports the missing `sms_`
-    /// event.
+    /// "the data dir has no file" instead of the raw OS error.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn audit_reports_a_missing_data_dir() -> Result<(), Box<dyn Error>> {
         let world = World::new(|_config| {}).await?;
         let daemon = world.start().await?;
         daemon.stop().await?;
-        assert_eq!(
-            world.audit(true).err().map(|error| error.to_string()),
-            Some("the log has no sms_ event".to_owned()),
-            "the sent check without an outbound SMS"
-        );
         fs::remove_dir_all(world.config().instance.data_dir.clone())?;
         assert_eq!(
             world.audit(false).err().map(|error| error.to_string()),
@@ -628,6 +621,39 @@ mod tests {
             "the missing data dir"
         );
         Ok(())
+    }
+
+    /// Pins that `check_log` names each wrong log state on bytes the
+    /// test gives it: an empty buffer, a missing `sms_` event when
+    /// `sent`, a leaked fixture value, and a clean log.
+    #[test]
+    fn the_log_check_names_what_is_wrong() {
+        assert_eq!(
+            check_log(b"", false).err().map(|error| error.to_string()),
+            Some("the log buffer is empty".to_owned()),
+            "the empty buffer"
+        );
+        assert_eq!(
+            check_log(b"started", true)
+                .err()
+                .map(|error| error.to_string()),
+            Some("the log has no sms_ event".to_owned()),
+            "the missing sms_ event"
+        );
+        assert_eq!(
+            check_log(b"started 89991234512", false)
+                .err()
+                .map(|error| error.to_string()),
+            Some("the log leaked: [\"ANNA\"]".to_owned()),
+            "the leaked fixture"
+        );
+        assert_eq!(
+            check_log(b"sms_submit_result", true)
+                .err()
+                .map(|error| error.to_string()),
+            None,
+            "the clean log"
+        );
     }
 
     /// Pins that `find` reports the fixture names hidden in a haystack
