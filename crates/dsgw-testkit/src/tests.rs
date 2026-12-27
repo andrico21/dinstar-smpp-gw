@@ -1314,3 +1314,101 @@ async fn fakebotapi_ban_kicks_member_and_lowers_count() -> Result<(), Box<dyn Er
     );
     Ok(())
 }
+/// Pins the fake `getChatMember` answers: a known chat with an unknown
+/// member gives a `left` member object with the requested user id, and
+/// an unknown chat gives `400 chat not found` instead of a member.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_chat_member_left_and_chat_not_found() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_chat(100_i64, json!({"id": 100_i64, "type": "private"}));
+
+    let mut left_stream = TcpStream::connect(fake.addr()).await?;
+    let (left_status, left_body) = post_json(
+        &mut left_stream,
+        "123",
+        "getChatMember",
+        &json!({"chat_id": 100_i64, "user_id": 7_i64}),
+    )
+    .await?;
+    assert_eq!(
+        left_status, 200_u16,
+        "getChatMember answers 200 OK for a known chat"
+    );
+    assert_eq!(
+        left_body
+            .get("result")
+            .and_then(|result| result.get("status")),
+        Some(&json!("left")),
+        "an unknown member of a known chat is `left`"
+    );
+    assert_eq!(
+        left_body
+            .get("result")
+            .and_then(|result| result.get("user"))
+            .and_then(|user| user.get("id")),
+        Some(&json!(7_i64)),
+        "the `left` member object carries the requested user id"
+    );
+
+    let mut unknown_stream = TcpStream::connect(fake.addr()).await?;
+    let (unknown_status, unknown_body) = post_json(
+        &mut unknown_stream,
+        "123",
+        "getChatMember",
+        &json!({"chat_id": 999_i64, "user_id": 7_i64}),
+    )
+    .await?;
+    assert_eq!(
+        unknown_status, 400_u16,
+        "an unknown chat gives 400, not the `left` member object"
+    );
+    assert_eq!(
+        unknown_body.get("ok"),
+        Some(&json!(false)),
+        "the unknown chat response is not ok"
+    );
+    assert_eq!(
+        unknown_body.get("error_code"),
+        Some(&json!(400_i64)),
+        "the unknown chat response carries error_code 400"
+    );
+    assert_eq!(
+        unknown_body.get("description"),
+        Some(&json!("Bad Request: chat not found")),
+        "the unknown chat response says chat not found"
+    );
+    Ok(())
+}
+
+/// Pins that the fake answers the fire-and-forget methods with a real
+/// `true` result, not the empty-array fallback of the handler.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn fakebotapi_real_result_true_for_ack_methods() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    for method in [
+        "setMessageReaction",
+        "answerCallbackQuery",
+        "setMyCommands",
+        "deleteWebhook",
+        "unbanChatMember",
+        "editMessageReplyMarkup",
+    ] {
+        let mut stream = TcpStream::connect(fake.addr()).await?;
+        let (status, body) = post_json(&mut stream, "123", method, &json!({})).await?;
+        assert_eq!(status, 200_u16, "{method} answers 200 OK");
+        assert_eq!(
+            body.get("result"),
+            Some(&json!(true)),
+            "{method} answers a real true result, not the empty-array fallback"
+        );
+    }
+    Ok(())
+}
