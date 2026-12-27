@@ -43,7 +43,7 @@ use crate::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The polling waits of the loop tests: 20 ms everywhere, real time.
-fn test_waits() -> Waits {
+pub(super) fn test_waits() -> Waits {
     Waits {
         store: Duration::from_millis(20),
         conflict: Duration::from_millis(20),
@@ -160,7 +160,7 @@ async fn wait_edits(api: &FakeBotApi, count: usize) {
 
 /// Waits until `count` outbound rows are stored (the hang guard), then
 /// panics with the row count.
-async fn wait_outbound_rows(fixture: &PipelineFixture, count: usize) {
+pub(super) async fn wait_outbound_rows(fixture: &PipelineFixture, count: usize) {
     let deadline = Instant::now()
         .checked_add(TEST_TIMEOUT)
         .unwrap_or_else(|| unreachable!());
@@ -227,7 +227,7 @@ fn get_updates_offsets(api: &FakeBotApi) -> Vec<Option<i64>> {
 }
 
 /// The `text` of every `sendMessage` request, in request order.
-fn sent_texts(api: &FakeBotApi) -> Vec<String> {
+pub(super) fn sent_texts(api: &FakeBotApi) -> Vec<String> {
     api.requests()
         .iter()
         .filter(|request| request.method == "sendMessage")
@@ -682,7 +682,7 @@ impl LineStatus for FixedStatus {
 }
 
 /// Builds the ingester on the fixture store and config.
-fn ingest(fixture: &PipelineFixture) -> UpdateIngest {
+pub(super) fn ingest(fixture: &PipelineFixture) -> UpdateIngest {
     let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
         state: TransportState::Bound { tlvs_allowed: true },
         bound: None,
@@ -730,7 +730,7 @@ async fn offset(fixture: &PipelineFixture) -> Result<Option<i64>, Box<dyn Error>
 }
 
 /// Reads every outbound row.
-async fn rows(fixture: &PipelineFixture) -> Result<Vec<OutboundRecord>, Box<dyn Error>> {
+pub(super) async fn rows(fixture: &PipelineFixture) -> Result<Vec<OutboundRecord>, Box<dyn Error>> {
     let CommandResult::OutboundRows(rows) = fixture
         .port()
         .send(StoreCommand::ListOutbound {

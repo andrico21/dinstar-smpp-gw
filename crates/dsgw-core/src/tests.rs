@@ -95,6 +95,7 @@ use crate::{
     wake::DlrWake,
 };
 
+mod bridge;
 mod dlr;
 mod ingest;
 mod outbound;
@@ -5014,28 +5015,59 @@ impl PipelineFixture {
         })
     }
 
+    /// Runs the delivery worker on `store` with `messenger` until `cancel`.
+    fn worker_with(
+        &self,
+        store: Arc<dyn StorePort>,
+        messenger: Arc<dyn Messenger>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let config = Arc::new(self.config.clone());
+        let paused: PausedDestinations = (*self.paused).clone();
+        let clock = Arc::clone(&self.clock);
+        let dyn_clock: Arc<dyn Clock> = clock;
+        tokio::spawn(async move {
+            let _result =
+                DeliveryWorker::run(store, config, messenger, paused, dyn_clock, cancel).await;
+        })
+    }
+
     /// Runs the delivery worker on `store` until `cancel`.
     fn worker_on(
         &self,
         store: Arc<dyn StorePort>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        let config = Arc::new(self.config.clone());
         let messenger = Arc::clone(&self.messenger);
-        let paused: PausedDestinations = (*self.paused).clone();
-        let clock = Arc::clone(&self.clock);
         let dyn_messenger: Arc<dyn Messenger> = messenger;
-        let dyn_clock: Arc<dyn Clock> = clock;
-        tokio::spawn(async move {
-            let _result =
-                DeliveryWorker::run(store, config, dyn_messenger, paused, dyn_clock, cancel).await;
-        })
+        self.worker_with(store, dyn_messenger, cancel)
     }
 
     /// Runs the delivery worker until `cancel`.
     fn worker(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let store = self.port();
         self.worker_on(store, cancel)
+    }
+
+    /// Runs the inbound pipeline on `store` with `messenger` until `cancel`.
+    fn pipeline_with(
+        &self,
+        events: mpsc::Receiver<TransportEvent>,
+        store: Arc<dyn StorePort>,
+        messenger: Arc<dyn Messenger>,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let config = Arc::new(self.config.clone());
+        let paused: PausedDestinations = (*self.paused).clone();
+        let dlr_wake: DlrWake = (*self.dlr_wake).clone();
+        let clock = Arc::clone(&self.clock);
+        let dyn_clock: Arc<dyn Clock> = clock;
+        tokio::spawn(async move {
+            let _result = InboundPipeline::run(
+                events, store, config, messenger, paused, dlr_wake, dyn_clock, cancel,
+            )
+            .await;
+        })
     }
 
     /// Runs the inbound pipeline on `store` until `cancel`.
@@ -5045,26 +5077,9 @@ impl PipelineFixture {
         store: Arc<dyn StorePort>,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
-        let config = Arc::new(self.config.clone());
         let messenger = Arc::clone(&self.messenger);
-        let paused: PausedDestinations = (*self.paused).clone();
-        let dlr_wake: DlrWake = (*self.dlr_wake).clone();
-        let clock = Arc::clone(&self.clock);
         let dyn_messenger: Arc<dyn Messenger> = messenger;
-        let dyn_clock: Arc<dyn Clock> = clock;
-        tokio::spawn(async move {
-            let _result = InboundPipeline::run(
-                events,
-                store,
-                config,
-                dyn_messenger,
-                paused,
-                dlr_wake,
-                dyn_clock,
-                cancel,
-            )
-            .await;
-        })
+        self.pipeline_with(events, store, dyn_messenger, cancel)
     }
 
     /// Runs the inbound pipeline until `cancel`.
