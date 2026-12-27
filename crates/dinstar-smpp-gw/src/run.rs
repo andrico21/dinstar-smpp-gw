@@ -14,9 +14,10 @@ use std::{
 };
 
 use dsgw_core::{
-    DeliveryWorker, DlrProcessor, DlrWake, Guard, GuardError, Messenger, MeteredStore,
-    PausedDestinations, Shared, StorePort, TelegramMessenger, TimeSource, ValidConfig,
-    reassembly_timeout_ticker,
+    DeliveryWorker, DeviceTransport as _, DlrProcessor, DlrWake, Guard, GuardError,
+    InboundPipeline, IngestLinks, LineStatus, Messenger, MeteredStore, OutboundPipeline,
+    PausedDestinations, Shared, SmppTransport, StorePort, TelegramMessenger, TimeSource,
+    UpdateIngest, ValidConfig, reassembly_timeout_ticker,
 };
 use dsgw_observe::{LogHandle, Metrics, SyslogSender, set_number_hasher, set_pii_mode};
 use dsgw_store::{Command, KeyRing, Store, StoreError, StoreHandle};
@@ -25,7 +26,7 @@ use dsgw_tls::{KxObserver, PqMode, TlsError, TlsPolicy, client_config};
 use secrecy::ExposeSecret;
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::spawn_blocking,
     time::timeout,
 };
@@ -33,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
+    device::{DeviceError, DeviceStatus, start_device},
     env::Env,
     health::{HealthState, serve},
     reload::{pii_mode, reload},
@@ -112,6 +114,9 @@ pub enum RunError {
     /// The Telegram startup check failed.
     #[error("telegram start check: {0}")]
     Guard(#[from] GuardError),
+    /// The device could not be started.
+    #[error(transparent)]
+    Device(#[from] DeviceError),
 }
 
 impl RunError {
@@ -127,7 +132,8 @@ impl RunError {
             | Self::Task(_)
             | Self::Tls(_)
             | Self::Telegram(_)
-            | Self::Guard(_) => 1_u8,
+            | Self::Guard(_)
+            | Self::Device(_) => 1_u8,
         }
     }
 }
@@ -138,6 +144,8 @@ struct Core {
     config: Arc<ValidConfig>,
     /// The shared configuration, swapped by the reload task.
     shared: Arc<Shared<ValidConfig>>,
+    /// The secret material (the SMPP password, the bot token).
+    secrets: Secrets,
     /// The monotonic clock.
     clock: Arc<dyn Clock>,
     /// The metrics registry.
@@ -284,9 +292,14 @@ fn bot_client(core: &Core, secrets: &Secrets) -> Result<Arc<BotClient>, RunError
     Ok(Arc::new(bot))
 }
 
-/// The Telegram side of the daemon: the membership-change sender, kept
-/// alive until the daemon stops (plan todo 33).
+/// The Telegram side of the daemon: the bot client, the messenger and the
+/// membership-change sender, kept alive until the daemon stops (plan todo 33).
+#[derive(Clone)]
 struct Telegram {
+    /// The Bot API client.
+    bot: Arc<BotClient>,
+    /// The Telegram messenger.
+    messenger: Arc<TelegramMessenger>,
     /// The sender of the `chat_member` updates.
     chat_members: mpsc::UnboundedSender<ChatMemberUpdated>,
 }
@@ -347,14 +360,16 @@ async fn start_telegram(
 ) -> Result<Telegram, RunError> {
     let bot = bot_client(core, secrets)?;
     let (messenger, outbox) = TelegramMessenger::new(Arc::clone(&bot), Arc::clone(&core.store));
-    let shared_messenger: Arc<dyn Messenger> = Arc::new(messenger);
+    let telegram_messenger: Arc<TelegramMessenger> = Arc::new(messenger);
+    let cloned_messenger: Arc<TelegramMessenger> = Arc::clone(&telegram_messenger);
+    let shared_messenger: Arc<dyn Messenger> = cloned_messenger;
     let outbox_token = supervisor.token(Stage::Rest);
     supervisor.spawn("outbox", Stage::Rest, async move {
         outbox.run(outbox_token).await;
         Ok::<(), Infallible>(())
     });
     let guard = Guard::start(
-        bot,
+        Arc::clone(&bot),
         Arc::clone(&core.shared),
         core.paused.clone(),
         Arc::clone(&shared_messenger),
@@ -365,7 +380,165 @@ async fn start_telegram(
     let guard_token = supervisor.token(Stage::Intake);
     supervisor.spawn("guard", Stage::Intake, guard.run(changes, guard_token));
     spawn_workers(core, &shared_messenger, supervisor);
-    Ok(Telegram { chat_members })
+    Ok(Telegram {
+        bot,
+        messenger: telegram_messenger,
+        chat_members,
+    })
+}
+
+/// Starts the gateway side: the device, the session status, the inbound and
+/// outbound pipelines and the update poller (plan todo 33).
+///
+/// # Errors
+///
+/// [`RunError::Device`] when the device cannot be started.
+fn start_gateway(
+    core: &Core,
+    telegram: &Telegram,
+    supervisor: &mut Supervisor,
+) -> Result<(), RunError> {
+    let device = start_device(
+        &core.config,
+        &core.secrets.smpp_password,
+        &core.metrics,
+        supervisor.token(Stage::Session),
+    )?;
+    let transport: Arc<SmppTransport> = Arc::clone(&device.transport);
+    let status = Arc::new(DeviceStatus::new(Arc::clone(&device.transport)));
+    let session_handle = device.handle.clone();
+    supervisor.spawn("session", Stage::Session, async move {
+        session_handle.closed().await;
+        Ok::<(), Infallible>(())
+    });
+    let status_token = supervisor.token(Stage::Rest);
+    let status_health = Arc::clone(&core.health);
+    let status_for_follow = Arc::clone(&status);
+    supervisor.spawn("status", Stage::Rest, async move {
+        status_for_follow.follow(&status_health, status_token).await;
+        Ok::<(), Infallible>(())
+    });
+    spawn_inbound(core, telegram, &transport, supervisor);
+    spawn_outbound(core, telegram, &device.transport, supervisor);
+    spawn_poller(core, telegram, status, supervisor);
+    Ok(())
+}
+
+/// The inbound pipeline task of the gateway (plan todo 33).
+#[inline]
+fn spawn_inbound(
+    core: &Core,
+    telegram: &Telegram,
+    transport: &Arc<SmppTransport>,
+    supervisor: &mut Supervisor,
+) {
+    let token = supervisor.token(Stage::Rest);
+    let store = Arc::clone(&core.store);
+    let config = Arc::clone(&core.config);
+    let messenger = Arc::clone(&telegram.messenger);
+    let paused = core.paused.clone();
+    let dlr_wake = core.dlr_wake.clone();
+    let clock = Arc::clone(&core.clock);
+    supervisor.spawn(
+        "inbound",
+        Stage::Rest,
+        InboundPipeline::run(
+            transport.events(),
+            store,
+            config,
+            messenger,
+            paused,
+            dlr_wake,
+            clock,
+            token,
+        ),
+    );
+}
+
+/// The outbound pipeline task of the gateway (plan todo 33).
+#[inline]
+fn spawn_outbound(
+    core: &Core,
+    telegram: &Telegram,
+    transport: &Arc<SmppTransport>,
+    supervisor: &mut Supervisor,
+) {
+    let token = supervisor.token(Stage::Outbound);
+    let store = Arc::clone(&core.store);
+    let outbound_transport = Arc::clone(transport);
+    let messenger = Arc::clone(&telegram.messenger);
+    let config = Arc::clone(&core.config);
+    let dlr_wake = core.dlr_wake.clone();
+    let clock = Arc::clone(&core.clock);
+    supervisor.spawn(
+        "outbound",
+        Stage::Outbound,
+        OutboundPipeline::run(
+            store,
+            outbound_transport,
+            messenger,
+            config,
+            dlr_wake,
+            clock,
+            token,
+        ),
+    );
+}
+
+/// The update poller and the poll-watch task of the gateway (plan todo 33).
+#[inline]
+fn spawn_poller(
+    core: &Core,
+    telegram: &Telegram,
+    status: Arc<DeviceStatus>,
+    supervisor: &mut Supervisor,
+) {
+    let (polled_tx, polled_rx) = watch::channel(0_u64);
+    let poller_token = supervisor.token(Stage::Intake);
+    let poller_store = Arc::clone(&core.store);
+    let poller_shared = Arc::clone(&core.shared);
+    let poller_status: Arc<dyn LineStatus> = status;
+    let poller_clock = Arc::clone(&core.clock);
+    let poller_bot = Arc::clone(&telegram.bot);
+    let poller_messenger = Arc::clone(&telegram.messenger);
+    let poller_chat_members = telegram.chat_members.clone();
+    supervisor.spawn("poller", Stage::Intake, async move {
+        UpdateIngest::new(
+            poller_store,
+            poller_shared,
+            poller_status,
+            TimeSource::new(poller_clock),
+        )
+        .run(
+            poller_bot,
+            poller_messenger,
+            IngestLinks::new(poller_chat_members, polled_tx),
+            poller_token,
+        )
+        .await;
+        Ok::<(), Infallible>(())
+    });
+    let poll_watch_token = supervisor.token(Stage::Rest);
+    let poll_watch_health = Arc::clone(&core.health);
+    supervisor.spawn("polled", Stage::Rest, async move {
+        let mut watch_rx = polled_rx;
+        loop {
+            tokio::select! {
+                biased;
+                () = poll_watch_token.cancelled() => {
+                    let _drained = watch_rx.changed().await;
+                    break;
+                }
+                changed = watch_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    poll_watch_health.polled();
+                }
+            }
+        }
+        Ok::<(), Infallible>(())
+    });
 }
 
 /// Runs the daemon: opens the store, serves the health endpoints, reacts to
@@ -409,6 +582,7 @@ pub async fn run_daemon(
     let core = Arc::new(Core {
         config: Arc::clone(&shared_config),
         shared: Arc::clone(&shared),
+        secrets,
         clock: Arc::clone(&clock),
         metrics: Arc::clone(&metrics),
         health: Arc::clone(&health),
@@ -452,14 +626,18 @@ pub async fn run_daemon(
     let started = tokio::select! {
         biased;
         () = root.cancelled() => None,
-        result = start_telegram(&core, &secrets, &mut supervisor) => Some(result),
+        result = start_telegram(&core, &core.secrets, &mut supervisor) => Some(result),
     };
     let (telegram, failure) = match started {
         None => (None, None),
         Some(Ok(side)) => (Some(side), None),
         Some(Err(error)) => (None, Some(error)),
     };
-    if failure.is_some() {
+    let gateway_failure = telegram.as_ref().map_or_else(
+        || None,
+        |side| start_gateway(&core, side, &mut supervisor).err(),
+    );
+    if failure.is_some() || gateway_failure.is_some() {
         root.cancel();
     } else if let Some(sender) = ready {
         let _sent = sender.send(local_addr);
@@ -478,7 +656,7 @@ pub async fn run_daemon(
     }
     drop(telegram);
     close_store(core.handle.clone(), store).await;
-    failure.map_or(result, Err)
+    failure.or(gateway_failure).map_or(result, Err)
 }
 
 /// Sends the store shutdown command and drops the store on a blocking
