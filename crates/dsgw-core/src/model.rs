@@ -138,7 +138,7 @@ pub struct Conversation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct InboundRender {
-    /// The rendered text (plain, no `parse_mode`).
+    /// The rendered text (plain, no parse mode).
     pub text: SmsText,
     /// The forum topic name (`<full number or sender>`, at most 128 chars).
     pub topic_name: String,
