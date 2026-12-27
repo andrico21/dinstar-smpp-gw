@@ -98,6 +98,34 @@ fn forum_config(chat: i64, extras: Vec<crate::config::TgUserId>) -> crate::confi
     config
 }
 
+/// Builds a config whose only destination is the forum `chat` of the
+/// shared-chat test: `user` owns it, the chat is shared and every user of
+/// the chat is an allowed extra member.
+fn shared_forum_config(chat: i64, user: crate::config::TgUserId) -> crate::config::ValidConfig {
+    let mut config = base_valid();
+    config.destinations = vec![
+        Destination {
+            user: owner_id(),
+            line: line_id(),
+            chat_id: chat,
+            mode: ChatMode::Forum,
+            default_for_chat: true,
+            allow_shared_chat: true,
+            allowed_extra_member_ids: vec![user],
+        },
+        Destination {
+            user,
+            line: line_id(),
+            chat_id: chat,
+            mode: ChatMode::Forum,
+            default_for_chat: false,
+            allow_shared_chat: true,
+            allowed_extra_member_ids: vec![user],
+        },
+    ];
+    config
+}
+
 /// Builds a config whose destinations are the two forum chats.
 fn two_forum_config() -> crate::config::ValidConfig {
     let mut config = base_valid();
@@ -527,6 +555,138 @@ async fn guard_ten_checks_post_one_notice() -> Result<(), Box<dyn Error>> {
         started_guard.check_all().await;
     }
     assert_eq!(notice_count(&messenger), 1, "one notice for ten checks");
+    Ok(())
+}
+
+/// Pins the per-line gauge: two forum destinations on one line, one
+/// violated at the start: the gauge is 1 while any destination of the line
+/// is paused; after the violation is fixed and `check_all` runs, it is 0.
+#[tokio::test]
+async fn guard_gauge_is_one_while_any_destination_of_the_line_is_paused()
+-> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    tg.api.forum_fixture(FORUM2, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM2, 2);
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        two_forum_config(),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert!(
+        paused_gauge(&metrics, LINE_ID).ends_with(" 1"),
+        "the gauge must be 1: {}",
+        paused_gauge(&metrics, LINE_ID)
+    );
+    tg.api.set_member_count(FORUM, 2);
+    started_guard.check_all().await;
+    assert!(
+        paused_gauge(&metrics, LINE_ID).ends_with(" 0"),
+        "the gauge must be 0: {}",
+        paused_gauge(&metrics, LINE_ID)
+    );
+    Ok(())
+}
+
+/// Pins the second notice: a forum chat violated at the start posts one
+/// notice; after the chat is good again and violated once more, the next
+/// `check_all` posts a second notice.
+#[tokio::test]
+async fn guard_second_incident_posts_a_second_notice() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        forum_config(FORUM, Vec::new()),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    assert_eq!(notice_count(&messenger), 1, "the start posts one notice");
+    tg.api.set_member_count(FORUM, 2);
+    started_guard.check_all().await;
+    assert_eq!(
+        notice_count(&messenger),
+        1,
+        "the good check posts no notice"
+    );
+    tg.api.set_member_count(FORUM, 3);
+    started_guard.check_all().await;
+    assert_eq!(
+        notice_count(&messenger),
+        2,
+        "the second incident posts a second notice"
+    );
+    assert!(
+        started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the destination must be paused"
+    );
+    Ok(())
+}
+
+/// Pins the shared chat: two destinations of one chat, one owned by the
+/// second user; when the second user leaves, only the key of the second
+/// user is paused (the first user's key stays running).
+#[tokio::test]
+async fn guard_shared_chat_checks_every_owner() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
+    tg.api.set_member_count(FORUM, 3);
+    let second = 444_444_444_i64
+        .to_string()
+        .parse::<crate::config::TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let paused = PausedDestinations::new();
+    let messenger = Arc::new(FakeMessenger::new());
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let guard = guard_with(
+        &tg,
+        shared_forum_config(FORUM, second),
+        paused.clone(),
+        Arc::clone(&messenger),
+        Arc::clone(&metrics),
+    )
+    .await;
+    let Ok(started_guard) = guard else {
+        panic!("the start must succeed");
+    };
+    tg.api.set_member(
+        FORUM,
+        444_444_444,
+        json!({ "status": "left", "user": { "id": 444_444_444, "first_name": "user" } }),
+    );
+    started_guard.check_all().await;
+    let second_key = DestinationKey {
+        user: second,
+        line: line_id(),
+        chat_id: FORUM,
+    };
+    assert!(
+        started_guard.paused_keys().contains(&second_key),
+        "the key of the second user must be paused"
+    );
+    assert!(
+        !started_guard.paused_keys().contains(&forum_key(FORUM)),
+        "the key of the first user must stay running"
+    );
     Ok(())
 }
 

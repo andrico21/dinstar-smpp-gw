@@ -20,7 +20,7 @@ use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    config::ValidConfig,
+    config::{LineId, ValidConfig},
     messenger::Messenger,
     model::{ChatMode, Destination, DestinationKey},
     paused::PausedDestinations,
@@ -141,8 +141,8 @@ struct ChatFacts {
     chat: Result<Chat, Fail>,
     /// The `getChatMember(bot)` answer.
     bot_member: Result<ChatMember, Fail>,
-    /// The `getChatMember(owner)` answer.
-    owner_member: Result<ChatMember, Fail>,
+    /// The `getChatMember(user)` answers, keyed by user id.
+    members: HashMap<i64, Result<ChatMember, Fail>>,
     /// The `getChatMemberCount` answer.
     count: Result<u32, Fail>,
 }
@@ -220,13 +220,13 @@ impl Guard {
     /// The named error of the first fatal destination violation.
     async fn start_check(&self) -> Result<(), GuardError> {
         let config = self.config.load();
-        let facts = self.read_facts(&config).await;
+        let facts = self.read_facts(&config, None).await;
         for destination in &config.destinations {
             let key = destination.key();
             let verdict = judge(facts.get(&destination.chat_id), destination);
             match verdict {
                 Verdict::Good => {
-                    self.metrics.set_destination_paused(key.line.as_str(), 0);
+                    self.update_gauge(&key.line);
                 }
                 Verdict::Violation(problem) => {
                     let error = guard_error(problem, destination.chat_id);
@@ -285,25 +285,10 @@ impl Guard {
             }
             self.kick(chat_id, user_id).await;
         }
-        let facts = self.read_facts(&config).await;
+        let facts = self.read_facts(&config, None).await;
         for destination in &config.destinations {
-            let key = destination.key();
             let verdict = self.verdict_of(&facts, destination);
-            let was_paused = self.paused.is_paused(&key);
-            match verdict {
-                Verdict::Good => {
-                    if was_paused {
-                        self.resume(&key);
-                    }
-                }
-                Verdict::Violation(problem) => {
-                    if !was_paused {
-                        let error = guard_error(problem, destination.chat_id);
-                        self.pause(&key, destination, &error);
-                    }
-                }
-                Verdict::Unsure => {}
-            }
+            self.apply(destination, verdict);
         }
         // A destination the config does not have any more is resumed and
         // forgotten.
@@ -313,27 +298,34 @@ impl Guard {
                 .iter()
                 .any(|destination| destination.key() == key);
             if !still_configured {
-                self.paused.resume(&key);
-                let _removed: bool = self
-                    .notified
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&key.chat_id);
+                self.resume(&key);
             }
         }
     }
 
-    /// Reads the facts of every chat once (the owner user is the user of
-    /// the first destination of the chat; §R6.2 keeps one user per chat).
-    async fn read_facts(&self, config: &ValidConfig) -> HashMap<i64, ChatFacts> {
+    /// Reads the facts of every chat once; with `only` only that chat is
+    /// read. Every user of a chat is checked (§R6.2 shared chats).
+    async fn read_facts(&self, config: &ValidConfig, only: Option<i64>) -> HashMap<i64, ChatFacts> {
         let mut facts: HashMap<i64, ChatFacts> = HashMap::new();
         for destination in &config.destinations {
             let chat_id = destination.chat_id;
+            if only.is_some_and(|only_chat| only_chat != chat_id) {
+                continue;
+            }
             if facts.contains_key(&chat_id) {
                 continue;
             }
-            let owner = destination.user.get();
-            let read = read_chat_facts(&self.bot, chat_id, self.bot_id, owner).await;
+            let mut members: Vec<i64> = Vec::new();
+            for other in &config.destinations {
+                if other.chat_id != chat_id {
+                    continue;
+                }
+                let user = other.user.get();
+                if !members.contains(&user) {
+                    members.push(user);
+                }
+            }
+            let read = read_chat_facts(&self.bot, chat_id, self.bot_id, &members).await;
             let _inserted: Option<ChatFacts> = facts.insert(chat_id, read);
         }
         facts
@@ -342,7 +334,21 @@ impl Guard {
     /// Pauses one destination: the registry, the gauge, the ERROR log and
     /// one paused notice per forum chat.
     fn pause(&self, key: &DestinationKey, destination: &Destination, error: &GuardError) {
-        self.pause_state(key, destination, Some(error));
+        self.paused.pause(key.clone());
+        self.update_gauge(&key.line);
+        tracing::error!(
+            line = key.line.as_str(),
+            chat = destination.chat_id,
+            reason = %error,
+            "destination paused"
+        );
+        let first_notice = {
+            let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+            notified.insert(destination.chat_id)
+        };
+        if destination.mode == ChatMode::Forum && first_notice {
+            self.messenger.notify_paused(destination.clone());
+        }
     }
 
     /// Pauses one destination silently: the registry, the gauge and the
@@ -350,7 +356,7 @@ impl Guard {
     /// before a kick; a later [`Guard::pause`] still posts the notice).
     fn pause_silent(&self, key: &DestinationKey, destination: &Destination) {
         self.paused.pause(key.clone());
-        self.metrics.set_destination_paused(key.line.as_str(), 1);
+        self.update_gauge(&key.line);
         tracing::error!(
             line = key.line.as_str(),
             chat = destination.chat_id,
@@ -358,48 +364,64 @@ impl Guard {
         );
     }
 
-    /// The pause state of one destination: the registry, the gauge and the
-    /// ERROR log; the notice only when `error` is `Some`.
-    fn pause_state(
-        &self,
-        key: &DestinationKey,
-        destination: &Destination,
-        error: Option<&GuardError>,
-    ) {
-        self.paused.pause(key.clone());
-        self.metrics.set_destination_paused(key.line.as_str(), 1);
-        if let Some(reason) = error {
-            tracing::error!(
-                line = key.line.as_str(),
-                chat = destination.chat_id,
-                reason = %reason,
-                "destination paused"
-            );
-        } else {
-            tracing::error!(
-                line = key.line.as_str(),
-                chat = destination.chat_id,
-                "destination paused"
-            );
-        }
-        let first_notice = {
-            let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
-            notified.insert(destination.chat_id)
-        };
-        if destination.mode == ChatMode::Forum && first_notice && error.is_some() {
-            self.messenger.notify_paused(destination.clone());
-        }
-    }
-
-    /// Resumes one destination: the registry, the gauge and the INFO log.
+    /// Resumes one destination: the registry, the gauge and the INFO log;
+    /// when no paused key of the chat is left, the chat leaves `notified`.
     fn resume(&self, key: &DestinationKey) {
         self.paused.resume(key);
-        self.metrics.set_destination_paused(key.line.as_str(), 0);
+        {
+            let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
+            let still_paused = self
+                .paused
+                .paused_keys()
+                .iter()
+                .any(|paused| paused.chat_id == key.chat_id);
+            if !still_paused {
+                let _removed: bool = notified.remove(&key.chat_id);
+            }
+        }
+        self.update_gauge(&key.line);
         tracing::info!(
             line = key.line.as_str(),
             chat = key.chat_id,
             "destination resumed"
         );
+    }
+
+    /// The gauge of `line`: 1 while any paused key has this line, else 0.
+    fn update_gauge(&self, line: &LineId) {
+        let paused = self
+            .paused
+            .paused_keys()
+            .iter()
+            .any(|key| key.line == *line);
+        let value = i64::from(paused);
+        self.metrics.set_destination_paused(line.as_str(), value);
+    }
+
+    /// Applies one verdict to one destination: a good destination that was
+    /// paused is resumed, a violated destination is paused when it runs or
+    /// when its chat has no notice yet, an unclear answer changes nothing.
+    fn apply(&self, destination: &Destination, verdict: Verdict) {
+        let key = destination.key();
+        match verdict {
+            Verdict::Good => {
+                if self.paused.is_paused(&key) {
+                    self.resume(&key);
+                }
+            }
+            Verdict::Violation(problem) => {
+                let notified = self
+                    .notified
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&destination.chat_id);
+                if !self.paused.is_paused(&key) || !notified {
+                    let error = guard_error(problem, destination.chat_id);
+                    self.pause(&key, destination, &error);
+                }
+            }
+            Verdict::Unsure => {}
+        }
     }
 
     /// The paused destination keys.
@@ -492,26 +514,14 @@ impl Guard {
     /// one notice, an unclear answer changes nothing.
     async fn check_chat(&self, chat_id: i64) {
         let config = self.config.load();
-        let facts = self.read_facts(&config).await;
+        let facts = self.read_facts(&config, Some(chat_id)).await;
         for destination in config
             .destinations
             .iter()
             .filter(|destination| destination.chat_id == chat_id)
         {
-            let key = destination.key();
             let verdict = self.verdict_of(&facts, destination);
-            match verdict {
-                Verdict::Good => {
-                    if self.paused.is_paused(&key) {
-                        self.resume(&key);
-                    }
-                }
-                Verdict::Violation(problem) => {
-                    let error = guard_error(problem, destination.chat_id);
-                    self.pause(&key, destination, &error);
-                }
-                Verdict::Unsure => {}
-            }
+            self.apply(destination, verdict);
         }
     }
 
@@ -643,8 +653,9 @@ const fn classify_fail(error: &TelegramError) -> Fail {
     }
 }
 
-/// Reads the facts of one chat (the three member reads and the count).
-async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, owner: i64) -> ChatFacts {
+/// Reads the facts of one chat (the member reads of the bot and of every
+/// owner user, and the count).
+async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, members: &[i64]) -> ChatFacts {
     let chat = bot
         .get_chat(&GetChat::new(chat_id))
         .await
@@ -653,10 +664,14 @@ async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, owner: i64)
         .get_chat_member(&GetChatMember::new(chat_id, bot_id))
         .await
         .map_err(|error| classify_fail(&error));
-    let owner_member = bot
-        .get_chat_member(&GetChatMember::new(chat_id, owner))
-        .await
-        .map_err(|error| classify_fail(&error));
+    let mut member_reads: HashMap<i64, Result<ChatMember, Fail>> = HashMap::new();
+    for user in members {
+        let read = bot
+            .get_chat_member(&GetChatMember::new(chat_id, *user))
+            .await
+            .map_err(|error| classify_fail(&error));
+        let _inserted: Option<Result<ChatMember, Fail>> = member_reads.insert(*user, read);
+    }
     let count = bot
         .get_chat_member_count(&GetChatMemberCount::new(chat_id))
         .await
@@ -664,7 +679,7 @@ async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, owner: i64)
     ChatFacts {
         chat,
         bot_member,
-        owner_member,
+        members: member_reads,
         count,
     }
 }
@@ -725,16 +740,17 @@ fn judge_forum(facts: &ChatFacts, destination: &Destination) -> Verdict {
         }
         Err(Fail::Unsure) => return Verdict::Unsure,
     }
-    match &facts.owner_member {
-        Ok(member) => {
+    let owner = destination.user.get();
+    match facts.members.get(&owner) {
+        Some(Ok(member)) => {
             if !member.is_in_chat() {
                 return Verdict::Violation(Problem::OwnerNotInChat);
             }
         }
-        Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound) => {
+        Some(Err(Fail::Forbidden | Fail::BotBlocked | Fail::NotFound)) => {
             return Verdict::Violation(Problem::ChatUnreachable);
         }
-        Err(Fail::Unsure) => return Verdict::Unsure,
+        Some(Err(Fail::Unsure)) | None => return Verdict::Unsure,
     }
     Verdict::Good
 }
