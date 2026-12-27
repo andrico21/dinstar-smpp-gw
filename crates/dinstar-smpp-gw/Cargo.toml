@@ -262,6 +262,7 @@ dsgw-telegram = { version = "0.1.0", path = "../dsgw-telegram" }
 dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+jiff = { workspace = true }
 rustls = { workspace = true }
 secrecy = { version = "0.10.3" }
 serde = { version = "1.0.230", features = ["derive", "std"] }

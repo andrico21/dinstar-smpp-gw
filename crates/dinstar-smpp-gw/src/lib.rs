@@ -23,6 +23,7 @@ extern crate alloc;
 mod check_config;
 mod cli;
 mod config_load;
+mod device;
 mod env;
 mod export;
 mod health;
@@ -37,6 +38,7 @@ mod startup;
 mod version;
 mod warnings;
 
+pub use device::{Device, DeviceError, DeviceStatus, start_device};
 pub use env::{
     Env, FakeHarden, Harden, HardenDrop, HardenError, HardenLandlock, RealEnv, RealHarden, TestEnv,
 };

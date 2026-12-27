@@ -138,6 +138,13 @@ impl HealthState {
         *guard = session;
     }
 
+    /// The current SMPP session state label.
+    #[must_use]
+    #[inline]
+    pub fn session(&self) -> &'static str {
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// True when the beat is younger than [`BEAT_WINDOW`].
     #[must_use]
     #[inline]
@@ -195,16 +202,13 @@ async fn healthz(State(state): State<Arc<HealthState>>) -> (StatusCode, &'static
 /// GET `/readyz`: 200 `{"status":"ready","smpp":"<session>"}` when the store
 /// is open and a poll is fresh, 503 `{"status":"not-ready",...}` otherwise.
 async fn readyz(State(state): State<Arc<HealthState>>) -> (StatusCode, String) {
-    let session = {
-        let guard = state.session.lock().unwrap_or_else(PoisonError::into_inner);
-        (*guard).to_owned()
-    };
+    let session = state.session();
     if state.ready(Instant::now()) {
-        (StatusCode::OK, ready_body("ready", &session))
+        (StatusCode::OK, ready_body("ready", session))
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            ready_body("not-ready", &session),
+            ready_body("not-ready", session),
         )
     }
 }
