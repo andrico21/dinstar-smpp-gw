@@ -9,5 +9,5 @@ mod messenger;
 
 #[cfg(test)]
 pub(crate) use ingest::Waits;
-pub use ingest::{CallbackAnswer, LineStatus, Processed, UpdateIngest};
+pub use ingest::{CallbackAnswer, IngestLinks, LineStatus, Processed, UpdateIngest};
 pub use messenger::{OutboxSender, TelegramMessenger, deliver_error};

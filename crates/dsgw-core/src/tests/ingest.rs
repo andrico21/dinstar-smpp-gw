@@ -21,7 +21,10 @@ use dsgw_telegram::{CallbackQuery, Chat, Clock, Message, SendMessage, Update, Us
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::time::timeout;
+use tokio::{
+    sync::{mpsc, watch},
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -35,7 +38,7 @@ use crate::{
     inbound::StorePort,
     messenger::RetryButton,
     model::{ChatMode, Destination, TelegramUser, TransportState},
-    telegram_ui::{LineStatus, UpdateIngest, Waits},
+    telegram_ui::{IngestLinks, LineStatus, UpdateIngest, Waits},
     transport::Shared,
 };
 
@@ -49,7 +52,15 @@ pub(super) fn test_waits() -> Waits {
         conflict: Duration::from_millis(20),
         error_first: Duration::from_millis(20),
         error_max: Duration::from_millis(20),
+        poll: Duration::from_millis(10),
     }
+}
+
+/// Builds the ingest links (the membership channel and the poll counter).
+pub(super) fn test_links() -> (IngestLinks, watch::Receiver<u64>) {
+    let (chat_members_tx, _chat_members_rx) = mpsc::unbounded_channel();
+    let (polled_tx, polled_rx) = watch::channel(0_u64);
+    (IngestLinks::new(chat_members_tx, polled_tx), polled_rx)
 }
 
 /// Builds an ingester over `port` with the fixture config and status.
@@ -254,6 +265,7 @@ async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
     let scripted_handle = tg.fixture.handle.clone();
     let ingester = ingest_on(Arc::clone(&port), &tg.fixture);
     let (messenger, sender) = tg.messenger_on(Arc::clone(&port));
+    let (links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
     let task_cancel = cancel.clone();
@@ -262,7 +274,7 @@ async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
             .run_with(
                 Arc::clone(&tg.bot),
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                links,
                 task_cancel,
                 test_waits(),
             )
@@ -317,6 +329,7 @@ async fn ingest_poll_processes_updates_then_the_outbox_sends() -> Result<(), Box
     let (messenger, sender) = tg.messenger();
     drop(sender);
     let bot = Arc::clone(&tg.bot);
+    let (ingest_links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let ingester_task = tokio::spawn(async move {
@@ -324,7 +337,7 @@ async fn ingest_poll_processes_updates_then_the_outbox_sends() -> Result<(), Box
             .run_with(
                 bot,
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                ingest_links,
                 task_cancel,
                 test_waits(),
             )
@@ -393,6 +406,7 @@ async fn ingest_poll_batch_second_update_fails_once() -> Result<(), Box<dyn Erro
     let scripted_handle = tg.fixture.handle.clone();
     let ingester = ingest_on(Arc::clone(&port), &tg.fixture);
     let (messenger, sender) = tg.messenger_on(Arc::clone(&port));
+    let (links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
     let task_cancel = cancel.clone();
@@ -401,7 +415,7 @@ async fn ingest_poll_batch_second_update_fails_once() -> Result<(), Box<dyn Erro
             .run_with(
                 Arc::clone(&tg.bot),
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                links,
                 task_cancel,
                 test_waits(),
             )
@@ -455,6 +469,7 @@ async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Erro
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
     let (messenger, sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
     tg.api
@@ -465,13 +480,14 @@ async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Erro
             .run_with(
                 Arc::clone(&tg.bot),
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                links,
                 task_cancel,
                 Waits {
                     store: Duration::from_millis(20),
                     conflict: Duration::from_secs(600),
                     error_first: Duration::from_millis(20),
                     error_max: Duration::from_millis(20),
+                    poll: Duration::from_millis(10),
                 },
             )
             .await;
@@ -500,6 +516,7 @@ async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> 
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
     let (messenger, sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
     tg.api.script_sequence(
@@ -523,7 +540,7 @@ async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> 
             .run_with(
                 Arc::clone(&tg.bot),
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                links,
                 task_cancel,
                 test_waits(),
             )
@@ -596,6 +613,7 @@ async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> 
         tg.fixture.time_source(),
     );
     let (messenger, sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
     let cancel = CancellationToken::new();
     let outbox = run_outbox(sender, cancel.clone());
     let task_cancel = cancel.clone();
@@ -604,7 +622,7 @@ async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> 
             .run_with(
                 Arc::clone(&tg.bot),
                 Arc::new(messenger),
-                Duration::from_millis(10),
+                links,
                 task_cancel,
                 test_waits(),
             )

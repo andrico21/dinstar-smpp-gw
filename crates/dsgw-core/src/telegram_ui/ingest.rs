@@ -16,11 +16,14 @@ use dsgw_store::{
     StoreError, TgOutboxRecord,
 };
 use dsgw_telegram::{
-    AnswerCallbackQuery, BotClient, BotCommand, CallbackQuery, EditMessageReplyMarkup,
-    InlineKeyboardMarkup, Message, SetMyCommands, TelegramError, Update,
+    AnswerCallbackQuery, BotClient, BotCommand, CallbackQuery, ChatMemberUpdated,
+    EditMessageReplyMarkup, InlineKeyboardMarkup, Message, SetMyCommands, TelegramError, Update,
 };
 use jiff::Timestamp;
-use tokio::time::sleep;
+use tokio::{
+    sync::{mpsc, watch},
+    time::sleep,
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -37,6 +40,15 @@ use crate::{
 
 /// The outbox row schema version.
 const TG_OUTBOX_SCHEMA: u16 = 1;
+
+/// The per-batch context of [`UpdateIngest::process_batch`]: the bot
+/// client and the messenger of the polling loop.
+struct BatchContext<'ctx> {
+    /// The Bot API client.
+    bot: &'ctx BotClient,
+    /// The Telegram messenger.
+    messenger: &'ctx TelegramMessenger,
+}
 
 /// The `/help` and `/start` usage text (plan §R6.6).
 const USAGE: &str = "/sms <number> <text> - send an SMS\n\
@@ -175,6 +187,37 @@ pub(crate) struct Waits {
     pub error_first: Duration,
     /// The maximum error wait.
     pub error_max: Duration,
+    /// The `getUpdates` long-poll timeout.
+    pub poll: Duration,
+}
+
+/// The channels the ingest hands its membership updates over.
+///
+/// `chat_members` carries every `chat_member` and `my_chat_member` update
+/// after its commit; `polled` counts every successful `getUpdates` answer
+/// (the daemon uses it for `/readyz`).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct IngestLinks {
+    /// The membership updates of the guard.
+    pub chat_members: mpsc::UnboundedSender<ChatMemberUpdated>,
+    /// The count of successful `getUpdates` answers.
+    pub polled: watch::Sender<u64>,
+}
+
+impl IngestLinks {
+    /// Builds the links.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        chat_members: mpsc::UnboundedSender<ChatMemberUpdated>,
+        polled: watch::Sender<u64>,
+    ) -> Self {
+        Self {
+            chat_members,
+            polled,
+        }
+    }
 }
 
 /// Ingests Telegram updates (plan todo 31, §R6.4).
@@ -727,19 +770,20 @@ impl UpdateIngest {
         self,
         bot: Arc<BotClient>,
         messenger: Arc<TelegramMessenger>,
-        poll_timeout: Duration,
+        links: IngestLinks,
         cancel: CancellationToken,
     ) {
         self.run_with(
             bot,
             messenger,
-            poll_timeout,
+            links,
             cancel,
             Waits {
                 store: Duration::from_secs(5),
                 conflict: Duration::from_secs(60),
                 error_first: Duration::from_secs(1),
                 error_max: Duration::from_secs(60),
+                poll: Duration::from_secs(50),
             },
         )
         .await;
@@ -750,7 +794,7 @@ impl UpdateIngest {
         self,
         bot: Arc<BotClient>,
         messenger: Arc<TelegramMessenger>,
-        poll_timeout: Duration,
+        links: IngestLinks,
         cancel: CancellationToken,
         waits: Waits,
     ) {
@@ -758,7 +802,7 @@ impl UpdateIngest {
         let Some(mut offset) = self.load_offset(&waits, &cancel).await else {
             return;
         };
-        let timeout_secs = u32::try_from(poll_timeout.as_secs()).unwrap_or(u32::MAX);
+        let timeout_secs = u32::try_from(waits.poll.as_secs()).unwrap_or(u32::MAX);
         let mut error_wait = waits.error_first;
         loop {
             if cancel.is_cancelled() {
@@ -772,6 +816,9 @@ impl UpdateIngest {
             let updates = match polled {
                 Ok(polled_updates) => {
                     error_wait = waits.error_first;
+                    links
+                        .polled
+                        .send_modify(|count| *count = count.saturating_add(1));
                     polled_updates
                 }
                 Err(err) => {
@@ -786,8 +833,12 @@ impl UpdateIngest {
                     continue;
                 }
             };
+            let context = BatchContext {
+                bot: &bot,
+                messenger: &messenger,
+            };
             match self
-                .process_batch(&bot, &messenger, &updates, offset, &cancel, &waits)
+                .process_batch(&context, &links, &updates, offset, &cancel, &waits)
                 .await
             {
                 Some(next) => offset = next,
@@ -824,8 +875,8 @@ impl UpdateIngest {
     /// asked again. Returns `None` when `cancel` fires between two updates.
     async fn process_batch(
         &self,
-        bot: &BotClient,
-        messenger: &TelegramMessenger,
+        context: &BatchContext<'_>,
+        links: &IngestLinks,
         updates: &[Update],
         mut offset: i64,
         cancel: &CancellationToken,
@@ -841,8 +892,11 @@ impl UpdateIngest {
             match self.process(update).await {
                 Ok(processed) => {
                     offset = update.update_id.saturating_add(1);
-                    messenger.outbox_wake();
-                    answer_callback(bot, processed.callback.as_ref()).await;
+                    context.messenger.outbox_wake();
+                    answer_callback(context.bot, processed.callback.as_ref()).await;
+                    if let Some(change) = Self::membership_of(update) {
+                        let _sent = links.chat_members.send(change.clone());
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(%err, "telegram: ingest failed");
@@ -852,6 +906,15 @@ impl UpdateIngest {
             }
         }
         Some(offset)
+    }
+
+    /// The membership change of one update, after its commit: the
+    /// `chat_member` update or the `my_chat_member` update.
+    fn membership_of(update: &Update) -> Option<&ChatMemberUpdated> {
+        update
+            .chat_member
+            .as_ref()
+            .or(update.my_chat_member.as_ref())
     }
 }
 

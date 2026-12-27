@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     OWNER, SECOND, deliver_command, deliver_event, gsm7,
-    ingest::{ingest, rows, test_waits, wait_outbound_rows},
+    ingest::{ingest, rows, test_links, test_waits, wait_outbound_rows},
     line_id,
     telegram::{TgFixture, run_outbox},
     ucs2, wait_rows,
@@ -82,15 +82,10 @@ fn start_parts(
     let task_cancel = cancel.clone();
     let ingester = ingest(&tg.fixture);
     let bot = Arc::clone(&tg.bot);
+    let (links, _polled_rx) = test_links();
     tasks.push(tokio::spawn(async move {
         ingester
-            .run_with(
-                bot,
-                shared,
-                Duration::from_millis(10),
-                task_cancel,
-                test_waits(),
-            )
+            .run_with(bot, shared, links, task_cancel, test_waits())
             .await;
     }));
     (events_tx, cancel, tasks)

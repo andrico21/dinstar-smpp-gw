@@ -5,7 +5,7 @@
 //! handler (plan §R6.8-§R6.9).
 
 use alloc::sync::Arc;
-use core::{error::Error, fmt};
+use core::{error::Error, fmt, time::Duration};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Mutex, PoisonError},
@@ -13,9 +13,11 @@ use std::{
 
 use dsgw_observe::Metrics;
 use dsgw_telegram::{
-    ApiError, BotClient, Chat, ChatMember, GetChat, GetChatMember, GetChatMemberCount,
-    TelegramError,
+    ApiError, BanChatMember, BotClient, Chat, ChatMember, ChatMemberUpdated, GetChat,
+    GetChatMember, GetChatMemberCount, TelegramError, UnbanChatMember,
 };
+use tokio::{sync::mpsc, time::sleep};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::ValidConfig,
@@ -24,6 +26,9 @@ use crate::{
     paused::PausedDestinations,
     transport::Shared,
 };
+
+/// The guard tick interval (§R6.8: every 10 minutes).
+const GUARD_TICK: Duration = Duration::from_secs(600);
 
 /// Why a destination is paused, or why the startup check failed.
 ///
@@ -295,19 +300,51 @@ impl Guard {
     /// Pauses one destination: the registry, the gauge, the ERROR log and
     /// one paused notice per forum chat.
     fn pause(&self, key: &DestinationKey, destination: &Destination, error: &GuardError) {
+        self.pause_state(key, destination, Some(error));
+    }
+
+    /// Pauses one destination silently: the registry, the gauge and the
+    /// ERROR log, but no notice and no `notified` mark (the short pause
+    /// before a kick; a later [`Guard::pause`] still posts the notice).
+    fn pause_silent(&self, key: &DestinationKey, destination: &Destination) {
         self.paused.pause(key.clone());
         self.metrics.set_destination_paused(key.line.as_str(), 1);
         tracing::error!(
             line = key.line.as_str(),
             chat = destination.chat_id,
-            reason = %error,
             "destination paused"
         );
+    }
+
+    /// The pause state of one destination: the registry, the gauge and the
+    /// ERROR log; the notice only when `error` is `Some`.
+    fn pause_state(
+        &self,
+        key: &DestinationKey,
+        destination: &Destination,
+        error: Option<&GuardError>,
+    ) {
+        self.paused.pause(key.clone());
+        self.metrics.set_destination_paused(key.line.as_str(), 1);
+        if let Some(reason) = error {
+            tracing::error!(
+                line = key.line.as_str(),
+                chat = destination.chat_id,
+                reason = %reason,
+                "destination paused"
+            );
+        } else {
+            tracing::error!(
+                line = key.line.as_str(),
+                chat = destination.chat_id,
+                "destination paused"
+            );
+        }
         let first_notice = {
             let mut notified = self.notified.lock().unwrap_or_else(PoisonError::into_inner);
             notified.insert(destination.chat_id)
         };
-        if destination.mode == ChatMode::Forum && first_notice {
+        if destination.mode == ChatMode::Forum && first_notice && error.is_some() {
             self.messenger.notify_paused(destination.clone());
         }
     }
@@ -329,6 +366,146 @@ impl Guard {
     pub fn paused_keys(&self) -> Vec<DestinationKey> {
         self.paused.paused_keys()
     }
+
+    /// Handles one `chat_member` change (plan §R6.8): a stranger in a
+    /// forum destination is paused (silently, so nothing is shown to the
+    /// stranger), banned and unbanned; every chat is checked again
+    /// afterwards.
+    #[inline]
+    pub async fn on_chat_member(&self, change: &ChatMemberUpdated) {
+        let config = self.config.load();
+        let Some(destinations) = destinations_of_chat(&config, change.chat.id) else {
+            return;
+        };
+        let user_id = change.new_chat_member.user.id;
+        let allowed = allowed_ids(self.bot_id, &destinations);
+        if change.new_chat_member.is_in_chat() && !allowed.contains(&user_id) {
+            for destination in &destinations {
+                self.pause_silent(&destination.key(), destination);
+            }
+            let ban = BanChatMember::new(change.chat.id, user_id);
+            if let Err(err) = self.bot.ban_chat_member(&ban).await {
+                tracing::error!(
+                    chat = change.chat.id,
+                    user = user_id,
+                    reason = %err,
+                    "guard: banChatMember failed"
+                );
+            } else {
+                let unban = UnbanChatMember::new(change.chat.id, user_id, true);
+                if let Err(err) = self.bot.unban_chat_member(&unban).await {
+                    tracing::error!(
+                        chat = change.chat.id,
+                        user = user_id,
+                        reason = %err,
+                        "guard: unbanChatMember failed"
+                    );
+                }
+            }
+        }
+        self.check_chat(change.chat.id).await;
+    }
+
+    /// Checks one chat again like [`Guard::check_all`]: a good destination
+    /// that was paused is resumed, a violated destination stays paused with
+    /// one notice, an unclear answer changes nothing.
+    async fn check_chat(&self, chat_id: i64) {
+        let config = self.config.load();
+        let facts = self.read_facts(&config).await;
+        for destination in config
+            .destinations
+            .iter()
+            .filter(|destination| destination.chat_id == chat_id)
+        {
+            let key = destination.key();
+            let verdict = judge(facts.get(&destination.chat_id), destination);
+            match verdict {
+                Verdict::Good => {
+                    if self.paused.is_paused(&key) {
+                        self.resume(&key);
+                    }
+                }
+                Verdict::Violation(problem) => {
+                    let error = guard_error(problem, destination.chat_id);
+                    self.pause(&key, destination, &error);
+                }
+                Verdict::Unsure => {}
+            }
+        }
+    }
+
+    /// Runs the guard loop until `cancel` (plan §R6.8): every membership
+    /// change is handled and every 10 minutes every destination is checked.
+    ///
+    /// # Errors
+    ///
+    /// Never fails; the loop ends with `cancel` or with the membership
+    /// channel.
+    #[inline]
+    pub async fn run(
+        self,
+        changes: mpsc::UnboundedReceiver<ChatMemberUpdated>,
+        cancel: CancellationToken,
+    ) -> Result<(), GuardError> {
+        self.run_with(changes, cancel, GUARD_TICK).await
+    }
+
+    /// The guard loop with an injected tick (plan §R6.8, tests).
+    ///
+    /// # Errors
+    ///
+    /// Never fails; the loop ends with `cancel` or with the membership
+    /// channel.
+    async fn run_with(
+        self,
+        mut changes: mpsc::UnboundedReceiver<ChatMemberUpdated>,
+        cancel: CancellationToken,
+        tick: Duration,
+    ) -> Result<(), GuardError> {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break Ok(()),
+                change = changes.recv() => {
+                    match change {
+                        Some(received) => self.on_chat_member(&received).await,
+                        // The channel is closed: the arm is disabled and
+                        // the loop must not spin.
+                        None => break Ok(()),
+                    }
+                }
+                () = sleep(tick) => self.check_all().await,
+            }
+        }
+    }
+}
+
+/// The destinations of `chat_id`, in config order.
+fn destinations_of_chat(config: &ValidConfig, chat_id: i64) -> Option<Vec<&Destination>> {
+    let destinations = config
+        .destinations
+        .iter()
+        .filter(|destination| destination.chat_id == chat_id)
+        .collect::<Vec<_>>();
+    if destinations.is_empty() {
+        None
+    } else {
+        Some(destinations)
+    }
+}
+
+/// The allowed user ids of `destinations`: their owner users, the bot and
+/// all `allowed_extra_member_ids`.
+fn allowed_ids(bot_id: i64, destinations: &[&Destination]) -> HashSet<i64> {
+    let mut allowed = HashSet::new();
+    let _bot: bool = allowed.insert(bot_id);
+    for destination in destinations {
+        let _owner: bool = allowed.insert(destination.user.get());
+        for extra in &destination.allowed_extra_member_ids {
+            let _extra: bool = allowed.insert(extra.get());
+        }
+    }
+    allowed
 }
 
 /// Maps a [`Problem`] to its [`GuardError`].
