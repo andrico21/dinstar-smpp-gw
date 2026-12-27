@@ -6400,7 +6400,7 @@ async fn two_lines_do_not_share_a_topic() {
         id: work_line.clone(),
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
-        msisdn: Some("79997654321".to_owned()),
+        msisdn: Some("+79997654321".to_owned()),
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: owner_id(),
         send_enabled: true,
@@ -6417,7 +6417,7 @@ async fn two_lines_do_not_share_a_topic() {
         allowed_extra_member_ids: Vec::new(),
     });
     fixture.config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
-    fixture.config.lines[0].msisdn = Some("79991234567".to_owned());
+    fixture.config.lines[0].msisdn = Some("+79991234567".to_owned());
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
@@ -8115,7 +8115,7 @@ async fn pipeline_unknown_line_quarantines() {
     // A config with two lines and `only-line` resolution: ambiguous.
     let mut config = fixture.config.clone();
     config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
-    config.lines[0].msisdn = Some("79991234567".to_owned());
+    config.lines[0].msisdn = Some("+79991234567".to_owned());
     let line_config: Arc<ValidConfig> = Arc::new(config);
     let store = fixture.port();
     let messenger = Arc::clone(&fixture.messenger);
@@ -8230,7 +8230,7 @@ async fn pipeline_isolation_two_lines() {
         id: work_line.clone(),
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
-        msisdn: Some("79997654321".to_owned()),
+        msisdn: Some("+79997654321".to_owned()),
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: second_id,
         send_enabled: true,
@@ -8257,7 +8257,7 @@ async fn pipeline_isolation_two_lines() {
     });
     // `destination-addr` resolution: each line's MSISDN routes its SMS.
     fixture.config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
-    fixture.config.lines[0].msisdn = Some("79991234567".to_owned());
+    fixture.config.lines[0].msisdn = Some("+79991234567".to_owned());
     let (events_tx, events_rx) = mpsc::channel(16);
     let cancel = CancellationToken::new();
     let pipeline = fixture.pipeline(events_rx, cancel.clone());
@@ -10003,7 +10003,7 @@ fn pipeline_resolve_line_methods() {
     );
     // destination-addr.
     config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
-    config.lines[0].msisdn = Some("79991234567".to_owned());
+    config.lines[0].msisdn = Some("+79991234567".to_owned());
     assert_eq!(
         resolve_line(
             &config,
@@ -10068,6 +10068,37 @@ fn pipeline_resolve_line_methods() {
         Some(line_id()),
         "tlv resolves the line from the vendor TLV"
     );
+}
+
+/// `resolve_line` with `destination-addr` ignores only the leading plus
+/// sign on both sides; everything else must be equal (todo 48).
+#[test]
+fn resolve_line_ignores_only_the_plus_sign() {
+    let mut config = base_valid();
+    config.gateway.inbound_line_resolution = InboundLineResolution::DestinationAddr;
+    config.lines[0].msisdn = Some("+79991234567".to_owned());
+    let resolve = |destination: &[u8]| {
+        resolve_line(
+            &config,
+            deliver_command(
+                1_u32,
+                b"56982337484",
+                destination,
+                0_u8,
+                0_u8,
+                &gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")),
+        )
+    };
+    assert_eq!(resolve(b"79991234567"), Some(line_id()));
+    assert_eq!(resolve(b"+79991234567"), Some(line_id()));
+    assert_eq!(resolve(b"89991234567"), None);
+    assert_eq!(resolve(b"9991234567"), None);
+    assert_eq!(resolve(b""), None);
 }
 
 /// `backoff_duration` is 2s..10min (§R7.3).

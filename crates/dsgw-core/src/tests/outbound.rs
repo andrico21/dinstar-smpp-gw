@@ -897,7 +897,7 @@ async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::e
         id: work_line.clone(),
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
-        msisdn: Some("79997654321".to_owned()),
+        msisdn: Some("+79997654321".to_owned()),
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: second_id,
         send_enabled: true,

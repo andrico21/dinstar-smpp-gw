@@ -345,6 +345,9 @@ fn line_id_or_empty(line: Option<&LineId>) -> &str {
 /// Resolves the line an inbound PDU arrived on (decision 0001):
 /// `only-line` when exactly one line is configured, `destination-addr`
 /// matches `line.msisdn`, `tlv` matches the configured vendor TLV tag.
+///
+/// For `destination-addr` a leading plus sign is ignored on both sides,
+/// everything else must be equal.
 #[must_use]
 #[inline]
 pub fn resolve_line(config: &ValidConfig, pdu: &DeliverSm) -> Option<LineId> {
@@ -357,15 +360,18 @@ pub fn resolve_line(config: &ValidConfig, pdu: &DeliverSm) -> Option<LineId> {
                 None
             }
         }
-        InboundLineResolution::DestinationAddr => config
-            .lines
-            .iter()
-            .find(|line| {
-                line.msisdn
-                    .as_deref()
-                    .is_some_and(|msisdn| msisdn == destination)
-            })
-            .map(|line| line.id.clone()),
+        InboundLineResolution::DestinationAddr => {
+            let number = destination.strip_prefix('+').unwrap_or(&destination);
+            config
+                .lines
+                .iter()
+                .find(|line| {
+                    line.msisdn
+                        .as_deref()
+                        .is_some_and(|msisdn| msisdn.strip_prefix('+').unwrap_or(msisdn) == number)
+                })
+                .map(|line| line.id.clone())
+        }
         InboundLineResolution::Tlv => {
             let tag = config.gateway.inbound_line_tlv?;
             pdu.tlvs
