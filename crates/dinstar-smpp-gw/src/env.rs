@@ -15,7 +15,7 @@ use std::{
 };
 
 use dsgw_harden::{
-    LandlockError, LandlockMode as HardenLandlockMode, LandlockPlan, PrivilegeError,
+    LandlockError, LandlockMode as HardenLandlockMode, LandlockPlan, LandlockRule, PrivilegeError,
 };
 
 /// Why a hardening step refused to proceed.
@@ -315,6 +315,8 @@ pub struct FakeHarden {
     pub bounding_cleared: bool,
     /// The ABI reported by [`FakeHarden::apply_landlock`].
     pub landlock_abi: u32,
+    /// The rules of the last plan passed to [`FakeHarden::apply_landlock`].
+    pub last_plan_rules: Mutex<Vec<LandlockRule>>,
 }
 
 impl FakeHarden {
@@ -327,6 +329,7 @@ impl FakeHarden {
             drop_uid: 1_000_u32,
             bounding_cleared: false,
             landlock_abi: 7_u32,
+            last_plan_rules: Mutex::new(Vec::new()),
         }
     }
 
@@ -385,10 +388,14 @@ impl Harden for FakeHarden {
     #[inline]
     fn apply_landlock(
         &self,
-        _plan: &LandlockPlan,
+        plan: &LandlockPlan,
         _mode: HardenLandlockMode,
     ) -> Result<HardenLandlock, HardenError> {
         self.record("apply_landlock");
+        *self
+            .last_plan_rules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = plan.rules();
         Ok(HardenLandlock {
             abi: self.landlock_abi,
             enforced: true,

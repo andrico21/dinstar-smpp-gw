@@ -37,6 +37,6 @@ mod warnings;
 pub use env::{
     Env, FakeHarden, Harden, HardenDrop, HardenError, HardenLandlock, RealEnv, RealHarden, TestEnv,
 };
-pub use secrets::Secrets;
+pub use secrets::{SecretReadError, Secrets};
 pub use startup::cli_main;
 pub use warnings::StartupWarning;

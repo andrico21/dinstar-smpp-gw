@@ -19,7 +19,6 @@
 //! Errors before step 8 are written to stderr via [`std::io::Write`], one
 //! line, and the process returns an [`ExitCode`].
 
-use core::iter;
 use std::{
     ffi::OsString,
     fs,
@@ -28,6 +27,7 @@ use std::{
     process::ExitCode,
 };
 
+use dsgw_core::{RootsMode, ValidConfig};
 use dsgw_harden::{
     LandlockMode as HardenLandlockMode, LandlockPlan, Subcommand as HardenSubcommand,
 };
@@ -36,7 +36,7 @@ use crate::{
     check_config::run_check_config,
     cli::{Command, ProbeKind, parse_args},
     config_load::{EXIT_INVALID_CONFIG, LoadError, LoadedConfig, load_config},
-    env::Env,
+    env::{Env, HardenError, HardenLandlock},
     export::run_export,
     healthcheck::run_healthcheck,
     import::run_import,
@@ -222,15 +222,8 @@ fn run_subcommand(
     }
 
     // Step 7: apply Landlock.
-    let landlock_mode = match loaded.valid().instance.landlock {
-        dsgw_core::LandlockMode::Off | dsgw_core::LandlockMode::BestEffort => {
-            HardenLandlockMode::BestEffort
-        }
-        dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
-        _ => HardenLandlockMode::BestEffort,
-    };
     let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config, out);
-    if let Err(error) = env.harden().apply_landlock(&plan, landlock_mode) {
+    if let Err(error) = enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
         return ExitCode::from(EXIT_PRIVILEGE);
     }
@@ -308,18 +301,9 @@ fn run_check_config_subcommand(
     }
 
     // Step 7: apply Landlock.
-    let landlock_mode = match loaded.valid().instance.landlock {
-        dsgw_core::LandlockMode::Off | dsgw_core::LandlockMode::BestEffort => {
-            HardenLandlockMode::BestEffort
-        }
-        dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
-        _ => HardenLandlockMode::BestEffort,
-    };
-    let plan = LandlockPlan::for_check_config(
-        iter::once(config_path.to_path_buf()),
-        out_path.map(PathBuf::from),
-    );
-    if let Err(error) = env.harden().apply_landlock(&plan, landlock_mode) {
+    let plan =
+        LandlockPlan::for_check_config(config_files(loaded.valid()), out_path.map(PathBuf::from));
+    if let Err(error) = enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
         return ExitCode::from(EXIT_PRIVILEGE);
     }
@@ -397,8 +381,7 @@ fn build_landlock_plan(
     out: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
-    read_only.push(loaded.valid().gateway.password_file.clone());
-    read_only.push(loaded.valid().crypto.storage_keys_file.clone());
+    read_only.extend(config_files(loaded.valid()));
     if let Some(probe) = probe_config {
         read_only.push(probe.to_path_buf());
     }
@@ -412,4 +395,57 @@ fn build_landlock_plan(
         None,
         None,
     )
+}
+
+/// Every file the config names that the process must read (§R10.2): the
+/// secret files, the syslog TLS files and the roots file.
+fn config_files(valid: &ValidConfig) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = vec![
+        valid.gateway.password_file.clone(),
+        valid.telegram.bot_token_file.clone(),
+        valid.crypto.storage_keys_file.clone(),
+    ];
+    if let Some(proxy) = valid.telegram.proxy_url_file.as_ref() {
+        files.push(proxy.clone());
+    }
+    if let Some(tls) = valid
+        .logging
+        .syslog
+        .as_ref()
+        .and_then(|syslog| syslog.tls.as_ref())
+    {
+        if let Some(ca_file) = tls.ca_file.as_ref() {
+            files.push(ca_file.clone());
+        }
+        if let Some(client_cert_file) = tls.client_cert_file.as_ref() {
+            files.push(client_cert_file.clone());
+        }
+        if let Some(client_key_file) = tls.client_key_file.as_ref() {
+            files.push(client_key_file.clone());
+        }
+        match &tls.roots {
+            RootsMode::File(path) | RootsMode::WebpkiPlusFile(path) => files.push(path.clone()),
+            RootsMode::Webpki | _ => {}
+        }
+    }
+    files
+}
+
+/// Applies the Landlock ruleset for `plan` in the configured `config_mode`
+/// (§R10.1 step 7). `Off` means off: `apply_landlock` is not called.
+///
+/// # Errors
+///
+/// [`HardenError::Landlock`] when the ruleset or a path rule fails.
+fn enforce_landlock(
+    env: &dyn Env,
+    config_mode: dsgw_core::LandlockMode,
+    plan: &LandlockPlan,
+) -> Result<Option<HardenLandlock>, HardenError> {
+    let landlock_mode = match config_mode {
+        dsgw_core::LandlockMode::Off => return Ok(None),
+        dsgw_core::LandlockMode::Required => HardenLandlockMode::Required,
+        dsgw_core::LandlockMode::BestEffort | _ => HardenLandlockMode::BestEffort,
+    };
+    env.harden().apply_landlock(plan, landlock_mode).map(Some)
 }

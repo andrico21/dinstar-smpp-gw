@@ -23,7 +23,10 @@ use std::{
 use config::{Config as ConfigCrate, Environment, File, FileFormat};
 use dsgw_core::{Config, TelegramConfig, validate};
 
-use crate::{secrets::Secrets, warnings::StartupWarning};
+use crate::{
+    secrets::{SecretReadError, Secrets},
+    warnings::StartupWarning,
+};
 
 /// The exit code for an invalid config (§R10.4).
 pub(crate) const EXIT_INVALID_CONFIG: u8 = 2_u8;
@@ -81,6 +84,16 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
         if let Some(secret_path) = world_writable {
             return LoadError::SecretWorldWritable { path: secret_path };
         }
+        // A missing secret file is a key/secret problem (exit 3) too.
+        if let Some(missing_path) = missing_secret(&violations) {
+            return LoadError::SecretRead {
+                path: config.gateway.password_file.clone(),
+                source: SecretReadError {
+                    path: missing_path,
+                    source: io::Error::new(io::ErrorKind::NotFound, "secret file is missing"),
+                },
+            };
+        }
         let count = violations.len();
         LoadError::Violations {
             path: path.to_path_buf(),
@@ -95,9 +108,9 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
         &config.crypto.storage_keys_file,
         config.telegram.proxy_url_file.as_deref(),
     )
-    .map_err(|source| LoadError::SecretRead {
+    .map_err(|error| LoadError::SecretRead {
         path: config.gateway.password_file.clone(),
-        source,
+        source: error,
     })?;
 
     let warnings = collect_warnings(&config);
@@ -108,6 +121,16 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
         secrets,
         warnings,
     })
+}
+
+/// The first secret file that validation found missing (§R12).
+fn missing_secret(violations: &[dsgw_core::ConfigViolation]) -> Option<PathBuf> {
+    for violation in violations {
+        if let dsgw_core::ConfigViolation::SecretFileMissing { path } = violation {
+            return Some(path.clone());
+        }
+    }
+    None
 }
 
 /// The successfully loaded configuration (§R12).
@@ -248,14 +271,14 @@ pub(crate) enum LoadError {
         count: usize,
     },
 
-    /// A secret file could not be read.
+    /// A secret file could not be read (always names the password file).
     #[error("secret file {path} is unreadable: {source}")]
     SecretRead {
         /// The secret file path.
         path: PathBuf,
         /// The underlying read failure.
         #[source]
-        source: io::Error,
+        source: SecretReadError,
     },
 
     /// A secret file is world-writable (§R12: exit 3, not 2).

@@ -27,9 +27,19 @@
     reason = "std::env::set_var/remove_var are unsafe in edition 2024"
 )]
 
-use core::{error::Error, iter};
+use core::{error::Error, iter, time::Duration};
 use std::{
-    env, ffi::OsString, fs, os::unix::fs::PermissionsExt as _, path::PathBuf, process::ExitCode,
+    env,
+    ffi::OsString,
+    fs,
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{PoisonError, mpsc},
+    thread,
+    time::Instant,
 };
 
 use dinstar_smpp_gw::{TestEnv, cli_main};
@@ -118,6 +128,42 @@ fn run_cli_capture(fixture: &str, args: &[&str]) -> (ExitCode, Vec<u8>, Vec<u8>)
     let out = env.stdout_bytes();
     let err = env.stderr_bytes();
     (code, out, err)
+}
+
+/// Runs `cli_main` with `args` and a `TestEnv` on `fixture`, returns the
+/// exit code, the recorded stdout/stderr bytes, the recorded hardening calls
+/// and the recorded plan rules.
+fn run_cli_capture_env(
+    fixture: &str,
+    args: &[&str],
+) -> (
+    ExitCode,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<String>,
+    Vec<dsgw_harden::LandlockRule>,
+) {
+    let env = TestEnv::new(fixture);
+    let code = cli_main(
+        iter::once(OsString::from("dinstar-smpp-gw"))
+            .chain(args.iter().map(|arg| OsString::from(*arg))),
+        &env,
+    );
+    let out = env.stdout_bytes();
+    let err = env.stderr_bytes();
+    let calls = env
+        .harden
+        .calls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let rules = env
+        .harden
+        .last_plan_rules
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    (code, out, err, calls, rules)
 }
 
 /// `check-config` on the example config (temp secrets) exits 0 and prints OK.
@@ -287,5 +333,156 @@ fn check_config_transcript_max_24_lines() -> Result<(), Box<dyn Error>> {
         line_count <= 24_usize,
         "transcript must be <= 24 lines: {line_count}"
     );
+    Ok(())
+}
+
+/// `landlock = "off"` records no `apply_landlock` call; `"best-effort"`
+/// records exactly one.
+#[test]
+fn landlock_off_records_no_apply() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let text = fs::read_to_string(&config)?;
+    let off = text.replace("landlock = \"best-effort\"", "landlock = \"off\"");
+    fs::write(&config, off)?;
+    let (off_code, _off_out, _off_err, off_calls, _off_rules) = run_cli_capture_env(
+        BARE_HOST,
+        &["check-config", "--config", &config.display().to_string()],
+    );
+    assert_eq!(off_code, ExitCode::SUCCESS, "check-config must succeed");
+    assert!(
+        !off_calls.contains(&"apply_landlock".to_owned()),
+        "off must record no apply_landlock: {off_calls:?}"
+    );
+
+    let on = text.replace("landlock = \"off\"", "landlock = \"best-effort\"");
+    fs::write(&config, on)?;
+    let (on_code, _on_out, _on_err, on_calls, _on_rules) = run_cli_capture_env(
+        BARE_HOST,
+        &["check-config", "--config", &config.display().to_string()],
+    );
+    assert_eq!(on_code, ExitCode::SUCCESS, "check-config must succeed");
+    let apply_count = on_calls
+        .iter()
+        .filter(|call| call.as_str() == "apply_landlock")
+        .count();
+    assert_eq!(
+        apply_count, 1_usize,
+        "best-effort records exactly one: {on_calls:?}"
+    );
+    Ok(())
+}
+
+/// The recorded plan of `run` contains the bot token file.
+#[test]
+fn run_plan_contains_bot_token_file() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let bot_token = secret_path(&dir, "telegram_bot_token");
+    let text = fs::read_to_string(&config)?;
+    let rewritten = text.replace(
+        "/var/lib/dinstar-smpp-gw",
+        &dir.path().join("data").display().to_string(),
+    );
+    fs::write(&config, rewritten)?;
+    let (code, _out, _err, _calls, rules) = run_cli_capture_env(
+        BARE_HOST,
+        &["run", "--config", &config.display().to_string()],
+    );
+    assert_eq!(code, ExitCode::from(1_u8), "run placeholder must exit 1");
+    let paths: Vec<&Path> = rules.iter().map(|rule| rule.path.as_path()).collect();
+    assert!(
+        paths.contains(&bot_token.as_path()),
+        "plan must contain the bot token file: {paths:?}"
+    );
+    Ok(())
+}
+
+/// A missing bot token file exits 3 and its path is in the message.
+#[test]
+fn missing_bot_token_file_exit_3() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let bot_token = secret_path(&dir, "telegram_bot_token");
+    let text = fs::read_to_string(&config)?;
+    let rewritten = text
+        .replace(
+            "/run/secrets/dsgw_telegram_bot_token",
+            &bot_token.display().to_string(),
+        )
+        .replace(
+            "/var/lib/dinstar-smpp-gw",
+            &dir.path().join("data").display().to_string(),
+        );
+    fs::write(&config, rewritten)?;
+    fs::remove_file(&bot_token)?;
+    let (code, _out, err) = run_cli_capture(
+        BARE_HOST,
+        &["run", "--config", &config.display().to_string()],
+    );
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(
+        code,
+        ExitCode::from(3_u8),
+        "missing secret must exit 3: {stderr}"
+    );
+    assert!(
+        stderr.contains("telegram_bot_token"),
+        "stderr must name the bot token file: {stderr}"
+    );
+    Ok(())
+}
+
+/// The healthcheck against a loopback thread that answers `HTTP/1.1 200 OK`
+/// and keeps the connection open exits 0 well below 3 s.
+#[test]
+fn healthcheck_answers_200_and_keeps_connection_open() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let _thread = thread::spawn(move || {
+        let Ok((mut stream, _addr)) = listener.accept() else {
+            return;
+        };
+        let _ready = ready_tx.send(());
+        let mut buffer = [0_u8; 256];
+        let _read = stream.read(&mut buffer);
+        let _write = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let _done = done_tx.send(());
+        let _hold = stream.read(&mut buffer);
+    });
+    let start = Instant::now();
+    let (code, _out, _err) =
+        run_cli_capture(BARE_HOST, &["healthcheck", "--port", &port.to_string()]);
+    let elapsed = start.elapsed();
+    assert_eq!(code, ExitCode::SUCCESS, "healthcheck must exit 0");
+    assert!(
+        elapsed < Duration::from_secs(3_u64),
+        "healthcheck must finish below 3 s: {elapsed:?}"
+    );
+    let _ready = ready_rx.recv_timeout(Duration::from_secs(10_u64));
+    let _done = done_rx.recv_timeout(Duration::from_secs(10_u64));
+    Ok(())
+}
+
+/// The healthcheck against a loopback thread that accepts and never answers
+/// exits 1.
+#[test]
+fn healthcheck_accepts_and_never_answers() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let _thread = thread::spawn(move || {
+        let Ok((_stream, _addr)) = listener.accept() else {
+            return;
+        };
+        let _ready = ready_tx.send(());
+        thread::park();
+    });
+    let (code, _out, _err) =
+        run_cli_capture(BARE_HOST, &["healthcheck", "--port", &port.to_string()]);
+    assert_eq!(code, ExitCode::from(1_u8), "healthcheck must exit 1");
+    let _ready = ready_rx.recv_timeout(Duration::from_secs(10_u64));
     Ok(())
 }
