@@ -788,6 +788,63 @@ fn port_conflict() {
     );
 }
 
+/// Two lines with the same id and the same owner: every lookup finds the
+/// first one, so an SMS for the second line would leave from the first SIM.
+#[test]
+fn line_id_conflict() {
+    let violations = base_violations(|config| {
+        let mut second = config.lines[0].clone();
+        second.port = "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!());
+        second.msisdn = None;
+        second.routing_prefix = "2".parse().unwrap_or_else(|_| unreachable!());
+        config.lines[0].routing_prefix = "1".parse().unwrap_or_else(|_| unreachable!());
+        config.lines.push(second);
+        config.gateway.inbound_line_resolution = InboundLineResolution::Tlv;
+        config.gateway.inbound_line_tlv = Some(0x1400);
+    });
+    assert_eq!(
+        violations,
+        vec![ConfigViolation::LineIdConflict {
+            line: LINE_ID.to_owned(),
+        }],
+        "exactly the doubled line id must be reported"
+    );
+}
+
+/// The same Telegram user configured twice.
+#[test]
+fn user_id_conflict() {
+    let violations = base_violations(|config| {
+        let mut second = config.telegram.users[0].clone();
+        second.allowed_destination_prefixes = vec!["+".to_owned()];
+        config.telegram.users.push(second);
+    });
+    assert_eq!(
+        violations,
+        vec![ConfigViolation::UserIdConflict { owner: OWNER }],
+        "exactly the doubled user must be reported"
+    );
+}
+
+/// Two destinations for one `(user, line)` pair in different chats.
+#[test]
+fn destination_conflict() {
+    let violations = base_violations(|config| {
+        let mut second = config.telegram.destinations[0].clone();
+        second.mode = ChatMode::Forum;
+        second.chat_id = -100_123;
+        config.telegram.destinations.push(second);
+    });
+    assert_eq!(
+        violations,
+        vec![ConfigViolation::DestinationConflict {
+            owner: OWNER,
+            line: LINE_ID.to_owned(),
+        }],
+        "exactly the doubled destination must be reported"
+    );
+}
+
 /// Two lines sharing the same MSISDN.
 #[test]
 fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {

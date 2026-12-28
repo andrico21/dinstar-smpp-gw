@@ -990,6 +990,26 @@ pub enum ConfigViolation {
         /// The chat id.
         chat_id: i64,
     },
+    /// Two lines with the same id (every lookup finds only the first one).
+    #[error("line id {line} is used more than once")]
+    LineIdConflict {
+        /// The line id.
+        line: String,
+    },
+    /// Two users with the same Telegram user id.
+    #[error("user {owner} is configured more than once")]
+    UserIdConflict {
+        /// The user id.
+        owner: i64,
+    },
+    /// More than one destination for one `(user, line)` pair (§R6.2).
+    #[error("user {owner} has more than one destination for line {line}")]
+    DestinationConflict {
+        /// The owner id.
+        owner: i64,
+        /// The line id.
+        line: String,
+    },
     /// Two lines share a port index.
     #[error("port {port} is used by lines {first} and {second}")]
     PortConflict {
@@ -1514,6 +1534,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
     validate_gateway(config, &mut violations);
     validate_lines(config, &mut violations);
     validate_telegram(config, &mut violations);
+    validate_unique_keys(config, &mut violations);
     validate_limits(config, &mut violations);
     validate_retention(config, &mut violations);
     validate_cross_section(config, &mut violations);
@@ -1961,6 +1982,49 @@ fn validate_telegram(config: &Config, violations: &mut Vec<ConfigViolation>) {
         }
     }
     validate_destinations(config, violations);
+}
+
+/// Validates that line ids, user ids and `(user, line)` destinations are
+/// unique (§R6.2): every lookup returns the first match, so a second entry
+/// would send from the wrong line or be ignored.
+fn validate_unique_keys(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    for (index, line) in config.lines.iter().enumerate() {
+        if config
+            .lines
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.id == line.id)
+        {
+            violations.push(ConfigViolation::LineIdConflict {
+                line: line.id.to_string(),
+            });
+        }
+    }
+    let users = &config.telegram.users;
+    for (index, user) in users.iter().enumerate() {
+        if users
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.id == user.id)
+        {
+            violations.push(ConfigViolation::UserIdConflict {
+                owner: user.id.get(),
+            });
+        }
+    }
+    let destinations = &config.telegram.destinations;
+    for (index, dest) in destinations.iter().enumerate() {
+        if destinations
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.user == dest.user && earlier.line == dest.line)
+        {
+            violations.push(ConfigViolation::DestinationConflict {
+                owner: dest.user.get(),
+                line: dest.line.to_string(),
+            });
+        }
+    }
 }
 
 /// Validates the `[[telegram.destinations]]` entries (§R6.2).
