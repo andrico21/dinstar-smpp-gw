@@ -576,6 +576,25 @@ mod tests {
         );
     }
 
+    /// Pins that a trailing known key needs a whitespace boundary: `Xstat:`
+    /// is not the `stat:` key, so the receipt keeps `ReportUnknown` and the
+    /// open `id:` token closes at the last segment.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the boundary check changes.
+    #[test]
+    fn known_key_needs_whitespace_boundary() {
+        let receipt = parse_receipt_text("id:abc Xstat:delivrd");
+        assert_eq!(receipt.id.as_deref(), Some("abc"), "id mismatch");
+        assert_eq!(receipt.stat.as_deref(), None, "Xstat must not be stat");
+        assert_eq!(
+            receipt.state,
+            ReceiptState::ReportUnknown,
+            "no stat must be ReportUnknown"
+        );
+    }
+
     /// Pins that an empty receipt parses to all-`None` fields.
     ///
     /// # Panics
