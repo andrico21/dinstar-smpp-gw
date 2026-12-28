@@ -852,6 +852,133 @@ mod tests {
         Ok(())
     }
 
+    /// Pins that a text of exactly `max_segments` segments still plans.
+    ///
+    /// The `TooLong` condition is `needed > limit`, not `needed >= limit`.
+    /// 161 chars at the UDH8 capacity of 153 septets need 2 segments, so a
+    /// max of 2 plans them and a max of 1 errors with the needed count.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the `TooLong` condition turns into `>=`.
+    #[test]
+    fn exactly_max_segments_still_plans() -> Result<(), Box<dyn Error>> {
+        let text = "a".repeat(161);
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            2,
+        );
+        assert_eq!(segments.len(), 2, "161 septets need exactly 2 segments");
+        let Err(SegmentError::TooLong {
+            segments_needed,
+            max_segments: configured_max,
+        }) = plan_segments(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            1,
+        )
+        else {
+            return Err("2 segments over a max of 1 must be TooLong".into());
+        };
+        assert_eq!(segments_needed, 2, "the needed count must be reported");
+        assert_eq!(configured_max, 1, "the configured max must be reported");
+        Ok(())
+    }
+
+    /// Pins that an `ESC` pair straddling the UDH8 boundary moves whole to
+    /// the next segment.
+    ///
+    /// `clusters_of` pairs the `ESC` septet with the following grapheme in
+    /// a GSM encoding, so the pair (2 septets) does not fit the 153-septet
+    /// segment and the first segment holds exactly the 152 `a` septets.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the `ESC` pairing in `clusters_of` changes.
+    #[test]
+    fn esc_pair_straddling_the_udh8_boundary_moves_whole() -> Result<(), Box<dyn Error>> {
+        let mut text = "a".repeat(152);
+        text.push('\u{1B}');
+        text.push('b');
+        text.push_str("cccccccccc");
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 2, "the text must split into two");
+        let Some(first_seg) = segments.first() else {
+            return Err("the plan must hold a first segment".into());
+        };
+        let Some(second_seg) = segments.get(1) else {
+            return Err("the plan must hold a second segment".into());
+        };
+        let first = decode_unpacked(&first_seg.user_data);
+        assert_eq!(
+            first,
+            "a".repeat(152),
+            "the first segment must hold exactly the 152 a septets"
+        );
+        let second = decode_unpacked(&second_seg.user_data);
+        assert_eq!(
+            second, "bcccccccccc",
+            "the ESC pair and the trailing chars must move together"
+        );
+        Ok(())
+    }
+
+    /// Pins that a cluster wider than the UDH8 capacity splits at scalar
+    /// boundaries.
+    ///
+    /// A ZWJ family followed by 100 combining marks is one grapheme
+    /// cluster of 105 code units (pictographic ZWJ pictographic, then
+    /// Extend after Extend), and the split fills the first segment with
+    /// exactly 67 units (the 5-unit family prefix plus 62 marks) and moves
+    /// the 38 remaining marks whole to the next segment.
+    ///
+    /// # Panics
+    ///
+    /// Fails if `split_cluster` does not split the cluster at scalar
+    /// boundaries.
+    #[test]
+    fn wide_cluster_splits_at_scalar_boundaries() -> Result<(), Box<dyn Error>> {
+        let mut text = String::from("\u{1F468}\u{200D}\u{1F469}");
+        text.push_str(&"\u{0301}".repeat(100));
+        let segments = plan(
+            &text,
+            Encoding::Ucs2,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        let units: Vec<usize> = segments
+            .iter()
+            .map(|segment| segment.user_data.len() >> 1_u32)
+            .collect();
+        assert_eq!(
+            units,
+            vec![67, 38],
+            "the family prefix plus 62 marks must fill the 67-unit segment"
+        );
+        let joined: Vec<u8> = segments
+            .iter()
+            .flat_map(|segment| segment.user_data.iter().copied())
+            .collect();
+        assert_eq!(
+            decode_utf16be(&joined)?,
+            text,
+            "the join must reproduce the input"
+        );
+        Ok(())
+    }
+
     /// Pins the `max_segments` overflow: `TooLong` with the needed count.
     /// 483 chars at the UDH8 capacity of 153 septets need 4 segments.
     ///
