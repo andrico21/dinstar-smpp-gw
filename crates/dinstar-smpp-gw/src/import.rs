@@ -210,10 +210,12 @@ mod tests {
     };
 
     use age::{pq::Identity, secrecy::ExposeSecret as _};
-    use dsgw_store::{BackupError, BackupReader, KeyRing, Store, StoreError, export_to};
+    use dsgw_store::{
+        BackupError, BackupReader, KeyRing, LOCK_FILE, RestoreReport, Store, StoreError, export_to,
+    };
     use tempfile::TempDir;
 
-    use super::{is_foreign_store, restore_into, run_import};
+    use super::{clean_data_dir, is_foreign_store, report_exit, restore_into, run_import};
     use crate::{config_load::load_config, env::TestEnv};
 
     /// The storage key line of these tests.
@@ -468,5 +470,97 @@ mod tests {
             !is_foreign_store(&BackupError::Store(StoreError::Dump { line: 2_u64 })),
             "Dump must not be a foreign store"
         );
+    }
+
+    /// Pins that `report_exit` prints the exact stdout line and, when rows
+    /// were uncertain, the exact stderr line with the exact uncertain count.
+    #[test]
+    fn report_exit_prints_the_uncertain_line_with_the_count() {
+        let report = RestoreReport {
+            rows: 3_u64,
+            skipped: 0_u64,
+            uncertain: 2_u64,
+        };
+        let env = TestEnv::new("");
+        let code = report_exit(report, &env);
+        assert_eq!(code, ExitCode::SUCCESS, "a successful import must exit 0");
+        assert_eq!(
+            env.stdout_bytes(),
+            b"imported 3 rows\n",
+            "the stdout line must carry the exact row count"
+        );
+        assert_eq!(
+            env.stderr_bytes(),
+            b"2 SMS were waiting in the backup. They are NOT sent again: \
+             you get \"Outcome unknown\" with a Retry button.\n",
+            "the stderr line must carry the exact uncertain count"
+        );
+    }
+
+    /// Pins that `report_exit` prints no stderr line when no row was
+    /// uncertain.
+    #[test]
+    fn report_exit_prints_no_stderr_line_when_nothing_was_uncertain() {
+        let report = RestoreReport {
+            rows: 0_u64,
+            skipped: 0_u64,
+            uncertain: 0_u64,
+        };
+        let env = TestEnv::new("");
+        let code = report_exit(report, &env);
+        assert_eq!(code, ExitCode::SUCCESS, "a successful import must exit 0");
+        assert_eq!(env.stdout_bytes(), b"imported 0 rows\n");
+        assert_eq!(
+            env.stderr_bytes(),
+            b"",
+            "no stderr line when nothing was uncertain"
+        );
+    }
+
+    /// Pins that `clean_data_dir` removes every entry and that a missing
+    /// lock file is no error: no stderr line is written.
+    #[test]
+    fn clean_data_dir_without_a_lock_file_is_silent() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        fs::write(data_dir.join("dsgw.redb"), b"db")?;
+        let env = TestEnv::new("");
+        clean_data_dir(&data_dir, &env);
+        assert_eq!(
+            env.stderr_bytes(),
+            b"",
+            "a missing lock file must be no error"
+        );
+        assert_eq!(
+            fs::read_dir(&data_dir)?.count(),
+            0,
+            "every entry must be removed"
+        );
+        Ok(())
+    }
+
+    /// Pins that `clean_data_dir` removes the lock file too and writes
+    /// nothing when every removal succeeds.
+    #[test]
+    fn clean_data_dir_removes_the_lock_file_and_is_silent() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        fs::write(data_dir.join("dsgw.redb"), b"db")?;
+        fs::write(data_dir.join(LOCK_FILE), b"lock")?;
+        let env = TestEnv::new("");
+        clean_data_dir(&data_dir, &env);
+        assert_eq!(
+            env.stderr_bytes(),
+            b"",
+            "a successful cleanup must be silent"
+        );
+        assert_eq!(
+            fs::read_dir(&data_dir)?.count(),
+            0,
+            "the lock file must be removed too"
+        );
+        Ok(())
     }
 }
