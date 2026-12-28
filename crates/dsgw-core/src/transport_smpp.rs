@@ -13,11 +13,11 @@ use alloc::sync::Arc;
 use core::fmt;
 use std::sync::{Mutex, PoisonError};
 
-use bytes::Bytes;
-use dsgw_smpp::{SessionEvent, SessionHandle, SessionState};
+use bytes::{Bytes, BytesMut};
+use dsgw_smpp::{Acker, SessionEvent, SessionHandle, SessionState};
 use dsgw_smpp_codec::{
-    CommandStatus, DeliverSm, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm,
-    SubmitSmSpecific, Tlv, TlvTag,
+    Command, CommandStatus, DeliverSm, EncodeOptions, KnownStatus, KnownTag, MessageFields, Pdu,
+    SubmitSm, SubmitSmSpecific, Tlv, TlvTag, encode_pdu_with_length,
 };
 use dsgw_sms::ConcatMode;
 use tokio::sync::mpsc;
@@ -156,31 +156,8 @@ impl SmppTransport {
                     received = inbound_events.recv() => {
                         let Some(event) = received else { break };
                         if let SessionEvent::Deliver { command, ack } = event {
-                            let Some(pdu) = inbound_body(&command.pdu) else {
+                            let Some(mapped) = inbound_event(&command, ack, &line) else {
                                 continue;
-                            };
-                            let raw = RawDeliver {
-                                pdu,
-                                line: line.clone(),
-                            };
-                            // The core `AckHandle` acknowledges with a
-                            // `CommandStatus`; the session `Acker` writes
-                            // the response PDU. Forward one to the other.
-                            let (status_tx, mut status_rx) =
-                                mpsc::channel::<CommandStatus>(4);
-                            let forwarder = ack;
-                            let _forwarder = tokio::spawn(async move {
-                                while let Some(status) = status_rx.recv().await {
-                                    match status.raw() {
-                                        0x0000_0000_u32 => forwarder.ok(),
-                                        0x0000_0064_u32 => forwarder.temp_error(),
-                                        other => forwarder.status(other),
-                                    }
-                                }
-                            });
-                            let mapped = TransportEvent::Deliver {
-                                raw: Box::new(raw),
-                                ack: AckHandle::new(status_tx),
                             };
                             if events_tx.send(mapped).await.is_err() {
                                 break;
@@ -202,6 +179,54 @@ impl SmppTransport {
         });
         *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(events_rx);
     }
+}
+
+/// Maps an inbound message onto its [`TransportEvent`]: a decoded one onto
+/// [`TransportEvent::Deliver`], one with a broken body onto
+/// [`TransportEvent::Malformed`]. `None` drops the `Acker`: the MC sends the
+/// PDU again.
+fn inbound_event(command: &Command, ack: Acker, line: &LineId) -> Option<TransportEvent> {
+    if matches!(
+        command.pdu,
+        Pdu::Unknown {
+            command_id: _,
+            body: _
+        }
+    ) {
+        let mut frame = BytesMut::new();
+        if encode_pdu_with_length(command, &mut frame, EncodeOptions::tlvs()).is_err() {
+            tracing::error!("inbound: a malformed PDU could not be copied");
+            return None;
+        }
+        return Some(TransportEvent::Malformed {
+            frame: frame.freeze(),
+            ack: forward_ack(ack),
+        });
+    }
+    let pdu = inbound_body(&command.pdu)?;
+    Some(TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line.clone(),
+        }),
+        ack: forward_ack(ack),
+    })
+}
+
+/// Forwards the status of the core [`AckHandle`] to the session [`Acker`],
+/// which writes the response PDU.
+fn forward_ack(ack: Acker) -> AckHandle {
+    let (status_tx, mut status_rx) = mpsc::channel::<CommandStatus>(4);
+    let _forwarder = tokio::spawn(async move {
+        while let Some(status) = status_rx.recv().await {
+            match status.raw() {
+                0x0000_0000_u32 => ack.ok(),
+                0x0000_0064_u32 => ack.temp_error(),
+                other => ack.status(other),
+            }
+        }
+    });
+    AckHandle::new(status_tx)
 }
 
 /// Maps an inbound PDU onto the `deliver_sm` body (plan §R4.13).

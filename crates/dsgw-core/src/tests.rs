@@ -11320,6 +11320,74 @@ async fn pipeline_smpp_transport_maps_events() {
     cancel.cancel();
 }
 
+/// A `deliver_sm` with a broken body over the real session (§R4.13): the
+/// mapper hands on the complete frame, and `ESME_ROK` goes back to the MC.
+#[tokio::test]
+async fn pipeline_smpp_transport_maps_a_malformed_pdu() -> Result<(), Box<dyn core::error::Error>> {
+    let malformed = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::Unknown {
+            command_id: KnownCommand::DeliverSm.raw(),
+            body: Bytes::from_static(b"no end of the service type"),
+        },
+    );
+    let (client_stream, server_stream) = duplex(64 * 1024);
+    let fake = FakeSmsc::spawn(
+        server_stream,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(malformed.clone()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::ExpectUnbind,
+        ],
+    );
+    let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client_stream));
+    let cancel = CancellationToken::new();
+    let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    let handle = Session::spawn(config, &connector, cancel.clone());
+    let transport = Arc::new(SmppTransport::new(
+        handle,
+        line_id(),
+        Arc::new(base_valid()),
+    ));
+    SmppTransport::spawn_event_mapper(&transport);
+    let mut events = transport.events();
+    let (frame, ack) = tokio::time::timeout(PIPELINE_TIMEOUT, async {
+        loop {
+            if let Some(TransportEvent::Malformed { frame, ack }) = events.recv().await {
+                break (frame, ack);
+            }
+        }
+    })
+    .await?;
+    assert_eq!(
+        frame,
+        frame_of(&malformed, EncodeOptions::tlvs()),
+        "the whole frame, header included"
+    );
+    ack.ok();
+    let answered = fake
+        .wait_for(|pdus| pdus.len() >= 2, PIPELINE_TIMEOUT)
+        .await;
+    assert!(answered, "the deliver_sm_resp must arrive");
+    cancel.cancel();
+    let done = tokio::time::timeout(PIPELINE_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    Ok(())
+}
+
 /// One response per inbound PDU over the real session (todo 28, §R4.13):
 /// the mapped [`TransportEvent::Deliver`] acknowledges exactly once and the
 /// FakeSmsc records exactly one `deliver_sm_resp`.
