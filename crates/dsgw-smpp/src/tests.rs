@@ -79,6 +79,7 @@ use tracing_subscriber::fmt as tracing_fmt;
 
 use crate::{
     Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState, SmppFrameCodec,
+    session_state_gauge,
     types::{Outbound, SessionEvent},
 };
 
@@ -3929,4 +3930,29 @@ async fn host_connector_connects_by_name() -> Result<(), Box<dyn Error>> {
     let failed = timeout(TEST_TIMEOUT, missing.connect()).await?;
     assert!(failed.is_err(), "the missing name fails: {failed:?}");
     Ok(())
+}
+
+/// Pins the exact gauge value (plan §R7.4: `0..=4`) and the exact state
+/// name of every `SessionState`.
+#[test]
+fn state_gauge_and_name_are_exact() {
+    let states = [
+        (SessionState::Disconnected, 0, "disconnected"),
+        (SessionState::Connecting, 1, "connecting"),
+        (SessionState::Binding, 2, "binding"),
+        (
+            SessionState::Bound {
+                tlvs_allowed: true,
+                version: 0x34,
+            },
+            3,
+            "bound",
+        ),
+        (SessionState::Unbinding, 4, "unbinding"),
+    ];
+    for (state, gauge, name) in states {
+        assert_eq!(state.gauge(), gauge, "gauge of {state:?}");
+        assert_eq!(session_state_gauge(state), gauge);
+        assert_eq!(state.name(), name, "name of {state:?}");
+    }
 }
