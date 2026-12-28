@@ -25,6 +25,12 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
+ignore = [
+    # Reaches us only through age -> i18n-embed-fl (a build-time macro); no
+    # fixed version exists. Approved by the owner on 2026-12-27 for todo 34
+    # (encrypted backup). Remove it when age drops the dependency.
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, build-time only, via age 0.13" },
+]
 
 [licenses]
 confidence-threshold = 0.93

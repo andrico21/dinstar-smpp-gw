@@ -2,6 +2,7 @@
 #![expect(clippy::pub_use, reason = "public facade")]
 
 pub use crate::{
+    backup::{BackupError, export_to},
     envelope::{Envelope, open_bytes as open_envelope_for_test},
     error::StoreError,
     export::{DumpReport, RestoreReport},

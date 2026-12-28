@@ -99,6 +99,7 @@
 
 extern crate alloc;
 
+mod backup;
 mod envelope;
 mod error;
 mod export;
