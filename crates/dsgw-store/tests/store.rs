@@ -5089,3 +5089,304 @@ async fn history_rule_with_numbers_matches_00_and_trims() -> Result<(), Box<dyn 
     );
     Ok(())
 }
+
+/// Pins the dedup expiry boundary of `record_inbound`: a delivery whose
+/// `received_at` equals the stored `expires_at` is stored again, not a
+/// duplicate (`>` not `>=`).
+#[tokio::test]
+async fn dedup_expires_at_the_exact_expiry() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.dedup_ttl_secs = 600_u64;
+    let first = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(first, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "first delivery must store: {first:?}"
+    );
+    // `expires_at` is `base + 600`: at exactly that second the entry is no
+    // longer fresh (`expires_at > received_at` is false), so the delivery is
+    // stored again; one second earlier it still dedups.
+    let before_expiry = base + jiff::SignedDuration::from_secs(599_i64);
+    delivery.received_at = before_expiry;
+    let before_expiry = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(
+            before_expiry,
+            CommandResult::Deliver(DeliverOutcome::Duplicate)
+        ),
+        "the delivery one second before the expiry must dedup: {before_expiry:?}"
+    );
+    let at_expiry = base + jiff::SignedDuration::from_secs(600_i64);
+    delivery.received_at = at_expiry;
+    let at_expiry = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(at_expiry, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "the delivery at the exact expiry must store again: {at_expiry:?}"
+    );
+    Ok(())
+}
+
+/// Pins the part guard of `record_inbound`: a delivery with `udh_total == 1`
+/// is a plain inbound row (`Stored`), not a reassembly part
+/// (`ReassemblyPending`); with `udh_total == 2` it is a part.
+#[tokio::test]
+async fn single_part_delivery_is_not_a_reassembly_part() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_part(base, 7_u16, 1_u16, 1_u16, b"SOLO".to_vec())?;
+    delivery.text = Some("SOLO".to_owned());
+    let single = handle
+        .send(StoreCommand::RecordDeliver {
+            delivery: delivery.clone(),
+        })
+        .await?;
+    assert!(
+        matches!(single, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "total 1 must store as a plain row: {single:?}"
+    );
+    let mut delivery = fixture_part(base, 7_u16, 2_u16, 1_u16, b"PART".to_vec())?;
+    delivery.text = Some("PART".to_owned());
+    let part = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(
+            part,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "total 2 must be a part: {part:?}"
+    );
+    Ok(())
+}
+
+/// Pins the failed-reply guard of `apply_receipt`: a Delivered receipt with
+/// a `failed_reply` queues no `tg_outbox` row, a Failed receipt with the same
+/// reply queues exactly one.
+#[tokio::test]
+async fn failed_reply_is_queued_only_for_failed() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let delivered_id = Uuid::now_v7();
+    let mut delivered_record = fixture_outbound(delivered_id, OutboundState::Submitted);
+    delivered_record.message_ids = vec!["ok".to_owned()];
+    delivered_record.receipts = vec![None];
+    ingest_outbound(&handle, delivered_record, 11_i64, 22_i64).await?;
+    store_receipt(&handle, "ok", ReceiptState::Delivered).await?;
+    let reply = StatusReply {
+        text: "failed".to_owned(),
+        keyboard: None,
+    };
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"ok").to_vec(),
+            outbound_id: delivered_id,
+            segment: 1_u16,
+            failed_reply: Some(reply.clone()),
+        })
+        .await?;
+    assert!(
+        matches!(
+            applied,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Delivered,
+                chat: 11_i64,
+                tg_message: 22_i64,
+            })
+        ),
+        "got {applied:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(
+        queued.len(),
+        0_usize,
+        "a Delivered receipt queues no reply: {queued:?}"
+    );
+
+    let failed_id = Uuid::now_v7();
+    let mut failed_record = fixture_outbound(failed_id, OutboundState::Submitted);
+    failed_record.message_ids = vec!["bad".to_owned()];
+    failed_record.receipts = vec![None];
+    // The record's own `tg_message` differs from the delivered row's 22, so
+    // the assertions below pin the failed row's value, not a copy-paste.
+    failed_record.tg_message = 23_i64;
+    ingest_outbound_with_offset(&handle, failed_record, 11_i64, 23_i64, 2_i64).await?;
+    store_receipt(&handle, "bad", ReceiptState::Failed).await?;
+    let applied = handle
+        .send(StoreCommand::ApplyReceipt {
+            key: handle.keyring().blind(b"smpp-msgid", b"bad").to_vec(),
+            outbound_id: failed_id,
+            segment: 1_u16,
+            failed_reply: Some(reply),
+        })
+        .await?;
+    assert!(
+        matches!(
+            applied,
+            CommandResult::ApplyReceipt(ApplyOutcome::BecameFinal {
+                state: OutboundState::Failed,
+                chat: 11_i64,
+                tg_message: 23_i64,
+            })
+        ),
+        "got {applied:?}"
+    );
+    let queued = read_tg_outbox(&handle).await?;
+    assert_eq!(
+        queued.len(),
+        1_usize,
+        "the Failed receipt queues exactly one reply: {queued:?}"
+    );
+    let row = queued
+        .first()
+        .unwrap_or_else(|| panic!("the outbox row must exist: {queued:?}"));
+    assert_eq!(row.text, "failed");
+    assert_eq!(row.chat, 11_i64);
+    assert_eq!(row.reply_to, Some(23_i64));
+    Ok(())
+}
+
+/// Pins the cutoff of `expire_pending_dlr`: a receipt whose `received_at`
+/// is older than `now - 3600` is deleted, one exactly on the cutoff stays.
+#[tokio::test]
+async fn expire_pending_dlr_uses_a_strict_cutoff() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let now = Timestamp::from_second(1_700_003_600_i64)?;
+    let cutoff = now - jiff::SignedDuration::from_secs(3600_i64);
+    let mut old = fixture_delivery(cutoff - jiff::SignedDuration::from_secs(1_i64))?;
+    old.receipt = Some(ReceiptRecord {
+        schema: SCHEMA_VERSION,
+        state: ReceiptState::Delivered,
+        message_id: Some("old".to_owned()),
+        err: None,
+        network_error_code: None,
+        received_at: cutoff - jiff::SignedDuration::from_secs(1_i64),
+    });
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: old })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+        ),
+        "got {stored:?}"
+    );
+    let mut fresh = fixture_delivery(cutoff)?;
+    fresh.receipt = Some(ReceiptRecord {
+        schema: SCHEMA_VERSION,
+        state: ReceiptState::Delivered,
+        message_id: Some("fresh".to_owned()),
+        err: None,
+        network_error_code: None,
+        received_at: cutoff,
+    });
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: fresh })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+        ),
+        "got {stored:?}"
+    );
+    let expired = handle.send(StoreCommand::ExpirePendingDlr { now }).await?;
+    assert!(
+        matches!(expired, CommandResult::ExpirePendingDlr(1_u64)),
+        "exactly the older receipt must expire: {expired:?}"
+    );
+    let remaining = count_rows(&handle, "pending_dlr").await?;
+    assert_eq!(
+        remaining, 1_u64,
+        "the receipt on the cutoff stays: {remaining}"
+    );
+    let fresh = read_receipt(&handle, &handle.keyring().blind(b"smpp-msgid", b"fresh")).await?;
+    let Some(fresh) = fresh else {
+        panic!("the receipt on the cutoff must stay");
+    };
+    assert_eq!(
+        fresh.message_id.as_deref(),
+        Some("fresh"),
+        "the receipt on the cutoff stays, the older one is deleted"
+    );
+    Ok(())
+}
+
+/// Pins the `inbound_open` rebuild of `recover_delivering`: a `Delivering`
+/// row is recovered to `Stored` and stays in `inbound_open`, a `Delivered`
+/// row is not counted and leaves `inbound_open`.
+#[tokio::test]
+async fn recover_delivering_rebuilds_the_open_index() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let delivering_id = store_row(&handle, base, b"DELIVERING").await?;
+    let delivering = mark_inbound(
+        &handle,
+        delivering_id,
+        vec![InboundState::Stored],
+        InboundState::Delivering,
+        None,
+        Vec::new(),
+        false,
+    )
+    .await?;
+    assert!(
+        matches!(
+            delivering,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "got {delivering:?}"
+    );
+    let delivered_id = store_row(&handle, base, b"DELIVERED").await?;
+    let delivered = mark_inbound(
+        &handle,
+        delivered_id,
+        vec![InboundState::Stored],
+        InboundState::Delivered,
+        None,
+        Vec::new(),
+        false,
+    )
+    .await?;
+    assert!(
+        matches!(
+            delivered,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "got {delivered:?}"
+    );
+    let backlog = handle.inbound_backlog().await?;
+    assert_eq!(backlog, 1_u64, "only the Delivering row is open");
+    let recovered = handle.send(StoreCommand::RecoverDelivering).await?;
+    assert!(
+        matches!(recovered, CommandResult::RecoverDelivering(1_u32)),
+        "exactly the Delivering row is recovered: {recovered:?}"
+    );
+    let row = read_inbound_row(&handle, delivering_id).await?;
+    assert_eq!(
+        row.state,
+        InboundState::Stored,
+        "the recovered row is Stored: {row:?}"
+    );
+    let backlog = handle.inbound_backlog().await?;
+    assert_eq!(
+        backlog, 1_u64,
+        "the recovered row stays open, the delivered row does not"
+    );
+    Ok(())
+}
