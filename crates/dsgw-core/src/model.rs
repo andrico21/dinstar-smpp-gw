@@ -7,6 +7,7 @@
 
 use core::fmt::{Debug, Formatter, Result as FmtResult};
 
+use bytes::Bytes;
 use dsgw_smpp_codec::{CommandStatus, DeliverSm};
 use dsgw_sms::{Address, SmsText};
 use serde::{Deserialize, Serialize, de::Error as DeError};
@@ -275,6 +276,14 @@ pub enum TransportEvent {
     Deliver {
         /// The decoded PDU and its line.
         raw: Box<RawDeliver>,
+        /// The acknowledgement handle.
+        ack: AckHandle,
+    },
+    /// An inbound `deliver_sm`/`data_sm` whose body cannot be decoded
+    /// (plan §R4.13): it is stored for diagnosis and acknowledged.
+    Malformed {
+        /// The complete PDU as received.
+        frame: Bytes,
         /// The acknowledgement handle.
         ack: AckHandle,
     },

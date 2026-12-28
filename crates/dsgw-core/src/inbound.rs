@@ -31,9 +31,10 @@ use std::{
     time::Instant,
 };
 
+use bytes::Bytes;
 use dsgw_smpp_codec::{
-    Command, CommandId, CommandStatus, DeliverSm, EncodeOptions, Header, KnownCommand, KnownStatus,
-    Pdu, esm_message_type,
+    Command, CommandId, CommandStatus, DeliverSm, EncodeOptions, HEADER_LEN, Header, KnownCommand,
+    KnownStatus, Pdu, esm_message_type,
 };
 use dsgw_sms::{
     Receipt, SmsText, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
@@ -501,6 +502,9 @@ impl InboundPipeline {
                         Some(TransportEvent::Deliver { raw, ack }) => {
                             self.handle_deliver(*raw, &ack).await;
                         }
+                        Some(TransportEvent::Malformed { frame, ack }) => {
+                            self.handle_malformed(&frame, &ack).await;
+                        }
                         Some(TransportEvent::StateChanged(state)) => {
                             let lines: Vec<&str> =
                                 self.config.lines.iter().map(|line| line.id.as_str()).collect();
@@ -775,6 +779,49 @@ impl InboundPipeline {
             received_at,
             segments_missing: None,
         };
+        self.record_quarantine(request, line, reason, ack).await;
+    }
+
+    /// Quarantines a PDU whose body cannot be decoded (§R4.13). Nothing in
+    /// it can be trusted, so the line is known only when there is one line.
+    #[inline]
+    async fn handle_malformed(&self, frame: &Bytes, ack: &AckHandle) {
+        let line = match self.config.gateway.inbound_line_resolution {
+            InboundLineResolution::OnlyLine => self.config.lines.first().map(|line| &line.id),
+            InboundLineResolution::DestinationAddr | InboundLineResolution::Tlv => None,
+        };
+        let request = DeliverRequest {
+            line: line_id_or_empty(line).to_owned(),
+            source: String::new(),
+            destination: String::new(),
+            data_coding: 0_u8,
+            esm_class: 0_u8,
+            udh_ref: None,
+            udh_total: None,
+            udh_seq: None,
+            user_data: frame.get(HEADER_LEN..).unwrap_or_default().to_vec(),
+            text: None,
+            receipt: None,
+            raw_pdu: Some(frame.to_vec()),
+            quarantine_reason: Some("undecodable".to_owned()),
+            backlog_max: u64::from(self.config.limits.inbound_backlog_max),
+            dedup_ttl_secs: self.config.limits.dedup_ttl.as_secs(),
+            received_at: self.time.now(),
+            segments_missing: None,
+        };
+        self.record_quarantine(request, line, "undecodable", ack)
+            .await;
+    }
+
+    /// Stores one quarantine row, posts the owner notice and acknowledges.
+    #[inline]
+    async fn record_quarantine(
+        &self,
+        request: DeliverRequest,
+        line: Option<&LineId>,
+        reason: &str,
+        ack: &AckHandle,
+    ) {
         match self
             .store
             .send(StoreCommand::RecordDeliver { delivery: request })

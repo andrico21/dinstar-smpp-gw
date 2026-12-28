@@ -8062,6 +8062,67 @@ async fn pipeline_undecodable_quarantines() {
     drop(pipeline);
 }
 
+/// PDUs whose body cannot be decoded (§R4.13): one quarantine row with the
+/// complete frame, `ESME_ROK` and one owner notice for each, no inbound row.
+#[tokio::test]
+async fn pipeline_malformed_pdu_is_quarantined() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let first = [&[0_u8; 15][..], &[1_u8, 0xAA_u8, 0xBB_u8]].concat();
+    let other = [&[0_u8; 15][..], &[2_u8, 0xCC_u8]].concat();
+    for frame in [&first, &other] {
+        let (status_tx, mut status_rx) = mpsc::channel(4);
+        events_tx
+            .send(TransportEvent::Malformed {
+                frame: Bytes::copy_from_slice(frame),
+                ack: AckHandle::new(status_tx),
+            })
+            .await?;
+        let status = tokio::time::timeout(Duration::from_secs(10), status_rx.recv()).await?;
+        assert_eq!(status, Some(CommandStatus::from_raw(0_u32)), "ESME_ROK");
+    }
+    let mut stored: Vec<(String, Vec<u8>)> = fixture
+        .quarantine_rows()
+        .await
+        .into_iter()
+        .map(|row| (row.reason, row.raw_pdu))
+        .collect();
+    stored.sort();
+    let mut expected = vec![
+        ("undecodable".to_owned(), first),
+        ("undecodable".to_owned(), other),
+    ];
+    expected.sort();
+    assert_eq!(
+        stored, expected,
+        "one row with the whole frame for each PDU"
+    );
+    // The notice is posted before the acknowledgement.
+    let notices = fixture
+        .messenger
+        .calls()
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Reply {
+                    chat: _,
+                    message_id: _,
+                    text: _,
+                    retry: _
+                }
+            )
+        })
+        .count();
+    assert_eq!(notices, 2, "one owner notice for each row");
+    assert!(fixture.inbound_rows().await.is_empty(), "no inbound row");
+    cancel.cancel();
+    pipeline.await?;
+    Ok(())
+}
+
 /// The quarantined PDU round-trips with its TLVs intact: the stored
 /// `raw_pdu` must keep the TLVs (they are no longer dropped).
 #[tokio::test]
