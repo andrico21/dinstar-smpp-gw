@@ -16,13 +16,16 @@ mod tests {
     use core::error::Error;
     use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
-    use age::pq::{Identity, Recipient};
+    use age::{
+        pq::{Identity, Recipient},
+        secrecy::ExposeSecret as _,
+    };
     use dsgw_store::{
-        BackupError, Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome,
-        DeliverRequest, HistoryPolicy, InboundState, IngestAction, IngestOutcome, KeyRing,
-        NewOutboundRequest, OutboundRecord, OutboundState, RateCheckOutcome, RateScope,
+        BackupError, BackupReader, Command as StoreCommand, CommandResult, ConversationRecord,
+        DeliverOutcome, DeliverRequest, HistoryPolicy, InboundState, IngestAction, IngestOutcome,
+        KeyRing, NewOutboundRequest, OutboundRecord, OutboundState, RateCheckOutcome, RateScope,
         ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store, StoreHandle, TgOutboxRecord,
-        TransitionOutcome, export_to,
+        TransitionOutcome, export_to, import_from,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -681,6 +684,183 @@ mod tests {
             "the X25519 error must name index 2: {error_x25519:?}"
         );
         assert!(!out.exists(), "an X25519 recipient creates no file");
+        Ok(())
+    }
+
+    /// Writes one pq identity into a file and returns its path.
+    fn identity_file(
+        dir: &TempDir,
+        name: &str,
+        identity: &Identity,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let path = dir.path().join(name);
+        fs::write(&path, identity.to_string().expose_secret())?;
+        Ok(path)
+    }
+
+    /// Dumps `store` into memory and returns the lines as a sorted list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the dump and UTF-8 errors.
+    fn sorted_dump_lines(store: &Store) -> Result<Vec<String>, Box<dyn Error>> {
+        let mut buffer = Vec::new();
+        let _dump = store.dump_rows(&mut buffer)?;
+        let text = String::from_utf8(buffer)?;
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        Ok(lines)
+    }
+
+    /// Pins that a backup exported to a recipient imports into a second
+    /// empty store with the same key: the sorted dumps of both stores have
+    /// the same lines and the backup file mode is `0o600`.
+    #[tokio::test]
+    async fn round_trip() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let out = outer.path().join("backup.age");
+        let _export = export_to(&store, &[recipient], &out)?;
+
+        let mode = fs::metadata(&out)?.permissions().mode() & 0o777_u32;
+        assert_eq!(mode, 0o600_u32, "the file mode must be 0o600");
+
+        let identities = identity_file(&outer, "identity.txt", &identity)?;
+        let (_data2, store2) = open_store(&outer)?;
+        let reader = BackupReader::open(&out, &identities)?;
+        let _import = import_from(&store2, reader)?;
+
+        let first_lines = sorted_dump_lines(&store)?;
+        let second_lines = sorted_dump_lines(&store2)?;
+        assert!(
+            !first_lines.is_empty(),
+            "the first dump must hold at least one line"
+        );
+        assert_eq!(
+            second_lines, first_lines,
+            "the dumps of both stores have the same lines"
+        );
+        Ok(())
+    }
+
+    /// Pins that a backup opened with a wrong identity fails with
+    /// `NoMatchingIdentity`.
+    #[tokio::test]
+    async fn a_wrong_identity() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        fill(&store.handle()).await?;
+
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let out = outer.path().join("backup.age");
+        let _export = export_to(&store, &[recipient], &out)?;
+
+        let wrong = Identity::generate();
+        let wrong_identities = identity_file(&outer, "wrong.txt", &wrong)?;
+        let opened = BackupReader::open(&out, &wrong_identities);
+        let error = opened.err().ok_or("the wrong identity must fail")?;
+        assert!(
+            matches!(error, BackupError::NoMatchingIdentity),
+            "the error must be NoMatchingIdentity: {error:?}"
+        );
+        Ok(())
+    }
+
+    /// Pins that a missing identity file fails with `BackupError::Identity`
+    /// and a missing backup file still fails with `BackupError::Io`.
+    #[tokio::test]
+    async fn a_missing_identity_file() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        fill(&store.handle()).await?;
+
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let out = outer.path().join("backup.age");
+        let _export = export_to(&store, &[recipient], &out)?;
+        let identities = identity_file(&outer, "identity.txt", &identity)?;
+
+        let missing_identity = outer.path().join("no-such-identity.txt");
+        let opened = BackupReader::open(&out, &missing_identity);
+        let identity_error = opened.err().ok_or("the missing identity file must fail")?;
+        assert!(
+            matches!(identity_error, BackupError::Identity),
+            "the error must be Identity: {identity_error:?}"
+        );
+
+        let missing_backup = outer.path().join("no-such-backup.age");
+        let backup_opened = BackupReader::open(&missing_backup, &identities);
+        let backup_error = backup_opened
+            .err()
+            .ok_or("the missing backup file must fail")?;
+        assert!(
+            matches!(backup_error, BackupError::Io(_)),
+            "the error must be Io: {backup_error:?}"
+        );
+        Ok(())
+    }
+
+    /// Pins that a cut or changed backup restores nothing: the last 10
+    /// bytes missing or one changed byte in the middle give an Err, and a
+    /// dump of the target gives only the meta line.
+    #[tokio::test]
+    async fn a_cut_backup_restores_nothing() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        fill(&store.handle()).await?;
+
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let out = outer.path().join("backup.age");
+        let _export = export_to(&store, &[recipient], &out)?;
+        let identities = identity_file(&outer, "identity.txt", &identity)?;
+
+        let bytes = fs::read(&out)?;
+        let cut_len = bytes.len().saturating_sub(10);
+        let cut = bytes.get(..cut_len).ok_or("the cut bytes")?;
+        let cut_out = outer.path().join("cut.age");
+        fs::write(&cut_out, cut)?;
+
+        let (_data2, store2) = open_store(&outer)?;
+        let reader = BackupReader::open(&cut_out, &identities)?;
+        let imported = import_from(&store2, reader);
+        assert!(imported.is_err(), "the cut backup must fail");
+
+        let target_lines = sorted_dump_lines(&store2)?;
+        assert_eq!(target_lines.len(), 1, "only the meta line");
+        assert!(
+            target_lines
+                .first()
+                .is_some_and(|line| line.contains("\"table\":\"meta\"")),
+            "the only line is the meta row"
+        );
+
+        let mid = bytes.len().saturating_div(2);
+        let mut changed = bytes.clone();
+        let mid_byte = changed.get_mut(mid).ok_or("the middle byte")?;
+        *mid_byte ^= 0xFF_u8;
+        let changed_out = outer.path().join("changed.age");
+        fs::write(&changed_out, &changed)?;
+
+        let (_data3, store3) = open_store(&outer)?;
+        let reader3 = BackupReader::open(&changed_out, &identities)?;
+        let imported3 = import_from(&store3, reader3);
+        assert!(imported3.is_err(), "the changed backup must fail");
+
+        let changed_target_lines = sorted_dump_lines(&store3)?;
+        assert_eq!(changed_target_lines.len(), 1, "only the meta line");
+        assert!(
+            changed_target_lines
+                .first()
+                .is_some_and(|line| line.contains("\"table\":\"meta\"")),
+            "the only line is the meta row"
+        );
         Ok(())
     }
 }

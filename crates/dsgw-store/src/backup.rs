@@ -4,14 +4,18 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter},
+    io::{self, BufReader, BufWriter},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
 };
 
-use age::{Encryptor, pq::Recipient};
+use age::{DecryptError, Decryptor, Encryptor, IdentityFile, pq::Recipient, stream::StreamReader};
 
-use crate::{error::StoreError, export::DumpReport, store::Store};
+use crate::{
+    error::StoreError,
+    export::{DumpReport, RestoreReport},
+    store::Store,
+};
 
 /// Every failure mode of the backup export (§R8.8).
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +53,29 @@ pub enum BackupError {
 /// Borrows one parsed recipient as a dynamic age recipient.
 fn as_recipient(recipient: &Recipient) -> &dyn age::Recipient {
     recipient
+}
+
+/// Borrows one parsed identity as a dynamic age identity.
+fn as_identity(identity: &(dyn age::Identity + Send + Sync)) -> &dyn age::Identity {
+    identity
+}
+
+/// Maps an age decryption error onto a backup error.
+fn decrypt_error(err: DecryptError) -> BackupError {
+    match err {
+        DecryptError::Io(err) => BackupError::Io(err),
+        DecryptError::NoMatchingKeys => BackupError::NoMatchingIdentity,
+        DecryptError::DecryptionFailed
+        | DecryptError::ExcessiveWork {
+            required: _,
+            target: _,
+        }
+        | DecryptError::InvalidHeader
+        | DecryptError::InvalidMac
+        | DecryptError::KeyDecryptionFailed
+        | DecryptError::UnknownFormat
+        | _ => BackupError::Damaged,
+    }
 }
 
 /// Parses every recipient as a post-quantum age recipient.
@@ -135,4 +162,54 @@ pub fn export_to(
             Err(err)
         }
     }
+}
+/// An opened backup: the identity file is read and the backup decrypted.
+///
+/// The `Debug` output shows nothing of the content.
+pub struct BackupReader {
+    /// The decrypted backup stream.
+    stream: StreamReader<BufReader<File>>,
+}
+
+impl core::fmt::Debug for BackupReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BackupReader").finish_non_exhaustive()
+    }
+}
+
+impl BackupReader {
+    /// Opens `input` and decrypts it with the identities of `identity_file`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackupError::Identity`] when the identity file is unreadable or
+    /// holds no identity; [`BackupError::NoMatchingIdentity`] when no
+    /// identity fits; [`BackupError::Damaged`] when the file is damaged or
+    /// no age file; the io errors otherwise.
+    pub fn open(input: &Path, identity_file: &Path) -> Result<Self, BackupError> {
+        let identity = File::open(identity_file).map_err(|_| BackupError::Identity)?;
+        let file_identities = IdentityFile::from_buffer(BufReader::new(identity))
+            .map_err(|_| BackupError::Identity)?;
+        let identities = file_identities
+            .into_identities()
+            .map_err(|_| BackupError::Identity)?;
+        if identities.is_empty() {
+            return Err(BackupError::Identity);
+        }
+        let backup = File::open(input).map_err(BackupError::Io)?;
+        let decryptor = Decryptor::new(BufReader::new(backup)).map_err(decrypt_error)?;
+        let stream = decryptor
+            .decrypt(identities.iter().map(|identity| as_identity(&**identity)))
+            .map_err(decrypt_error)?;
+        Ok(Self { stream })
+    }
+}
+
+/// Imports the backup into `store` (§R8.8).
+///
+/// # Errors
+///
+/// The io and store errors propagate.
+pub fn import_from(store: &Store, backup: BackupReader) -> Result<RestoreReport, BackupError> {
+    Ok(store.restore_rows(&mut BufReader::new(backup.stream))?)
 }
