@@ -2029,7 +2029,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): retention sweeper with opt-in history
   Recommended task executor category: unspecified-low.
 
-- [ ] 36. Apply the probe-informed device defaults and golden PDUs from the real device
+- [x] 36. Apply the probe-informed device defaults and golden PDUs from the real device
   What to do / Must NOT do:
   - From `docs/decisions/0001-device-transport.md` (owner-approved):
     - update the defaults in `dsgw-core/src/config.rs` and `deploy/config.example.toml` (`interface_version`, `dc0_alphabet`, `outbound_gsm7`, `long_message`, `dest_ton`, `dest_npi`, `dest_plus`, `inbound_line_resolution`, and `inbound_line_tlv` if any);
