@@ -15,7 +15,7 @@ use secrecy::ExposeSecret as _;
 use crate::{config_load::LoadedConfig, env::Env};
 
 /// The process exit code of one backup error (§R8.8, §R10.4).
-const fn backup_exit_code(error: &BackupError) -> u8 {
+pub(crate) const fn backup_exit_code(error: &BackupError) -> u8 {
     match error {
         BackupError::Store(StoreError::Locked { path: _ }) => 5_u8,
         BackupError::Identity
@@ -56,7 +56,7 @@ const fn backup_exit_code(error: &BackupError) -> u8 {
 }
 
 /// Writes one error line to stderr and returns its process exit code.
-fn fail(env: &dyn Env, error: &BackupError) -> ExitCode {
+pub(crate) fn fail(env: &dyn Env, error: &BackupError) -> ExitCode {
     let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
     ExitCode::from(backup_exit_code(error))
 }

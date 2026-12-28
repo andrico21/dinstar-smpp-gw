@@ -14,7 +14,7 @@ mod tests {
     extern crate alloc;
 
     use alloc::sync::Arc;
-    use core::{error::Error, iter};
+    use core::{error::Error, iter, slice};
     use std::{
         ffi::OsString,
         fs,
@@ -29,8 +29,8 @@ mod tests {
     use dsgw_harden::LandlockRule;
     use dsgw_store::{
         BackupReader, Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest,
-        IngestAction, IngestOutcome, KeyRing, NewOutboundRequest, OutboundRecord, OutboundState,
-        Store as RealStore, StoreHandle, export_to, import_from,
+        InboundState, IngestAction, IngestOutcome, KeyRing, NewOutboundRequest, OutboundRecord,
+        OutboundState, Store as RealStore, StoreHandle, export_to, import_from,
     };
     use jiff::Timestamp;
     use tempfile::TempDir;
@@ -53,6 +53,11 @@ NoNewPrivs:\t1
 
     /// The storage keys of the test keyring.
     const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
+
+    /// A second storage keyring: a different active key, so a store opened
+    /// with it fails the sealed key check of a store made with
+    /// `STORAGE_KEYS`.
+    const OTHER_STORAGE_KEYS: &str = "1 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
     /// Runs `cli_main` with `args` and a `TestEnv` on `fixture`, returns the
     /// exit code, the recorded stdout/stderr bytes and the recorded plan
@@ -88,11 +93,34 @@ NoNewPrivs:\t1
         ]
     }
 
+    /// The `import` arguments for `config`, `input` and `identity_file`, as
+    /// owned `OsString`s.
+    fn import_args(config: &Path, input: &Path, identity_file: &Path) -> Vec<OsString> {
+        vec![
+            OsString::from("import"),
+            OsString::from("--config"),
+            OsString::from(config.display().to_string()),
+            OsString::from("--input"),
+            OsString::from(input.display().to_string()),
+            OsString::from("--identity-file"),
+            OsString::from(identity_file.display().to_string()),
+        ]
+    }
+
     /// Writes the keys file with `STORAGE_KEYS` and mode 0o600, returns its
     /// path.
     fn keys_file(dir: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
         let path = dir.path().join("keys.txt");
         fs::write(&path, STORAGE_KEYS)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600_u32))?;
+        Ok(path)
+    }
+
+    /// Writes a second keys file with `OTHER_STORAGE_KEYS` and mode 0o600,
+    /// returns its path.
+    fn other_keys_file(dir: &TempDir) -> Result<PathBuf, Box<dyn Error>> {
+        let path = dir.path().join("other-keys.txt");
+        fs::write(&path, OTHER_STORAGE_KEYS)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600_u32))?;
         Ok(path)
     }
@@ -371,6 +399,252 @@ NoNewPrivs:\t1
             code,
             ExitCode::from(1_u8),
             "an io error during the write must exit 1, stderr: {stderr}"
+        );
+        Ok(())
+    }
+
+    /// Pins that export followed by import through the real command line
+    /// restores the inbound SMS into a second `data_dir` made with ANOTHER
+    /// storage key (todo 34 test (a)).
+    #[tokio::test]
+    async fn export_then_import() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        let out = dir.path().join("backup.age");
+        let report = export_to(&store, slice::from_ref(&recipient), &out)?;
+        assert!(report.rows > 0_u64, "the dump must have rows");
+        drop((store, handle));
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        // The second data_dir is made with ANOTHER storage key: the import
+        // re-encrypts every row with the current keys file.
+        let import_dir = dir.path().join("import");
+        fs::create_dir_all(&import_dir)?;
+        let import_keys = other_keys_file(&dir)?;
+        let import_config = config_in(&dir, &import_dir, &recipient)?;
+        let config_text = fs::read_to_string(&import_config)?;
+        let rewritten_text = config_text.replace(
+            &keys_file(&dir)?.display().to_string(),
+            &import_keys.display().to_string(),
+        );
+        fs::write(&import_config, rewritten_text)?;
+
+        let args = import_args(&import_config, &out, &identity_path);
+        let (code, out_bytes, err, _rules) = run_cli_capture(BARE_HOST, &args);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "import must exit 0, stderr: {stderr}"
+        );
+        let stdout = String::from_utf8_lossy(&out_bytes);
+        assert!(
+            stdout.starts_with("imported "),
+            "stdout must start with the import line: {stdout}"
+        );
+
+        // The second store opens with the OTHER key and holds the inbound
+        // SMS.
+        let import_keyring = Arc::new(KeyRing::load(&import_keys)?);
+        let import_store = RealStore::open(&import_dir, import_keyring)?;
+        let import_handle = import_store.handle();
+        let rows = import_handle.inbound_rows().await?;
+        assert_eq!(rows.len(), 1, "the inbound row must be restored");
+        let restored = rows.first().ok_or("the inbound row is missing")?;
+        assert_eq!(restored.source, "380671234567", "the source must match");
+        assert_eq!(restored.text, "hello", "the text must match");
+        assert_eq!(
+            restored.state,
+            InboundState::Stored,
+            "the state must be Stored"
+        );
+        Ok(())
+    }
+
+    /// Pins that importing into a used `data_dir` is exit 2 and the file
+    /// `keep` is still there and unchanged (todo 34 test (c)).
+    #[tokio::test]
+    async fn import_into_a_used_data_dir_is_exit_2() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+        drop((store, handle));
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        // A used data_dir: one file in it.
+        let used_dir = dir.path().join("used");
+        fs::create_dir_all(&used_dir)?;
+        let keep = used_dir.join("keep");
+        fs::write(&keep, b"keep")?;
+        let used_config = config_in(&dir, &used_dir, &recipient)?;
+
+        let args = import_args(&used_config, &out, &identity_path);
+        let (code, _out, err, _rules) = run_cli_capture(BARE_HOST, &args);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(
+            code,
+            ExitCode::from(2_u8),
+            "a used data_dir must exit 2, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("data_dir is not empty"),
+            "stderr must name the empty check: {stderr}"
+        );
+        let kept = fs::read(&keep)?;
+        assert_eq!(kept, b"keep", "the file must be unchanged");
+        Ok(())
+    }
+
+    /// Pins that a wrong identity is exit 3 and the `data_dir` is still
+    /// empty (todo 34 test (d)).
+    #[tokio::test]
+    async fn a_wrong_identity_is_exit_3() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+        drop((store, handle));
+
+        // A wrong identity: a different generated identity.
+        let wrong_identity = Identity::generate();
+        let wrong_path = dir.path().join("wrong-identity.txt");
+        fs::write(&wrong_path, wrong_identity.to_string().expose_secret())?;
+
+        let import_dir = dir.path().join("import");
+        fs::create_dir_all(&import_dir)?;
+        let import_config = config_in(&dir, &import_dir, &recipient)?;
+
+        let args = import_args(&import_config, &out, &wrong_path);
+        let (code, _out, err, _rules) = run_cli_capture(BARE_HOST, &args);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(
+            code,
+            ExitCode::from(3_u8),
+            "a wrong identity must exit 3, stderr: {stderr}"
+        );
+        let entries: Vec<_> = fs::read_dir(&import_dir)?.collect();
+        assert!(entries.is_empty(), "the data_dir must still be empty");
+        Ok(())
+    }
+
+    /// Pins that a damaged backup leaves an empty `data_dir` and exits 1
+    /// (todo 34 test (e)).
+    #[tokio::test]
+    async fn a_damaged_backup_leaves_an_empty_data_dir() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+        drop((store, handle));
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        // A damaged backup: valid age header, damaged body.
+        let damaged = dir.path().join("damaged.age");
+        fs::write(&damaged, b"not an age file at all")?;
+
+        let import_dir = dir.path().join("import");
+        fs::create_dir_all(&import_dir)?;
+        let import_config = config_in(&dir, &import_dir, &recipient)?;
+
+        let args = import_args(&import_config, &damaged, &identity_path);
+        let (code, _out, err, _rules) = run_cli_capture(BARE_HOST, &args);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(
+            code,
+            ExitCode::from(1_u8),
+            "a damaged backup must exit 1, stderr: {stderr}"
+        );
+        let entries: Vec<_> = fs::read_dir(&import_dir)?.collect();
+        assert!(entries.is_empty(), "the data_dir must be empty");
+        Ok(())
+    }
+
+    /// Pins that the recorded Landlock rules of the fake Harden contain
+    /// `--input` and `--identity-file` as read-only rules (todo 34 test
+    /// (e), §R10.2).
+    #[tokio::test]
+    async fn landlock_rules_name_the_input() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+        drop((store, handle));
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        let import_dir = dir.path().join("import");
+        fs::create_dir_all(&import_dir)?;
+        let import_config = config_in(&dir, &import_dir, &recipient)?;
+
+        let args = import_args(&import_config, &out, &identity_path);
+        let (code, _out, _err, rules) = run_cli_capture(BARE_HOST, &args);
+        assert_eq!(code, ExitCode::SUCCESS, "import must exit 0");
+        let input_rule = rules
+            .iter()
+            .find(|rule| rule.path == out && !rule.read_write)
+            .ok_or("the --input file must be a read-only rule")?;
+        assert!(!input_rule.read_write, "the --input rule must be read-only");
+        let identity_rule = rules
+            .iter()
+            .find(|rule| rule.path == identity_path && !rule.read_write)
+            .ok_or("the --identity-file must be a read-only rule")?;
+        assert!(
+            !identity_rule.read_write,
+            "the --identity-file rule must be read-only"
         );
         Ok(())
     }
