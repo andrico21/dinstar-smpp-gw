@@ -83,7 +83,8 @@ use rcgen::{
 use rustls::{
     ClientConfig, NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion,
     client::ClientConnection,
-    crypto::SupportedKxGroup,
+    crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup},
+    ffdhe_groups::FfdheGroup,
     pki_types::ServerName,
     server::ServerConnection,
     version::{TLS12, TLS13},
@@ -853,6 +854,203 @@ fn observed_group_delegates_to_inner() {
         second_records.len() == 2_usize,
         "two completions expected, got {second_records:?}"
     );
+}
+
+/// The observed group delegates `ffdhe_group` and `fips` to the wrapped
+/// group: a group named FFDHE2048 with `fips() == true` must report
+/// `Some(FFDHE2048)` and `true` through the wrapper.
+#[test]
+fn observed_group_delegates_ffdhe_group_and_fips() {
+    let recorder = RecordingObserver::new();
+    let observer_dyn: Arc<dyn KxObserver> = recorder.clone();
+    let observed = ObservedKxGroup::new(&FakeGroup, "telegram", observer_dyn);
+
+    assert!(
+        observed.ffdhe_group() == Some(rustls::ffdhe_groups::FFDHE2048),
+        "ffdhe_group must delegate, got {:?}",
+        observed.ffdhe_group()
+    );
+    assert!(observed.fips(), "fips must delegate, expected true");
+}
+
+/// The observed active key exchange delegates `hybrid_component`: the
+/// X25519MLKEM768 hybrid must report its classical component
+/// `(X25519, 32-byte key)`.
+#[test]
+fn observed_active_delegates_hybrid_component() {
+    let recorder = RecordingObserver::new();
+    let observer_dyn: Arc<dyn KxObserver> = recorder.clone();
+    let observed = ObservedKxGroup::new(
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        "telegram",
+        observer_dyn,
+    );
+    let active = observed.start().unwrap_or_else(|error| {
+        panic!("start failed: {error}");
+    });
+    let Some((component, key)) = active.hybrid_component() else {
+        panic!("hybrid component must be Some for X25519MLKEM768");
+    };
+    assert!(
+        component == NamedGroup::X25519,
+        "component must be X25519, got {component:?}"
+    );
+    assert!(
+        key.len() == 32_usize,
+        "X25519 component key must be 32 bytes, got {}",
+        key.len()
+    );
+}
+
+/// The observed active key exchange delegates `ffdhe_group`: an active
+/// exchange of a group named FFDHE2048 must report `Some(FFDHE2048)`.
+#[test]
+fn observed_active_delegates_ffdhe_group() {
+    let recorder = RecordingObserver::new();
+    let observer_dyn: Arc<dyn KxObserver> = recorder.clone();
+    let observed = ObservedKxGroup::new(&FakeGroup, "telegram", observer_dyn);
+    let active = observed.start().unwrap_or_else(|error| {
+        panic!("start failed: {error}");
+    });
+    assert!(
+        active.ffdhe_group() == Some(rustls::ffdhe_groups::FFDHE2048),
+        "ffdhe_group must delegate, got {:?}",
+        active.ffdhe_group()
+    );
+}
+
+/// The `observed_groups` cache key compares the endpoint and the observer by
+/// `Arc` address: the same triple reuses the leaked wrappers (identical
+/// group pointers), a different endpoint or a different observer gets new
+/// ones.
+#[test]
+fn observed_groups_cache_key_compares_endpoint_and_observer() {
+    let observer_a = RecordingObserver::new();
+    let observer_b = RecordingObserver::new();
+    let dyn_a: Arc<dyn KxObserver> = observer_a.clone();
+    let dyn_a_again: Arc<dyn KxObserver> = observer_a.clone();
+    let dyn_b: Arc<dyn KxObserver> = observer_b.clone();
+
+    let provider_same = observed_provider("telegram", Arc::clone(&dyn_a), X25519_ONLY);
+    let provider_same_again = observed_provider("telegram", dyn_a_again, X25519_ONLY);
+    let provider_other_endpoint = observed_provider("other", dyn_a, X25519_ONLY);
+    let provider_other_observer = observed_provider("telegram", dyn_b, X25519_ONLY);
+
+    let group_same = provider_same.kx_groups.first().copied().unwrap_or_else(|| {
+        panic!("no kx group");
+    });
+    let group_same_again = provider_same_again
+        .kx_groups
+        .first()
+        .copied()
+        .unwrap_or_else(|| {
+            panic!("no kx group");
+        });
+    let group_other_endpoint = provider_other_endpoint
+        .kx_groups
+        .first()
+        .copied()
+        .unwrap_or_else(|| {
+            panic!("no kx group");
+        });
+    let group_other_observer = provider_other_observer
+        .kx_groups
+        .first()
+        .copied()
+        .unwrap_or_else(|| {
+            panic!("no kx group");
+        });
+
+    assert!(
+        std::ptr::eq(group_same, group_same_again),
+        "the same (endpoint, observer, groups) triple must reuse the wrappers"
+    );
+    assert!(
+        !std::ptr::eq(group_same, group_other_endpoint),
+        "a different endpoint must get new wrappers"
+    );
+    assert!(
+        !std::ptr::eq(group_same, group_other_observer),
+        "a different observer must get new wrappers"
+    );
+}
+
+/// A test-only [`SupportedKxGroup`] named FFDHE2048 and FIPS-approved, so
+/// the delegating `ffdhe_group`/`fips` of the wrapper have a `Some`/`true`
+/// value to delegate from (the aws-lc-rs groups are all `None`/`false`
+/// outside FIPS mode).
+#[derive(Debug)]
+struct FakeGroup;
+
+impl SupportedKxGroup for FakeGroup {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Ok(Box::new(FakeActive))
+    }
+
+    fn start_and_complete(
+        &self,
+        _peer_pub_key: &[u8],
+    ) -> Result<CompletedKeyExchange, rustls::Error> {
+        Err(rustls::Error::General("fake group".into()))
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        Some(rustls::ffdhe_groups::FFDHE2048)
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::FFDHE2048
+    }
+
+    fn fips(&self) -> bool {
+        true
+    }
+
+    fn usable_for_version(&self, _version: ProtocolVersion) -> bool {
+        true
+    }
+}
+
+/// The active key exchange of [`FakeGroup`]: every method is a stub, except
+/// `group`/`ffdhe_group`, which pin the FFDHE2048 identity the wrapper must
+/// delegate.
+struct FakeActive;
+
+impl ActiveKeyExchange for FakeActive {
+    fn complete(self: Box<Self>, _peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        Err(rustls::Error::General("fake active".into()))
+    }
+
+    fn complete_for_tls_version(
+        self: Box<Self>,
+        _peer_pub_key: &[u8],
+        _tls_version: &SupportedProtocolVersion,
+    ) -> Result<SharedSecret, rustls::Error> {
+        Err(rustls::Error::General("fake active".into()))
+    }
+
+    fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+        None
+    }
+
+    fn complete_hybrid_component(
+        self: Box<Self>,
+        _peer_pub_key: &[u8],
+    ) -> Result<SharedSecret, rustls::Error> {
+        Err(rustls::Error::General("fake active".into()))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        &[]
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        Some(rustls::ffdhe_groups::FFDHE2048)
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::FFDHE2048
+    }
 }
 
 /// `observed_provider` replaces `kx_groups` with observed wrappers and keeps
