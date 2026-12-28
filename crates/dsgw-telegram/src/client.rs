@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind};
 
 use dsgw_observe::{Metrics, TelegramMethod, TelegramResult};
 use dsgw_tls::is_handshake_reset;
-use reqwest::{Client, Proxy, StatusCode};
+use reqwest::{Client, Proxy, StatusCode, redirect::Policy};
 use rustls::{ClientConfig, crypto::aws_lc_rs};
 use serde::de::{DeserializeOwned, Error as DeError};
 use serde_json::{Map, Value};
@@ -587,7 +587,11 @@ fn build_client(proxy_url: Option<&str>, tls: &Arc<ClientConfig>) -> reqwest::Re
     // reqwest 0.13 with `rustls-no-provider` needs a global default provider
     // for its internal connector; install the aws-lc-rs one once (idempotent).
     drop(aws_lc_rs::default_provider().install_default());
-    let mut builder = Client::builder().tls_backend_preconfigured(Arc::clone(tls).as_ref().clone());
+    // A redirect is never followed: the `Referer` header would carry the
+    // address with the bot token to the other host.
+    let mut builder = Client::builder()
+        .tls_backend_preconfigured(Arc::clone(tls).as_ref().clone())
+        .redirect(Policy::none());
     if let Some(proxy) = proxy_url {
         builder = builder.proxy(Proxy::all(proxy)?);
     }

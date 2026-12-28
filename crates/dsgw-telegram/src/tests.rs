@@ -1643,3 +1643,49 @@ fn only_resets_without_a_completion_count() {
         assert!(!state.record(1_u32, 1_u32, true), "already downgraded");
     }
 }
+
+/// A server that answers every request with a redirect to `target`.
+///
+/// # Errors
+///
+/// Propagates the accept errors.
+async fn redirecting_server(
+    listener: TcpListener,
+    target: String,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let answer = format!(
+        "HTTP/1.1 302 Found\r\nlocation: {target}/x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+    );
+    loop {
+        let (mut stream, _peer) = listener.accept().await?;
+        let _read = stream.read(&mut [0_u8; 4_096]).await;
+        let _write = stream.write_all(answer.as_bytes()).await;
+        let _flush = stream.shutdown().await;
+    }
+}
+
+/// A redirect is not followed: the other host would read the bot token in
+/// the `Referer` header.
+///
+/// # Errors
+///
+/// Propagates the I/O and client errors.
+#[tokio::test]
+async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
+    let other = TcpListener::bind("127.0.0.1:0").await?;
+    let target = format!("http://{}", other.local_addr()?);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(redirecting_server(listener, target));
+    let client =
+        build_client_with_limit(&format!("http://{addr}"), Duration::from_secs(5_u64)).await?;
+
+    let result = timeout(TEST_TIMEOUT, client.get_me()).await?;
+    assert!(
+        matches!(result, Err(TelegramError::Decode(_))),
+        "the redirect itself is the unreadable answer, got {result:?}"
+    );
+
+    server.abort();
+    Ok(())
+}
