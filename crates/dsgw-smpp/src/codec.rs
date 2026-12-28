@@ -9,7 +9,8 @@ use std::io;
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    Command, DecodeError, EncodeError, EncodeOptions, decode_pdu, encode_pdu_with_length,
+    Command, DecodeError, EncodeError, EncodeOptions, HEADER_LEN, Header, KnownCommand, Pdu,
+    Reader, decode_pdu, encode_pdu_with_length,
 };
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -56,6 +57,27 @@ impl SmppFrameCodec {
     }
 }
 
+/// Whether the wire `command_id` is a `deliver_sm` or `data_sm` request.
+pub(crate) const fn is_delivery_request(command_id: u32) -> bool {
+    command_id == KnownCommand::DeliverSm.raw() || command_id == KnownCommand::DataSm.raw()
+}
+
+/// The command of a `deliver_sm`/`data_sm` request with a valid length and a
+/// body that cannot be decoded: its body stays raw in [`Pdu::Unknown`].
+///
+/// Such a PDU is stored and acknowledged like every other one (§R4.13).
+/// Closing the connection instead would make the MC send it again after
+/// every bind. `None` for every other PDU.
+fn malformed_delivery(raw: &Bytes, max_pdu_len: u32) -> Option<Command> {
+    let header = Header::decode(&mut Reader::new(raw), max_pdu_len).ok()?;
+    let command_id = u32::from_be_bytes(raw.get(4..8)?.try_into().ok()?);
+    if !is_delivery_request(command_id) {
+        return None;
+    }
+    let body = Bytes::copy_from_slice(raw.get(HEADER_LEN..)?);
+    Some(Command::new(header, Pdu::Unknown { command_id, body }))
+}
+
 impl Decoder for SmppFrameCodec {
     type Item = Command;
     type Error = CodecError;
@@ -99,8 +121,12 @@ impl Decoder for SmppFrameCodec {
             }
         })?);
         let _split = src.split_to(declared_usize);
-        let command = decode_pdu(&raw, self.max_pdu_len)?;
-        Ok(Some(command))
+        match decode_pdu(&raw, self.max_pdu_len) {
+            Ok(command) => Ok(Some(command)),
+            Err(error) => malformed_delivery(&raw, self.max_pdu_len)
+                .map(Some)
+                .ok_or(CodecError::Decode(error)),
+        }
     }
 }
 

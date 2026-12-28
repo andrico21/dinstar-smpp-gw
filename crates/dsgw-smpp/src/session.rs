@@ -56,7 +56,7 @@ use tokio::{
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
 use crate::{
-    codec::SmppFrameCodec,
+    codec::{SmppFrameCodec, is_delivery_request},
     connector::{BoxedStream, Connector},
     error::SubmitError,
     jitter::{JitterSource, SystemJitter, equal_jitter_wait},
@@ -1361,6 +1361,24 @@ fn remember_fallback(shared: &SessionShared, config: &SessionConfig, bind_versio
     }
 }
 
+/// Emits an inbound message with its [`Acker`] (plan §R4.8).
+// NOT cancel-safe: a cancelled emit drops the event; the dropped `Acker`
+// answers `ESME_RX_T_APPN` and the MC sends the PDU again.
+async fn emit_delivery(
+    shared: &Arc<SessionShared>,
+    command: Command,
+    tlvs_allowed: bool,
+    connection: u64,
+) {
+    let ack = Acker::new(shared.writer_tx.clone(), &command, tlvs_allowed, connection);
+    shared
+        .emit(SessionEvent::Deliver {
+            command: Box::new(command),
+            ack,
+        })
+        .await;
+}
+
 /// Dispatches one inbound PDU (plan §R4.8).
 ///
 /// Returns `true` when the connection must close: the MC unbind
@@ -1383,13 +1401,16 @@ async fn dispatch(
         Pdu::DeliverSm(_) | Pdu::DataSm(_) => {
             // Inbound deliver_sm/data_sm: emit as an event with an Acker
             // (§R4.8); responses may go out of order.
-            let ack = Acker::new(shared.writer_tx.clone(), &command, tlvs_allowed, connection);
-            shared
-                .emit(SessionEvent::Deliver {
-                    command: Box::new(command.clone()),
-                    ack,
-                })
-                .await;
+            emit_delivery(shared, command, tlvs_allowed, connection).await;
+        }
+        Pdu::Unknown {
+            command_id,
+            body: _,
+        } if is_delivery_request(*command_id) => {
+            // The body cannot be decoded: the consumer stores the raw PDU
+            // and acknowledges it (§R4.13).
+            tracing::warn!("smpp: the body of an inbound message could not be decoded");
+            emit_delivery(shared, command, tlvs_allowed, connection).await;
         }
         Pdu::EnquireLink => {
             // enquire_link -> enquire_link_resp immediately (§R4.8).

@@ -2498,6 +2498,81 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Builds a `deliver_sm` request whose body cannot be decoded: `sm_length`
+/// says 5, only 2 octets follow.
+#[must_use]
+fn malformed_deliver_command() -> Command {
+    let mut body = BytesMut::new();
+    body.put_slice(b"\0\x01\x0156982337484\0\x01\x0100000000000\0");
+    body.put_slice(&[0_u8; 9]);
+    body.put_slice(b"\x05He");
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            9_u32,
+        ),
+        Pdu::Unknown {
+            command_id: KnownCommand::DeliverSm.raw(),
+            body: body.freeze(),
+        },
+    )
+}
+
+/// A `deliver_sm` with a broken body does not close the connection (§R4.13):
+/// it is an event with its raw body, `ack.ok()` answers it, and the next
+/// `deliver_sm` arrives on the SAME connection.
+#[tokio::test(start_paused = true)]
+async fn malformed_deliver_is_an_event_and_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let malformed = malformed_deliver_command();
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(malformed.clone()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        let SessionEvent::Deliver { command, ack } = event else {
+            panic!("only deliveries may follow the bind: {event:?}");
+        };
+        ack.ok();
+        delivered.push(command.pdu);
+    }
+    assert_eq!(
+        delivered,
+        vec![malformed.pdu, deliver_sm_command().pdu],
+        "the raw body first, then the good message"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
 /// Scenario 9: an unknown command 0x99 from the MC -> `generic_nack` 0x3
 /// with the same seq.
 #[tokio::test(start_paused = true)]
