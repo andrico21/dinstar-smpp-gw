@@ -1992,7 +1992,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | test(e2e): in-process end-to-end bridge scenarios and PII audit
   Recommended task executor category: deep-low - integration debugging across all crates.
 
-- [ ] 34. Export and import: age-encrypted logical backups with post-quantum recipients
+- [x] 34. Export and import: age-encrypted logical backups with post-quantum recipients
   What to do / Must NOT do:
   - TDD in `dsgw-store/src/export.rs` + bin subcommands, per §R8.8 and the outcome of `docs/research/tls-age-spike.md`: recipients parsed as `age::pq::Recipient` (`age1pq...`) or `age::x25519::Recipient` (`age1...`); export under one read txn streamed to `age::Encryptor::with_recipients(...).wrap_output(file)`; import into an empty data_dir only, decrypting with an identity file (`AGE-SECRET-KEY-PQ-1...` or `AGE-SECRET-KEY-1...`) read via `age::IdentityFile`.
   - Landlock rulesets for both (§R10.2).
