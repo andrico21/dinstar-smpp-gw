@@ -81,8 +81,9 @@ use rcgen::{
     PKCS_ECDSA_P384_SHA384, SanType,
 };
 use rustls::{
-    ClientConfig, NamedGroup, ProtocolVersion, ServerConfig, SupportedProtocolVersion,
-    client::ClientConnection,
+    ClientConfig, NamedGroup, ProtocolVersion, ServerConfig, SignatureScheme,
+    SupportedProtocolVersion,
+    client::{ClientConnection, ResolvesClientCert as _},
     crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup},
     ffdhe_groups::FfdheGroup,
     pki_types::ServerName,
@@ -92,7 +93,7 @@ use rustls::{
 
 use crate::{
     KxObserver, ObservedKxGroup, PqMode, Roots, Tls12, TlsError, TlsPolicy, client_config,
-    is_handshake_reset, kx::observed_provider, policy::pq_groups,
+    is_handshake_reset, kx::observed_provider, policy::pq_groups, server_verifier,
 };
 
 /// An observer recording every completion, for the handshake assertions.
@@ -1354,4 +1355,49 @@ fn client_config_returns_usable_config() -> Result<(), Box<dyn Error>> {
         "webpki roots must be loaded"
     );
     Ok(())
+}
+
+/// Pins that `SingleCertResolver::resolve` returns exactly the stored
+/// certified key and `has_certs` reports `true`, so a tool replacing
+/// either body with `None` / `false` fails.
+#[test]
+fn single_cert_resolver_returns_its_certified_key() {
+    let ca = TestCa::generate();
+    let (cert, key) = ca.issue_leaf("localhost");
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(
+        &rustls::pki_types::PrivateKeyDer::Pkcs8(
+            key.serialize_der()
+                .as_slice()
+                .try_into()
+                .unwrap_or_else(|error| {
+                    panic!("leaf key DER conversion failed: {error}");
+                }),
+        ),
+    )
+    .unwrap_or_else(|error| {
+        panic!("leaf signing key failed: {error}");
+    });
+    let certified = Arc::new(rustls::sign::CertifiedKey::new(vec![cert], signing_key));
+    let resolver = crate::policy::SingleCertResolver::new(Arc::clone(&certified));
+    let returned = resolver.resolve(&[], &[]).unwrap_or_else(|| {
+        panic!("resolve must return the stored certified key");
+    });
+    assert!(
+        Arc::ptr_eq(&returned, &certified),
+        "resolve must return the exact stored certified key"
+    );
+    assert!(resolver.has_certs(), "has_certs must be true");
+}
+
+/// Pins that the empty-root-store fallback verifier reports an empty
+/// scheme list, so a tool replacing the body with a non-empty `vec!` fails.
+#[test]
+fn rejecting_verifier_supported_verify_schemes_is_empty() {
+    let provider = observed_provider("test", Arc::new(NoopObserver), X25519_ONLY);
+    let verifier = server_verifier(rustls::RootCertStore::empty(), &provider);
+    let schemes: Vec<SignatureScheme> = verifier.supported_verify_schemes();
+    assert!(
+        schemes.is_empty(),
+        "the fallback verifier must offer no signature schemes"
+    );
 }

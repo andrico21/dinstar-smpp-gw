@@ -16,15 +16,13 @@ use std::path::{Path, PathBuf};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedCipherSuite,
     SupportedProtocolVersion, client,
-    client::{
-        ResolvesClientCert,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    },
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     crypto::{CryptoProvider, SupportedKxGroup},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
-    sign::CertifiedKey,
     version::{TLS12, TLS13},
 };
+#[cfg(test)]
+use rustls::{client::ResolvesClientCert, sign::CertifiedKey};
 use rustls_pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 
@@ -379,12 +377,21 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
 
 /// A [`ResolvesClientCert`] backed by a single [`CertifiedKey`].
 #[derive(Debug)]
-#[expect(dead_code, reason = "used by the dsgw-tls test server config")]
-struct SingleCertResolver {
+#[cfg(test)]
+pub(crate) struct SingleCertResolver {
     /// The certified key.
     certified: Arc<CertifiedKey>,
 }
 
+#[cfg(test)]
+impl SingleCertResolver {
+    /// Builds a resolver for `certified`.
+    pub(crate) fn new(certified: Arc<CertifiedKey>) -> Self {
+        Self { certified }
+    }
+}
+
+#[cfg(test)]
 impl ResolvesClientCert for SingleCertResolver {
     fn resolve(
         &self,
