@@ -206,6 +206,7 @@ fn continuation_prefix(index: usize, total: usize) -> String {
 #[cfg(test)]
 #[expect(
     clippy::missing_errors_doc,
+    clippy::too_long_first_doc_paragraph,
     reason = "test code is not rendered API documentation"
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
@@ -364,5 +365,131 @@ mod tests {
             "clean text must be unchanged"
         );
         Ok(())
+    }
+
+    /// Pins that a grapheme whose scalars overflow the budget splits into
+    /// one chunk per scalar: `e` + combining acute at budget 1 becomes
+    /// exactly `["e", "\u{0301}"]`.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the scalar overflow flush or the remainder handoff changes.
+    #[test]
+    fn split_wide_grapheme_scalar_overflow() {
+        let chunks = split_for_telegram("e\u{0301}", 1);
+        assert_eq!(chunks.len(), 2, "must split into two chunks");
+        assert_eq!(chunks[0], "e", "first chunk must be the base scalar");
+        assert_eq!(
+            chunks[1], "\u{0301}",
+            "second chunk must be the combining scalar"
+        );
+    }
+
+    /// Pins that a ZWJ family sequence at budget 2 splits into one chunk
+    /// per scalar: exactly `["\u{1F468}", "\u{200D}", "\u{1F469}"]`.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the scalar overflow flush, the wide-scalar split or the
+    /// remainder handoff changes.
+    #[test]
+    fn split_zwj_family_scalar_split() {
+        let chunks = split_for_telegram("\u{1F468}\u{200D}\u{1F469}", 2);
+        assert_eq!(chunks.len(), 3, "must split into three chunks");
+        assert_eq!(chunks[0], "\u{1F468}", "first chunk must be the man scalar");
+        assert_eq!(chunks[1], "\u{200D}", "second chunk must be the ZWJ");
+        assert_eq!(
+            chunks[2], "\u{1F469}",
+            "third chunk must be the woman scalar"
+        );
+    }
+
+    /// Pins that the continuation prefix label uses the chunk count from
+    /// `count_chunks`: 7 emoji plus `a` at budget 13 splits into exactly
+    /// 4 chunks, the last labelled `(cont. 4/2) a`, not `(cont. 4/1) a`.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the chunk count or the prefix label changes.
+    #[test]
+    fn split_wide_graphemes_then_prefix_label() {
+        let text = format!("{}a", "\u{1F600}".repeat(7));
+        let chunks = split_for_telegram(&text, 13);
+        assert_eq!(chunks.len(), 4, "must split into four chunks");
+        assert_eq!(
+            chunks[0],
+            "\u{1F600}".repeat(6),
+            "first chunk must hold six whole emoji"
+        );
+        assert_eq!(chunks[1], "", "second chunk must be an empty unit piece");
+        assert_eq!(chunks[2], "", "third chunk must be an empty unit piece");
+        assert_eq!(
+            chunks[3], "(cont. 4/2) a",
+            "last chunk must carry the (cont. 4/2) prefix"
+        );
+    }
+
+    /// Pins that 8001 units at budget 4000 split into exactly 3 chunks:
+    /// 4000 units, `(cont. 2/2) ` plus 3976 units, and `(cont. 3/2) `
+    /// plus 25 units.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the chunk count or the chunk sizes change.
+    #[test]
+    fn split_8001_units_exact() {
+        let text = "a".repeat(8_001);
+        let chunks = split_for_telegram(&text, TELEGRAM_MAX_UNITS);
+        assert_eq!(chunks.len(), 3, "8001 units must split into 3 chunks");
+        assert_eq!(chunks[0], "a".repeat(4_000), "first chunk must be exact");
+        assert_eq!(
+            chunks[1],
+            format!("(cont. 2/2) {}", "a".repeat(3_976)),
+            "second chunk must be the prefix plus 3976 units"
+        );
+        assert_eq!(
+            chunks[2],
+            format!("(cont. 3/2) {}", "a".repeat(25)),
+            "third chunk must be the prefix plus 25 units"
+        );
+    }
+
+    /// Pins that a wide grapheme's overflow carries into the continuation
+    /// labels: a 29-unit grapheme plus `aaa` at budget 15 yields chunks
+    /// labelled `(cont. 3/3) a`, `(cont. 4/3) a` and `(cont. 5/3) a`,
+    /// not 2-chunk labels.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the wide-grapheme overflow carry or the prefix label
+    /// changes.
+    #[test]
+    fn split_wide_grapheme_overflow_labels_continuations() {
+        let wide = format!("e{}", "\u{0301}".repeat(28));
+        let text = format!("{wide}aaa");
+        let chunks = split_for_telegram(&text, 15);
+        assert_eq!(chunks.len(), 5, "must split into five chunks");
+        assert_eq!(
+            chunks[0],
+            format!("e{}", "\u{0301}".repeat(14)),
+            "first chunk must hold the base scalar plus 14 combining marks"
+        );
+        assert_eq!(
+            chunks[1],
+            "\u{0301}".repeat(14),
+            "second chunk must hold the 14 overflow combining marks"
+        );
+        assert_eq!(
+            chunks[2], "(cont. 3/3) a",
+            "third chunk must carry the (cont. 3/3) prefix"
+        );
+        assert_eq!(
+            chunks[3], "(cont. 4/3) a",
+            "fourth chunk must carry the (cont. 4/3) prefix"
+        );
+        assert_eq!(
+            chunks[4], "(cont. 5/3) a",
+            "fifth chunk must carry the (cont. 5/3) prefix"
+        );
     }
 }
