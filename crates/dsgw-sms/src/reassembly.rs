@@ -6,11 +6,15 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{self, Debug, Formatter};
+
+use crate::address::MaskedNumber;
+
 /// The reassembly key: `(line_id, source_addr, ref, total)` (§R5.5).
 ///
 /// `line_id` and `source_addr` are opaque to this crate; the store keys the
 /// `reassembly` table by them.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub struct PartsKey {
     /// The SIM line the parts arrived on.
@@ -21,6 +25,19 @@ pub struct PartsKey {
     pub reference: u32,
     /// The total number of parts.
     pub total: u8,
+}
+
+/// Manual: the source is a phone number (§R11.3) and is masked.
+impl Debug for PartsKey {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartsKey")
+            .field("line_id", &self.line_id)
+            .field("source_addr", &MaskedNumber::new(&self.source_addr))
+            .field("reference", &self.reference)
+            .field("total", &self.total)
+            .finish()
+    }
 }
 
 /// The result of adding one part.
@@ -283,5 +300,24 @@ mod tests {
             let expected: Vec<Vec<u8>> = (1_u8..=total).map(|seq| vec![seq]).collect();
             prop_assert_eq!(outcome, AddOutcome::Complete(expected));
         }
+    }
+
+    /// Pins that `Debug` of a [`PartsKey`] masks the number (§R11.3).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the number appears in the `Debug` output.
+    #[test]
+    fn parts_key_debug_masks_the_number() {
+        let key = PartsKey {
+            line_id: 1,
+            source_addr: "+79991234512".to_owned(),
+            reference: 7,
+            total: 2,
+        };
+        assert_eq!(
+            format!("{key:?}"),
+            "PartsKey { line_id: 1, source_addr: +7********12, reference: 7, total: 2 }"
+        );
     }
 }

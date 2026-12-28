@@ -7,6 +7,8 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{self, Debug, Formatter};
+
 /// The SMPP `message_state` TLV values (S5 section 4.8.4.37, Table 4-50).
 ///
 /// The values are the raw octet of the TLV; any other value maps to
@@ -99,7 +101,7 @@ pub enum ReceiptState {
 ///
 /// Every field is optional: the receipt format is vendor-specific, keys are
 /// case-insensitive, unknown keys are ignored and missing keys are allowed.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub struct Receipt {
     /// The `id:` value: the message id allocated by the SMSC.
@@ -121,6 +123,17 @@ pub struct Receipt {
     /// The mapped state: the `message_state` TLV when present, else the
     /// `stat:` text.
     pub state: ReceiptState,
+}
+
+/// Manual: a receipt quotes the text of the SMS (§R11.3), so only the state is
+/// shown.
+impl Debug for Receipt {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receipt")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Receipt {
@@ -528,6 +541,18 @@ mod tests {
             Some("hello world"),
             "text must run to the end"
         );
+    }
+
+    /// Pins that `Debug` of a [`Receipt`] shows the state only: every other
+    /// field can hold a part of the message text (§R11.3).
+    ///
+    /// # Panics
+    ///
+    /// Fails if a field value appears in the `Debug` output.
+    #[test]
+    fn receipt_debug_shows_no_text() {
+        let receipt = parse_receipt_text("id:abc stat:DELIVRD err:000 text:secret");
+        assert_eq!(format!("{receipt:?}"), "Receipt { state: Delivered, .. }");
     }
 
     /// Pins that keys inside the `text:` value are text: the SMS of the user

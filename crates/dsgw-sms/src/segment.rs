@@ -3,6 +3,8 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{self, Debug, Formatter};
+
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
@@ -41,13 +43,25 @@ pub enum ConcatMode {
 
 /// One planned segment: its user-data bytes and, for the UDH modes, the
 /// User Data Header to prepend.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Segment {
     /// The segment's user-data bytes (septets, packed septets or UTF-16BE).
     pub user_data: Vec<u8>,
     /// The UDH to prepend, when the concatenation mode carries one.
     pub udh: Option<Udh>,
+}
+
+/// Manual: the user data is the text of the SMS (§R11.3), so only its length is
+/// shown.
+impl Debug for Segment {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Segment")
+            .field("user_data_len", &self.user_data.len())
+            .field("udh", &self.udh)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors produced while planning segments.
@@ -781,6 +795,27 @@ mod tests {
         let decoded = decode_utf16be(&joined)?;
         assert_eq!(decoded, text, "the join must reproduce the input");
         Ok(())
+    }
+
+    /// Pins that `Debug` of a segment shows the length and not the octets of
+    /// the text (§R11.3).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the octets appear in the `Debug` output.
+    #[test]
+    fn segment_debug_shows_no_text() {
+        let segments = plan(
+            "abc",
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(
+            format!("{segments:?}"),
+            "[Segment { user_data_len: 3, udh: None, .. }]"
+        );
     }
 
     /// Pins that one cluster of joined emoji wider than a segment is split at
