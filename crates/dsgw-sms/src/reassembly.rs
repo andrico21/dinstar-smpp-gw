@@ -261,6 +261,19 @@ mod tests {
         assert_eq!(partial.total, 4);
     }
 
+    /// Pins that `total()` echoes the declared total exactly, not a constant.
+    ///
+    /// # Panics
+    ///
+    /// Fails if `total()` returns anything but the key's `total`.
+    #[test]
+    fn total_echoes_declared_total() {
+        let three = PartsSet::new(test_key(3));
+        assert_eq!(three.total(), 3, "total() must echo the declared total");
+        let four = PartsSet::new(test_key(4));
+        assert_eq!(four.total(), 4, "total() must echo the declared total");
+    }
+
     /// Pins the Metis 23 scenario: a UTF-16 surrogate pair split across two
     /// parts decodes correctly after the join.
     ///
