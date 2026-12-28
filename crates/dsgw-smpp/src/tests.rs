@@ -62,6 +62,7 @@ use core::{
 use std::{collections::VecDeque, io, sync::Arc};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
+use dsgw_observe::Metrics;
 use dsgw_smpp_codec::{
     BindResponse, Command, CommandId, CommandStatus, DeliverSmResponse, EncodeOptions, Header,
     KnownCommand, KnownStatus, KnownTag, MessageFields, MessageResponse, Pdu, SubmitSm,
@@ -80,6 +81,7 @@ use tracing_subscriber::fmt as tracing_fmt;
 use crate::{
     Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState, SmppFrameCodec,
     jitter::{JitterSource as _, SystemJitter},
+    session::{Written, write_command},
     session_state_gauge,
     types::{Outbound, SessionEvent},
 };
@@ -3975,4 +3977,126 @@ fn system_jitter_is_bounded_and_nonzero_sometimes() {
         draws.iter().any(|&draw| draw > 0),
         "at least one draw of 64 is nonzero: {draws:?}"
     );
+}
+
+/// Pins that an accepted submit counts `result="Accepted"` in
+/// `dsgw_smpp_submit_total` (plan §R11.4): the `ESME_ROK` status is the
+/// accepted branch of `record_submit_outcome`, never the rejected one.
+#[tokio::test(start_paused = true)]
+async fn accepted_submit_counts_as_accepted() -> Result<(), Box<dyn Error>> {
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let mut config = fast_config();
+    config.metrics = Some(Arc::clone(&metrics));
+    config.line = "test".to_owned();
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let result = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(result, Ok(crate::SubmitOk { .. })),
+        "the submit is accepted: {result:?}"
+    );
+    let encoded = metrics
+        .encode_text()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    assert!(
+        encoded.contains(r#"dsgw_smpp_submit_total{line="test",result="Accepted"} 1"#),
+        "the accepted submit is counted as Accepted: {encoded}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that `write_command` returns `Written::Broken` when the transport
+/// write fails even though the flush succeeds (plan §R4.8): a duplex whose
+/// peer is dropped fails the write but not the flush, so the `||` of the
+/// two results is the only thing that reports the broken transport.
+#[tokio::test(start_paused = true)]
+async fn write_command_reports_broken_when_the_write_fails() -> Result<(), Box<dyn Error>> {
+    let (client, server) = duplex(64 * 1024);
+    drop(server);
+    let mut boxed: crate::BoxedStream = Box::new(client);
+    let mut framed = Framed::new(&mut boxed, SmppFrameCodec::new(66_560_u32));
+    let command = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::EnquireLink,
+    );
+    let written = write_command(&mut framed, &command, false).await;
+    assert_eq!(written, Written::Broken, "the failed write is Broken");
+    Ok(())
+}
+
+/// Pins that a non-auto config never falls back (plan §R4.1): with
+/// `auto_version = false` and `interface_version = 0x50`, a failed bind
+/// (non-`ESME_ROK`) rebinds with 0x50 again, not with 0x34.
+#[tokio::test(start_paused = true)]
+async fn non_auto_bind_failure_keeps_the_version() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.auto_version = false;
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded both binds: {received:?}"
+    );
+    let first = decode_frame(&received[0].raw)?;
+    let second = decode_frame(&received[1].raw)?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the rebind keeps 0x50: a non-auto config never falls back"
+    );
+    drop(handle);
+    Ok(())
 }

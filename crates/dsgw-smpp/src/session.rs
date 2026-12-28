@@ -621,7 +621,7 @@ async fn write_response(
 /// The outcome of one [`write_command`]: the frame was written, the PDU
 /// could not be encoded, or the transport failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Written {
+pub(crate) enum Written {
     /// The frame was written and flushed.
     Yes,
     /// The PDU could not be encoded: nothing was written.
@@ -636,7 +636,7 @@ enum Written {
 /// error returns [`Written::NotEncodable`] and writes nothing.
 // NOT cancel-safe: a cancelled write may leave half a frame on the wire; the
 // caller then drops the connection.
-async fn write_command(
+pub(crate) async fn write_command(
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     command: &Command,
     tlvs_allowed: bool,
