@@ -4838,6 +4838,33 @@ async fn undecryptable_history_row_is_removed_by_the_sweep() -> Result<(), Box<d
     Ok(())
 }
 
+/// Pins `inbound_rows`: every stored inbound row comes back sealed and
+/// decoded with its exact fields (id, line, source, destination, text,
+/// state, `created_at`, schema), not only as a non-empty list.
+#[tokio::test]
+async fn inbound_rows_returns_the_exact_records() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let id = store_row(&handle, base, b"HELLO").await?;
+    let rows = handle.inbound_rows().await?;
+    assert_eq!(rows.len(), 1_usize, "exactly one inbound row: {rows:?}");
+    let row = rows.first().ok_or("the inbound row is missing")?;
+    assert_eq!(row.schema, SCHEMA_VERSION, "the schema: {row:?}");
+    assert_eq!(row.id, id, "the row id: {row:?}");
+    assert_eq!(row.line, "line-a", "the line: {row:?}");
+    assert_eq!(row.source, FIXTURE_NUMBER, "the source: {row:?}");
+    assert_eq!(row.destination, "380501234567", "the destination: {row:?}");
+    assert_eq!(row.text, "HELLO", "the text: {row:?}");
+    assert_eq!(row.state, InboundState::Stored, "the state: {row:?}");
+    assert_eq!(row.created_at, base, "the created_at: {row:?}");
+    assert!(row.tg_ids.is_empty(), "no tg ids: {row:?}");
+    assert_eq!(row.retry_at, None, "no retry time: {row:?}");
+    assert!(!row.body_deleted, "the body is kept: {row:?}");
+    assert_eq!(row.segments_missing, None, "no missing segments: {row:?}");
+    Ok(())
+}
+
 /// Pins that a rule with numbers matches the `00` prefix and trims
 /// whitespace, the same way as `HistoryPolicy::matches`.
 ///
