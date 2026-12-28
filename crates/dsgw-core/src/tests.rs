@@ -172,6 +172,60 @@ fn digit_string_len_is_exact() -> Result<(), Box<dyn core::error::Error>> {
     Ok(())
 }
 
+/// Pins that `DigitString::from_str` accepts exactly 8 digits
+/// (`ROUTING_PREFIX_MAX`) and rejects 9 (§R6.1 `0..=8` digits).
+#[test]
+fn digit_string_from_str_boundaries() -> Result<(), Box<dyn core::error::Error>> {
+    let max = "12345678".parse::<crate::config::DigitString>()?;
+    assert_eq!(max.as_str(), "12345678");
+    assert_eq!(max.len(), 8);
+    let over = "123456789".parse::<crate::config::DigitString>();
+    assert!(over.is_err(), "a 9-digit routing prefix must be rejected");
+    Ok(())
+}
+
+/// Pins that `DigitString::is_empty` is exact: false for a non-empty
+/// digit string, true for the empty one.
+#[test]
+fn digit_string_is_empty_is_exact() -> Result<(), Box<dyn core::error::Error>> {
+    let digits = "12345678".parse::<crate::config::DigitString>()?;
+    assert!(
+        !digits.is_empty(),
+        "a non-empty digit string must not be empty"
+    );
+    let empty = "".parse::<crate::config::DigitString>()?;
+    assert!(empty.is_empty(), "the empty digit string must be empty");
+    Ok(())
+}
+
+/// Pins that `ValidConfig::destinations_of` matches on user AND line:
+/// a destination of the same user on another line is not returned, so
+/// the result is exactly the one destination of `(owner, personal)`.
+#[test]
+fn destinations_of_matches_user_and_line() -> Result<(), Box<dyn core::error::Error>> {
+    let mut valid = base_valid();
+    let work_line: LineId = "work".parse()?;
+    valid.destinations.push(Destination {
+        user: owner_id(),
+        line: work_line.clone(),
+        chat_id: 42,
+        mode: ChatMode::Direct,
+        default_for_chat: false,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let found = valid.destinations_of(owner_id(), &line_id());
+    assert_eq!(found.len(), 1, "only the personal destination matches");
+    assert_eq!(
+        found[0].line,
+        line_id(),
+        "the returned destination is the personal one"
+    );
+    let other = valid.destinations_of(owner_id(), &work_line);
+    assert_eq!(other.len(), 1, "the work destination matches its own line");
+    Ok(())
+}
+
 /// Pins that `PortIndex`'s `Deserialize` accepts 0..=31 and rejects 32
 /// (§R6.1 `0..=31`).
 #[test]
