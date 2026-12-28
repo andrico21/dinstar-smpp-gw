@@ -286,7 +286,9 @@ impl WithDataCoding for StoreError {
             | Self::Uuid(_)
             | Self::Timestamp(_)
             | Self::Io(_)
-            | Self::Writer(_) => self,
+            | Self::Writer(_)
+            | Self::Dump { line: _ }
+            | Self::NotEmpty => self,
         }
     }
 }

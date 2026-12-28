@@ -14,14 +14,14 @@ extern crate alloc;
 mod tests {
     use alloc::{collections::BTreeSet, sync::Arc};
     use core::error::Error;
-    use std::{fs, path::PathBuf, sync::PoisonError};
+    use std::{fs, io::Cursor, path::PathBuf, sync::PoisonError};
 
     use dsgw_store::{
         Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome, DeliverRequest,
         DumpReport, HistoryPolicy, InboundState, IngestAction, IngestOutcome, KeyRing,
         NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, OutboundRecord, OutboundState,
-        RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store,
-        StoreHandle, TgOutboxRecord, TransitionOutcome,
+        RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RestoreReport, SCHEMA_VERSION,
+        Store, StoreError, StoreHandle, TgOutboxRecord, TransitionOutcome,
     };
     use jiff::Timestamp;
     use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
@@ -967,6 +967,275 @@ mod tests {
         assert_eq!(
             outbound_by_tg_lines, 0_u64,
             "the malformed row writes no line"
+        );
+        Ok(())
+    }
+
+    /// Stores one outbound row as Pending and returns its id.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    async fn store_pending_outbound(
+        handle: &StoreHandle,
+        offset: i64,
+        tg_message: i64,
+    ) -> Result<Uuid, Box<dyn Error>> {
+        let outbound_id = Uuid::now_v7();
+        let record = outbound_record(outbound_id)?;
+        let ingested = handle
+            .send(StoreCommand::IngestUpdate {
+                offset,
+                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                    record,
+                    chat: 42_i64,
+                    tg_message,
+                })),
+                tg_replies: Vec::new(),
+            })
+            .await?;
+        assert!(
+            matches!(
+                ingested,
+                CommandResult::IngestUpdate(IngestOutcome::Inserted)
+            ),
+            "the outbound row must be inserted: {ingested:?}"
+        );
+        Ok(outbound_id)
+    }
+
+    /// Moves one outbound row to Submitting with throttle-resume data.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    async fn store_submitting_outbound(
+        handle: &StoreHandle,
+        id: Uuid,
+    ) -> Result<(), Box<dyn Error>> {
+        let submitting = handle
+            .send(StoreCommand::Transition {
+                id,
+                from: vec![OutboundState::Pending],
+                to: OutboundState::Submitting,
+                reply: None,
+            })
+            .await?;
+        assert!(
+            matches!(
+                submitting,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            ),
+            "the row must reach Submitting: {submitting:?}"
+        );
+        let resumed = handle
+            .send(StoreCommand::PersistThrottleResume {
+                id,
+                accepted_ids: vec!["smpp-1".to_owned()],
+                next_segment: 2_u16,
+                reference: 3_u16,
+                pause_started_at: Timestamp::from_second(1_700_000_060_i64)?,
+                not_before: Timestamp::from_second(1_700_000_120_i64)?,
+            })
+            .await?;
+        assert!(
+            matches!(
+                resumed,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            ),
+            "the resume data must persist: {resumed:?}"
+        );
+        Ok(())
+    }
+
+    /// Pins that a restored `Pending` or `Submitting` row is never sent
+    /// again by itself: it ends as `Submitting` without resume data, and
+    /// `ListOutbound` is empty while `ListSubmitting` holds both rows.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn restored_pending_sms_is_not_sent_again() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+
+        // One Pending row and one Submitting row with throttle-resume data.
+        let _pending_id = store_pending_outbound(&handle, 1_i64, 7_i64).await?;
+        let submitting_id = store_pending_outbound(&handle, 2_i64, 8_i64).await?;
+        store_submitting_outbound(&handle, submitting_id).await?;
+
+        // A NEW SMS also creates a conversation, so take only the lines
+        // "meta", "outbound" and "outbound_by_tg" of the dump.
+        let mut buffer = Vec::new();
+        let dump_report: DumpReport = store.dump_rows(&mut buffer)?;
+        assert_eq!(
+            dump_report.rows, 6_u64,
+            "meta + 2 outbound + 2 index + 1 conversation"
+        );
+        let text = String::from_utf8(buffer)?;
+        let mut dump_lines = Vec::new();
+        for line in text.lines() {
+            let value: serde_json::Value = serde_json::from_str(line)?;
+            let table = value
+                .get("table")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if table == "meta" || table == "outbound" || table == "outbound_by_tg" {
+                dump_lines.push(line.to_owned());
+            }
+        }
+        assert_eq!(dump_lines.len(), 5, "meta + 2 outbound + 2 index rows");
+
+        // Restore into a second, empty store.
+        let (_data2, store2) = open_store(&outer)?;
+        let mut dump_text = dump_lines.join("\n");
+        dump_text.push('\n');
+        let mut cursor = Cursor::new(dump_text);
+        let restore_report = store2.restore_rows(&mut cursor)?;
+        assert_eq!(
+            restore_report,
+            RestoreReport {
+                rows: 2_u64,
+                skipped: 2_u64,
+                uncertain: 2_u64,
+            },
+            "the restore report counts the rows"
+        );
+
+        // The restored rows are never sent again by themselves.
+        let handle2 = store2.handle();
+        let day = Timestamp::from_second(86_400_i64)?;
+        let listed = handle2
+            .send(StoreCommand::ListOutbound { now: day })
+            .await?;
+        let CommandResult::OutboundRows(rows) = listed else {
+            return Err("the outbound rows must be listed".into());
+        };
+        assert!(rows.is_empty(), "ListOutbound is empty after the restore");
+        let submitting_listed = handle2.send(StoreCommand::ListSubmitting).await?;
+        let CommandResult::SubmittingRows(submitting_rows) = submitting_listed else {
+            return Err("the submitting rows must be listed".into());
+        };
+        assert_eq!(
+            submitting_rows.len(),
+            2,
+            "ListSubmitting holds both restored rows"
+        );
+        for row in &submitting_rows {
+            assert_eq!(row.state, OutboundState::Submitting);
+            assert_eq!(row.next_segment, None, "the resume data is cleared");
+            assert_eq!(row.pause_started_at, None, "the pause is cleared");
+            assert_eq!(row.not_before, None, "not_before is cleared");
+        }
+        Ok(())
+    }
+
+    /// Pins that a broken dump restores nothing: the last line cut in half
+    /// is a `StoreError::Dump` with its line number, and a dump of the
+    /// target gives only the meta line.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn broken_dump_restores_nothing() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+
+        // Meta and two inbound rows.
+        let base = Timestamp::from_second(1_700_000_000_i64)?;
+        let _first = store_inbound(&handle, base, "first sms").await?;
+        let _second = store_inbound_from(&handle, base, "380671234568", "second sms").await?;
+
+        let mut buffer = Vec::new();
+        let report: DumpReport = store.dump_rows(&mut buffer)?;
+        assert_eq!(report.rows, 7_u64, "meta + 2 inbound + 2 open + 2 dedup");
+        let text = String::from_utf8(buffer)?;
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            let value: serde_json::Value = serde_json::from_str(line)?;
+            let table = value
+                .get("table")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if table == "meta" || table == "inbound" {
+                lines.push(line.to_owned());
+            }
+        }
+        let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(line_refs.len(), 3, "meta + 2 inbound rows");
+
+        // Cut the last line in half.
+        let mut broken = String::new();
+        for line in line_refs.get(..2).ok_or("the first two lines")? {
+            broken.push_str(line);
+            broken.push('\n');
+        }
+        let last_line = line_refs.get(2).ok_or("the third line")?;
+        let half = last_line.chars().take(30).count();
+        let cut = last_line
+            .char_indices()
+            .nth(half)
+            .map_or(last_line.len(), |(offset, _)| offset);
+        let head = last_line.get(..cut).ok_or("the cut line")?;
+        broken.push_str(head);
+        broken.push('\n');
+
+        let (_data2, store2) = open_store(&outer)?;
+        let mut cursor = Cursor::new(broken);
+        let restored = store2.restore_rows(&mut cursor);
+        assert!(
+            matches!(restored, Err(StoreError::Dump { line }) if line == 3_u64),
+            "the broken line is reported with its number: {restored:?}"
+        );
+
+        // A dump of the target gives only the meta line.
+        let mut target_buffer = Vec::new();
+        let target_report: DumpReport = store2.dump_rows(&mut target_buffer)?;
+        assert_eq!(target_report.rows, 1_u64, "only the meta line");
+        let target_text = String::from_utf8(target_buffer)?;
+        let target_lines: Vec<&str> = target_text.lines().collect();
+        assert_eq!(target_lines.len(), 1, "only the meta line is restored");
+        assert!(
+            target_lines
+                .first()
+                .is_some_and(|line| line.contains("\"table\":\"meta\"")),
+            "the only line is the meta row"
+        );
+        Ok(())
+    }
+
+    /// Pins that a restore into a used store is refused with
+    /// `StoreError::NotEmpty`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn restore_into_a_used_store_is_refused() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+        let base = Timestamp::from_second(1_700_000_000_i64)?;
+        let _inbound = store_inbound(&handle, base, "used store").await?;
+
+        let mut buffer = Vec::new();
+        let report: DumpReport = store.dump_rows(&mut buffer)?;
+        assert_eq!(report.rows, 4_u64, "meta + inbound + open + dedup");
+        let text = String::from_utf8(buffer)?;
+
+        let (_data2, store2) = open_store(&outer)?;
+        let handle2 = store2.handle();
+        let _used = store_inbound(&handle2, base, "used store").await?;
+
+        let mut cursor = Cursor::new(text);
+        let restored = store2.restore_rows(&mut cursor);
+        assert!(
+            matches!(restored, Err(StoreError::NotEmpty)),
+            "a used store refuses the restore: {restored:?}"
         );
         Ok(())
     }

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     envelope::open_bytes,
     error::StoreError,
-    export::DumpReport,
+    export::{DumpReport, RestoreReport},
     keyring::KeyRing,
     records::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
@@ -864,6 +864,23 @@ impl Store {
     /// propagate otherwise.
     pub fn dump_rows(&self, out: &mut dyn std::io::Write) -> Result<DumpReport, StoreError> {
         crate::export::dump_rows(&self.db, &self.keyring, out)
+    }
+
+    /// Restores every row of a dump into the store (§R8.6): one write
+    /// transaction for everything, committed only when the last line was
+    /// read without an error.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotEmpty`] when the store is not empty;
+    /// [`StoreError::Schema`] on a schema version mismatch;
+    /// [`StoreError::Dump`] on a bad line; the redb, envelope and codec
+    /// errors propagate otherwise.
+    pub fn restore_rows(
+        &self,
+        input: &mut dyn std::io::BufRead,
+    ) -> Result<RestoreReport, StoreError> {
+        crate::export::restore_rows(&self.db, &self.keyring, input)
     }
 }
 

@@ -78,6 +78,15 @@ pub enum StoreError {
     /// A timestamp conversion failed.
     #[error("timestamp: {0}")]
     Timestamp(#[from] jiff::Error),
+    /// A backup line is not readable (§R8.6).
+    #[error("backup line {line} is not readable")]
+    Dump {
+        /// The 1-based line number.
+        line: u64,
+    },
+    /// The store is not empty (§R8.6).
+    #[error("the store is not empty")]
+    NotEmpty,
     /// An I/O operation failed.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
