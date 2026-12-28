@@ -4,7 +4,8 @@
 //! reset ([`dsgw_tls::is_handshake_reset`]) **and** with no recorded
 //! key-exchange completion downgrade the Telegram client to
 //! `pq_mode = off` for `pq_fallback_cooldown`. Any recorded completion
-//! resets the counter; `require` never falls back.
+//! resets the counter. `require` never falls back: its client is built
+//! without a second TLS config.
 
 use alloc::sync::Arc;
 use core::{
@@ -23,15 +24,24 @@ use rustls::NamedGroup;
 /// The number of consecutive handshake resets that trigger the downgrade.
 const FALLBACK_THRESHOLD: u32 = 3_u32;
 
+/// The mutable part of the fallback state, behind one lock.
+#[derive(Debug)]
+struct FallbackState {
+    /// The handshake resets in a row, without a completion in between.
+    resets: u32,
+    /// The completion count at the last recorded failure.
+    seen: u32,
+    /// The instant the downgrade expires (`None` while `prefer`).
+    downgraded_until: Option<Instant>,
+}
+
 /// The PQ fallback state: counts resets and the cooldown window.
 #[derive(Debug)]
 pub struct PqFallback {
     /// The endpoint label (for the WARN log and the metric).
     endpoint: &'static str,
-    /// The number of consecutive handshake resets without a completion.
-    resets: AtomicU32,
-    /// The instant the downgrade expires (`None` while `prefer`).
-    downgraded_until: Mutex<Option<Instant>>,
+    /// The counters and the cooldown end.
+    state: Mutex<FallbackState>,
     /// The cooldown duration.
     cooldown: Duration,
 }
@@ -43,8 +53,11 @@ impl PqFallback {
     pub const fn new(endpoint: &'static str, cooldown: Duration) -> Self {
         Self {
             endpoint,
-            resets: AtomicU32::new(0_u32),
-            downgraded_until: Mutex::new(None),
+            state: Mutex::new(FallbackState {
+                resets: 0_u32,
+                seen: 0_u32,
+                downgraded_until: None,
+            }),
             cooldown,
         }
     }
@@ -53,39 +66,40 @@ impl PqFallback {
     #[must_use]
     #[inline]
     pub fn is_downgraded(&self) -> bool {
-        let guard = lock(&self.downgraded_until);
-        guard.is_some_and(|until| until > Instant::now())
+        lock(&self.state)
+            .downgraded_until
+            .is_some_and(|until| until > Instant::now())
     }
 
-    /// Records the outcome of one connect attempt.
+    /// Records one failed request.
     ///
-    /// `completed` is `true` when a key-exchange completion was recorded
-    /// for the attempt; `reset` is [`dsgw_tls::is_handshake_reset`] over
-    /// the error chain. Returns `true` when this call triggered the
-    /// downgrade (the caller logs the WARN and increments the metric).
+    /// `before` and `after` are the completion counts at the start and at
+    /// the end of the request; `reset` says whether it was a connect error
+    /// with a handshake reset ([`dsgw_tls::is_handshake_reset`]). A
+    /// completion since the last failure starts a new row, and a request
+    /// with a completion of its own never counts. Returns `true` when this
+    /// call triggered the downgrade (the caller logs the WARN and
+    /// increments the metric). While downgraded nothing is counted, so the
+    /// cooldown is never extended.
     #[inline]
-    pub fn record(&self, completed: bool, reset: bool) -> bool {
-        if completed {
-            self.resets.store(0_u32, Ordering::Relaxed);
+    pub fn record(&self, before: u32, after: u32, reset: bool) -> bool {
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        if after != state.seen {
+            state.seen = after;
+            state.resets = 0_u32;
+        }
+        let downgraded = state.downgraded_until.is_some_and(|until| until > now);
+        if downgraded || !reset || after != before {
             return false;
         }
-        if !reset {
+        state.resets = state.resets.saturating_add(1_u32);
+        if state.resets < FALLBACK_THRESHOLD {
             return false;
         }
-        let count = self
-            .resets
-            .fetch_add(1_u32, Ordering::Relaxed)
-            .saturating_add(1_u32);
-        if count < FALLBACK_THRESHOLD {
-            return false;
-        }
-        let mut guard = lock(&self.downgraded_until);
-        let already = guard.is_some_and(|until| until > Instant::now());
-        let until = Instant::now()
-            .checked_add(self.cooldown)
-            .unwrap_or_else(Instant::now);
-        *guard = Some(until);
-        !already
+        state.resets = 0_u32;
+        state.downgraded_until = now.checked_add(self.cooldown);
+        true
     }
 
     /// The endpoint label.

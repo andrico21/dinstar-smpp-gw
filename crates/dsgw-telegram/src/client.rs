@@ -2,10 +2,7 @@
 
 use alloc::sync::Arc;
 use core::{error::Error as _, fmt, time::Duration};
-use std::{
-    io::{self, ErrorKind},
-    sync::{Mutex, MutexGuard, PoisonError},
-};
+use std::io::{self, ErrorKind};
 
 use dsgw_observe::{Metrics, TelegramMethod, TelegramResult};
 use dsgw_tls::{KxObserver, is_handshake_reset};
@@ -86,9 +83,6 @@ pub struct BotClient {
     observer: Arc<CountingObserver>,
     /// The metrics registry (optional).
     metrics: Option<Arc<Metrics>>,
-    /// The last completion count seen (for "no completion since the last
-    /// attempt").
-    last_completion: Mutex<u32>,
     /// The per-request time limit (send + body read).
     request_limit: Duration,
 }
@@ -154,7 +148,6 @@ impl BotClient {
             pq: PqFallback::new(TELEGRAM_ENDPOINT, pq_cooldown),
             observer: Arc::clone(&counting),
             metrics: metrics.map(Arc::clone),
-            last_completion: Mutex::new(0_u32),
             request_limit: DEFAULT_REQUEST_LIMIT,
         })
     }
@@ -408,6 +401,7 @@ impl BotClient {
         let mut attempt = 0_u32;
         loop {
             self.wait_rate(method, chat_id).await;
+            let completions = self.observer.count();
             let (status, bytes) = tokio_timeout(limit, async {
                 let response = self.send_request(&url, &body).await?;
                 let status = response.status();
@@ -419,7 +413,7 @@ impl BotClient {
                 self.count_result(method, TelegramResult::Network);
                 TelegramError::Timeout
             })?
-            .map_err(|error| self.classify_network(error, method))?;
+            .map_err(|error| self.classify_network(error, method, completions))?;
             if status == StatusCode::TOO_MANY_REQUESTS && attempt < 1_u32 {
                 attempt = attempt.saturating_add(1_u32);
                 let retry_after = retry_after_from_bytes(&bytes);
@@ -470,11 +464,12 @@ impl BotClient {
     }
 
     /// Classifies a network error and records the PQ-fallback outcome.
-    fn classify_network(&self, error: reqwest::Error, method: &str) -> TelegramError {
+    ///
+    /// `before` is the completion count at the start of the request.
+    fn classify_network(&self, error: reqwest::Error, method: &str, before: u32) -> TelegramError {
         self.count_result(method, TelegramResult::Network);
-        let reset = is_handshake_reset(&error);
-        let completed = self.completion_recorded();
-        let downgraded = self.pq.record(completed, reset);
+        let reset = error.is_connect() && is_handshake_reset(&error);
+        let downgraded = self.pq.record(before, self.observer.count(), reset);
         if downgraded {
             warn!(
                 endpoint = self.pq.endpoint(),
@@ -488,19 +483,6 @@ impl BotClient {
         TelegramError::Network {
             kind: io_error_kind(&error),
             source: error.without_url(),
-        }
-    }
-
-    /// Whether a key-exchange completion was recorded since the last
-    /// check (§R9.6 "no `complete` was recorded for that attempt").
-    fn completion_recorded(&self) -> bool {
-        let count = self.observer.count();
-        let mut last = lock(&self.last_completion);
-        if count > *last {
-            *last = count;
-            true
-        } else {
-            false
         }
     }
 
@@ -660,11 +642,6 @@ fn telegram_method(method: &str) -> TelegramMethod {
         "setMyCommands" => TelegramMethod::SetMyCommands,
         _ => TelegramMethod::Other,
     }
-}
-
-/// Locks a mutex, recovering from a poisoned lock.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The chat id of a request body, when it carries one (the rate limiter

@@ -62,8 +62,9 @@ use tokio::{
 
 use crate::{
     ApiError, BanChatMember, BotClient, ChatMember, Clock, GetChat, GetChatMember,
-    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, ReactionType, SendMessage,
-    SetMessageReaction, SystemClock, TelegramError, UnbanChatMember, limiter::RateLimiter,
+    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType,
+    SendMessage, SetMessageReaction, SystemClock, TelegramError, UnbanChatMember,
+    limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1451,4 +1452,23 @@ async fn a_request_carries_no_null() -> Result<(), Box<dyn Error>> {
     fake.shutdown();
     fake.done().await?;
     Ok(())
+}
+
+/// A request whose own key exchange completed never counts, and while the
+/// fallback is active nothing is counted.
+#[test]
+fn only_resets_without_a_completion_count() {
+    let state = PqFallback::new("telegram", Duration::from_secs(3_600_u64));
+    assert!(!state.record(0_u32, 0_u32, true), "first reset");
+    assert!(!state.record(0_u32, 0_u32, true), "second reset");
+    assert!(!state.record(0_u32, 1_u32, true), "its own completion");
+    assert!(!state.record(1_u32, 1_u32, true), "first of the new row");
+    assert!(!state.record(1_u32, 1_u32, false), "no reset");
+    assert!(!state.record(1_u32, 1_u32, true), "second of the new row");
+    assert!(!state.is_downgraded(), "two resets are not enough");
+    assert!(state.record(1_u32, 1_u32, true), "third of the new row");
+    assert!(state.is_downgraded(), "the cooldown runs");
+    for _ in 0_u32..4_u32 {
+        assert!(!state.record(1_u32, 1_u32, true), "already downgraded");
+    }
 }

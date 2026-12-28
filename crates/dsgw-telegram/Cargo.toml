@@ -29,7 +29,10 @@ tracing = { workspace = true }
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
 dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 dsgw-observe = { version = "0.1.0", path = "../dsgw-observe" }
+pem = { workspace = true }
+rcgen = { workspace = true }
 rustls = { workspace = true }
 serde_json = { version = "1.0.157", features = ["std"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["codec", "rt"] }
