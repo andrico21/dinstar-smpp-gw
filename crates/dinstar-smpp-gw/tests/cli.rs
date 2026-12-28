@@ -305,6 +305,67 @@ fn version_prints_semver() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A broken config is reported by its position or its key, never with its
+/// text: the output of the daemon goes to the journal, and the broken line
+/// may hold a number or a secret.
+#[test]
+fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> {
+    let cases = [
+        (
+            "port = 2775",
+            "port = 2775\npassword = \"my-secret-pw\" oops",
+            "is not valid TOML at line 38, column 27",
+        ),
+        (
+            "port = 2775",
+            "port = +79991234567x",
+            "is not valid TOML at line 37, column 8",
+        ),
+        (
+            "port = 2775",
+            "port = \"+79991234567\"",
+            "is invalid: wrong type, expected an unsigned 16 bit integer for key `gateway.port`",
+        ),
+        (
+            "transport = \"smpp\"",
+            "transport = \"my-secret-pw\"",
+            "is invalid: a value is not allowed",
+        ),
+        (
+            "port = 2775",
+            "port = 2775\npassword = \"my-secret-pw\"",
+            "is invalid: unknown field `password`",
+        ),
+        (
+            "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback",
+            "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback\napi_base_url = \"http://127.0.0.1:1\"",
+            "is not valid TOML at line 81, column 1",
+        ),
+    ];
+    for (old, new, expected) in cases {
+        let dir = TempDir::new()?;
+        let config = example_config(&dir);
+        let text = fs::read_to_string(&config)?;
+        let broken = text.replacen(old, new, 1_usize);
+        assert_ne!(text, broken, "the example has no {old}");
+        fs::write(&config, broken)?;
+        let (code, out, err) = run_cli_capture(
+            BARE_HOST,
+            &["check-config", "--config", &config.display().to_string()],
+        );
+        assert_eq!(code, ExitCode::from(2_u8), "{new} must exit 2");
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&err)
+        );
+        assert!(shown.contains(expected), "{new}: {shown}");
+        assert!(!shown.contains("my-secret-pw"), "a secret leaked: {shown}");
+        assert!(!shown.contains("9991234567"), "a number leaked: {shown}");
+    }
+    Ok(())
+}
+
 /// The ROOT status fixture exits 4 with the root-refusal message.
 #[test]
 fn root_fixture_exit_4() -> Result<(), Box<dyn Error>> {

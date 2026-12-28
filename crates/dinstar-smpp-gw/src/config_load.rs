@@ -20,8 +20,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use config::{Config as ConfigCrate, Environment, File, FileFormat};
+use config::{Config as ConfigCrate, ConfigError, Environment, File, FileFormat};
 use dsgw_core::{Config, TelegramConfig, ValidConfig, validate};
+use toml::de::Error as TomlError;
 
 use crate::{
     secrets::{SecretReadError, Secrets},
@@ -63,6 +64,63 @@ pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
     })
 }
 
+/// The line and the column, both from 1, where `text` is not valid TOML.
+///
+/// Only the position is reported: the text of the line may hold a number or a
+/// secret that was typed into the wrong place, and the error goes to the log.
+pub(crate) fn broken_at(text: &str, error: &TomlError) -> (usize, usize) {
+    let start = error.span().map_or(0_usize, |span| span.start);
+    let before = text.get(..start).unwrap_or(text);
+    let line = before.matches('\n').count().saturating_add(1_usize);
+    let last = before.rsplit('\n').next().unwrap_or(before);
+    (line, last.chars().count().saturating_add(1_usize))
+}
+
+/// Says what is wrong with a config value without the value itself: the key
+/// and what was expected are safe to log, the value is not.
+fn safe_problem(error: &ConfigError) -> String {
+    if let ConfigError::At {
+        error: inner,
+        origin: _,
+        key,
+    } = error
+    {
+        let problem = safe_problem(inner);
+        return key.as_ref().map_or_else(
+            || problem.clone(),
+            |name| format!("{problem} for key `{name}`"),
+        );
+    }
+    if let ConfigError::Type {
+        origin: _,
+        unexpected: _,
+        expected,
+        key,
+    } = error
+    {
+        let name = key.as_deref().unwrap_or("unknown");
+        return format!("wrong type, expected {expected} for key `{name}`");
+    }
+    if let ConfigError::NotFound(name) = error {
+        return format!("missing field `{name}`");
+    }
+    if let ConfigError::Message(text) = error {
+        if text.starts_with("unknown field `")
+            || text.starts_with("missing field `")
+            || text.starts_with("duplicate field `")
+        {
+            return text.clone();
+        }
+        if let Some((_value, expected)) = text.rsplit_once(", expected ") {
+            return format!("a value is not allowed, expected {expected}");
+        }
+    }
+    if let ConfigError::Foreign(cause) = error {
+        return cause.to_string();
+    }
+    "a value is not allowed".to_owned()
+}
+
 /// Loads, merges the `DSGW__` overlay and validates the config at `path`,
 /// WITHOUT reading any secret (§R12, §R10.3).
 ///
@@ -79,24 +137,33 @@ pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
         source,
     })?;
 
-    let toml_file = File::from(path).format(FileFormat::Toml);
+    let _table: toml::Table = toml::from_str(&raw).map_err(|error| {
+        let (line, column) = broken_at(&raw, &error);
+        LoadError::ConfigSyntax {
+            path: path.to_path_buf(),
+            line,
+            column,
+        }
+    })?;
+
+    let toml_file = File::from_str(&raw, FileFormat::Toml);
     let env_overlay = Environment::with_prefix("DSGW").separator("__");
 
     let config_crate = ConfigCrate::builder()
         .add_source(toml_file)
         .add_source(env_overlay)
         .build()
-        .map_err(|source| LoadError::ConfigBuild {
+        .map_err(|error| LoadError::ConfigBuild {
             path: path.to_path_buf(),
-            source,
+            problem: safe_problem(&error),
         })?;
 
     let mut config: Config =
         config_crate
             .try_deserialize()
-            .map_err(|source| LoadError::ConfigDeserialize {
+            .map_err(|error| LoadError::ConfigDeserialize {
                 path: path.to_path_buf(),
-                source,
+                problem: safe_problem(&error),
             })?;
     config.raw = raw;
 
@@ -260,24 +327,33 @@ pub(crate) enum LoadError {
         source: io::Error,
     },
 
+    /// The config file is not valid TOML.
+    #[error("config {path} is not valid TOML at line {line}, column {column}")]
+    ConfigSyntax {
+        /// The config file path.
+        path: PathBuf,
+        /// The broken line, from 1.
+        line: usize,
+        /// The broken column, from 1.
+        column: usize,
+    },
+
     /// The config crate could not build the merged config.
-    #[error("config {path} could not be merged: {source}")]
+    #[error("config {path} could not be merged: {problem}")]
     ConfigBuild {
         /// The config file path.
         path: PathBuf,
-        /// The underlying build failure.
-        #[source]
-        source: config::ConfigError,
+        /// What is wrong, without any value of the config.
+        problem: String,
     },
 
     /// The merged config could not be deserialized into [`Config`].
-    #[error("config {path} is invalid: {source}")]
+    #[error("config {path} is invalid: {problem}")]
     ConfigDeserialize {
         /// The config file path.
         path: PathBuf,
-        /// The underlying deserialize failure.
-        #[source]
-        source: config::ConfigError,
+        /// What is wrong, without any value of the config.
+        problem: String,
     },
 
     /// Validation produced violations (§R12).
@@ -319,8 +395,118 @@ impl LoadError {
                 count: _,
             }
             | Self::ConfigRead { path: _, source: _ }
-            | Self::ConfigBuild { path: _, source: _ }
-            | Self::ConfigDeserialize { path: _, source: _ } => EXIT_INVALID_CONFIG,
+            | Self::ConfigSyntax {
+                path: _,
+                line: _,
+                column: _,
+            }
+            | Self::ConfigBuild {
+                path: _,
+                problem: _,
+            }
+            | Self::ConfigDeserialize {
+                path: _,
+                problem: _,
+            } => EXIT_INVALID_CONFIG,
         }
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+mod tests {
+    use core::error::Error;
+    use std::io;
+
+    use config::ConfigError;
+
+    use super::{broken_at, safe_problem};
+
+    /// Pins that `broken_at` reports the exact line and column of the broken
+    /// character: a `None` span or a failed `text.get(..start)` would report
+    /// line 1, column 1 for every input.
+    #[test]
+    fn broken_at_reports_the_exact_position() -> Result<(), Box<dyn Error>> {
+        let text = "a = 1\nb = @\n";
+        let error = toml::from_str::<toml::Table>(text)
+            .err()
+            .ok_or("the text must be broken")?;
+        let (line, column) = broken_at(text, &error);
+        assert_eq!((line, column), (2_usize, 5_usize), "the @ is at 2:5");
+
+        let daemon_text = "password = \"my-secret-pw\" +79991234567\nport = 2775\n";
+        let daemon_error = toml::from_str::<toml::Table>(daemon_text)
+            .err()
+            .ok_or("the daemon text must be broken")?;
+        let (daemon_line, daemon_column) = broken_at(daemon_text, &daemon_error);
+        assert_eq!(
+            (daemon_line, daemon_column),
+            (1_usize, 27_usize),
+            "daemon actual: {daemon_line}:{daemon_column}"
+        );
+
+        let cli_text = "port = 2775\npassword = \"my-secret-pw\" oops\n";
+        let cli_error = toml::from_str::<toml::Table>(cli_text)
+            .err()
+            .ok_or("the cli text must be broken")?;
+        let (cli_line, cli_column) = broken_at(cli_text, &cli_error);
+        assert_eq!(
+            (cli_line, cli_column),
+            (2_usize, 27_usize),
+            "cli actual: {cli_line}:{cli_column}"
+        );
+
+        let plus_text = "port = +79991234567x\n";
+        let plus_error = toml::from_str::<toml::Table>(plus_text)
+            .err()
+            .ok_or("the plus text must be broken")?;
+        let (plus_line, plus_column) = broken_at(plus_text, &plus_error);
+        assert_eq!(
+            (plus_line, plus_column),
+            (1_usize, 8_usize),
+            "plus actual: {plus_line}:{plus_column}"
+        );
+        Ok(())
+    }
+
+    /// Pins that `safe_problem` names the key and what was expected without
+    /// the value: a duplicate field keeps its key, a foreign error keeps its
+    /// cause, and a message with neither is "a value is not allowed".
+    #[test]
+    fn safe_problem_names_the_key_without_the_value() {
+        let duplicate = ConfigError::Message("duplicate field `password`".to_owned());
+        assert_eq!(
+            safe_problem(&duplicate),
+            "duplicate field `password`",
+            "the duplicate must name the key"
+        );
+        let unknown = ConfigError::Message("unknown field `password`".to_owned());
+        assert_eq!(
+            safe_problem(&unknown),
+            "unknown field `password`",
+            "the unknown field must name the key"
+        );
+        let foreign = ConfigError::Foreign(Box::new(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the file is gone",
+        )));
+        assert_eq!(
+            safe_problem(&foreign),
+            "the file is gone",
+            "the foreign cause must be kept"
+        );
+        let structural = ConfigError::Message(
+            "value of enum GatewayTransport should be represented by either string or table with exactly one key".to_owned(),
+        );
+        assert_eq!(
+            safe_problem(&structural),
+            "a value is not allowed",
+            "the structural message must not leak"
+        );
     }
 }

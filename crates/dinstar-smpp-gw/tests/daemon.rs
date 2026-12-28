@@ -1381,4 +1381,59 @@ mod tests {
         api.shutdown();
         Ok(())
     }
+
+    /// Pins that a SIGHUP with a broken file is one ERROR without the text
+    /// of the file, and that the daemon goes on: the next good reload works.
+    #[tokio::test]
+    async fn a_broken_reload_logs_no_text_and_the_daemon_goes_on() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let config_path = dir.path().join("config.toml");
+        let writer = SharedWriter::default();
+        let mut logging = LoggingConfig::default();
+        logging.format = LogFormat::Text;
+        logging.filter = "info".to_owned();
+        let (dispatch, handle) = build_logging(&logging, None, writer.clone())?;
+        let _guard = dispatcher::set_default(&dispatch);
+        let api = FakeBotApi::spawn().await?;
+        api.private_fixture(111_111_111);
+        let mut config = config_in(&dir)?;
+        config.telegram.api_base_url = api.base_url();
+        let (signals_tx, signals_rx) = mpsc::unbounded_channel();
+        let (mut run_deps, ready_rx) = deps(signals_rx);
+        run_deps.log = Some(handle);
+        run_deps.config_path = Some(config_path.clone());
+        let task = tokio::spawn(run_daemon(config, secrets(), run_deps));
+        let _addr = timeout(TEST_TIMEOUT, ready_rx)
+            .await
+            .map_err(|_elapsed| "the daemon did not become ready in time")??;
+        let good = fs::read_to_string(&config_path)?;
+        let broken = format!("password = \"my-secret-pw\" +79991234567\n{good}");
+        fs::write(&config_path, broken)?;
+        let _broken = signals_tx.send(Signal::Reload);
+        wait_for_text(&writer, "config reload failed").await;
+        fs::write(&config_path, good)?;
+        let _good = signals_tx.send(Signal::Reload);
+        wait_for_text(&writer, "config reloaded").await;
+        let text = writer.text();
+        let failed: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("config reload failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "the failed reloads: {failed:?}");
+        let line = failed.first().ok_or("no failed reload")?;
+        assert!(line.contains("ERROR"), "not an ERROR: {line}");
+        assert!(
+            line.contains("is not valid TOML at line 1, column 27"),
+            "the position is missing: {line}"
+        );
+        assert!(!text.contains("my-secret-pw"), "a secret leaked: {text}");
+        assert!(!text.contains("9991234567"), "a number leaked: {text}");
+        let _stop = signals_tx.send(Signal::Stop);
+        let joined = timeout(TEST_TIMEOUT, task)
+            .await
+            .map_err(|_elapsed| "the daemon did not stop in time")?;
+        joined??;
+        api.shutdown();
+        Ok(())
+    }
 }
