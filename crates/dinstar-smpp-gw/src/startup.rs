@@ -96,7 +96,7 @@ where
             run_healthcheck_subcommand(*port, env)
         }
         Command::Run { config } => {
-            run_subcommand(config, None, None, None, env, HardenSubcommand::Run)
+            run_subcommand(config, ExtraPaths::default(), env, HardenSubcommand::Run)
         }
         Command::CheckConfig { config, out } => {
             run_check_config_subcommand(config, out.as_deref(), env)
@@ -109,9 +109,13 @@ where
                 wait_inbound: _,
             } => run_subcommand(
                 config,
-                Some(probe_config),
-                Some(kind),
-                Some(out),
+                ExtraPaths {
+                    probe_config: Some(probe_config),
+                    probe_kind: Some(kind),
+                    out: Some(out),
+                    input: None,
+                    identity_file: None,
+                },
                 env,
                 HardenSubcommand::Probe,
             ),
@@ -121,32 +125,69 @@ where
                 attempts: _,
             } => run_subcommand(
                 config,
-                None,
-                Some(kind),
-                Some(out),
+                ExtraPaths {
+                    probe_config: None,
+                    probe_kind: Some(kind),
+                    out: Some(out),
+                    input: None,
+                    identity_file: None,
+                },
                 env,
                 HardenSubcommand::Probe,
             ),
         },
-        Command::Export { config, out: _ } => {
-            run_subcommand(config, None, None, None, env, HardenSubcommand::Export)
-        }
+        Command::Export { config, out } => run_subcommand(
+            config,
+            ExtraPaths {
+                probe_config: None,
+                probe_kind: None,
+                out: Some(out),
+                input: None,
+                identity_file: None,
+            },
+            env,
+            HardenSubcommand::Export,
+        ),
         Command::Import {
             config,
-            input: _,
-            identity_file: _,
-        } => run_subcommand(config, None, None, None, env, HardenSubcommand::Import),
+            input,
+            identity_file,
+        } => run_subcommand(
+            config,
+            ExtraPaths {
+                probe_config: None,
+                probe_kind: None,
+                out: None,
+                input: Some(input),
+                identity_file: Some(identity_file),
+            },
+            env,
+            HardenSubcommand::Import,
+        ),
     };
     env.flush();
     code
 }
 
+/// The optional operator-named paths of a subcommand (§R10.2).
+#[derive(Clone, Copy, Default)]
+struct ExtraPaths<'paths> {
+    /// The `--probe-config` file of the SMPP probe.
+    probe_config: Option<&'paths Path>,
+    /// The selected probe kind.
+    probe_kind: Option<&'paths ProbeKind>,
+    /// The `--out` file of probe, export and check-config.
+    out: Option<&'paths Path>,
+    /// The `--input` file of import.
+    input: Option<&'paths Path>,
+    /// The `--identity-file` of import.
+    identity_file: Option<&'paths Path>,
+}
+
 /// Runs a config-taking subcommand through steps 3-10 (§R10.1).
 fn run_subcommand(
     config_path: &Path,
-    probe_config: Option<&Path>,
-    probe_kind: Option<&ProbeKind>,
-    out: Option<&Path>,
+    extra: ExtraPaths<'_>,
     env: &dyn Env,
     harden_subcommand: HardenSubcommand,
 ) -> ExitCode {
@@ -191,6 +232,17 @@ fn run_subcommand(
         }
     }
 
+    // Export reads an existing data_dir and never creates it.
+    if matches!(harden_subcommand, HardenSubcommand::Export) {
+        let data_dir = &loaded.valid().instance.data_dir;
+        if !data_dir.exists() {
+            let _write = env
+                .stderr()
+                .write_all(format!("data_dir {} does not exist\n", data_dir.display()).as_bytes());
+            return ExitCode::from(EXIT_INVALID_CONFIG);
+        }
+    }
+
     // The hostname is read before Landlock, so the read is not restricted.
     let hostname = read_hostname();
 
@@ -228,7 +280,15 @@ fn run_subcommand(
     }
 
     // Step 7: apply Landlock.
-    let plan = build_landlock_plan(harden_subcommand, config_path, &loaded, probe_config, out);
+    let plan = build_landlock_plan(
+        harden_subcommand,
+        config_path,
+        &loaded,
+        extra.probe_config,
+        extra.out,
+        extra.input,
+        extra.identity_file,
+    );
     let landlock = match enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -237,8 +297,28 @@ fn run_subcommand(
         }
     };
 
-    // Steps 8-10: logging, runtime, run. Placeholder until the real bodies
-    // land (todo 25 for probe, todo 34 for export/import).
+    run_body(
+        config_path,
+        loaded,
+        extra,
+        landlock,
+        hostname,
+        env,
+        harden_subcommand,
+    )
+}
+
+/// Steps 8-10 of the startup order (§R10.1): logging, the tokio runtime and
+/// the subcommand body.
+fn run_body(
+    config_path: &Path,
+    loaded: LoadedConfig,
+    extra: ExtraPaths<'_>,
+    landlock: Option<HardenLandlock>,
+    hostname: Option<String>,
+    env: &dyn Env,
+    harden_subcommand: HardenSubcommand,
+) -> ExitCode {
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "Subcommand is #[non_exhaustive]; the wildcard covers future variants"
@@ -250,11 +330,24 @@ fn run_subcommand(
             &StartFacts::new(landlock, hostname),
             env,
         ),
-        HardenSubcommand::Probe => probe_kind.map_or(ExitCode::SUCCESS, |kind| {
+        HardenSubcommand::Probe => extra.probe_kind.map_or(ExitCode::SUCCESS, |kind| {
             run_probe_dispatch(kind, &loaded, env)
         }),
-        HardenSubcommand::Export => run_export(env),
-        HardenSubcommand::Import => run_import(env),
+        HardenSubcommand::Export => {
+            let Some(out) = extra.out else {
+                return ExitCode::from(1_u8);
+            };
+            run_export(&loaded, out, env)
+        }
+        HardenSubcommand::Import => {
+            let Some(input) = extra.input else {
+                return ExitCode::from(1_u8);
+            };
+            let Some(identity_file) = extra.identity_file else {
+                return ExitCode::from(1_u8);
+            };
+            run_import(&loaded, input, identity_file, env)
+        }
         _ => ExitCode::SUCCESS,
     }
 }
@@ -402,6 +495,8 @@ fn build_landlock_plan(
     loaded: &LoadedConfig,
     probe_config: Option<&Path>,
     out: Option<&Path>,
+    input: Option<&Path>,
+    identity_file: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
     read_only.extend(config_files(loaded.valid()));
@@ -416,8 +511,8 @@ fn build_landlock_plan(
         Some(loaded.valid().instance.data_dir.clone()),
         probe_config.map(PathBuf::from),
         out.map(PathBuf::from),
-        None,
-        None,
+        input.map(PathBuf::from),
+        identity_file.map(PathBuf::from),
     )
 }
 

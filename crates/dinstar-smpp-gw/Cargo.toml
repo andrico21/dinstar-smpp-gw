@@ -276,6 +276,8 @@ toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+age = { version = "0.13.0", default-features = false }
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
 tempfile = { version = "3.27.0", default-features = false }
 tracing-subscriber = { workspace = true }
+uuid = { version = "1.29.3", default-features = false, features = ["v7", "std", "serde"] }

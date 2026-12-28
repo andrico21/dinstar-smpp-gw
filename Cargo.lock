@@ -693,6 +693,7 @@ dependencies = [
 name = "dinstar-smpp-gw"
 version = "0.1.0"
 dependencies = [
+ "age",
  "aws-lc-rs",
  "axum",
  "bytes",
@@ -724,6 +725,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
