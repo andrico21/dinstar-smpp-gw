@@ -1,0 +1,4 @@
+# dinstar-submit_sm_ucs2_udh8: the UCS-2 long submit_sm with UDH the real device accepted
+# Layout from docs/decisions/0001-probe-report.json: sends[2].test, sends[2].destination
+# Numbers, ids and text are fixtures (todo 36).
+0000003f0000000400000000000000040000000001012b373939393030303030303100400000000001000800120500032a0201041f04400438043204350442

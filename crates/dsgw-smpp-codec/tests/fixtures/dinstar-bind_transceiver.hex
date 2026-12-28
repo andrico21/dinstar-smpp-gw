@@ -1,0 +1,4 @@
+# dinstar-bind_transceiver: the bind_transceiver the real device accepted
+# Layout from docs/decisions/0001-probe-report.json: bind[0].command, bind[0].interface_version_sent
+# Numbers, ids and text are fixtures (todo 36).
+000000240000000900000000000000016669787475726500736563726574000050000000

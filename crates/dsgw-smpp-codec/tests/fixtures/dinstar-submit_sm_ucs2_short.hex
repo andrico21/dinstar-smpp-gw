@@ -1,0 +1,4 @@
+# dinstar-submit_sm_ucs2_short: the UCS-2 short submit_sm the real device accepted
+# Layout from docs/decisions/0001-probe-report.json: sends[0].destination
+# Numbers, ids and text are fixtures (todo 36).
+000000390000000400000000000000030000000001012b3739393930303030303031000000000000010008000c041f04400438043204350442
