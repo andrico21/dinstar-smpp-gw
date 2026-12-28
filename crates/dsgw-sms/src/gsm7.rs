@@ -154,13 +154,19 @@ fn extension_septet_of(ch: char) -> Option<u8> {
 
 /// Decodes unpacked GSM 03.38 septets (one septet per octet). A trailing
 /// `ESC` with no following septet decodes as `ESC` itself.
+///
+/// An octet above 0x7F is no septet (the peer uses another alphabet) and
+/// becomes U+FFFD, also together with an `ESC` before it.
 #[must_use]
 #[inline]
 pub fn decode_unpacked(septets: &[u8]) -> String {
     let mut out = String::with_capacity(septets.len());
     let mut escaped = false;
     for &septet in septets {
-        if escaped {
+        if septet >= 0x80 {
+            out.push('\u{FFFD}');
+            escaped = false;
+        } else if escaped {
             out.push(extension_septet_to_char(septet));
             escaped = false;
         } else if septet == ESCAPE_SEPTET {
@@ -168,7 +174,7 @@ pub fn decode_unpacked(septets: &[u8]) -> String {
         } else if let Some(&chr) = BASIC_TABLE.get(usize::from(septet)) {
             out.push(chr);
         } else {
-            // Septet >= 128: cannot occur; the tables are 128 entries.
+            // Not reachable: the table has an entry for every septet.
         }
     }
     if escaped {
@@ -512,5 +518,17 @@ mod tests {
                     *chr != '\u{0000}' && !BASIC_TABLE.contains(chr)
                 }),
         ]
+    }
+
+    /// Pins that an octet that is no septet stays visible as U+FFFD, also
+    /// behind an `ESC`: the text must not lose a character silently.
+    ///
+    /// # Panics
+    ///
+    /// Fails if such an octet disappears.
+    #[test]
+    fn an_octet_above_127_is_visible() {
+        assert_eq!(decode_unpacked(b"Jos\xE9!"), "Jos\u{FFFD}!");
+        assert_eq!(decode_unpacked(&[0x61, 0x1B, 0xE9, 0x62]), "a\u{FFFD}b");
     }
 }
