@@ -208,6 +208,10 @@ pub fn parse_receipt_text(input: &str) -> Receipt {
             assign(&mut receipt, open_key, value);
         }
         open = Some((key, value_start));
+        if key == "text" {
+            // The text of the user runs to the end: a key inside it is text.
+            break;
+        }
         pos = value_start;
     }
     if let Some((open_key, open_value_start)) = open {
@@ -523,6 +527,27 @@ mod tests {
             receipt.text.as_deref(),
             Some("hello world"),
             "text must run to the end"
+        );
+    }
+
+    /// Pins that keys inside the `text:` value are text: the SMS of the user
+    /// must not change the id, the state or the error of its own receipt.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a key inside the text overwrites a field.
+    #[test]
+    fn parse_text_with_keys_changes_no_field() {
+        let receipt =
+            parse_receipt_text("id:abc stat:UNDELIV err:069 text:Id: 4711 stat:DELIVRD err:000");
+        assert_eq!(receipt.id.as_deref(), Some("abc"), "id mismatch");
+        assert_eq!(receipt.stat.as_deref(), Some("UNDELIV"), "stat mismatch");
+        assert_eq!(receipt.state, ReceiptState::Failed, "state mismatch");
+        assert_eq!(receipt.err.as_deref(), Some("069"), "err mismatch");
+        assert_eq!(
+            receipt.text.as_deref(),
+            Some("Id: 4711 stat:DELIVRD err:000"),
+            "the text must run to the end"
         );
     }
 
