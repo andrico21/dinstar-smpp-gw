@@ -560,6 +560,129 @@ NoNewPrivs:\t1
         Ok(())
     }
 
+    /// Pins that `import` on a `data_dir` with an OPEN store exits 5, the
+    /// stderr names the lock and `dsgw.redb` of the running daemon stays.
+    #[tokio::test]
+    async fn import_while_the_store_is_open_is_exit_5() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        let args = import_args(&config, &out, &identity_path);
+        let (code, _out, err, _rules) = run_cli_capture(BARE_HOST, &args);
+        let stderr = String::from_utf8_lossy(&err);
+        assert_eq!(
+            code,
+            ExitCode::from(5_u8),
+            "an open store must exit 5, stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("instance lock held"),
+            "stderr must name the lock: {stderr}"
+        );
+        assert!(
+            data_dir.join("dsgw.redb").exists(),
+            "the database of the running daemon must stay"
+        );
+        // The store stays open until the end of the test.
+        drop((store, handle));
+        Ok(())
+    }
+
+    /// Pins that a backup cut by its last 10 bytes leaves an EMPTY
+    /// `data_dir` (no `instance.lock` either) and exits 1.
+    ///
+    /// The import of the whole backup into the same folder then succeeds
+    /// with the one inbound row.
+    #[tokio::test]
+    async fn a_cut_backup_leaves_nothing_and_the_import_can_be_repeated()
+    -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let _config = config_in(&dir, &data_dir, &recipient)?;
+
+        let keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let store = RealStore::open(&data_dir, Arc::clone(&keyring))?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
+        drop((store, handle));
+
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+
+        // The backup without its last 10 bytes: the age stream is cut.
+        let bytes = fs::read(&out)?;
+        let cut_len = bytes.len().saturating_sub(10);
+        let cut = bytes.get(..cut_len).ok_or("the cut bytes")?;
+        let cut_out = dir.path().join("cut.age");
+        fs::write(&cut_out, cut)?;
+
+        let import_dir = dir.path().join("import");
+        fs::create_dir_all(&import_dir)?;
+        let import_config = config_in(&dir, &import_dir, &recipient)?;
+
+        let cut_args = import_args(&import_config, &cut_out, &identity_path);
+        let (cut_code, _cut_out, cut_err, _rules) = run_cli_capture(BARE_HOST, &cut_args);
+        let cut_stderr = String::from_utf8_lossy(&cut_err);
+        assert_eq!(
+            cut_code,
+            ExitCode::from(1_u8),
+            "a cut backup must exit 1, stderr: {cut_stderr}"
+        );
+        let cut_entries: Vec<_> = fs::read_dir(&import_dir)?.collect();
+        assert!(
+            cut_entries.is_empty(),
+            "the data_dir must be empty after the failed import"
+        );
+
+        // The whole backup into the same folder: exit 0 and the row is
+        // restored.
+        let whole_args = import_args(&import_config, &out, &identity_path);
+        let (whole_code, _whole_out, whole_err, _whole_rules) =
+            run_cli_capture(BARE_HOST, &whole_args);
+        let whole_stderr = String::from_utf8_lossy(&whole_err);
+        assert_eq!(
+            whole_code,
+            ExitCode::SUCCESS,
+            "the whole backup must exit 0, stderr: {whole_stderr}"
+        );
+
+        let import_keyring = Arc::new(KeyRing::load(&keys_file(&dir)?)?);
+        let import_store = RealStore::open(&import_dir, import_keyring)?;
+        let import_handle = import_store.handle();
+        let rows = import_handle.inbound_rows().await?;
+        assert_eq!(rows.len(), 1, "the inbound row must be restored");
+        let restored = rows.first().ok_or("the inbound row is missing")?;
+        assert_eq!(restored.source, "380671234567", "the source must match");
+        assert_eq!(restored.text, "hello", "the text must match");
+        assert_eq!(
+            restored.state,
+            InboundState::Stored,
+            "the state must be Stored"
+        );
+        Ok(())
+    }
+
     /// Pins that a damaged backup leaves an empty `data_dir` and exits 1
     /// (todo 34 test (e)).
     #[tokio::test]
