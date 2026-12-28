@@ -166,7 +166,7 @@ pub(crate) fn restore_rows(
     let txn = guard.begin_write()?;
     ensure_empty(&txn)?;
     let mut report = RestoreReport::default();
-    let meta_row = read_meta_line(keyring, input, 1_u64)?;
+    let meta_row = read_meta_line(input, 1_u64)?;
     if meta_row.schema_version != SCHEMA_VERSION {
         return Err(StoreError::Schema {
             found: meta_row.schema_version,
@@ -197,11 +197,7 @@ pub(crate) fn restore_rows(
 }
 
 /// Reads and parses the meta line of a dump.
-fn read_meta_line(
-    keyring: &KeyRing,
-    input: &mut dyn BufRead,
-    line: u64,
-) -> Result<MetaRow, StoreError> {
+fn read_meta_line(input: &mut dyn BufRead, line: u64) -> Result<MetaRow, StoreError> {
     let mut text = String::new();
     let read = input.read_line(&mut text).map_err(StoreError::Io)?;
     if read == 0 {
@@ -215,7 +211,6 @@ fn read_meta_line(
     let DumpRow::Meta(meta_row) = dump_row else {
         return Err(StoreError::Dump { line });
     };
-    let _ = keyring;
     Ok(*meta_row)
 }
 

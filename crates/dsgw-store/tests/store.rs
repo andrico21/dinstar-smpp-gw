@@ -75,7 +75,7 @@ use dsgw_store::{
     RateCheckOutcome, RateCounter, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest,
     SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy,
     SweepReport, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord,
-    TransitionOutcome, open_envelope_for_test,
+    TransitionOutcome, instance_locked, open_envelope_for_test,
 };
 
 /// The history table definition (the facade does not export it).
@@ -882,6 +882,27 @@ fn second_open_is_locked() -> Result<(), Box<dyn Error>> {
     assert!(
         matches!(second, Err(StoreError::Locked { .. })),
         "second open must lock: {second:?}"
+    );
+    Ok(())
+}
+
+/// Pins `instance_locked`: an empty dir is not locked and stays empty,
+/// an open `Store` locks its dir, and dropping the store unlocks it.
+#[test]
+fn instance_locked_says_who_holds_the_lock() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    assert!(!instance_locked(dir.path())?, "an empty dir is not locked");
+    assert!(
+        fs::read_dir(dir.path())?.next().is_none(),
+        "instance_locked creates nothing"
+    );
+    let keyring = Arc::new(KeyRing::load(&fixture_keys(&dir))?);
+    let store = Store::open(dir.path(), keyring)?;
+    assert!(instance_locked(dir.path())?, "an open store locks its dir");
+    drop(store);
+    assert!(
+        !instance_locked(dir.path())?,
+        "a dropped store unlocks its dir"
     );
     Ok(())
 }

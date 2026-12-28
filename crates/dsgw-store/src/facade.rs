@@ -21,13 +21,14 @@ pub use crate::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
         IngestAction, IngestOutcome, NewOutboundRequest, PendingReceipt, RateCheckOutcome,
         RateScope, ReassemblyGroup, RetryCasRequest, Store, StoreHandle, SweepPolicy, SweepReport,
-        TransitionOutcome, WriterCommand,
+        TransitionOutcome, WriterCommand, instance_locked,
     },
     sweep::default_sweep_policy,
     tables::{
-        CONVERSATIONS_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, META_TABLE, OUTBOUND_BY_TG_TABLE,
-        OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
-        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
+        CONVERSATIONS_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_TABLE,
+        OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
+        RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
+        TG_TOPIC_MAP_TABLE,
     },
     writer::StoreWriter,
 };

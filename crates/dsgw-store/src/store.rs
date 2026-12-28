@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 use std::{
     collections::HashSet,
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -725,6 +725,30 @@ pub struct StoreHandle {
 impl Debug for Store {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str("Store { data_dir: <redacted> }")
+    }
+}
+
+/// Whether another process holds the instance lock of `data_dir` (§R8.1).
+///
+/// Creates nothing: a `data_dir` without a lock file is not locked.
+///
+/// # Errors
+///
+/// [`StoreError::Io`] when the lock file cannot be opened or asked.
+pub fn instance_locked(data_dir: &Path) -> Result<bool, StoreError> {
+    let lock_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(data_dir.join(LOCK_FILE))
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(StoreError::Io(err)),
+    };
+    match lock_file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(StoreError::Io(err)),
     }
 }
 

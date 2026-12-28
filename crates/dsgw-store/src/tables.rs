@@ -11,7 +11,7 @@ use crate::{error::StoreError, keyring::KeyRing};
 pub(crate) const DB_FILE: &str = "dsgw.redb";
 
 /// The instance lock file name (§R8.1).
-pub(crate) const LOCK_FILE: &str = "instance.lock";
+pub const LOCK_FILE: &str = "instance.lock";
 
 /// The meta table (§R8.6).
 pub const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
