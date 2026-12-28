@@ -11,9 +11,11 @@ use std::{
 };
 
 use serde::Deserialize;
-use toml::de::Error as TomlError;
 
-use crate::probe::{MAX_SEND_TESTS, SendTest};
+use crate::{
+    config_load::broken_at,
+    probe::{MAX_SEND_TESTS, SendTest},
+};
 
 /// The probe configuration (`deploy/probe.example.toml`, §R14).
 #[derive(Clone, Debug, Deserialize)]
@@ -57,9 +59,13 @@ impl ProbeConfig {
             path: path.to_path_buf(),
             source,
         })?;
-        let config: Self = toml::from_str(&text).map_err(|source| ProbeConfigError::Parse {
-            path: path.to_path_buf(),
-            source,
+        let config: Self = toml::from_str(&text).map_err(|error| {
+            let (line, column) = broken_at(&text, &error);
+            ProbeConfigError::Parse {
+                path: path.to_path_buf(),
+                line,
+                column,
+            }
         })?;
         Ok(config)
     }
@@ -123,12 +129,13 @@ pub(crate) enum ProbeConfigError {
     },
 
     /// The probe-config TOML is invalid.
-    #[error("probe config {path} is invalid: {source}")]
+    #[error("probe config {path} is invalid at line {line}, column {column}")]
     Parse {
         /// The probe-config file path.
         path: PathBuf,
-        /// The underlying parse failure.
-        #[source]
-        source: TomlError,
+        /// The invalid line, from 1.
+        line: usize,
+        /// The invalid column, from 1.
+        column: usize,
     },
 }

@@ -1009,7 +1009,7 @@ mod tests {
 
     use core::error::Error;
     use std::{
-        fs::File,
+        fs::{self, File},
         io::Write as _,
         path::{Path, PathBuf},
     };
@@ -1022,6 +1022,7 @@ mod tests {
     use toml::from_str;
 
     use super::{SendTest, build_submit};
+    use crate::probe::ProbeConfig;
 
     /// The base config document of the probe test fixture: one line, one
     /// user, one direct destination. The secret paths are substituted by
@@ -1265,6 +1266,34 @@ history = []
             tlv.value,
             Bytes::copy_from_slice(&encode_utf16be(body)),
             "the TLV must carry the complete text"
+        );
+        Ok(())
+    }
+
+    /// Pins that a broken probe config is reported by its position, never
+    /// with its text: the broken line may hold a phone number.
+    ///
+    /// # Panics
+    ///
+    /// When the message is another one.
+    #[test]
+    fn a_broken_probe_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("probe.toml");
+        fs::write(
+            &path,
+            "send_tests = []\n[[test_destinations]]\nnumber = +79991234567x\n",
+        )?;
+        let shown = match ProbeConfig::load(&path) {
+            Ok(_) => return Err("the broken file was accepted".into()),
+            Err(error) => error.to_string(),
+        };
+        assert_eq!(
+            shown,
+            format!(
+                "probe config {} is invalid at line 3, column 10",
+                path.display()
+            )
         );
         Ok(())
     }
