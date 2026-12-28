@@ -211,18 +211,24 @@ pub enum AddressError {
 /// Applies the `national_prefix_8_to_plus7` knob (§R5.6): an 11-digit
 /// number starting with `8` becomes `+7` followed by the remaining 10
 /// digits; every other input is returned unchanged.
+///
+/// A value with a `+` is international and stays as it is: `+84912345678` is
+/// a number in Vietnam, not one in Russia. The `+` check is explicit, so an
+/// 11-character value that merely carries a `+` is unchanged by the same rule.
 #[must_use]
 #[inline]
 pub fn normalize_national_8(value: &str) -> String {
-    let digits = value.strip_prefix('+').unwrap_or(value);
-    let digit_count = digits.chars().count();
-    if digit_count != NATIONAL_8_LEN || !digits.starts_with(NATIONAL_8_LEADING) {
+    if value.starts_with('+') {
+        return value.to_owned();
+    }
+    let digit_count = value.chars().count();
+    if digit_count != NATIONAL_8_LEN || !value.starts_with(NATIONAL_8_LEADING) {
         return value.to_owned();
     }
     let mut out = String::with_capacity(digit_count.checked_add(1).unwrap_or(0));
     out.push('+');
     out.push(NATIONAL_8_COUNTRY);
-    out.push_str(&digits.chars().skip(1).collect::<String>());
+    out.push_str(&value.chars().skip(1).collect::<String>());
     out
 }
 
@@ -416,6 +422,16 @@ mod tests {
     fn national_8_knob_leaves_others() {
         let normalized = normalize_national_8("79991234567");
         assert_eq!(normalized, "79991234567", "non-8 must be unchanged");
+        let vietnam = normalize_national_8("+84912345678");
+        assert_eq!(
+            vietnam, "+84912345678",
+            "an international number must be unchanged"
+        );
+        let plus_11 = normalize_national_8("+8999123456");
+        assert_eq!(
+            plus_11, "+8999123456",
+            "an 11-character value with a plus is unchanged by the plus rule"
+        );
     }
 
     /// Pins `Address::is_reply_target`: an E.164 value is a reply target,

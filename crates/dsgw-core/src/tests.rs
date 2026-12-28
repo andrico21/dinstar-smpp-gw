@@ -2674,6 +2674,26 @@ fn canonical_sender_table() {
         "the knob output is E.164 on TON 1"
     );
     assert_eq!(
+        canonical_sender(Some(&line), 1, "84912345678", &knobbed),
+        "+74912345678",
+        "TON 1 does not shield a foreign 8x number: the knob rewrites it too"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "+84912345678", &knobbed),
+        "+84912345678",
+        "a foreign number with a plus stays unchanged"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 0, "84951234567", &knobbed),
+        "+74951234567",
+        "the knob rewrites every national-8 number without TON 1"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 0, "+89991234567", &knobbed),
+        "+89991234567",
+        "the knob still runs on TON 0 with a plus, the plus rule leaves it unchanged"
+    );
+    assert_eq!(
         canonical_sender(Some(&line), 0, "89991234567", &valid),
         "89991234567",
         "the knob off leaves TON 0 unchanged"

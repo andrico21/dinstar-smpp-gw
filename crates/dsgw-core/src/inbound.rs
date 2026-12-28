@@ -1197,8 +1197,8 @@ fn c_octet(bytes: &[u8]) -> String {
 ///
 /// Trim; TON 5 or not (optional `+`, then only ASCII digits) leaves the
 /// value unchanged; otherwise the `national_prefix_8_to_plus7` knob of the
-/// line applies, then: starts with `+` unchanged; TON 1 (international),
-/// 7 to 15 digits, first digit not 0 becomes `+` + digits; everything else
+/// line applies, then: starts with `+` unchanged; TON 1 (international), 7 to
+/// 15 digits, first digit not 0 becomes `+` + digits; everything else
 /// unchanged. A sender whose country code cannot be guessed stays as it is:
 /// such a sender cannot be answered, but `/sms` works.
 pub(crate) fn canonical_sender(
