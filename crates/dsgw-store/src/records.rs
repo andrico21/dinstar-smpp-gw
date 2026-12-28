@@ -276,6 +276,22 @@ pub enum HistoryDirection {
     Outbound,
 }
 
+/// A `tg_msg_map` or `tg_topic_map` row (§R8.6): the conversation key of
+/// one Telegram message or topic, plus the pair the key names.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TgMapEntry {
+    /// The record schema version.
+    pub schema: u16,
+    /// The Telegram chat.
+    pub chat: i64,
+    /// The message id or the topic id.
+    pub id: i64,
+    /// The plain conversation key: line, 0x00, remote.
+    pub conversation: Vec<u8>,
+}
+
+redact_debug!(TgMapEntry);
+
 /// A persisted Telegram outbox reply (§R6.4, §R8.6).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TgOutboxRecord {

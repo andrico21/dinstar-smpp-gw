@@ -67,13 +67,14 @@ extern crate alloc;
 
 use dsgw_smpp_codec::decode_pdu;
 use dsgw_store::{
-    ApplyOutcome, Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome,
-    DeliverRequest, Envelope, HistoryDirection, HistoryPolicy, HistoryRecord, INBOUND_OPEN_TABLE,
-    INBOUND_TABLE, InboundRecord, InboundState, IngestAction, IngestOutcome, KeyRing, META_TABLE,
-    NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, OutboundRecord, OutboundState,
-    PENDING_DLR_TABLE, REASSEMBLY_TABLE, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState,
-    RetryCasRequest, SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle,
-    SweepPolicy, SweepReport, TG_OUTBOX_TABLE, TgOutboxRecord, TransitionOutcome,
+    ApplyOutcome, Command as StoreCommand, CommandResult, ConversationRecord, DOMAIN_TGMSG,
+    DOMAIN_TGTOPIC, DeliverOutcome, DeliverRequest, Envelope, HistoryDirection, HistoryPolicy,
+    HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE, InboundRecord, InboundState, IngestAction,
+    IngestOutcome, KeyRing, META_TABLE, NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE,
+    OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE, RateCheckOutcome,
+    RateScope, ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION, SMPP_MSGID_TABLE,
+    StatusReply, Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TG_MSG_MAP_TABLE,
+    TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord, TransitionOutcome,
     open_envelope_for_test,
 };
 
@@ -3328,6 +3329,91 @@ async fn lookup_topic(
         panic!("expected a lookup, got {found:?}");
     };
     found.ok_or_else(|| "the conversation must exist".into())
+}
+
+/// Reads the one sealed row of a blind-keyed map table by its raw key.
+async fn read_map_row(
+    handle: &StoreHandle,
+    table_name: &'static str,
+    table: redb::TableDefinition<'static, &[u8], &[u8]>,
+    key: Vec<u8>,
+    domain: &'static [u8],
+) -> Result<TgMapEntry, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let entry = tokio::task::spawn_blocking(move || {
+        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = guard.begin_read()?;
+        let map_table = txn.open_table(table)?;
+        let blind = keyring.blind(domain, &key);
+        let value = map_table
+            .get(blind.as_slice())?
+            .ok_or(StoreError::Envelope {
+                reason: "the map row must exist".to_owned(),
+            })?;
+        let plaintext =
+            open_envelope_for_test(&keyring, table_name, blind.as_slice(), value.value())?;
+        Ok::<_, StoreError>(postcard::from_bytes::<TgMapEntry>(&plaintext)?)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))??;
+    Ok(entry)
+}
+
+/// Pins that a map row names its key: after `MapTgMessage` the opened
+/// `tg_msg_map` row carries exactly this chat, message id and conversation
+/// key, and after `MapTgTopic` the opened `tg_topic_map` row too.
+#[tokio::test]
+async fn map_rows_name_their_message() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let mut conversation = b"line-a".to_vec();
+    conversation.push(0_u8);
+    conversation.extend_from_slice(FIXTURE_NUMBER.as_bytes());
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    assert_eq!(resolved.remote, FIXTURE_NUMBER);
+    map_message(&handle, 11_i64, 22_i64, conversation.clone()).await?;
+    let found = lookup_message(&handle, 11_i64, 22_i64).await?;
+    assert_eq!(found.remote, FIXTURE_NUMBER);
+    let mut msg_key = 11_i64.to_le_bytes().to_vec();
+    msg_key.extend_from_slice(&22_i64.to_le_bytes());
+    let entry = read_map_row(
+        &handle,
+        "tg_msg_map",
+        TG_MSG_MAP_TABLE,
+        msg_key,
+        DOMAIN_TGMSG,
+    )
+    .await?;
+    assert_eq!(entry.schema, SCHEMA_VERSION);
+    assert_eq!(entry.chat, 11_i64);
+    assert_eq!(entry.id, 22_i64);
+    assert_eq!(entry.conversation, conversation);
+    map_topic(&handle, 33_i64, 4_i32, conversation.clone()).await?;
+    let mut topic_key = 33_i64.to_le_bytes().to_vec();
+    topic_key.extend_from_slice(&4_i32.to_le_bytes());
+    let topic_entry = read_map_row(
+        &handle,
+        "tg_topic_map",
+        TG_TOPIC_MAP_TABLE,
+        topic_key,
+        DOMAIN_TGTOPIC,
+    )
+    .await?;
+    assert_eq!(topic_entry.schema, SCHEMA_VERSION);
+    assert_eq!(topic_entry.chat, 33_i64);
+    assert_eq!(topic_entry.id, 4_i64);
+    assert_eq!(topic_entry.conversation, conversation);
+    Ok(())
 }
 
 /// Pins that a new SMS creates its conversation with owner = the user, and

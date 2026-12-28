@@ -32,9 +32,9 @@ pub(crate) const BLIND_LEN: usize = 16_usize;
 /// The blind-index domain tags (§R8.4).
 pub(crate) const DOMAIN_CONV: &[u8] = b"conv";
 /// The blind-index domain tag for Telegram message maps.
-pub(crate) const DOMAIN_TGMSG: &[u8] = b"tgmsg";
+pub const DOMAIN_TGMSG: &[u8] = b"tgmsg";
 /// The blind-index domain tag for Telegram topic maps.
-pub(crate) const DOMAIN_TGTOPIC: &[u8] = b"tgtopic";
+pub const DOMAIN_TGTOPIC: &[u8] = b"tgtopic";
 /// The blind-index domain tag for outbound-by-Telegram maps.
 pub(crate) const DOMAIN_OUTBOUND_BY_TG: &[u8] = b"outbound-by-tg";
 /// The blind-index domain tag for the dedup index.

@@ -4,7 +4,7 @@
 pub use crate::{
     envelope::{Envelope, open_bytes as open_envelope_for_test},
     error::StoreError,
-    keyring::KeyRing,
+    keyring::{DOMAIN_TGMSG, DOMAIN_TGTOPIC, KeyRing},
     pdu_decode::{
         MAX_PDU_LEN, decode_deliver_sm, decode_frame, decode_receipt, ucs2_text, udh_reference,
         udh_sequence, udh_total, user_data_text,
@@ -12,7 +12,8 @@ pub use crate::{
     records::{
         ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
         InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateCounter,
-        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
+        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgMapEntry,
+        TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,

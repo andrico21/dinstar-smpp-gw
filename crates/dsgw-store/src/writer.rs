@@ -20,7 +20,7 @@ use crate::{
     records::{
         ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
         InboundState, MsgIdEntry, OutboundRecord, OutboundState, RateCounter, ReassemblyPart,
-        ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
+        ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgMapEntry, TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -1466,7 +1466,13 @@ impl StoreWriter {
         let blind = self
             .keyring
             .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
-        let sealed = seal(self, "tg_msg_map", &blind, &conversation.to_vec())?;
+        let entry = TgMapEntry {
+            schema: SCHEMA_VERSION,
+            chat,
+            id: msg_id,
+            conversation: conversation.to_vec(),
+        };
+        let sealed = seal(self, "tg_msg_map", &blind, &entry)?;
         drop(tg_msg_map.insert(blind.as_slice(), sealed.as_slice())?);
         Ok(CommandResult::MapTgMessage)
     }
@@ -1480,10 +1486,17 @@ impl StoreWriter {
         conversation: &[u8],
     ) -> Result<CommandResult, StoreError> {
         let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-        let mut bytes = chat.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&topic_id.to_le_bytes());
-        let blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
-        let sealed = seal(self, "tg_topic_map", &blind, &conversation.to_vec())?;
+        let blind = self.keyring.blind(
+            crate::keyring::DOMAIN_TGTOPIC,
+            &topic_key_bytes(chat, topic_id),
+        );
+        let entry = TgMapEntry {
+            schema: SCHEMA_VERSION,
+            chat,
+            id: i64::from(topic_id),
+            conversation: conversation.to_vec(),
+        };
+        let sealed = seal(self, "tg_topic_map", &blind, &entry)?;
         drop(tg_topic_map.insert(blind.as_slice(), sealed.as_slice())?);
         Ok(CommandResult::MapTgTopic)
     }
@@ -1515,12 +1528,14 @@ impl StoreWriter {
         let blind = self
             .keyring
             .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
-        let Some(conversation) =
-            read_blind_record::<Vec<u8>>(self, &tg_msg_map, "tg_msg_map", &blind)?
+        let Some(entry) = read_blind_record::<TgMapEntry>(self, &tg_msg_map, "tg_msg_map", &blind)?
         else {
             return Ok(CommandResult::Lookup(None));
         };
-        self.lookup_conversation(txn, &conversation)
+        if entry.chat != chat || entry.id != msg_id {
+            return Ok(CommandResult::Lookup(None));
+        }
+        self.lookup_conversation(txn, &entry.conversation)
     }
 
     /// Looks up the conversation of one Telegram topic, read-only.
@@ -1531,15 +1546,19 @@ impl StoreWriter {
         topic_id: i32,
     ) -> Result<CommandResult, StoreError> {
         let tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-        let mut bytes = chat.to_le_bytes().to_vec();
-        bytes.extend_from_slice(&topic_id.to_le_bytes());
-        let blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
-        let Some(conversation) =
-            read_blind_record::<Vec<u8>>(self, &tg_topic_map, "tg_topic_map", &blind)?
+        let blind = self.keyring.blind(
+            crate::keyring::DOMAIN_TGTOPIC,
+            &topic_key_bytes(chat, topic_id),
+        );
+        let Some(entry) =
+            read_blind_record::<TgMapEntry>(self, &tg_topic_map, "tg_topic_map", &blind)?
         else {
             return Ok(CommandResult::Lookup(None));
         };
-        self.lookup_conversation(txn, &conversation)
+        if entry.chat != chat || entry.id != i64::from(topic_id) {
+            return Ok(CommandResult::Lookup(None));
+        }
+        self.lookup_conversation(txn, &entry.conversation)
     }
 
     /// Reads the conversation row of one blind key, read-only.
@@ -1611,10 +1630,17 @@ impl StoreWriter {
         drop(conversations);
         if let Some(topic_id) = topic_id {
             let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-            let mut bytes = chat.to_le_bytes().to_vec();
-            bytes.extend_from_slice(&topic_id.to_le_bytes());
-            let map_blind = self.keyring.blind(crate::keyring::DOMAIN_TGTOPIC, &bytes);
-            let sealed = seal(self, "tg_topic_map", &map_blind, &key)?;
+            let map_blind = self.keyring.blind(
+                crate::keyring::DOMAIN_TGTOPIC,
+                &topic_key_bytes(chat, topic_id),
+            );
+            let entry = TgMapEntry {
+                schema: SCHEMA_VERSION,
+                chat,
+                id: i64::from(topic_id),
+                conversation: key,
+            };
+            let sealed = seal(self, "tg_topic_map", &map_blind, &entry)?;
             drop(tg_topic_map.insert(map_blind.as_slice(), sealed.as_slice())?);
         }
         Ok(CommandResult::AckTgOutbox)
@@ -1811,9 +1837,9 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let conversation: Vec<u8> =
+                let entry: TgMapEntry =
                     open_record(self, "tg_msg_map", key.value(), value.value()).ok()?;
-                let blind = self.keyring.blind(DOMAIN_CONV, &conversation);
+                let blind = self.keyring.blind(DOMAIN_CONV, &entry.conversation);
                 (removed_conversations
                     .iter()
                     .any(|key| key.as_slice() == blind.as_slice())
@@ -1830,9 +1856,9 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let conversation: Vec<u8> =
+                let entry: TgMapEntry =
                     open_record(self, "tg_topic_map", key.value(), value.value()).ok()?;
-                let blind = self.keyring.blind(DOMAIN_CONV, &conversation);
+                let blind = self.keyring.blind(DOMAIN_CONV, &entry.conversation);
                 (removed_conversations
                     .iter()
                     .any(|key| key.as_slice() == blind.as_slice())
@@ -2235,9 +2261,16 @@ fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
 }
 
 /// Builds the canonical bytes of a `(chat, message)` pair.
-fn tg_key_bytes(chat: i64, msg_id: i64) -> Vec<u8> {
+pub(crate) fn tg_key_bytes(chat: i64, msg_id: i64) -> Vec<u8> {
     let mut bytes = chat.to_le_bytes().to_vec();
     bytes.extend_from_slice(&msg_id.to_le_bytes());
+    bytes
+}
+
+/// Builds the canonical bytes of a `(chat, topic)` pair.
+pub(crate) fn topic_key_bytes(chat: i64, topic_id: i32) -> Vec<u8> {
+    let mut bytes = chat.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&topic_id.to_le_bytes());
     bytes
 }
 
