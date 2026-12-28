@@ -68,16 +68,17 @@ use dsgw_smpp_codec::{
     SubmitSmSpecific, Tlv, TlvTag, decode_pdu, encode_pdu_with_length,
 };
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt, DuplexStream, duplex},
     sync::{Mutex, OwnedMutexGuard, mpsc},
     time::{Instant, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing_subscriber::fmt as tracing_fmt;
 
 use crate::{
-    Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState,
+    Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState, SmppFrameCodec,
     types::{Outbound, SessionEvent},
 };
 
@@ -2494,6 +2495,144 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
     );
     let done = timeout(TEST_TIMEOUT, fake.done()).await?;
     assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// A frame with an invalid `command_length` gets a `generic_nack` with
+/// sequence number 0 and `ESME_RINVCMDLEN`, then the connection closes
+/// (§R4.5): after the bind and instead of the `bind_resp`.
+#[tokio::test(start_paused = true)]
+async fn invalid_length_is_nacked_before_the_close() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    for bound in [true, false] {
+        let (client, server) = duplex(64 * 1024);
+        let connector: Arc<dyn Connector> = Arc::new(CountingConnector::new(vec![client]));
+        let handle = Session::spawn_with_jitter(
+            fast_config(),
+            &connector,
+            Arc::new(MaxJitter),
+            CancellationToken::new(),
+        );
+        let mut mc = Framed::new(server, SmppFrameCodec::new(66_560_u32));
+        let bind = timeout(TEST_TIMEOUT, mc.next())
+            .await?
+            .ok_or("the session sends its bind")??;
+        if bound {
+            mc.send(Command::new(
+                Header::new(
+                    0_u32,
+                    CommandId::Known(KnownCommand::BindTransceiver),
+                    CommandStatus::Known(KnownStatus::EsmeRok),
+                    bind.header.sequence_number,
+                ),
+                Pdu::BindTransceiverResp(BindResponse::new(Bytes::from_static(b"mc"), Vec::new())),
+            ))
+            .await?;
+        }
+        mc.get_mut().write_all(&lying_frame()).await?;
+        let nack = timeout(TEST_TIMEOUT, mc.next())
+            .await?
+            .ok_or("a generic_nack comes before the close")??;
+        assert_eq!(nack.pdu, Pdu::GenericNack, "bound: {bound}");
+        assert_eq!(
+            nack.header.command_id,
+            CommandId::Known(KnownCommand::GenericNack),
+            "bound: {bound}"
+        );
+        assert_eq!(
+            nack.header.command_status,
+            CommandStatus::Known(KnownStatus::EsmeRinvCmdLen),
+            "bound: {bound}"
+        );
+        assert_eq!(nack.header.sequence_number, 0_u32, "bound: {bound}");
+        let end = timeout(TEST_TIMEOUT, mc.next()).await?;
+        assert!(end.is_none(), "the session closes: {end:?}");
+        drop(handle);
+    }
+    Ok(())
+}
+
+/// Pins that a cancel landing while the `generic_nack` write of an
+/// invalid-length frame is blocked is acted on after the bounded write:
+/// the session reports `Disconnected{InvalidCommandLength}`, then stops
+/// (`Disconnected{Stopped}`) and reconnects no more, so no second bind is
+/// written on a session that is already cancelled (reviewer reports 2/3).
+#[tokio::test(start_paused = true)]
+async fn cancel_during_the_nack_write_stops_without_reconnecting() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    // A 1-octet duplex buffer: the 16-octet nack write blocks until the
+    // `NACK_WRITE_TIMEOUT` (5 s, paused) expires, so the cancel lands
+    // inside the nack write window.
+    let (client, server) = duplex(1);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    // The session binds; the test drains the bind so the session proceeds
+    // to the bind response wait.
+    let bind = server.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    // The lying frame: the session decodes it and starts the nack write,
+    // which blocks in the 1-octet buffer.
+    server.stream.write_all(&lying_frame()).await?;
+    // Wait until the session has started the nack write: its first
+    // octet lands in the server buffer. Reading it lets the write go on
+    // (and block again on the next octet), so the session is still in
+    // the nack write when the cancel lands.
+    let mut probe = [0_u8; 1];
+    let read = timeout(TEST_TIMEOUT, server.stream.read(&mut probe)).await??;
+    assert!(read > 0, "the session starts its nack write");
+    // The cancel lands while the nack write is in flight.
+    cancel.cancel();
+    // The nack write ends at the 5 s bound (paused time advances while
+    // every task is parked); the session then stops without reconnecting.
+    let mut saw_invalid_length = false;
+    let stopped = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break false;
+            };
+            match event {
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::InvalidCommandLength,
+                } => saw_invalid_length = true,
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::Stopped,
+                } => break true,
+                SessionEvent::Disconnected { .. }
+                | SessionEvent::Bound { .. }
+                | SessionEvent::Deliver { .. } => {}
+            }
+        }
+    })
+    .await?;
+    assert!(stopped, "the session stops");
+    assert!(
+        saw_invalid_length,
+        "the invalid length is reported before the stop"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "no second connect: the cancelled session does not rebind"
+    );
     drop(handle);
     Ok(())
 }

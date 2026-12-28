@@ -44,8 +44,8 @@ use dsgw_observe::{
     command_from_raw,
 };
 use dsgw_smpp_codec::{
-    BindRequest, Command, CommandId, CommandStatus, EncodeOptions, Header, KnownCommand,
-    KnownStatus, Pdu, SequenceNumber, SubmitSm, Tlv, encode_pdu_with_length,
+    BindRequest, Command, CommandId, CommandStatus, DecodeError, EncodeOptions, Header,
+    KnownCommand, KnownStatus, Pdu, SequenceNumber, SubmitSm, Tlv, encode_pdu_with_length,
 };
 use futures_util::StreamExt as _;
 use tokio::{
@@ -56,7 +56,7 @@ use tokio::{
 use tokio_util::{codec::Framed, sync::CancellationToken};
 
 use crate::{
-    codec::{SmppFrameCodec, is_delivery_request},
+    codec::{CodecError, SmppFrameCodec, is_delivery_request},
     connector::{BoxedStream, Connector},
     error::SubmitError,
     jitter::{JitterSource, SystemJitter, equal_jitter_wait},
@@ -93,6 +93,9 @@ const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// The `unbind_resp` wait of the graceful stop (plan §R4.8).
 const UNBIND_RESP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The longest write of the final `generic_nack` before the close (§R4.5).
+const NACK_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The interface version of the `5.0`/`auto` bind (§R4.1).
 const VERSION_5_0: u8 = 0x50;
@@ -977,6 +980,44 @@ async fn reconnect_backoff(attempt: u32, config: &SessionConfig, jitter: &dyn Ji
     sleep(wait).await;
 }
 
+/// Waits for the `bind_resp` (§R4.1, §R4.8): a cancel stops without an
+/// unbind (nothing was bound), an elapsed timeout drops the connection.
+///
+/// # Errors
+///
+/// Returns how the connection ends when no response arrived.
+// NOT cancel-safe: a cancelled wait may lose a frame; the caller then drops
+// the connection.
+async fn read_bind_response(
+    shared: &Arc<SessionShared>,
+    config: &SessionConfig,
+    framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
+    cancel: &CancellationToken,
+    bind_version: u8,
+) -> Result<Command, ConnectionOutcome> {
+    let bind_wait = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(ConnectionOutcome::Stopped),
+        response = timeout(config.timers.bind_timeout, framed.next()) => response,
+    };
+    match bind_wait {
+        Ok(Some(Ok(command))) => Ok(command),
+        Ok(Some(Err(error))) => {
+            // The peer lied about lengths: close and reconnect (§R4.5).
+            nack_invalid_length(framed, &error).await;
+            Err(ConnectionOutcome::InvalidLength)
+        }
+        Ok(None) => {
+            // The connection closed before the bind response: the auto
+            // mode falls back to 0x34 too (§R4.1).
+            remember_fallback(shared, config, bind_version);
+            Err(ConnectionOutcome::Dropped)
+        }
+        // The bind response did not arrive within `bind_timeout`.
+        Err(_elapsed) => Err(ConnectionOutcome::Dropped),
+    }
+}
+
 /// One connection: bind, then read/dispatch until the connection drops.
 #[expect(
     clippy::too_many_lines,
@@ -1011,30 +1052,11 @@ async fn connection_loop(
             return ConnectionOutcome::Dropped;
         }
     }
-    // The bind response wait (§R4.1, §R4.8): a cancel stops without an
-    // unbind (nothing was bound), an elapsed timeout drops the connection.
-    let bind_wait = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return ConnectionOutcome::Stopped,
-        response = timeout(config.timers.bind_timeout, framed.next()) => response,
-    };
-    let bind_response = match bind_wait {
-        Ok(Some(Ok(command))) => command,
-        Ok(Some(Err(_decode_error))) => {
-            // The peer lied about lengths: close and reconnect (§R4.5).
-            return ConnectionOutcome::InvalidLength;
-        }
-        Ok(None) => {
-            // The connection closed before the bind response: the auto
-            // mode falls back to 0x34 too (§R4.1).
-            remember_fallback(shared, config, bind_version);
-            return ConnectionOutcome::Dropped;
-        }
-        Err(_elapsed) => {
-            // The bind response did not arrive within `bind_timeout`.
-            return ConnectionOutcome::Dropped;
-        }
-    };
+    let bind_response =
+        match read_bind_response(shared, config, &mut framed, cancel, bind_version).await {
+            Ok(command) => command,
+            Err(outcome) => return outcome,
+        };
     let Some(negotiated) = negotiate_bind(shared, config, bind_version, &bind_response) else {
         // The bind failed: close, back off, rebind with the fallback.
         return ConnectionOutcome::Dropped;
@@ -1147,7 +1169,8 @@ async fn connection_loop(
                             return ConnectionOutcome::Dropped;
                         }
                     }
-                    Err(_decode_error) => {
+                    Err(error) => {
+                        nack_invalid_length(&mut framed, &error).await;
                         // A peer that lies about lengths is not trusted
                         // further (§R4.5).
                         drain_pending(shared);
@@ -1377,6 +1400,33 @@ async fn emit_delivery(
             ack,
         })
         .await;
+}
+
+/// Answers a frame whose `command_length` is out of range with
+/// `generic_nack` (sequence number 0, `ESME_RINVCMDLEN`, §R4.5); the caller
+/// closes the connection afterwards, so a failed write is not an error.
+// cancel-safe: the connection is closed after it in every case.
+async fn nack_invalid_length(
+    framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
+    error: &CodecError,
+) {
+    if !matches!(
+        error,
+        CodecError::Decode(DecodeError::InvalidCommandLength(_, _))
+    ) {
+        return;
+    }
+    let nack = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::GenericNack),
+            CommandStatus::Known(KnownStatus::EsmeRinvCmdLen),
+            0_u32,
+        ),
+        Pdu::GenericNack,
+    );
+    // Bounded: a peer that does not read must not hold up the reconnect.
+    let _written = timeout(NACK_WRITE_TIMEOUT, write_command(framed, &nack, false)).await;
 }
 
 /// Dispatches one inbound PDU (plan §R4.8).
