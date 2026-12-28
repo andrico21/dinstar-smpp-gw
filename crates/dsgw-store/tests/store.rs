@@ -1123,6 +1123,109 @@ where
     poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_ready())).await
 }
 
+/// Overwrites one row of the meta table.
+async fn write_meta(
+    handle: &StoreHandle,
+    key: &'static str,
+    value: Vec<u8>,
+) -> Result<(), Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = guard.begin_write()?;
+        {
+            let mut meta = txn.open_table(META_TABLE)?;
+            drop(meta.insert(key, value.as_slice())?);
+        }
+        txn.commit()?;
+        drop(guard);
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
+/// A store of another schema version is refused at open, and nothing in it
+/// is changed (§R8.6).
+#[tokio::test]
+async fn another_schema_version_is_refused_at_open() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let keys = fixture_keys(&dir);
+    let other = SCHEMA_VERSION.wrapping_add(1_u16);
+    {
+        let store = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
+        write_meta(
+            &store.handle(),
+            "schema_version",
+            other.to_le_bytes().to_vec(),
+        )
+        .await?;
+    }
+    // Twice: the first refusal must not have repaired the version.
+    for round in 1_u8..=2_u8 {
+        let refused = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?));
+        assert!(
+            matches!(
+                &refused,
+                Err(StoreError::Schema { found, supported })
+                    if *found == other && *supported == SCHEMA_VERSION
+            ),
+            "round {round}: the open must be refused: {refused:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The references of long SMS count up, survive a restart and wrap to 0
+/// after the last value (§R8.6): a repeated reference could mix two SMS.
+#[tokio::test]
+async fn udh_references_count_up_survive_a_restart_and_wrap() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let keys = fixture_keys(&dir);
+    {
+        let store = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
+        let handle = store.handle();
+        for expected in 1_u8..=2_u8 {
+            let short = handle.send(StoreCommand::NextUdh8Ref).await?;
+            assert!(
+                matches!(short, CommandResult::NextUdh8Ref(value) if value == expected),
+                "8 bit, expected {expected}: {short:?}"
+            );
+        }
+        let long = handle.send(StoreCommand::NextUdh16Ref).await?;
+        assert!(
+            matches!(long, CommandResult::NextUdh16Ref(1_u16)),
+            "16 bit has its own counter: {long:?}"
+        );
+    }
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
+    let handle = store.handle();
+    let short = handle.send(StoreCommand::NextUdh8Ref).await?;
+    assert!(
+        matches!(short, CommandResult::NextUdh8Ref(3_u8)),
+        "8 bit after the restart: {short:?}"
+    );
+    let long = handle.send(StoreCommand::NextUdh16Ref).await?;
+    assert!(
+        matches!(long, CommandResult::NextUdh16Ref(2_u16)),
+        "16 bit after the restart: {long:?}"
+    );
+    write_meta(&handle, "udh8_ref", u8::MAX.to_le_bytes().to_vec()).await?;
+    write_meta(&handle, "udh16_ref", u16::MAX.to_le_bytes().to_vec()).await?;
+    let short_wrapped = handle.send(StoreCommand::NextUdh8Ref).await?;
+    assert!(
+        matches!(short_wrapped, CommandResult::NextUdh8Ref(0_u8)),
+        "8 bit after 255: {short_wrapped:?}"
+    );
+    let long_wrapped = handle.send(StoreCommand::NextUdh16Ref).await?;
+    assert!(
+        matches!(long_wrapped, CommandResult::NextUdh16Ref(0_u16)),
+        "16 bit after 65535: {long_wrapped:?}"
+    );
+    Ok(())
+}
 /// (k) After a row is marked `Delivered`, `due_inbound` no longer returns it.
 #[tokio::test]
 async fn due_inbound_skips_delivered_rows() -> Result<(), Box<dyn Error>> {
