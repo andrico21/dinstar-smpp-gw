@@ -345,7 +345,7 @@ fn width_of_scalar(cluster: &Cluster, encoding: Encoding) -> usize {
         return 1;
     };
     if encoding == Encoding::Ucs2 {
-        return usize::from(u16::try_from(*ch).is_ok());
+        return ch.len_utf16();
     }
     if is_extension_char(*ch) {
         return 2;
@@ -780,6 +780,40 @@ mod tests {
             .collect();
         let decoded = decode_utf16be(&joined)?;
         assert_eq!(decoded, text, "the join must reproduce the input");
+        Ok(())
+    }
+
+    /// Pins that one cluster of joined emoji wider than a segment is split at
+    /// scalar boundaries, with 2 code units for each emoji.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a segment is over the capacity or the text changes.
+    #[test]
+    fn joined_emoji_wider_than_a_segment_keep_the_capacity() -> Result<(), Box<dyn Error>> {
+        // 40 times emoji + joiner: one grapheme cluster of 120 code units.
+        let text = "\u{1F468}\u{200D}".repeat(40);
+        let segments = plan(
+            &text,
+            Encoding::Ucs2,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        let units: Vec<usize> = segments
+            .iter()
+            .map(|segment| segment.user_data.len() >> 1_u32)
+            .collect();
+        assert_eq!(units, vec![66, 54], "an emoji at units 67 and 68 moves on");
+        let joined: Vec<u8> = segments
+            .iter()
+            .flat_map(|segment| segment.user_data.iter().copied())
+            .collect();
+        assert_eq!(
+            decode_utf16be(&joined)?,
+            text,
+            "the join must reproduce the input"
+        );
         Ok(())
     }
 
