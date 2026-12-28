@@ -143,3 +143,140 @@ impl Encoder<Command> for SmppFrameCodec {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use bytes::{BufMut as _, Bytes, BytesMut};
+    use dsgw_smpp_codec::{
+        Command, CommandId, CommandStatus, DecodeError, Header, KnownCommand, KnownStatus, Pdu,
+    };
+    use tokio_util::codec::{Decoder as _, Encoder as _};
+
+    use super::SmppFrameCodec;
+    use crate::codec::CodecError;
+
+    /// Builds a frame whose `command_length` is `declared` and whose body
+    /// is `command_id` `0x0000_0015` (`enquire_link`), status 0, seq 0.
+    #[must_use]
+    fn frame(declared: u32) -> BytesMut {
+        let mut out = BytesMut::new();
+        out.put_u32(declared);
+        out.put_u32(0x0000_0015_u32);
+        out.put_u32(0_u32);
+        out.put_u32(0_u32);
+        out
+    }
+
+    /// Pins that `max_pdu_len()` returns the exact value the codec was
+    /// built with (a codec built with 17 must not report 0 or 1).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the codec reports a different value.
+    #[test]
+    fn max_pdu_len_is_the_exact_value() {
+        assert_eq!(SmppFrameCodec::new(17_u32).max_pdu_len(), 17_u32);
+        assert_eq!(SmppFrameCodec::new(66_560_u32).max_pdu_len(), 66_560_u32);
+    }
+
+    /// Pins the exact `command_length` bounds of `decode` (§R4.5).
+    ///
+    /// A frame declaring 16 decodes; 15 and 17 are rejected with the exact
+    /// `InvalidCommandLength` error; a 16-octet frame with
+    /// `max_pdu_len = 16` decodes (the `>` boundary, not `>=`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates the decode errors of the codec.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a decoded command or a decode error differs from the
+    /// exact expected value.
+    #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+    #[test]
+    fn decode_bounds_are_exact() -> Result<(), Box<dyn Error>> {
+        let mut codec = SmppFrameCodec::new(16_u32);
+        let mut src = frame(16_u32);
+        let command = codec.decode(&mut src)?.ok_or("a 16-octet frame decodes")?;
+        assert_eq!(
+            command.header.command_id,
+            CommandId::Known(KnownCommand::EnquireLink),
+            "the decoded command is enquire_link"
+        );
+        assert_eq!(command.header.command_length, 16_u32);
+        assert_eq!(command.pdu, Pdu::EnquireLink);
+        assert!(src.is_empty(), "the frame is consumed");
+
+        let mut short_codec = SmppFrameCodec::new(66_560_u32);
+        let mut short_src = frame(15_u32);
+        let short_error = short_codec
+            .decode(&mut short_src)
+            .err()
+            .ok_or("the frame is rejected")?;
+        assert!(
+            matches!(
+                short_error,
+                CodecError::Decode(DecodeError::InvalidCommandLength(15_u32, 66_560))
+            ),
+            "command_length 15 is rejected with the exact error: {short_error:?}"
+        );
+
+        let mut over_codec = SmppFrameCodec::new(16_u32);
+        let mut over_src = frame(17_u32);
+        let over_error = over_codec
+            .decode(&mut over_src)
+            .err()
+            .ok_or("the frame is rejected")?;
+        assert!(
+            matches!(
+                over_error,
+                CodecError::Decode(DecodeError::InvalidCommandLength(17_u32, 16))
+            ),
+            "command_length 17 with max 16 is rejected with the exact error: {over_error:?}"
+        );
+        Ok(())
+    }
+
+    /// Pins that `encode` writes the exact frame: the 16-octet
+    /// `enquire_link` header with `command_length` 16, `command_id`
+    /// `0x0000_0015`, status 0 and seq 0.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the encode error of the codec.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the encoded frame differs from the exact expected
+    /// bytes.
+    #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+    #[test]
+    fn encode_writes_the_exact_frame() -> Result<(), Box<dyn Error>> {
+        let mut codec = SmppFrameCodec::new(66_560_u32);
+        let mut dst = BytesMut::new();
+        codec.encode(
+            Command::new(
+                Header::new(
+                    0_u32,
+                    CommandId::Known(KnownCommand::EnquireLink),
+                    CommandStatus::Known(KnownStatus::EsmeRok),
+                    0_u32,
+                ),
+                Pdu::EnquireLink,
+            ),
+            &mut dst,
+        )?;
+        assert_eq!(
+            dst,
+            Bytes::from_static(&[
+                0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00,
+            ]),
+            "the encoded frame is the exact 16-octet enquire_link"
+        );
+        Ok(())
+    }
+}
