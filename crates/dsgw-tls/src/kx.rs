@@ -431,18 +431,26 @@ where
 /// for that variant, while `OtherError::source()` yields the wrapped error
 /// (the `io::Error` of a failed `complete_io`), so the chain is continued
 /// via the public `OtherError.0` field.
+///
+/// An [`io::Error`] around another error is opened with
+/// [`io::Error::get_ref`]: its `source()` skips the inner error, and
+/// reqwest reports a reset handshake exactly in that shape.
 #[must_use]
 #[inline]
 pub fn is_handshake_reset(err: &(dyn Error + 'static)) -> bool {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
     while let Some(error) = current {
-        if let Some(io_error) = error.downcast_ref::<io::Error>()
-            && matches!(
+        if let Some(io_error) = error.downcast_ref::<io::Error>() {
+            if matches!(
                 io_error.kind(),
                 io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
-            )
-        {
-            return true;
+            ) {
+                return true;
+            }
+            if let Some(inner) = io_error.get_ref() {
+                current = Some(inner);
+                continue;
+            }
         }
         current = match error.downcast_ref::<rustls::Error>() {
             Some(rustls::Error::Other(other)) => Some(other.0.as_ref()),

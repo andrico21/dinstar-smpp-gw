@@ -625,6 +625,22 @@ fn is_handshake_reset_matches_connection_reset() {
     assert!(is_handshake_reset(&error), "direct reset must match");
 }
 
+/// `is_handshake_reset` opens an `io::Error` that wraps the reset: the
+/// shape in which reqwest reports it.
+#[test]
+fn is_handshake_reset_opens_a_wrapped_io_error() {
+    let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+    assert!(
+        is_handshake_reset(&io::Error::other(reset)),
+        "a wrapped reset must match"
+    );
+    let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+    assert!(
+        !is_handshake_reset(&io::Error::other(refused)),
+        "a wrapped refusal must not match"
+    );
+}
+
 /// `is_handshake_reset` matches `UnexpectedEof` in the source chain.
 #[test]
 fn is_handshake_reset_matches_unexpected_eof_in_chain() -> Result<(), Box<dyn Error>> {
