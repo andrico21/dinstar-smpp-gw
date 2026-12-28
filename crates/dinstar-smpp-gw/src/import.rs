@@ -1,16 +1,26 @@
 //! The `import` subcommand (plan §R8.8, todo 34): an age-encrypted backup is
 //! restored into an empty `data_dir`.
 //!
-//! [`run_import`] is steps 8-10 of the startup order: the `data_dir` must be
-//! empty, the backup is opened with the identity file, the store is opened
-//! and `import_from` restores the rows. When the store or the restore fails,
-//! the store is dropped, every entry of the `data_dir` (it was empty before,
-//! so all of it is ours) is removed and the first error is reported.
+//! [`run_import`] is steps 8-10 of the startup order: `ensure_unused` first
+//! refuses a `data_dir` whose instance lock is held (exit 5, the files of the
+//! running daemon are kept) or that is not empty (exit 2, nothing is touched),
+//! then the backup is opened with the identity file and `restore_into` opens
+//! the store and runs `import_from`. When the store or the restore fails, the
+//! files of the `data_dir` are removed while the lock is still held, unless
+//! they belong to a foreign store (`is_foreign_store`), and the first error is
+//! reported.
 
 use alloc::sync::Arc;
-use std::{fs, io::Write as _, path::Path, process::ExitCode};
+use std::{
+    fs,
+    io::{ErrorKind, Write as _},
+    path::Path,
+    process::ExitCode,
+};
 
-use dsgw_store::{BackupError, BackupReader, KeyRing, Store, import_from};
+use dsgw_store::{
+    BackupError, BackupReader, KeyRing, LOCK_FILE, Store, StoreError, import_from, instance_locked,
+};
 use secrecy::ExposeSecret as _;
 
 use crate::{config_load::LoadedConfig, env::Env, export::fail};
@@ -25,11 +35,9 @@ pub(crate) fn run_import(
     let valid = loaded.valid();
     let data_dir = &valid.instance.data_dir;
 
-    // 1. The data_dir must be empty: nothing is touched otherwise.
-    let non_empty = fs::read_dir(data_dir).is_ok_and(|mut dir| dir.next().is_some());
-    if non_empty {
-        let _write = env.stderr().write_all(b"data_dir is not empty\n");
-        return ExitCode::from(2_u8);
+    // 1. A running daemon: exit 5. Used: exit 2. Nothing is touched.
+    if let Err(code) = ensure_unused(data_dir, env) {
+        return code;
     }
 
     // 2. Open the backup first: nothing is written yet.
@@ -38,41 +46,102 @@ pub(crate) fn run_import(
         Err(error) => return fail(env, &error),
     };
 
-    // 3. Open the store and restore.
+    // 3. The storage keys.
     let keyring = match KeyRing::parse(loaded.secrets().storage_keys.expose_secret()) {
         Ok(keyring) => keyring,
         Err(error) => return fail(env, &BackupError::Store(error)),
     };
-    let store = match Store::open(data_dir, Arc::new(keyring)) {
+    restore_into(data_dir, Arc::new(keyring), backup, env)
+}
+
+/// Refuses a `data_dir` that is locked or not empty.
+///
+/// # Errors
+///
+/// `Err` with the process exit code: 5 when the instance lock is held (the
+/// running daemon keeps its files), 2 when the `data_dir` is not empty, 1
+/// when the lock cannot be asked or the `data_dir` cannot be read.
+fn ensure_unused(data_dir: &Path, env: &dyn Env) -> Result<(), ExitCode> {
+    match instance_locked(data_dir) {
+        Err(error) => return Err(fail(env, &BackupError::Store(error))),
+        Ok(true) => {
+            return Err(fail(
+                env,
+                &BackupError::Store(StoreError::Locked {
+                    path: data_dir.join(LOCK_FILE).display().to_string(),
+                }),
+            ));
+        }
+        Ok(false) => {}
+    }
+    let mut entries = match fs::read_dir(data_dir) {
+        Err(error) => return Err(fail(env, &BackupError::Io(error))),
+        Ok(entries) => entries,
+    };
+    if entries.next().is_some() {
+        let _write = env.stderr().write_all(b"data_dir is not empty\n");
+        return Err(ExitCode::from(2_u8));
+    }
+    Ok(())
+}
+
+/// Opens the store and restores the backup (steps 3 to 5).
+fn restore_into(
+    data_dir: &Path,
+    keyring: Arc<KeyRing>,
+    backup: BackupReader,
+    env: &dyn Env,
+) -> ExitCode {
+    let store = match Store::open(data_dir, keyring) {
         Ok(store) => store,
-        Err(error) => {
-            // 4. The data_dir was empty before: everything in it is ours.
-            // `Store::open` creates the redb file and the lock before it can
-            // fail, so a failed open must clean up too.
-            clean_data_dir(data_dir, env);
-            return fail(env, &BackupError::Store(error));
+        Err(open_error) => {
+            let error = BackupError::Store(open_error);
+            // The files of a foreign store are never removed.
+            if !is_foreign_store(&error) {
+                clean_data_dir(data_dir, env);
+            }
+            return fail(env, &error);
         }
     };
     let report = match import_from(&store, backup) {
         Ok(report) => report,
         Err(error) => {
-            // 4. The data_dir was empty before: everything in it is ours.
+            // The files go while the lock is still held.
+            if !is_foreign_store(&error) {
+                clean_data_dir(data_dir, env);
+            }
             drop(store);
-            clean_data_dir(data_dir, env);
             return fail(env, &error);
         }
     };
-
-    // 5. Report the restored rows.
     report_exit(report, env)
 }
 
+/// Whether the error says that the `data_dir` holds a store of somebody
+/// else, made after the check for an empty `data_dir`. Its files are never
+/// removed.
+const fn is_foreign_store(error: &BackupError) -> bool {
+    matches!(
+        error,
+        BackupError::Store(
+            StoreError::Locked { path: _ }
+                | StoreError::NotEmpty
+                | StoreError::KeyMismatch
+                | StoreError::Schema {
+                    found: _,
+                    supported: _
+                }
+        )
+    )
+}
+
 /// Removes every entry of `data_dir`; it was empty before, so all of it is
-/// ours.
+/// ours. The lock file is removed LAST: as long as it is there, a starting
+/// daemon sees `Locked`.
 ///
 /// Every `Result` is handled: a failed read or removal writes one stderr
 /// line (no path, no number, no private data) instead of being dropped
-/// silently.
+/// silently. A missing lock file is no error.
 fn clean_data_dir(data_dir: &Path, env: &dyn Env) {
     let Ok(entries) = fs::read_dir(data_dir) else {
         let _write = env.stderr().write_all(b"data_dir cleanup failed\n");
@@ -83,6 +152,9 @@ fn clean_data_dir(data_dir: &Path, env: &dyn Env) {
             let _write = env.stderr().write_all(b"data_dir cleanup failed\n");
             continue;
         };
+        if entry.file_name() == LOCK_FILE {
+            continue;
+        }
         let path = entry.path();
         let removed = if path.is_dir() {
             fs::remove_dir_all(&path)
@@ -92,6 +164,12 @@ fn clean_data_dir(data_dir: &Path, env: &dyn Env) {
         if removed.is_err() {
             let _write = env.stderr().write_all(b"data_dir cleanup failed\n");
         }
+    }
+    let lock_path = data_dir.join(LOCK_FILE);
+    if let Err(error) = fs::remove_file(&lock_path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        let _write = env.stderr().write_all(b"data_dir cleanup failed\n");
     }
 }
 
@@ -112,4 +190,283 @@ fn report_exit(report: dsgw_store::RestoreReport, env: &dyn Env) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::missing_errors_doc,
+        clippy::missing_panics_doc,
+        reason = "test code is not rendered API documentation"
+    )]
+    #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+
+    use alloc::sync::Arc;
+    use core::error::Error;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::ExitCode,
+    };
+
+    use age::{pq::Identity, secrecy::ExposeSecret as _};
+    use dsgw_store::{BackupError, BackupReader, KeyRing, Store, StoreError, export_to};
+    use tempfile::TempDir;
+
+    use super::{is_foreign_store, restore_into, run_import};
+    use crate::{config_load::load_config, env::TestEnv};
+
+    /// The storage key line of these tests.
+    const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
+
+    /// A second storage key line: a different active key, so a store opened
+    /// with it fails the sealed key check of a store made with
+    /// `STORAGE_KEYS`.
+    const OTHER_STORAGE_KEYS: &str = "1 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    /// Opens a `Store` in a sub folder of `dir`, exports it with a fresh
+    /// identity and returns the `BackupReader` of that export.
+    ///
+    /// # Errors
+    ///
+    /// The store, export and backup errors propagate.
+    fn backup_of_empty_store(dir: &TempDir) -> Result<BackupReader, Box<dyn Error>> {
+        let source_dir = dir.path().join("source");
+        fs::create_dir_all(&source_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let store = Store::open(&source_dir, Arc::clone(&keyring))?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, &[recipient], &out)?;
+        drop(store);
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+        Ok(BackupReader::open(&out, &identity_path)?)
+    }
+
+    /// Pins that a store opened in between is kept: `restore_into` gives
+    /// exit 5 and `dsgw.redb` and `instance.lock` still exist.
+    #[test]
+    fn a_store_opened_in_between_is_kept() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let _open = Store::open(&data_dir, Arc::clone(&keyring))?;
+        let backup = backup_of_empty_store(&dir)?;
+        let env = TestEnv::new("");
+        let code = restore_into(&data_dir, keyring, backup, &env);
+        assert_eq!(code, ExitCode::from(5_u8), "a locked store must exit 5");
+        assert!(
+            data_dir.join("dsgw.redb").exists(),
+            "the database of the running daemon must stay"
+        );
+        assert!(
+            data_dir.join("instance.lock").exists(),
+            "the lock file of the running daemon must stay"
+        );
+        Ok(())
+    }
+
+    /// Pins that a store of another key is kept: `restore_into` with the
+    /// first key gives exit 3, `dsgw.redb` still exists and the store opens
+    /// again with its own key.
+    #[test]
+    fn a_store_of_another_key_is_kept() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let other_keyring = Arc::new(KeyRing::parse(OTHER_STORAGE_KEYS)?);
+        drop(Store::open(&data_dir, Arc::clone(&other_keyring))?);
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let backup = backup_of_empty_store(&dir)?;
+        let env = TestEnv::new("");
+        let code = restore_into(&data_dir, keyring, backup, &env);
+        assert_eq!(code, ExitCode::from(3_u8), "a foreign key must exit 3");
+        assert!(
+            data_dir.join("dsgw.redb").exists(),
+            "the database of the foreign store must stay"
+        );
+        let reopened = Store::open(&data_dir, other_keyring)?;
+        drop(reopened);
+        Ok(())
+    }
+
+    /// The canonical example config with the three `*_file` secret paths and
+    /// `data_dir` rewritten to `dir`; returns the config path.
+    fn config_in(dir: &TempDir, data_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/config.example.toml"
+        );
+        let text = fs::read_to_string(source)?;
+        let rewritten = text
+            .replace(
+                "/run/secrets/dsgw_smpp_password",
+                &dir.path().join("smpp_password").display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_telegram_bot_token",
+                &dir.path().join("telegram_bot_token").display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_storage_keys",
+                &dir.path().join("storage_keys").display().to_string(),
+            )
+            .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
+        for name in ["smpp_password", "telegram_bot_token", "storage_keys"] {
+            let path = dir.path().join(name);
+            fs::write(
+                &path,
+                if name == "storage_keys" {
+                    STORAGE_KEYS
+                } else {
+                    "secret\n"
+                },
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600_u32))?;
+            }
+        }
+        let config_path = dir.path().join("config.toml");
+        fs::write(&config_path, rewritten)?;
+        Ok(config_path)
+    }
+
+    /// Exports a store in `dir/source` with a fresh identity into `dir` and
+    /// returns the backup path and the identity file path.
+    fn export_for(dir: &TempDir) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+        let source_dir = dir.path().join("source");
+        fs::create_dir_all(&source_dir)?;
+        let identity = Identity::generate();
+        let recipient = identity.to_public().to_string();
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let store = Store::open(&source_dir, Arc::clone(&keyring))?;
+        let out = dir.path().join("backup.age");
+        let _dump = export_to(&store, &[recipient], &out)?;
+        drop(store);
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+        Ok((out, identity_path))
+    }
+
+    /// Pins that `run_import` refuses a locked `data_dir` with exit 5 BEFORE
+    /// the backup is opened: a damaged backup file does not change the code,
+    /// and `dsgw.redb` and `instance.lock` of the running daemon stay.
+    #[test]
+    fn a_locked_data_dir_is_exit_5_before_the_backup_is_opened() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let _open = Store::open(&data_dir, Arc::clone(&keyring))?;
+        let config = config_in(&dir, &data_dir)?;
+        let loaded = load_config(&config)?;
+        // The backup is opened by `run_import` itself: a damaged file would
+        // exit 1 when it were read before `ensure_unused`.
+        let damaged = dir.path().join("damaged.age");
+        fs::write(&damaged, b"not an age file at all")?;
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, "identity\n")?;
+        let env = TestEnv::new("");
+        let code = run_import(&loaded, &damaged, &identity_path, &env);
+        assert_eq!(
+            code,
+            ExitCode::from(5_u8),
+            "a locked data_dir must exit 5 before the backup is opened"
+        );
+        assert!(
+            data_dir.join("dsgw.redb").exists(),
+            "the database of the running daemon must stay"
+        );
+        assert!(
+            data_dir.join("instance.lock").exists(),
+            "the lock file of the running daemon must stay"
+        );
+        Ok(())
+    }
+
+    /// Pins that `run_import` refuses a non-empty, unlocked `data_dir` with
+    /// exit 2: the foreign file is kept, the store is never opened and the
+    /// exit code is 2, not 5.
+    #[test]
+    fn a_non_empty_data_dir_is_exit_2() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir)?;
+        let keep = data_dir.join("keep");
+        fs::write(&keep, b"keep")?;
+        let config = config_in(&dir, &data_dir)?;
+        let loaded = load_config(&config)?;
+        let (out, identity_path) = export_for(&dir)?;
+        let env = TestEnv::new("");
+        let code = run_import(&loaded, &out, &identity_path, &env);
+        assert_eq!(
+            code,
+            ExitCode::from(2_u8),
+            "a non-empty data_dir must exit 2"
+        );
+        assert!(
+            keep.exists(),
+            "the foreign file must stay when the data_dir is not empty"
+        );
+        Ok(())
+    }
+
+    /// Pins that `run_import` on a missing `data_dir` exits 1: the directory
+    /// is not created, nothing is imported.
+    #[test]
+    fn a_missing_data_dir_is_exit_1() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let data_dir = dir.path().join("data");
+        let config = config_in(&dir, &data_dir)?;
+        let loaded = load_config(&config)?;
+        let (out, identity_path) = export_for(&dir)?;
+        let env = TestEnv::new("");
+        let code = run_import(&loaded, &out, &identity_path, &env);
+        assert_eq!(code, ExitCode::from(1_u8), "a missing data_dir must exit 1");
+        assert!(
+            !data_dir.exists(),
+            "the data_dir must not be created by import"
+        );
+        Ok(())
+    }
+
+    /// Pins that `is_foreign_store` is true for `Locked`, `NotEmpty`,
+    /// `KeyMismatch` and `Schema` and false for `Damaged` and `Dump`.
+    #[test]
+    fn only_our_own_files_are_removed() {
+        assert!(
+            is_foreign_store(&BackupError::Store(StoreError::Locked {
+                path: String::new(),
+            })),
+            "Locked must be a foreign store"
+        );
+        assert!(
+            is_foreign_store(&BackupError::Store(StoreError::NotEmpty)),
+            "NotEmpty must be a foreign store"
+        );
+        assert!(
+            is_foreign_store(&BackupError::Store(StoreError::KeyMismatch)),
+            "KeyMismatch must be a foreign store"
+        );
+        assert!(
+            is_foreign_store(&BackupError::Store(StoreError::Schema {
+                found: 1_u16,
+                supported: 2_u16,
+            })),
+            "Schema must be a foreign store"
+        );
+        assert!(
+            !is_foreign_store(&BackupError::Damaged),
+            "Damaged must not be a foreign store"
+        );
+        assert!(
+            !is_foreign_store(&BackupError::Store(StoreError::Dump { line: 2_u64 })),
+            "Dump must not be a foreign store"
+        );
+    }
 }
