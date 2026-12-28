@@ -126,6 +126,66 @@ const DEST_NUMBER: &str = "+79991234512";
 /// The masked form of [`DEST_NUMBER`] (§R11.3).
 const DEST_MASKED: &str = "+7********12";
 
+/// Pins that `PortIndex::get` returns the exact parsed index, not zero.
+#[test]
+fn port_index_get_returns_the_exact_index() -> Result<(), Box<dyn core::error::Error>> {
+    let index = "7".parse::<PortIndex>()?;
+    assert_eq!(index.get(), 7);
+    Ok(())
+}
+
+/// Pins that `PortIndex::from_str` accepts the largest index 31 and
+/// rejects 32 (§R6.1 `0..=31`).
+#[test]
+fn port_index_from_str_accepts_the_maximum() -> Result<(), Box<dyn core::error::Error>> {
+    let max = "31".parse::<PortIndex>()?;
+    assert_eq!(max.get(), 31);
+    let over = "32".parse::<PortIndex>();
+    assert!(over.is_err(), "port index 32 must be rejected");
+    Ok(())
+}
+
+/// Pins that `LineId::from_str` accepts lowercase letters, digits and
+/// `-`, and accepts exactly 32 characters but not 33.
+#[test]
+fn line_id_from_str_boundaries() -> Result<(), Box<dyn core::error::Error>> {
+    let dashed = "line-1".parse::<LineId>()?;
+    assert_eq!(dashed.as_str(), "line-1");
+    let digits = "123".parse::<LineId>()?;
+    assert_eq!(digits.as_str(), "123");
+    let upper = "Line".parse::<LineId>();
+    assert!(upper.is_err(), "an uppercase line id must be rejected");
+    let max = format!("{}01", "0123456789".repeat(3));
+    let max_id = max.parse::<LineId>()?;
+    assert_eq!(max_id.as_str(), max.as_str());
+    let over = format!("{max}0");
+    let over_id = over.parse::<LineId>();
+    assert!(over_id.is_err(), "a 33-character line id must be rejected");
+    Ok(())
+}
+
+/// Pins that `DigitString::len` returns the exact digit count.
+#[test]
+fn digit_string_len_is_exact() -> Result<(), Box<dyn core::error::Error>> {
+    let digits = "12345678".parse::<crate::config::DigitString>()?;
+    assert_eq!(digits.len(), 8);
+    Ok(())
+}
+
+/// Pins that `PortIndex`'s `Deserialize` accepts 0..=31 and rejects 32
+/// (§R6.1 `0..=31`).
+#[test]
+fn port_index_deserialize_boundaries() -> Result<(), Box<dyn core::error::Error>> {
+    let max = PortIndex::deserialize(toml::Value::Integer(31))?;
+    assert_eq!(max.get(), 31);
+    let over = PortIndex::deserialize(toml::Value::Integer(32));
+    assert!(
+        over.is_err(),
+        "port index 32 must be rejected by Deserialize"
+    );
+    Ok(())
+}
+
 /// Builds a secret file with mode 0600 and the given content.
 fn secret_file(dir: &Path, name: &str, content: &str) -> PathBuf {
     let path = dir.join(name);
