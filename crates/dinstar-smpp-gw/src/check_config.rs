@@ -8,11 +8,21 @@
 //! and the hint `full report: <path>` when `--out` is given.
 
 use core::fmt::Write as _;
-use std::{fs, io::Write as _, path::Path, process::ExitCode};
+use std::{
+    fs::{OpenOptions, Permissions},
+    io::{self, Write as _},
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    path::Path,
+    process::ExitCode,
+};
 
 use dsgw_core::ConfigViolation;
 
-use crate::{config_load::LoadedConfig, env::Env, warnings::StartupWarning};
+use crate::{
+    config_load::{EXIT_INVALID_CONFIG, LoadedConfig},
+    env::Env,
+    warnings::StartupWarning,
+};
 
 /// The maximum number of stdout lines (§R12).
 const MAX_OUTPUT_LINES: usize = 24_usize;
@@ -27,23 +37,6 @@ pub(crate) fn run_check_config(
     env: &dyn Env,
 ) -> ExitCode {
     let warnings = loaded.warnings();
-    print_ok(loaded.valid(), warnings, out_path, env);
-
-    if let Some(out) = out_path {
-        let report = build_report(loaded.valid(), warnings);
-        let _write = fs::write(out, report);
-    }
-
-    ExitCode::SUCCESS
-}
-
-/// Prints the `OK` transcript (§R12, at most [`MAX_OUTPUT_LINES`] lines).
-fn print_ok(
-    valid: &dsgw_core::ValidConfig,
-    warnings: &[StartupWarning],
-    out_path: Option<&Path>,
-    env: &dyn Env,
-) {
     let mut lines: Vec<String> = Vec::new();
     lines.push("OK".to_owned());
     lines.push("violations: 0".to_owned());
@@ -51,21 +44,21 @@ fn print_ok(
     for warning in warnings {
         lines.push(format!("  {warning}"));
     }
-    for (key, value) in effective_diff_keys(valid) {
+    for (key, value) in effective_diff_keys(loaded.valid()) {
         lines.push(format!("  {key} = {value}"));
     }
-    if let Some(out) = out_path {
-        lines.push(format!("full report: {}", out.display()));
-    }
-    truncate_lines(&mut lines, MAX_OUTPUT_LINES);
-    let mut stdout = env.stdout();
-    for line in &lines {
-        let _w1 = stdout.write_all(line.as_bytes());
-        let _w2 = stdout.write_all(b"\n");
+    let report = out_path
+        .is_some()
+        .then(|| build_report(loaded.valid(), warnings));
+    if print_screen(lines, report.as_deref(), out_path, env) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1_u8)
     }
 }
 
-/// Prints the `INVALID` transcript (§R12, at most [`MAX_OUTPUT_LINES`] lines).
+/// Runs `check-config` on an invalid config (§R12): the `INVALID` transcript,
+/// every violation in the report, exit code 2, or 1 when the report is lost.
 pub(crate) fn print_invalid(
     violations: &[ConfigViolation],
     out_path: Option<&Path>,
@@ -74,29 +67,74 @@ pub(crate) fn print_invalid(
     let mut lines: Vec<String> = Vec::new();
     lines.push("INVALID".to_owned());
     lines.push(format!("violations: {}", violations.len()));
-    for violation in violations.iter().take(MAX_OUTPUT_LINES) {
+    for violation in violations {
         lines.push(format!("  {violation}"));
     }
-    if let Some(out) = out_path {
-        lines.push(format!("full report: {}", out.display()));
+    let mut report = String::from("# dinstar-smpp-gw check-config report\nstatus: INVALID\n");
+    let _w1 = writeln!(report, "violations: {}", violations.len());
+    for violation in violations {
+        let _w2 = writeln!(report, "  {violation}");
     }
-    truncate_lines(&mut lines, MAX_OUTPUT_LINES);
-    let mut stdout = env.stdout();
-    for line in &lines {
-        let _w1 = stdout.write_all(line.as_bytes());
-        let _w2 = stdout.write_all(b"\n");
+    if print_screen(lines, Some(&report), out_path, env) {
+        ExitCode::from(EXIT_INVALID_CONFIG)
+    } else {
+        ExitCode::from(1_u8)
     }
-    drop(stdout);
-    ExitCode::from(2_u8)
 }
 
-/// Truncates `lines` to at most `max` lines, appending a truncation marker.
-fn truncate_lines(lines: &mut Vec<String>, max: usize) {
-    if lines.len() <= max {
-        return;
+/// Writes `report` to `out_path` when given, then prints `lines` and the hint
+/// to the report, together at most [`MAX_OUTPUT_LINES`] lines.
+///
+/// Returns `false` when the report could not be written; stderr names the
+/// reason and the hint is left out.
+fn print_screen(
+    mut lines: Vec<String>,
+    report: Option<&str>,
+    out_path: Option<&Path>,
+    env: &dyn Env,
+) -> bool {
+    let mut hint = None;
+    let mut written = true;
+    if let (Some(out), Some(text)) = (out_path, report) {
+        match write_report(out, text) {
+            Ok(()) => hint = Some(format!("full report: {}", out.display())),
+            Err(error) => {
+                written = false;
+                let message = format!("the report {} is not written: {error}\n", out.display());
+                let _w1 = env.stderr().write_all(message.as_bytes());
+            }
+        }
     }
-    lines.truncate(max);
-    lines.push("... (truncated)".to_owned());
+    let room = MAX_OUTPUT_LINES.saturating_sub(usize::from(hint.is_some()));
+    if lines.len() > room {
+        lines.truncate(room.saturating_sub(1_usize));
+        lines.push("... (truncated)".to_owned());
+    }
+    lines.extend(hint);
+    let mut stdout = env.stdout();
+    for line in &lines {
+        let _w2 = stdout.write_all(line.as_bytes());
+        let _w3 = stdout.write_all(b"\n");
+    }
+    drop(stdout);
+    written
+}
+
+/// Writes the report readable by its owner only: it names phone numbers and
+/// chat ids.
+///
+/// # Errors
+///
+/// The underlying open or write failure.
+fn write_report(path: &Path, text: &str) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600_u32)
+        .open(path)?;
+    file.set_permissions(Permissions::from_mode(0o600_u32))?;
+    file.write_all(text.as_bytes())
 }
 
 /// Builds the full report text for `--out`.

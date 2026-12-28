@@ -793,3 +793,125 @@ fn healthcheck_reads_status_line_across_two_writes() -> Result<(), Box<dyn Error
     );
     Ok(())
 }
+
+/// An invalid config with `--out`: every violation is in the report, which
+/// only its owner can read even when the file already exists with a wider
+/// mode, and the screen keeps its 24 lines.
+#[test]
+fn check_config_reports_an_invalid_config() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let mut text = fs::read_to_string(&config)?.replace("window = 1\n", "window = 99\n");
+    let user = text
+        .split_once("[[telegram.users]]")
+        .and_then(|(_, rest)| rest.split("\n[").next())
+        .ok_or("the example config has a user")?
+        .to_owned();
+    for number in 0_u32..30_u32 {
+        text.push_str("\n[[telegram.users]]");
+        text.push_str(&user.replace(
+            "\"personal\"",
+            &["\"missing", &number.to_string(), "\""].concat(),
+        ));
+    }
+    fs::write(&config, text)?;
+    let report = dir.path().join("report.txt");
+    fs::write(&report, "an old report\n")?;
+    fs::set_permissions(&report, fs::Permissions::from_mode(0o644_u32))?;
+    let (code, out, _err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::from(2_u8), "an invalid config exits 2");
+    let stdout = String::from_utf8_lossy(&out);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.first(), Some(&"INVALID"), "first line: {stdout}");
+    assert_eq!(lines.len(), 24_usize, "one screen: {stdout}");
+    assert_eq!(
+        lines.last(),
+        Some(&format!("full report: {}", report.display()).as_str()),
+        "the hint is the last line: {stdout}"
+    );
+    let written = fs::read_to_string(&report)?;
+    for number in 0_u32..30_u32 {
+        assert!(
+            written.contains(&format!("missing{number}")),
+            "the report must name missing{number}: {written}"
+        );
+    }
+    let mode = fs::metadata(&report)?.permissions().mode() & 0o777_u32;
+    assert_eq!(mode, 0o600_u32, "only the owner reads the report");
+    Ok(())
+}
+
+/// An invalid config with an unwritable `--out` exits 1 like the valid path,
+/// not 2: a lost report is an error on both paths.
+#[test]
+fn check_config_invalid_config_with_unwritable_report_exits_1() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let mut text = fs::read_to_string(&config)?.replace("window = 1\n", "window = 99\n");
+    let user = text
+        .split_once("[[telegram.users]]")
+        .and_then(|(_, rest)| rest.split("\n[").next())
+        .ok_or("the example config has a user")?
+        .to_owned();
+    text.push_str("\n[[telegram.users]]");
+    text.push_str(&user.replace("\"personal\"", "\"missing0\""));
+    fs::write(&config, text)?;
+    let report = dir.path().join("missing").join("report.txt");
+    let (code, out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::from(1_u8), "a lost report exits 1");
+    assert!(
+        String::from_utf8_lossy(&err).contains("is not written"),
+        "stderr must say so"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out).contains("full report"),
+        "no hint to a file that does not exist"
+    );
+    Ok(())
+}
+
+/// A report that cannot be written is an error, not a silent success.
+#[test]
+fn check_config_names_an_unwritable_report() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let report = dir.path().join("missing").join("report.txt");
+    let (code, out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::from(1_u8), "a lost report exits 1");
+    assert!(
+        String::from_utf8_lossy(&err).contains("is not written"),
+        "stderr must say so"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out).contains("full report"),
+        "no hint to a file that does not exist"
+    );
+    Ok(())
+}
