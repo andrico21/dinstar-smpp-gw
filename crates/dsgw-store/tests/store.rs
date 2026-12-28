@@ -1200,6 +1200,70 @@ async fn deliver_row(
     Ok(())
 }
 
+/// Pins that `MarkInbound` writes the inbound history only for the `Delivered`
+/// target state: a non-`Delivered` target writes none, the `Delivered` target
+/// writes exactly one history row.
+#[tokio::test]
+async fn mark_inbound_writes_history_only_for_delivered() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    handle.set_history_rules(vec![HistoryPolicy {
+        line: String::new(),
+        numbers: Vec::new(),
+        keep_days: 90_u32,
+    }]);
+    let now = Timestamp::from_second(1_700_000_000_i64)?;
+    let id = store_row(&handle, now, FIXTURE_TEXT.as_bytes()).await?;
+
+    // A non-`Delivered` target must not write history.
+    let held = mark_inbound(
+        &handle,
+        id,
+        vec![InboundState::Stored],
+        InboundState::Held,
+        None,
+        Vec::new(),
+        false,
+    )
+    .await?;
+    assert!(
+        matches!(
+            held,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "the Held mark must apply: {held:?}"
+    );
+    assert!(
+        read_history(&handle).await?.is_empty(),
+        "marking to Held must not write history"
+    );
+
+    // The `Delivered` target must write history.
+    let delivered = mark_inbound(
+        &handle,
+        id,
+        vec![InboundState::Held],
+        InboundState::Delivered,
+        None,
+        Vec::new(),
+        false,
+    )
+    .await?;
+    assert!(
+        matches!(
+            delivered,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "the Delivered mark must apply: {delivered:?}"
+    );
+    assert_eq!(
+        read_history(&handle).await?.len(),
+        1_usize,
+        "marking to Delivered writes exactly one history row"
+    );
+    Ok(())
+}
+
 /// Sends one `MarkInbound` and returns its result.
 async fn mark_inbound(
     handle: &StoreHandle,
@@ -3682,6 +3746,119 @@ async fn sweep_removes_the_index_of_a_deleted_sms() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// Pins that `sweep_outbound_index` removes the `smpp_msgid` row of an
+/// outbound row that is not live: a removed row loses its row, a still
+/// live row keeps it.
+#[tokio::test]
+async fn sweep_keeps_the_msgid_row_of_a_live_sms() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    // The removed row: final and older than the metadata TTL, so the sweep
+    // removes it and its `smpp_msgid` row.
+    let removed = Uuid::now_v7();
+    let mut removed_record = fixture_outbound(removed, OutboundState::Pending);
+    removed_record.created_at = base;
+    removed_record.pending_since = base;
+    ingest_outbound(&handle, removed_record, 11_i64, 22_i64).await?;
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id: removed,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let recorded = handle
+        .send(StoreCommand::RecordMessageIds {
+            id: removed,
+            segment: 1_u16,
+            message_id: "removed-1".to_owned(),
+        })
+        .await?;
+    assert!(
+        matches!(recorded, CommandResult::RecordMessageIds),
+        "got {recorded:?}"
+    );
+    let transition = handle
+        .send(StoreCommand::Transition {
+            id: removed,
+            from: vec![OutboundState::Submitting],
+            to: OutboundState::Delivered,
+            reply: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            transition,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {transition:?}"
+    );
+
+    // The live row: still Pending, so the sweep keeps it and its
+    // `smpp_msgid` row.
+    let live = Uuid::now_v7();
+    let mut live_record = fixture_outbound(live, OutboundState::Pending);
+    live_record.created_at = base;
+    live_record.pending_since = base;
+    ingest_outbound(&handle, live_record, 11_i64, 23_i64).await?;
+    let begin = handle
+        .send(StoreCommand::BeginSubmit {
+            id: live,
+            reference: None,
+        })
+        .await?;
+    assert!(
+        matches!(
+            begin,
+            CommandResult::Transition(TransitionOutcome::Transitioned)
+        ),
+        "got {begin:?}"
+    );
+    let recorded = handle
+        .send(StoreCommand::RecordMessageIds {
+            id: live,
+            segment: 1_u16,
+            message_id: "live-1".to_owned(),
+        })
+        .await?;
+    assert!(
+        matches!(recorded, CommandResult::RecordMessageIds),
+        "got {recorded:?}"
+    );
+    assert_eq!(
+        count_rows(&handle, "smpp_msgid").await?,
+        2_u64,
+        "both message id rows must exist before the sweep"
+    );
+
+    // + 8 days: the removed row is final and older than the metadata TTL.
+    let late = Timestamp::now() + jiff::SignedDuration::from_secs(8_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: late,
+            policy: SweepPolicy::default(),
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(report.outbound_deleted, 1_u64, "the row must be removed");
+    assert_eq!(
+        count_rows(&handle, "smpp_msgid").await?,
+        1_u64,
+        "the message id row of the live SMS must stay"
+    );
+    Ok(())
+}
+
 /// Pins that a sweep removes the `tg_msg_map` and `tg_topic_map` rows of a
 /// deleted conversation: after 31 days both lookups give None and the
 /// report counts two index rows; after 29 days both still find it.
@@ -3942,6 +4119,119 @@ async fn sweep_keeps_an_undecryptable_smpp_msgid_row() -> Result<(), Box<dyn Err
         count_rows(&handle, "smpp_msgid").await?,
         1_u64,
         "the undecryptable message id row must stay"
+    );
+    Ok(())
+}
+
+/// Pins that `sweep_unknown_expired` expires only an `Unknown` row whose
+/// `final_at` is older than the unknown body TTL.
+///
+/// A row whose `final_at` sits exactly on the cutoff stays `Unknown`, a
+/// row one second older becomes `Expired`.
+#[tokio::test]
+async fn sweep_unknown_expired_expires_only_older_rows() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let policy = SweepPolicy::default();
+    let boundary = Timestamp::from_second(1_700_000_000_i64)?;
+    let unknown_cutoff =
+        boundary - jiff::SignedDuration::from_secs(i64::try_from(policy.unknown_body_ttl_secs)?);
+
+    let on_cutoff = Uuid::now_v7();
+    let mut on_cutoff_record = fixture_outbound(on_cutoff, OutboundState::Unknown);
+    on_cutoff_record.created_at = unknown_cutoff;
+    on_cutoff_record.pending_since = unknown_cutoff;
+    on_cutoff_record.final_at = Some(unknown_cutoff);
+    ingest_outbound(&handle, on_cutoff_record, 11_i64, 22_i64).await?;
+
+    let older = Uuid::now_v7();
+    let mut older_record = fixture_outbound(older, OutboundState::Unknown);
+    older_record.created_at = unknown_cutoff - jiff::SignedDuration::from_secs(1_i64);
+    older_record.pending_since = older_record.created_at;
+    older_record.final_at = Some(unknown_cutoff - jiff::SignedDuration::from_secs(1_i64));
+    ingest_outbound(&handle, older_record, 11_i64, 23_i64).await?;
+
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: boundary,
+            policy,
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.unknown_expired, 1_u64,
+        "only the row older than the cutoff must expire"
+    );
+    let stored = read_outbound(&handle, on_cutoff)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {on_cutoff} must exist"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Unknown,
+        "the row on the cutoff must stay Unknown"
+    );
+    let stored = read_outbound(&handle, older)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {older} must exist"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Expired,
+        "the row older than the cutoff must expire"
+    );
+    Ok(())
+}
+
+/// Pins that `sweep` removes a final outbound row whose `final_at` is
+/// older than the metadata cutoff, and keeps the row on the cutoff.
+#[tokio::test]
+async fn sweep_removes_a_final_row_on_the_cutoff() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let policy = SweepPolicy::default();
+    let boundary = Timestamp::from_second(1_700_000_000_i64)?;
+    let metadata_cutoff =
+        boundary - jiff::SignedDuration::from_secs(i64::try_from(policy.metadata_ttl_secs)?);
+
+    let on_cutoff = Uuid::now_v7();
+    let mut on_cutoff_record = fixture_outbound(on_cutoff, OutboundState::Delivered);
+    on_cutoff_record.created_at = metadata_cutoff;
+    on_cutoff_record.pending_since = metadata_cutoff;
+    on_cutoff_record.final_at = Some(metadata_cutoff);
+    ingest_outbound(&handle, on_cutoff_record, 11_i64, 22_i64).await?;
+
+    let older = Uuid::now_v7();
+    let mut older_record = fixture_outbound(older, OutboundState::Delivered);
+    older_record.created_at = metadata_cutoff - jiff::SignedDuration::from_secs(1_i64);
+    older_record.pending_since = older_record.created_at;
+    older_record.final_at = Some(older_record.created_at);
+    ingest_outbound(&handle, older_record, 11_i64, 23_i64).await?;
+
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: boundary,
+            policy,
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.outbound_deleted, 1_u64,
+        "only the row older than the cutoff must be removed"
+    );
+    let stored = read_outbound(&handle, on_cutoff)
+        .await?
+        .unwrap_or_else(|| panic!("outbound row {on_cutoff} must exist"));
+    assert_eq!(
+        stored.state,
+        OutboundState::Delivered,
+        "the row on the cutoff must stay"
+    );
+    assert!(
+        read_outbound(&handle, older).await?.is_none(),
+        "the row older than the cutoff must be gone"
     );
     Ok(())
 }
