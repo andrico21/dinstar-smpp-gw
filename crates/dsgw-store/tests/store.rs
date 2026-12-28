@@ -6193,3 +6193,96 @@ async fn sweep_inbound_boundary_is_strict() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+/// Pins the conversation sweep boundary of `sweep`: the cutoff is
+/// strict. A conversation whose `last_activity` equals the cutoff
+/// survives (`<`, not `<=`), one second older is deleted.
+#[tokio::test]
+async fn sweep_conversation_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(record) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    let activity = record.last_activity;
+    // The cutoff is `now - 2_592_000`.
+    let at_cutoff = sweep_report(
+        &handle,
+        activity + jiff::SignedDuration::from_secs(2_592_000_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.conversations_deleted, 0_u64,
+        "a conversation at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        activity + jiff::SignedDuration::from_secs(2_592_001_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.conversations_deleted, 1_u64,
+        "an older conversation must go: {older:?}"
+    );
+    Ok(())
+}
+
+/// Pins that the dedup key carries only the UDHI bit of `esm_class`.
+///
+/// `0x00` and `0x40` are different deliveries (both `Stored`); `0xC0`
+/// has the same key as `0x40` (`Duplicate`); the `0x00` one again is a
+/// `Duplicate`. With `|` instead of `&` the `0x40` delivery collides
+/// with `0x00`; with `^` instead of `&` the `0xC0` delivery does not
+/// collide with `0x40`.
+#[tokio::test]
+async fn dedup_key_uses_only_the_udhi_bit_of_esm_class() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut first = fixture_delivery(base)?;
+    first.esm_class = 0x00_u8;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: first })
+        .await?;
+    assert!(
+        matches!(stored, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "got {stored:?}"
+    );
+    let mut second = fixture_delivery(base)?;
+    second.esm_class = 0x40_u8;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: second })
+        .await?;
+    assert!(
+        matches!(stored, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "the 0x40 delivery must be stored, not a duplicate: {stored:?}"
+    );
+    let mut third = fixture_delivery(base)?;
+    third.esm_class = 0xC0_u8;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: third })
+        .await?;
+    assert!(
+        matches!(stored, CommandResult::Deliver(DeliverOutcome::Duplicate)),
+        "the 0xC0 delivery must duplicate the 0x40 one: {stored:?}"
+    );
+    let mut fourth = fixture_delivery(base)?;
+    fourth.esm_class = 0x00_u8;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: fourth })
+        .await?;
+    assert!(
+        matches!(stored, CommandResult::Deliver(DeliverOutcome::Duplicate)),
+        "the 0x00 delivery must duplicate itself: {stored:?}"
+    );
+    Ok(())
+}
