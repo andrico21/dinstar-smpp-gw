@@ -10540,7 +10540,83 @@ async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn c
         Some((1_u32, 2_u32)),
         "the missing marker must be 1/2"
     );
-    assert_eq!(rows[0].text, "first", "the partial text must be exact");
+    // The worker delivers the partial and deletes its body in the same
+    // mark, so the stored text is exact only until the delivery. The two
+    // events whose order is not fixed are the commit (the row with its
+    // text) and the delivered mark (the text cleared). Wait for the
+    // delivery, the last effect that carries the text, and pin the exact
+    // partial text in the render there.
+    let mut calls = fixture.messenger.calls();
+    for _ in 0..1000 {
+        if calls.iter().any(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        calls = fixture.messenger.calls();
+    }
+    let delivers: Vec<_> = calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .collect();
+    assert!(
+        !delivers.is_empty(),
+        "the partial must be delivered within the 1000 polls, calls: {calls:?}"
+    );
+    assert_eq!(
+        delivers.len(),
+        1,
+        "exactly one delivery must carry the partial: {calls:?}"
+    );
+    let MessengerCall::Deliver {
+        destination,
+        render,
+    } = delivers[0]
+    else {
+        unreachable!("the call is a Deliver");
+    };
+    // The partial goes to the conversation owner's destination: a new
+    // conversation is owned by the line owner, never by 0.
+    assert_eq!(
+        destination.chat_id, OWNER,
+        "the partial goes to the conversation owner's chat"
+    );
+    assert_eq!(
+        destination.user.get(),
+        OWNER,
+        "the destination user is the conversation owner"
+    );
+    let line_config = fixture
+        .config
+        .line(&line_id())
+        .ok_or("the line must be configured")?;
+    let received = format_received(rows[0].created_at, &fixture.config.display_time_zone);
+    let label = line_config.label.as_str();
+    let port = line_config.port.get();
+    let source = rows[0].source.as_str();
+    let expected = format!(
+        "SMS | {label} (port {port})\nFrom: {source}\nReceived: {received}\n[segments missing: 1/2]\n\nfirst"
+    );
+    assert_eq!(
+        render.text.expose_for_delivery(),
+        expected,
+        "the partial text must be exact"
+    );
     ticker_cancel.cancel();
     drop(ticker);
     cancel.cancel();
