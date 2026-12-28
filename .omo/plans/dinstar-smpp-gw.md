@@ -2011,7 +2011,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(store): age-encrypted export and import with post-quantum recipients
   Recommended task executor category: unspecified-low.
 
-- [ ] 35. Retention sweeper and history opt-in (`dsgw-core/src/retention.rs`)
+- [x] 35. Retention sweeper and history opt-in (`dsgw-core/src/retention.rs`)
   What to do / Must NOT do:
   - TDD: `RetentionSweeper::run(store, config_view, clock, cancel)`, at startup and every 15 min, applying §R8.7 classes and `[[retention.history]]` rules (written on final states by todos 28/29/30 through the store call `record_history_if_opted_in` defined in todo 19; this todo adds the calls to the three pipelines' final-state code paths, touching their files minimally).
   - Tests (paused time):
