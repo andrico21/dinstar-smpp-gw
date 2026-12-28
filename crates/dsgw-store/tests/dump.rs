@@ -1406,6 +1406,199 @@ mod tests {
         Ok(())
     }
 
+    /// The id of the Submitting outbound row of the fixture.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn submitting_outbound_id(handle: &StoreHandle) -> Result<Uuid, Box<dyn Error>> {
+        let listed = handle.send(StoreCommand::ListSubmitting).await?;
+        let CommandResult::SubmittingRows(rows) = listed else {
+            return Err("the submitting rows must be listed".into());
+        };
+        let row = rows.first().ok_or("the outbound row must be Submitting")?;
+        Ok(row.id)
+    }
+
+    /// Asserts that one lookup command finds the fixture conversation with
+    /// its line, remote number and owner.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors.
+    async fn assert_conversation_found(
+        handle: &StoreHandle,
+        command: StoreCommand,
+    ) -> Result<(), Box<dyn Error>> {
+        let looked_up = handle.send(command).await?;
+        let CommandResult::Lookup(Some(conversation)) = looked_up else {
+            return Err("the lookup must find the conversation".into());
+        };
+        assert_eq!(conversation.line, "line-a");
+        assert_eq!(conversation.remote, "380671234567");
+        assert_eq!(conversation.owner, 7_i64);
+        Ok(())
+    }
+
+    /// Asserts that one more `NewOutbound` for the restored
+    /// (chat 42, message 7) pair is a duplicate.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversion.
+    async fn assert_duplicate_ingest(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
+        let duplicate = outbound_record(Uuid::now_v7())?;
+        let ingested = handle
+            .send(StoreCommand::IngestUpdate {
+                offset: 3_i64,
+                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+                    record: duplicate,
+                    chat: 42_i64,
+                    tg_message: 7_i64,
+                })),
+                tg_replies: Vec::new(),
+            })
+            .await?;
+        assert!(
+            matches!(
+                ingested,
+                CommandResult::IngestUpdate(IngestOutcome::Duplicate)
+            ),
+            "the same update must be a duplicate: {ingested:?}"
+        );
+        Ok(())
+    }
+
+    /// Asserts that a receipt for `smpp-1` is stored and listed with the
+    /// restored outbound id and segment 1.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    async fn assert_receipt_listed(
+        handle: &StoreHandle,
+        outbound_id: Uuid,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut receipt_delivery = delivery("receipt")?;
+        receipt_delivery.receipt = Some(ReceiptRecord {
+            schema: SCHEMA_VERSION,
+            state: ReceiptState::Delivered,
+            message_id: Some("smpp-1".to_owned()),
+            err: None,
+            network_error_code: None,
+            received_at: receipt_delivery.received_at,
+        });
+        let stored_receipt = handle
+            .send(StoreCommand::RecordDeliver {
+                delivery: receipt_delivery,
+            })
+            .await?;
+        assert!(
+            matches!(
+                stored_receipt,
+                CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+            ),
+            "the receipt must be stored: {stored_receipt:?}"
+        );
+        let listed = handle.send(StoreCommand::ListPendingReceipts).await?;
+        let CommandResult::PendingReceipts(receipts) = listed else {
+            return Err("the pending receipts must be listed".into());
+        };
+        assert_eq!(receipts.len(), 1, "only the restored receipt is pending");
+        let receipt_row = receipts.first().ok_or("the receipt must be listed")?;
+        assert_eq!(
+            receipt_row.target,
+            Some((outbound_id, 1_u16)),
+            "the receipt points at the restored outbound row"
+        );
+        Ok(())
+    }
+
+    /// Pins that a restore under another active key finds everything: the
+    /// three lookups, the duplicate ingest, the pending receipt and the
+    /// rate counter all work under the new key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn restore_with_another_key_finds_everything() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+        let conversation_key = resolve_conversation(&handle).await?;
+        map_conversation(&handle, &conversation_key).await?;
+        store_outbound(&handle).await?;
+        increment_counter(&handle).await?;
+        let outbound_id = submitting_outbound_id(&handle).await?;
+        let mut buffer = Vec::new();
+        let dump_report: DumpReport = store.dump_rows(&mut buffer)?;
+        let text = String::from_utf8(buffer)?;
+        assert_eq!(dump_report.rows, 9_u64, "the dump holds every fixture row");
+        let rotated = keys_file(
+            &outer,
+            "rotated.txt",
+            &[("2", "u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7s=")],
+        )?;
+        let keyring = Arc::new(KeyRing::load(&rotated)?);
+        let data_dir = TempDir::new_in(outer.path())?;
+        let store2 = Store::open(data_dir.path(), keyring)?;
+        let mut cursor = Cursor::new(text);
+        let restore_report = store2.restore_rows(&mut cursor)?;
+        assert_eq!(
+            restore_report,
+            RestoreReport {
+                rows: 6_u64,
+                skipped: 2_u64,
+                uncertain: 1_u64,
+            },
+            "the restore report counts the rows under the new key"
+        );
+        let handle2 = store2.handle();
+        assert_conversation_found(
+            &handle2,
+            StoreCommand::LookupTgMessage {
+                chat: 11_i64,
+                msg_id: 22_i64,
+            },
+        )
+        .await?;
+        assert_conversation_found(
+            &handle2,
+            StoreCommand::LookupTgTopic {
+                chat: 11_i64,
+                topic_id: 33_i32,
+            },
+        )
+        .await?;
+        assert_conversation_found(
+            &handle2,
+            StoreCommand::LookupConversation {
+                line: "line-a".to_owned(),
+                remote: "380671234567".to_owned(),
+            },
+        )
+        .await?;
+        assert_duplicate_ingest(&handle2).await?;
+        assert_receipt_listed(&handle2, outbound_id).await?;
+        let denied = handle2
+            .send(StoreCommand::CheckAndIncrement {
+                scopes: vec![RateScope {
+                    name: "outbound".to_owned(),
+                    day: 19_723_i64,
+                }],
+                limits: vec![1_u32],
+            })
+            .await?;
+        assert!(
+            matches!(
+                denied,
+                CommandResult::CheckAndIncrement(RateCheckOutcome::Denied(0))
+            ),
+            "the counter must deny at the restored count: {denied:?}"
+        );
+        Ok(())
+    }
     /// Builds an `OutboundRecord` with the given id.
     ///
     /// # Errors
