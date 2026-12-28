@@ -2675,8 +2675,17 @@ fn canonical_sender_table() {
     );
     assert_eq!(
         canonical_sender(Some(&line), 1, "84912345678", &knobbed),
-        "+74912345678",
-        "TON 1 does not shield a foreign 8x number: the knob rewrites it too"
+        "84912345678",
+        "Vietnam or Ryazan: no guess, so no reply to a stranger"
+    );
+    assert!(
+        MsisdnE164::parse("84912345678").is_err(),
+        "a sender without a plus is no reply target"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 1, "84912345678", &valid),
+        "+84912345678",
+        "the knob off: TON 1 is international"
     );
     assert_eq!(
         canonical_sender(Some(&line), 1, "+84912345678", &knobbed),

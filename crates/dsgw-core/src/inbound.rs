@@ -1201,6 +1201,10 @@ fn c_octet(bytes: &[u8]) -> String {
 /// 15 digits, first digit not 0 becomes `+` + digits; everything else
 /// unchanged. A sender whose country code cannot be guessed stays as it is:
 /// such a sender cannot be answered, but `/sms` works.
+///
+/// With the knob on, TON 1 and 11 digits `8...` other than `89...` are such a
+/// case: `84912345678` is Vietnam (+84) or Ryazan (8 491), and a wrong guess
+/// sends the reply to a stranger. No country code starts with 89.
 pub(crate) fn canonical_sender(
     line: Option<&LineId>,
     ton: u8,
@@ -1213,16 +1217,19 @@ pub(crate) fn canonical_sender(
     if ton == 5 || !numeric {
         return trimmed.to_owned();
     }
-    let knobbed = line.and_then(|line_id| config.line(line_id)).map_or_else(
-        || trimmed.to_owned(),
-        |line_config| {
-            if line_config.national_prefix_8_to_plus7 {
-                normalize_national_8(trimmed)
-            } else {
-                trimmed.to_owned()
-            }
-        },
-    );
+    let national_8 = line
+        .and_then(|line_id| config.line(line_id))
+        .is_some_and(|line_config| line_config.national_prefix_8_to_plus7);
+    let foreign_or_russian =
+        trimmed.len() == 11 && trimmed.starts_with('8') && !trimmed.starts_with("89");
+    if national_8 && ton == 1 && foreign_or_russian {
+        return trimmed.to_owned();
+    }
+    let knobbed = if national_8 {
+        normalize_national_8(trimmed)
+    } else {
+        trimmed.to_owned()
+    };
     if knobbed.starts_with('+') {
         return knobbed;
     }
