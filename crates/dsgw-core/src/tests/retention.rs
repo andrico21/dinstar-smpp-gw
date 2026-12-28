@@ -3,7 +3,8 @@
 //! config, ends on cancel and goes on after an error.
 //!
 //! No real store: the [`RecordingStore`] keeps every `Sweep` policy and
-//! answers `Ok(CommandResult::Sweep(SweepReport::default()))`.
+//! answers `Ok(CommandResult::Sweep(report))` with the report set through
+//! `set_report` (an empty report by default).
 
 use std::{
     pin::Pin,
@@ -20,7 +21,7 @@ use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Base, LINE_ID};
+use super::{Base, LINE_ID, LogCapture};
 use crate::{
     RetentionSweeper, SWEEP_INTERVAL, Shared,
     config::{RetentionHistoryConfig, ValidConfig},
@@ -28,14 +29,16 @@ use crate::{
     sweep_policy,
 };
 
-/// A `StorePort` that records every `Sweep` policy and answers an empty
-/// report.
+/// A `StorePort` that records every `Sweep` policy and answers with the
+/// report set through `set_report` (an empty report by default).
 #[derive(Debug)]
 struct RecordingStore {
     /// Every `Sweep` policy, in send order.
     policies: Mutex<Vec<SweepPolicy>>,
     /// The number of `Sweep` commands answered with an error.
     errors: Mutex<usize>,
+    /// The report every `Sweep` answers with.
+    report: Mutex<SweepReport>,
 }
 
 impl RecordingStore {
@@ -44,7 +47,13 @@ impl RecordingStore {
         Self {
             policies: Mutex::new(Vec::new()),
             errors: Mutex::new(0),
+            report: Mutex::new(SweepReport::default()),
         }
+    }
+
+    /// Sets the report every `Sweep` answers with.
+    fn set_report(&self, report: SweepReport) {
+        *self.report.lock().unwrap_or_else(PoisonError::into_inner) = report;
     }
 
     /// The recorded policies, in send order.
@@ -93,7 +102,8 @@ impl StorePort for RecordingStore {
             if failed {
                 return Err(StoreError::Writer("injected sweep failure".to_owned()));
             }
-            Ok(CommandResult::Sweep(SweepReport::default()))
+            let report = *self.report.lock().unwrap_or_else(PoisonError::into_inner);
+            Ok(CommandResult::Sweep(report))
         })
     }
 
@@ -137,6 +147,18 @@ async fn wait_policies(store: &RecordingStore, count: usize) {
         "the sweeper must record {count} policies, saw {}",
         store.len()
     );
+}
+
+/// Waits until the captured log contains `needle` at least once, in rounds
+/// of 10 ms with a 10 s hang guard; panics with what it saw.
+async fn wait_logged(capture: &LogCapture, needle: &str) {
+    for _ in 0..1_000 {
+        if capture.text().contains(needle) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the log must contain {needle:?}, saw: {}", capture.text());
 }
 
 /// A `ValidConfig` whose `[[retention.history]]` carries one rule for the
@@ -305,6 +327,77 @@ async fn sweeper_goes_on_after_an_error() {
     assert_eq!(store.errors(), 0, "the injected error must have been used");
     cancel.cancel();
     let _joined = task.await;
+}
+
+/// A sweep report with every count set to the given value.
+fn report_with(count: u64) -> SweepReport {
+    SweepReport {
+        inbound_deleted: count,
+        outbound_deleted: count,
+        unknown_expired: count,
+        conversations_deleted: count,
+        dedup_deleted: count,
+        pending_dlr_deleted: count,
+        quarantine_deleted: count,
+        rate_deleted: count,
+        history_deleted: count,
+        index_deleted: count,
+    }
+}
+
+/// `log_report` logs one INFO line with every count when at least one
+/// count is not zero, and nothing when every count is zero: the `total == 0`
+/// gate must not flip.
+#[tokio::test(start_paused = true)]
+async fn log_report_logs_only_when_a_count_is_not_zero() -> Result<(), Box<dyn core::error::Error>>
+{
+    let capture = LogCapture::start();
+    let store = Arc::new(RecordingStore::new());
+    store.set_report(report_with(7));
+    let config = Arc::new(Shared::new(config_with_history()));
+    let dyn_clock: Arc<dyn Clock> = Arc::new(FrozenClock);
+    let time = TimeSource::new(dyn_clock);
+    let cancel = CancellationToken::new();
+    let task = {
+        let sweeper_store = Arc::clone(&store);
+        let sweeper_config = Arc::clone(&config);
+        let sweeper_cancel = cancel.clone();
+        tokio::spawn(async move {
+            RetentionSweeper::run(sweeper_store, sweeper_config, time, sweeper_cancel).await;
+        })
+    };
+    wait_policies(&store, 1).await;
+    wait_logged(&capture, "retention: the sweep deleted rows").await;
+    let logged = capture.text();
+    assert_eq!(
+        logged.matches("retention: the sweep deleted rows").count(),
+        1,
+        "exactly one INFO line: {logged}"
+    );
+    assert!(
+        logged.contains("inbound=7"),
+        "the log must carry the exact count: {logged}"
+    );
+    assert!(
+        logged.contains("index=7"),
+        "the log must carry the exact count: {logged}"
+    );
+    store.set_report(SweepReport::default());
+    tokio::time::sleep(SWEEP_INTERVAL).await;
+    wait_policies(&store, 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_zero = capture.text();
+    assert_eq!(
+        after_zero
+            .matches("retention: the sweep deleted rows")
+            .count(),
+        1,
+        "the zero report must log nothing: {after_zero}"
+    );
+    cancel.cancel();
+    let _joined = task.await;
+    drop(capture);
+    Ok(())
 }
 
 /// `sweep_policy` maps every config field onto the policy: the four
