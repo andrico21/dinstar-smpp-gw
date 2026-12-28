@@ -62,7 +62,7 @@ use dsgw_smpp_codec::{
     Pdu, SequenceNumber, SubmitSm, SubmitSmSpecific, Tlv, TlvTag, Writer, decode_pdu, encode_pdu,
     encode_tlvs_checked,
 };
-use dsgw_sms::{Address, SmsText, encode_utf16be};
+use dsgw_sms::{Address, SegmentError, SmsText, encode_utf16be};
 use dsgw_testkit::{FakeSmsc, ScriptStep};
 use dsgw_tls::{PqMode, Roots, Tls12, TlsPolicy};
 use serde::Deserialize as _;
@@ -2291,9 +2291,44 @@ fn authorize_outbound_empty_text() {
     );
 }
 
-/// Text needing more segments than `max_segments` is denied.
+/// Pins the exact boundary of the `Ok(count) if count > max_segments` check
+/// in `authorize_target`: with `max_segments = 1` a text of exactly one
+/// segment (70 UCS-2 units, one segment without a UDH) is authorized, while
+/// one more unit (71 units, two Udh8 segments) is denied
+/// `TooManySegments { max: 1 }`. Replacing `>` with `==` or `>=` makes the
+/// 70-unit case fail.
 #[test]
 fn authorize_outbound_too_many_segments() {
+    let mut valid = base_valid();
+    valid.limits.max_segments = 1;
+    let exact = "\u{043F}".repeat(70);
+    let context = sms_context(&exact);
+    let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
+    match result {
+        Ok(authorized) => {
+            assert_eq!(
+                authorized.text.expose_for_delivery(),
+                exact,
+                "exact-boundary text mismatch"
+            );
+        }
+        Err(denial) => {
+            panic!("70-unit text must authorize, got {denial:?}");
+        }
+    }
+    let over = "\u{043F}".repeat(71);
+    let over_context = sms_context(&over);
+    let over_result = authorize_outbound(&valid, owner_id(), OWNER, &over_context, zero_counters());
+    assert_eq!(
+        over_result.err(),
+        Some(Denial::TooManySegments { max: 1 }),
+        "71-unit text must deny TooManySegments"
+    );
+}
+
+/// Text needing more segments than `max_segments` is denied.
+#[test]
+fn authorize_outbound_too_many_segments_long() {
     let mut valid = base_valid();
     valid.limits.max_segments = 1;
     let long_text = "a".repeat(200);
@@ -11596,6 +11631,33 @@ fn transmission_count_counts_segments() {
         transmission_count(&sar, &"\u{043F}".repeat(71)).unwrap_or_else(|_err| unreachable!()),
         2_u32,
         "sar 71 x U+043F mismatch"
+    );
+}
+
+/// Pins that `transmission_count` counts the REAL segments: with
+/// `max_segments = 1` a 70-unit UCS-2 text is exactly one segment (count 1,
+/// `Ok`), while 71 units need two segments and the same
+/// `transmission_count` returns `SegmentError::TooLong { segments_needed: 2,
+/// max_segments: 1 }`. This is the count `authorize_target` compares against
+/// `limits.max_segments`, so the boundary there is pinned with it.
+#[test]
+fn transmission_count_boundary_matches_max_segments() {
+    let mut config = valid_config_with(crate::config::LongMessageMode::Udh8);
+    config.limits.max_segments = 1;
+    let exact = transmission_count(&config, &"\u{043F}".repeat(70));
+    assert_eq!(
+        exact.unwrap_or_else(|_err| unreachable!()),
+        1_u32,
+        "70-unit text must be exactly one segment"
+    );
+    let over = transmission_count(&config, &"\u{043F}".repeat(71));
+    assert_eq!(
+        over.err(),
+        Some(SegmentError::TooLong {
+            segments_needed: 2,
+            max_segments: 1
+        }),
+        "71-unit text must report TooLong with the exact counts"
     );
 }
 
