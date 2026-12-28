@@ -1374,7 +1374,7 @@ pub enum ConfigViolation {
         value: String,
     },
     /// The `msisdn` is not a valid E.164.
-    #[error("line {line} msisdn {value:?} is not E.164")]
+    #[error("line {line} msisdn is not E.164")]
     BadLineMsisdn {
         /// The line id.
         line: String,

@@ -1889,7 +1889,8 @@ fn system_type_too_long() {
     );
 }
 
-/// The `msisdn` is not a valid E.164.
+/// The `msisdn` is not a valid E.164; the message names the line, never the
+/// number.
 #[test]
 fn bad_line_msisdn() {
     let violations = base_violations(|config| {
@@ -1902,6 +1903,12 @@ fn bad_line_msisdn() {
         }),
         "must report BadLineMsisdn: {violations:?}"
     );
+    let shown = ConfigViolation::BadLineMsisdn {
+        line: LINE_ID.to_owned(),
+        value: "79991234567x".to_owned(),
+    }
+    .to_string();
+    assert_eq!(shown, format!("line {LINE_ID} msisdn is not E.164"));
 }
 
 /// The `dest_plus` flag is inconsistent with `dest_ton`.
