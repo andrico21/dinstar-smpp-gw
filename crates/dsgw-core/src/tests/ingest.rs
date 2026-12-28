@@ -557,6 +557,141 @@ async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
+/// Pins that `setMyCommands` is sent exactly once, before the first
+/// `getUpdates`, and that its body lists the commands `start`, `help`,
+/// `sms`, `lines`, `whoami` in this order, each with a non-empty
+/// description.
+#[tokio::test]
+async fn the_commands_are_registered_before_the_first_poll() -> Result<(), Box<dyn Error>> {
+    let tg = TgFixture::new().await?;
+    let ingester = ingest(&tg.fixture);
+    let (messenger, sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                links,
+                task_cancel,
+                Waits {
+                    store: Duration::from_millis(20),
+                    conflict: Duration::from_secs(600),
+                    error_first: Duration::from_millis(20),
+                    error_max: Duration::from_millis(20),
+                    poll: Duration::from_millis(10),
+                },
+            )
+            .await;
+    });
+
+    wait_get_updates(&tg.api, 1).await;
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+
+    let requests = tg.api.requests();
+    let command_positions: Vec<usize> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.method == "setMyCommands")
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(command_positions.len(), 1, "exactly one setMyCommands");
+    let register_index = *command_positions
+        .first()
+        .ok_or("no setMyCommands request")?;
+    let first_poll = requests
+        .iter()
+        .position(|request| request.method == "getUpdates")
+        .ok_or("no getUpdates request")?;
+    assert!(
+        register_index < first_poll,
+        "setMyCommands comes before getUpdates"
+    );
+    let register = requests
+        .get(register_index)
+        .ok_or("no recorded setMyCommands")?;
+    let commands = register
+        .body
+        .get("commands")
+        .and_then(Value::as_array)
+        .ok_or("no commands array")?;
+    let expected = ["start", "help", "sms", "lines", "whoami"];
+    assert_eq!(commands.len(), expected.len(), "five commands");
+    for (entry, name) in commands.iter().zip(expected) {
+        let command = entry
+            .get("command")
+            .and_then(Value::as_str)
+            .ok_or("no command")?;
+        assert_eq!(command, name, "command order");
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .ok_or("no description")?;
+        assert!(!description.is_empty(), "description is not empty");
+    }
+    Ok(())
+}
+
+/// Pins that a refused `setMyCommands` does not stop the polling: the
+/// `getUpdates` is still recorded.
+#[tokio::test]
+async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dyn Error>> {
+    let capture = LogCapture::start();
+    let tg = TgFixture::new().await?;
+    let ingester = ingest(&tg.fixture);
+    let (messenger, sender) = tg.messenger();
+    let (links, _polled_rx) = test_links();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+    tg.api.script_response(
+        "setMyCommands",
+        ScriptedResponse::BadRequest {
+            description: "bad".to_owned(),
+        },
+    );
+    let task_cancel = cancel.clone();
+    let ingester_task = tokio::spawn(async move {
+        ingester
+            .run_with(
+                Arc::clone(&tg.bot),
+                Arc::new(messenger),
+                links,
+                task_cancel,
+                Waits {
+                    store: Duration::from_millis(20),
+                    conflict: Duration::from_secs(600),
+                    error_first: Duration::from_millis(20),
+                    error_max: Duration::from_millis(20),
+                    poll: Duration::from_millis(10),
+                },
+            )
+            .await;
+    });
+
+    wait_get_updates(&tg.api, 1).await;
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, ingester_task).await);
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+
+    let requests = tg.api.requests();
+    let refusals = requests
+        .iter()
+        .filter(|request| request.method == "setMyCommands")
+        .count();
+    assert!(refusals >= 1, "the refused setMyCommands was sent");
+    let log = capture.text();
+    assert!(
+        log.contains("setMyCommands failed"),
+        "the refusal was served and logged: {log}"
+    );
+    Ok(())
+}
+
 /// Pins that the token does not occur in the captured log after 500, 429,
 /// 400 and a closed port (a new client on a port of a dropped listener).
 #[tokio::test]
