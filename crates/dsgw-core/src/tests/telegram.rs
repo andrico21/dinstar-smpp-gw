@@ -19,7 +19,7 @@ use dsgw_store::{
     OutboundState, SCHEMA_VERSION, StatusReply, StoreError, TG_OUTBOX_TABLE, TgOutboxRecord,
     open_envelope_for_test,
 };
-use dsgw_telegram::{ApiError, BotClient, Clock, SendMessage, TelegramError};
+use dsgw_telegram::{ApiError, BotClient, Clock, CountingObserver, SendMessage, TelegramError};
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
 use dsgw_tls::{KxObserver, PqMode, TlsPolicy, client_config};
 use jiff::Timestamp;
@@ -97,7 +97,9 @@ pub(super) fn build_client(
     api_base_url: &str,
     clock: &Arc<dyn Clock>,
 ) -> Result<BotClient, TelegramError> {
-    let observer: Arc<dyn KxObserver> = Arc::new(NoopObserver);
+    let counting = Arc::new(CountingObserver::new(Arc::new(NoopObserver)));
+    let shared: Arc<CountingObserver> = Arc::clone(&counting);
+    let observer: Arc<dyn KxObserver> = shared;
     let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))
         .map_err(|source| TelegramError::Decode(DeError::custom(source.to_string())))?;
     let off = client_config(
@@ -111,9 +113,9 @@ pub(super) fn build_client(
         api_base_url.to_owned(),
         None,
         &prefer,
-        &off,
+        Some(&off),
         clock,
-        &observer,
+        &counting,
         None,
         Duration::from_secs(3_600_u64),
     )

@@ -44,6 +44,7 @@
 
 use core::{error::Error, time::Duration};
 use std::{
+    net::SocketAddr,
     sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
@@ -61,9 +62,9 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, BanChatMember, BotClient, ChatMember, Clock, GetChat, GetChatMember,
-    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType,
-    SendMessage, SetMessageReaction, SystemClock, TelegramError, UnbanChatMember,
+    ApiError, BanChatMember, BotClient, ChatMember, Clock, CountingObserver, GetChat,
+    GetChatMember, GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback,
+    ReactionType, SendMessage, SetMessageReaction, SystemClock, TelegramError, UnbanChatMember,
     limiter::RateLimiter,
 };
 
@@ -135,7 +136,9 @@ async fn build_client(
     clock: &Arc<dyn Clock>,
     metrics: Option<&Arc<Metrics>>,
 ) -> Result<BotClient, TelegramError> {
-    let observer: Arc<dyn KxObserver> = Arc::new(NoopObserver);
+    let counting = Arc::new(CountingObserver::new(Arc::new(NoopObserver)));
+    let shared: Arc<CountingObserver> = Arc::clone(&counting);
+    let observer: Arc<dyn KxObserver> = shared;
     let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))
         .map_err(|source| TelegramError::Decode(DeError::custom(source.to_string())))?;
     let off = client_config(
@@ -149,9 +152,9 @@ async fn build_client(
         api_base_url.to_owned(),
         proxy_url,
         &prefer,
-        &off,
+        Some(&off),
         clock,
-        &observer,
+        &counting,
         metrics,
         Duration::from_secs(3_600_u64),
     )
@@ -1451,6 +1454,174 @@ async fn a_request_carries_no_null() -> Result<(), Box<dyn Error>> {
 
     fake.shutdown();
     fake.done().await?;
+    Ok(())
+}
+
+/// A server that reads one octet of the TLS hello and closes the socket:
+/// every handshake ends in a reset.
+///
+/// # Errors
+///
+/// Propagates the accept errors.
+async fn resetting_server(listener: TcpListener) -> Result<(), Box<dyn Error + Send + Sync>> {
+    loop {
+        let (mut stream, _peer) = listener.accept().await?;
+        let _read = stream.read(&mut [0_u8; 1]).await;
+        drop(stream);
+    }
+}
+
+/// A client for `https://<addr>` with its observer; without `fallback` it
+/// has no second TLS config, as with `pq_mode = require`.
+///
+/// # Errors
+///
+/// Propagates the TLS-config and client-build errors.
+fn fallback_client(
+    addr: SocketAddr,
+    fallback: bool,
+    metrics: &Arc<Metrics>,
+) -> Result<(BotClient, Arc<CountingObserver>), Box<dyn Error>> {
+    let counting = Arc::new(CountingObserver::new(Arc::new(NoopObserver)));
+    let observer: Arc<dyn KxObserver> = Arc::<CountingObserver>::clone(&counting);
+    let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))?;
+    let off = client_config(
+        &TlsPolicy::new().with_pq_mode(PqMode::Off),
+        "telegram",
+        observer,
+    )?;
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = BotClient::new(
+        TOKEN.to_owned(),
+        format!("https://{addr}"),
+        None,
+        &prefer,
+        fallback.then_some(&off),
+        &system_clock,
+        &counting,
+        Some(metrics),
+        Duration::from_secs(3_600_u64),
+    )?;
+    Ok((client, counting))
+}
+
+/// Calls `getMe` `times` times; every call must fail as `Network`.
+///
+/// # Errors
+///
+/// Fails when a call ends in another way.
+async fn fail_times(client: &BotClient, times: u32) -> Result<(), Box<dyn Error>> {
+    for _ in 0_u32..times {
+        let result = timeout(TEST_TIMEOUT, client.get_me()).await?;
+        let Some(TelegramError::Network { kind: _, source: _ }) = result.as_ref().err() else {
+            return Err(format!("a reset handshake maps to Network, got {result:?}").into());
+        };
+    }
+    Ok(())
+}
+
+/// Whether the metrics text shows exactly one PQ fallback for telegram.
+///
+/// # Errors
+///
+/// Propagates the encode error.
+fn one_fallback(metrics: &Metrics) -> Result<bool, Box<dyn Error>> {
+    Ok(metrics
+        .encode_text()?
+        .lines()
+        .any(|line| line == r#"dsgw_tls_pq_fallback_total{endpoint="telegram"} 1"#))
+}
+
+/// The third handshake reset in a row switches to the second TLS config,
+/// and a completed key exchange starts the row again (§R9.6).
+///
+/// # Errors
+///
+/// Propagates the I/O and client errors.
+#[tokio::test]
+async fn three_resets_in_a_row_fall_back() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(resetting_server(listener));
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let (client, counting) = fallback_client(addr, true, &metrics)?;
+
+    fail_times(&client, 2_u32).await?;
+    counting.completed("telegram", NamedGroup::X25519MLKEM768);
+    fail_times(&client, 2_u32).await?;
+    assert!(
+        !one_fallback(&metrics)?,
+        "a completion between the resets starts the row again"
+    );
+    fail_times(&client, 1_u32).await?;
+    assert!(one_fallback(&metrics)?, "the third reset in a row counts");
+
+    server.abort();
+    Ok(())
+}
+
+/// Without a second TLS config (`pq_mode = require`) no number of resets
+/// falls back (§R9.6).
+///
+/// # Errors
+///
+/// Propagates the I/O and client errors.
+#[tokio::test]
+async fn require_never_falls_back() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(resetting_server(listener));
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let (client, _counting) = fallback_client(addr, false, &metrics)?;
+
+    fail_times(&client, 4_u32).await?;
+    assert!(!one_fallback(&metrics)?, "require must never fall back");
+
+    server.abort();
+    Ok(())
+}
+
+/// With `tls_off = None` (`pq_mode = require`) exactly one client is
+/// built and the proxy still reaches it: the request goes through the
+/// `prefer` client and its CONNECT line is recorded (§R12).
+///
+/// # Errors
+///
+/// Propagates the I/O and client errors.
+#[tokio::test]
+async fn require_builds_only_the_prefer_client() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_addr = listener.local_addr()?;
+    let proxy = tokio::spawn(proxy_task(listener));
+    let counting = Arc::new(CountingObserver::new(Arc::new(NoopObserver)));
+    let observer: Arc<dyn KxObserver> = Arc::<CountingObserver>::clone(&counting);
+    let prefer = client_config(&TlsPolicy::new(), "telegram", Arc::clone(&observer))?;
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = BotClient::new(
+        TOKEN.to_owned(),
+        "https://127.0.0.1:1".to_owned(),
+        Some(&format!("http://{proxy_addr}")),
+        &prefer,
+        None,
+        &system_clock,
+        &counting,
+        None,
+        Duration::from_secs(3_600_u64),
+    )?;
+
+    let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
+    let Err(TelegramError::Network { kind: _, source: _ }) = error else {
+        return Err(format!("the proxy connection fails after the CONNECT, got {error:?}").into());
+    };
+
+    let connect = proxy
+        .await
+        .map_err(|source| -> Box<dyn Error> { source.into() })?
+        .map_err(|source| -> Box<dyn Error> { source })?;
+    assert!(
+        connect.starts_with("CONNECT 127.0.0.1:1 "),
+        "the proxy recorded the CONNECT line: {connect}"
+    );
     Ok(())
 }
 

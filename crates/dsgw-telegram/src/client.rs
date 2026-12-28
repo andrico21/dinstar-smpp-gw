@@ -5,7 +5,7 @@ use core::{error::Error as _, fmt, time::Duration};
 use std::io::{self, ErrorKind};
 
 use dsgw_observe::{Metrics, TelegramMethod, TelegramResult};
-use dsgw_tls::{KxObserver, is_handshake_reset};
+use dsgw_tls::is_handshake_reset;
 use reqwest::{Client, Proxy, StatusCode};
 use rustls::{ClientConfig, crypto::aws_lc_rs};
 use serde::de::{DeserializeOwned, Error as DeError};
@@ -58,11 +58,13 @@ const DEFAULT_REQUEST_LIMIT: Duration = Duration::from_secs(30_u64);
 
 /// The typed Bot API client.
 ///
-/// Two reqwest clients are built (plan todo 20): the `prefer` one and the
-/// `off` one (`use_preconfigured_tls`, §R9.1). The `off` client is used
-/// while the PQ fallback cooldown is active (§R9.6). Every request goes
-/// through the rate limiter, and a 429 waits `retry_after` (via the
-/// injected clock) and retries once per call.
+/// The `prefer` reqwest client is built (plan todo 20); the `off` one
+/// (`use_preconfigured_tls`, §R9.1) is built only for `pq_mode = prefer`
+/// and is used while the PQ fallback cooldown is active (§R9.6). With
+/// `pq_mode = require` or `off` only the `prefer` client exists and no
+/// fallback can happen. Every request goes through the rate limiter, and
+/// a 429 waits `retry_after` (via the injected clock) and retries once
+/// per call.
 #[non_exhaustive]
 pub struct BotClient {
     /// The bot token (never logged: the URL is stripped everywhere).
@@ -71,8 +73,9 @@ pub struct BotClient {
     base_url: String,
     /// The `prefer` client.
     prefer: Client,
-    /// The `off` client (PQ fallback).
-    off: Client,
+    /// The `off` client (PQ fallback); `None` when `pq_mode` is not
+    /// `prefer`: then the client never falls back (§R9.6).
+    off: Option<Client>,
     /// The injected clock.
     clock: Arc<dyn Clock>,
     /// The rate limiter.
@@ -100,11 +103,14 @@ impl fmt::Debug for BotClient {
 impl BotClient {
     /// Builds the client.
     ///
-    /// `tls_prefer` and `tls_off` are the two preconfigured rustls client
-    /// configs (§R9.1: the only place a `ClientConfig` is built). The
+    /// `tls_prefer` and `tls_off` are the preconfigured rustls client
+    /// configs (§R9.1: the only place a `ClientConfig` is built).
+    /// `tls_off` is given only for `pq_mode = prefer`; with `None` the
+    /// client never falls back (§R9.6). `observer` must be the observer
+    /// both configs were built with, otherwise no completion is seen. The
     /// optional `proxy_url` (from the secret proxy file, §R12) is applied
-    /// to both clients via `Proxy::all`. `api_base_url` must be https
-    /// unless the host is loopback (§R12).
+    /// to every built client via `Proxy::all`. `api_base_url` must be
+    /// https unless the host is loopback (§R12).
     ///
     /// # Errors
     ///
@@ -121,23 +127,25 @@ impl BotClient {
         api_base_url: String,
         proxy_url: Option<&str>,
         tls_prefer: &Arc<ClientConfig>,
-        tls_off: &Arc<ClientConfig>,
+        tls_off: Option<&Arc<ClientConfig>>,
         clock: &Arc<dyn Clock>,
-        observer: &Arc<dyn KxObserver>,
+        observer: &Arc<CountingObserver>,
         metrics: Option<&Arc<Metrics>>,
         pq_cooldown: Duration,
     ) -> Result<Self, TelegramError> {
         validate_api_base_url(&api_base_url)?;
-        let counting = Arc::new(CountingObserver::new(Arc::clone(observer)));
         let prefer =
             build_client(proxy_url, tls_prefer).map_err(|source| TelegramError::Network {
                 kind: ErrorKind::Other,
                 source,
             })?;
-        let off = build_client(proxy_url, tls_off).map_err(|source| TelegramError::Network {
-            kind: ErrorKind::Other,
-            source,
-        })?;
+        let off = tls_off
+            .map(|tls| build_client(proxy_url, tls))
+            .transpose()
+            .map_err(|source| TelegramError::Network {
+                kind: ErrorKind::Other,
+                source,
+            })?;
         Ok(Self {
             token,
             base_url: api_base_url,
@@ -146,7 +154,7 @@ impl BotClient {
             clock: Arc::clone(clock),
             limiter: RateLimiter::new(Arc::clone(clock)),
             pq: PqFallback::new(TELEGRAM_ENDPOINT, pq_cooldown),
-            observer: Arc::clone(&counting),
+            observer: Arc::clone(observer),
             metrics: metrics.map(Arc::clone),
             request_limit: DEFAULT_REQUEST_LIMIT,
         })
@@ -450,10 +458,9 @@ impl BotClient {
     ///
     /// Propagates the reqwest send errors.
     async fn send_request(&self, url: &str, body: &Value) -> reqwest::Result<reqwest::Response> {
-        let client = if self.pq.is_downgraded() {
-            &self.off
-        } else {
-            &self.prefer
+        let client = match &self.off {
+            Some(off) if self.pq.is_downgraded() => off,
+            Some(_) | None => &self.prefer,
         };
         client
             .post(url)
@@ -469,7 +476,7 @@ impl BotClient {
     fn classify_network(&self, error: reqwest::Error, method: &str, before: u32) -> TelegramError {
         self.count_result(method, TelegramResult::Network);
         let reset = error.is_connect() && is_handshake_reset(&error);
-        let downgraded = self.pq.record(before, self.observer.count(), reset);
+        let downgraded = self.off.is_some() && self.pq.record(before, self.observer.count(), reset);
         if downgraded {
             warn!(
                 endpoint = self.pq.endpoint(),

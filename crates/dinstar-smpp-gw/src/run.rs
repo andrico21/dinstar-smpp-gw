@@ -16,7 +16,7 @@ use dsgw_core::{
 };
 use dsgw_observe::{LogHandle, Metrics, SyslogSender, set_number_hasher, set_pii_mode};
 use dsgw_store::{Command, KeyRing, Store, StoreError, StoreHandle};
-use dsgw_telegram::{BotClient, ChatMemberUpdated, Clock};
+use dsgw_telegram::{BotClient, ChatMemberUpdated, Clock, CountingObserver};
 use dsgw_tls::{KxObserver, PqMode, TlsError, TlsPolicy, client_config};
 use secrecy::ExposeSecret;
 use tokio::{
@@ -256,7 +256,9 @@ async fn heartbeat(core: Arc<Core>, token: CancellationToken) -> Result<(), Infa
 fn bot_client(core: &Core, secrets: &Secrets) -> Result<Arc<BotClient>, RunError> {
     let telegram = &core.config.telegram;
     let shared_metrics: Arc<Metrics> = Arc::clone(&core.metrics);
-    let observer: Arc<dyn KxObserver> = shared_metrics;
+    let counting = Arc::new(CountingObserver::new(shared_metrics));
+    let shared_counting: Arc<CountingObserver> = Arc::clone(&counting);
+    let observer: Arc<dyn KxObserver> = shared_counting;
     let policy = TlsPolicy::new().with_min_tls(telegram.min_tls);
     let prefer = client_config(
         &policy.clone().with_pq_mode(telegram.pq_mode),
@@ -279,9 +281,9 @@ fn bot_client(core: &Core, secrets: &Secrets) -> Result<Arc<BotClient>, RunError
         telegram.api_base_url.clone(),
         proxy,
         &prefer,
-        &classic,
+        (telegram.pq_mode == PqMode::Prefer).then_some(&classic),
         &core.clock,
-        &observer,
+        &counting,
         Some(&core.metrics),
         cooldown,
     )
