@@ -5775,3 +5775,421 @@ async fn lookup_tg_message_checks_the_stored_pair() -> Result<(), Box<dyn Error>
     );
     Ok(())
 }
+
+/// Runs one sweep and returns its report.
+async fn sweep_report(
+    handle: &StoreHandle,
+    now: Timestamp,
+    policy: SweepPolicy,
+) -> Result<SweepReport, Box<dyn Error>> {
+    let result = handle.send(StoreCommand::Sweep { now, policy }).await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    Ok(report)
+}
+
+/// Pins that `lookup_tg_topic` checks both the chat and the topic id.
+///
+/// A row whose stored pair differs from the queried pair finds None,
+/// even though its blind key was found (§R8.6). With `&&` instead of
+/// `||` one mismatched field would still find the conversation.
+#[tokio::test]
+async fn lookup_tg_topic_checks_the_stored_pair() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let mut conversation = b"line-a".to_vec();
+    conversation.push(0_u8);
+    conversation.extend_from_slice(FIXTURE_NUMBER.as_bytes());
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    assert_eq!(resolved.remote, FIXTURE_NUMBER);
+
+    // Map (chat 11, topic 1) to the conversation, then overwrite the row
+    // under the blind key of (chat 11, topic 1) with an entry naming
+    // (chat 11, topic 2): the chat matches, the topic id does not.
+    map_topic(&handle, 11_i64, 1_i32, conversation.clone()).await?;
+    let wrong_id = TgMapEntry {
+        schema: SCHEMA_VERSION,
+        chat: 11_i64,
+        id: 2_i64,
+        conversation: conversation.clone(),
+    };
+    overwrite_tg_topic_row(&handle, 11_i64, 1_i32, &wrong_id).await?;
+    let found = handle
+        .send(StoreCommand::LookupTgTopic {
+            chat: 11_i64,
+            topic_id: 1_i32,
+        })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    assert!(
+        found.is_none(),
+        "a row naming another topic id must find None: {found:?}"
+    );
+
+    // Overwrite again with an entry naming (chat 12, topic 1): the topic
+    // id matches, the chat does not.
+    let wrong_chat = TgMapEntry {
+        schema: SCHEMA_VERSION,
+        chat: 12_i64,
+        id: 1_i64,
+        conversation,
+    };
+    overwrite_tg_topic_row(&handle, 11_i64, 1_i32, &wrong_chat).await?;
+    let found = handle
+        .send(StoreCommand::LookupTgTopic {
+            chat: 11_i64,
+            topic_id: 1_i32,
+        })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    assert!(
+        found.is_none(),
+        "a row naming another chat must find None: {found:?}"
+    );
+    Ok(())
+}
+
+/// Overwrites the `tg_topic_map` row under the blind key of `(chat,
+/// topic_id)` with `entry`.
+async fn overwrite_tg_topic_row(
+    handle: &StoreHandle,
+    chat: i64,
+    topic_id: i32,
+    entry: &TgMapEntry,
+) -> Result<(), Box<dyn Error>> {
+    let mut key = chat.to_le_bytes().to_vec();
+    key.extend_from_slice(&topic_id.to_le_bytes());
+    let keyring = Arc::clone(handle.keyring());
+    let blind = keyring.blind(DOMAIN_TGTOPIC, &key);
+    let sealed = Envelope::seal(
+        &keyring,
+        "tg_topic_map",
+        &blind,
+        &postcard::to_allocvec(entry)?,
+    )?;
+    let sealed_bytes = sealed.bytes().to_vec();
+    {
+        let db = Arc::clone(handle.db());
+        tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .begin_write()?;
+            {
+                let mut table = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+                drop(table.insert(blind.as_slice(), sealed_bytes.as_slice())?);
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await??;
+    }
+    Ok(())
+}
+
+/// Pins the dedup sweep boundary of `sweep`: the cutoff is strict. An
+/// entry whose `expires_at` equals the cutoff survives (`<`, not `<=`),
+/// a newer entry survives (not `>`), an older entry is deleted.
+#[tokio::test]
+async fn sweep_dedup_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.dedup_ttl_secs = 600_u64;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(stored, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+        "got {stored:?}"
+    );
+    // `expires_at` is `base + 600`; the cutoff is `now - 600`.
+    let newer = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(1_199_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        newer.dedup_deleted, 0_u64,
+        "a newer entry must survive: {newer:?}"
+    );
+    let at_cutoff = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(1_200_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.dedup_deleted, 0_u64,
+        "an entry at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(1_201_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.dedup_deleted, 1_u64,
+        "an older entry must go: {older:?}"
+    );
+    Ok(())
+}
+
+/// Pins the pending-DLR sweep boundary of `sweep`: the cutoff is strict.
+/// A receipt whose `received_at` equals the cutoff survives (`<`, not
+/// `<=`), a newer receipt survives (not `>`), an older receipt is deleted.
+#[tokio::test]
+async fn sweep_pending_dlr_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.receipt = Some(ReceiptRecord {
+        schema: SCHEMA_VERSION,
+        state: ReceiptState::Delivered,
+        message_id: Some("dlr-1".to_owned()),
+        err: None,
+        network_error_code: None,
+        received_at: base,
+    });
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::ReceiptStored)
+        ),
+        "got {stored:?}"
+    );
+    // The cutoff is `now - 3600`.
+    let newer = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(3_599_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        newer.pending_dlr_deleted, 0_u64,
+        "a newer receipt must survive: {newer:?}"
+    );
+    let at_cutoff = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(3_600_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.pending_dlr_deleted, 0_u64,
+        "a receipt at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(3_601_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.pending_dlr_deleted, 1_u64,
+        "an older receipt must go: {older:?}"
+    );
+    Ok(())
+}
+
+/// Pins the quarantine sweep boundary of `sweep`: the cutoff is strict.
+/// A row whose `created_at` equals the cutoff survives (`<`, not `<=`),
+/// a newer row survives (not `>`), an older row is deleted.
+#[tokio::test]
+async fn sweep_quarantine_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let mut delivery = fixture_delivery(base)?;
+    delivery.raw_pdu = Some(b"\x00\x01".to_vec());
+    delivery.quarantine_reason = Some("undecodable".to_owned());
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::Quarantined(_))
+        ),
+        "got {stored:?}"
+    );
+    // The cutoff is `now - 604800`.
+    let newer = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_799_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        newer.quarantine_deleted, 0_u64,
+        "a newer row must survive: {newer:?}"
+    );
+    let at_cutoff = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_800_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.quarantine_deleted, 0_u64,
+        "a row at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_801_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.quarantine_deleted, 1_u64,
+        "an older row must go: {older:?}"
+    );
+    Ok(())
+}
+
+/// Pins the rate-counter sweep boundary of `sweep`: the cutoff is strict.
+/// A counter whose day equals the cutoff survives (`<`, not `<=`), a
+/// newer counter survives (not `>`), an older counter is deleted.
+#[tokio::test]
+async fn sweep_rate_counter_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let day = 20_000_i64;
+    let checked = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![RateScope {
+                name: "u:7".to_owned(),
+                day,
+            }],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            checked,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "got {checked:?}"
+    );
+    // The counter expires at `day * 86400`; the cutoff is `now - 172800`.
+    let day_secs = day.saturating_mul(86_400_i64);
+    let newer = sweep_report(
+        &handle,
+        Timestamp::from_second(day_secs.saturating_add(172_799_i64))?,
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        newer.rate_deleted, 0_u64,
+        "a newer counter must survive: {newer:?}"
+    );
+    let at_cutoff = sweep_report(
+        &handle,
+        Timestamp::from_second(day_secs.saturating_add(172_800_i64))?,
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.rate_deleted, 0_u64,
+        "a counter at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        Timestamp::from_second(day_secs.saturating_add(172_801_i64))?,
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.rate_deleted, 1_u64,
+        "an older counter must go: {older:?}"
+    );
+    Ok(())
+}
+
+/// Pins the inbound sweep boundary of `sweep`: the cutoff is strict. A
+/// Delivered row whose `created_at` equals the metadata cutoff survives
+/// (`<`, not `<=`), a newer row survives (not `>`), an older row is
+/// deleted.
+#[tokio::test]
+async fn sweep_inbound_boundary_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let delivery = fixture_delivery(base)?;
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery })
+        .await?;
+    let CommandResult::Deliver(DeliverOutcome::Stored(id)) = stored else {
+        panic!("expected a stored row, got {stored:?}");
+    };
+    let marked = handle
+        .send(StoreCommand::MarkInbound {
+            id,
+            from: vec![InboundState::Stored],
+            to: InboundState::Delivered,
+            retry_at: None,
+            tg_ids: Vec::new(),
+            delete_body: false,
+        })
+        .await?;
+    assert!(
+        matches!(
+            marked,
+            CommandResult::MarkInbound(TransitionOutcome::Transitioned)
+        ),
+        "got {marked:?}"
+    );
+    // The cutoff is `now - 604800`.
+    let newer = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_799_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        newer.inbound_deleted, 0_u64,
+        "a newer row must survive: {newer:?}"
+    );
+    let at_cutoff = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_800_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        at_cutoff.inbound_deleted, 0_u64,
+        "a row at the cutoff must survive: {at_cutoff:?}"
+    );
+    let older = sweep_report(
+        &handle,
+        base + jiff::SignedDuration::from_secs(604_801_i64),
+        SweepPolicy::default(),
+    )
+    .await?;
+    assert_eq!(
+        older.inbound_deleted, 1_u64,
+        "an older row must go: {older:?}"
+    );
+    Ok(())
+}
