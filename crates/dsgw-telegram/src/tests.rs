@@ -1077,6 +1077,157 @@ async fn metrics_record_the_request() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A 409 conflict is counted as `result="conflict"` in
+/// `dsgw_telegram_requests_total`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn a_conflict_is_counted() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response("getUpdates", ScriptedResponse::Conflict);
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+
+    let error = timeout(TEST_TIMEOUT, client.get_updates(None, None, None)).await?;
+    let Some(TelegramError::Conflict409) = error.as_ref().err() else {
+        return Err(format!("the 409 maps to Conflict409, got {error:?}").into());
+    };
+
+    let text = metrics.encode_text()?;
+    assert!(
+        text.lines().any(|line| line
+            == r#"dsgw_telegram_requests_total{method="getUpdates",result="conflict"} 1"#),
+        "the conflict is counted once: {text}"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// An unreachable server is counted as `result="network"` in
+/// `dsgw_telegram_requests_total`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn an_unreachable_server_is_counted() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    drop(listener);
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client(
+        &format!("http://{addr}"),
+        None,
+        &system_clock,
+        Some(&metrics),
+    )
+    .await?;
+
+    let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
+    let Some(TelegramError::Network { kind: _, source: _ }) = error.as_ref().err() else {
+        return Err(format!("the closed port maps to Network, got {error:?}").into());
+    };
+
+    let text = metrics.encode_text()?;
+    assert!(
+        text.lines().any(
+            |line| line == r#"dsgw_telegram_requests_total{method="getMe",result="network"} 1"#
+        ),
+        "the network error is counted once: {text}"
+    );
+    Ok(())
+}
+
+/// An unreadable answer is counted as `result="decode"` in
+/// `dsgw_telegram_requests_total`, never as `result="ok"`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn an_unreadable_answer_is_counted() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.script_response(
+        "getMe",
+        ScriptedResponse::Fixed {
+            body: json!("no envelope"),
+            status: 200,
+        },
+    );
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+
+    let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
+    let Some(TelegramError::Decode(_)) = error.as_ref().err() else {
+        return Err(format!("the undecodable body maps to Decode, got {error:?}").into());
+    };
+
+    let text = metrics.encode_text()?;
+    assert!(
+        text.lines()
+            .any(|line| line == r#"dsgw_telegram_requests_total{method="getMe",result="decode"} 1"#),
+        "the decode error is counted once: {text}"
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line
+                .starts_with(r#"dsgw_telegram_requests_total{method="getMe",result="ok"}"#)),
+        "the unreadable answer is not counted as ok: {text}"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// A timeout is counted as `result="network"` in
+/// `dsgw_telegram_requests_total`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn a_timeout_is_counted() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(silent_server(listener));
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut client = build_client(
+        &format!("http://{addr}"),
+        None,
+        &system_clock,
+        Some(&metrics),
+    )
+    .await?;
+    client.set_request_limit(Duration::from_millis(200));
+
+    let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
+    assert!(
+        matches!(error, Err(TelegramError::Timeout)),
+        "the hung server maps to Timeout, got {error:?}"
+    );
+
+    let text = metrics.encode_text()?;
+    assert!(
+        text.lines().any(
+            |line| line == r#"dsgw_telegram_requests_total{method="getMe",result="network"} 1"#
+        ),
+        "the timeout is counted as network once: {text}"
+    );
+
+    server.abort();
+    Ok(())
+}
+
 /// The proxy task: accepts one connection, reads the request head and
 /// returns the CONNECT line.
 ///

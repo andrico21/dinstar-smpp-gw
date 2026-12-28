@@ -415,7 +415,10 @@ impl BotClient {
                 Ok::<_, reqwest::Error>((status, bytes))
             })
             .await
-            .map_err(|_elapsed| TelegramError::Timeout)?
+            .map_err(|_elapsed| {
+                self.count_result(method, TelegramResult::Network);
+                TelegramError::Timeout
+            })?
             .map_err(|error| self.classify_network(error, method))?;
             if status == StatusCode::TOO_MANY_REQUESTS && attempt < 1_u32 {
                 attempt = attempt.saturating_add(1_u32);
@@ -468,6 +471,7 @@ impl BotClient {
 
     /// Classifies a network error and records the PQ-fallback outcome.
     fn classify_network(&self, error: reqwest::Error, method: &str) -> TelegramError {
+        self.count_result(method, TelegramResult::Network);
         let reset = is_handshake_reset(&error);
         let completed = self.completion_recorded();
         let downgraded = self.pq.record(completed, reset);
@@ -519,8 +523,20 @@ impl BotClient {
     where
         T: DeserializeOwned,
     {
-        let envelope: ApiResponse<T> = serde_json::from_slice(bytes)?;
-        let envelope_value: ApiResponse<Value> = serde_json::from_slice(bytes)?;
+        let envelope: ApiResponse<T> = match serde_json::from_slice(bytes) {
+            Ok(envelope) => envelope,
+            Err(source) => {
+                self.count_result(method, TelegramResult::Decode);
+                return Err(TelegramError::Decode(source));
+            }
+        };
+        let envelope_value: ApiResponse<Value> = match serde_json::from_slice(bytes) {
+            Ok(envelope_value) => envelope_value,
+            Err(source) => {
+                self.count_result(method, TelegramResult::Decode);
+                return Err(TelegramError::Decode(source));
+            }
+        };
         self.record_metric(method, status, &envelope_value);
         if envelope.ok {
             return envelope
@@ -551,11 +567,15 @@ impl BotClient {
         })
     }
 
+    /// Counts one request outcome into the metrics (§R11.4).
+    fn count_result(&self, method: &str, result: TelegramResult) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_telegram_request(telegram_method(method), result);
+        }
+    }
+
     /// Records the request outcome metric (§R11.4).
     fn record_metric(&self, method: &str, status: StatusCode, envelope: &ApiResponse<Value>) {
-        let Some(metrics) = &self.metrics else {
-            return;
-        };
         let result = if envelope.ok {
             TelegramResult::Ok
         } else if status == StatusCode::TOO_MANY_REQUESTS {
@@ -565,7 +585,7 @@ impl BotClient {
         } else {
             TelegramResult::ApiError
         };
-        metrics.record_telegram_request(telegram_method(method), result);
+        self.count_result(method, result);
     }
 }
 
