@@ -2493,6 +2493,7 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
             "inbound" => txn.open_table(INBOUND_TABLE)?.len()?,
             "pending_dlr" => txn.open_table(PENDING_DLR_TABLE)?.len()?,
             "smpp_msgid" => txn.open_table(SMPP_MSGID_TABLE)?.len()?,
+            "history" => txn.open_table(HISTORY_TABLE)?.len()?,
             "outbound_by_tg" => txn.open_table(OUTBOUND_BY_TG_TABLE)?.len()?,
             "tg_outbox" => txn.open_table(TG_OUTBOX_TABLE)?.len()?,
             other => panic!("unknown table {other}"),
@@ -4907,8 +4908,29 @@ async fn record_history_if_opted_in_matches_by_digits() -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// Corrupts the one `history` row: 20 bytes, not a sealed record.
-async fn corrupt_history(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
+/// Reads the keys of every `history` row without opening the values.
+async fn history_keys(handle: &StoreHandle) -> Result<Vec<Uuid>, Box<dyn Error>> {
+    let db = Arc::clone(handle.db());
+    let keys = tokio::task::spawn_blocking(move || -> Result<Vec<Uuid>, redb::Error> {
+        let txn = db
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .begin_read()?;
+        let table = txn.open_table(HISTORY_TABLE)?;
+        let mut keys = Vec::new();
+        for entry in table.iter()? {
+            let (key, _value) = entry?;
+            keys.push(key.value());
+        }
+        Ok::<_, redb::Error>(keys)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))??;
+    Ok(keys)
+}
+
+/// Corrupts the `history` row of `id`: 20 bytes, not a sealed record.
+async fn corrupt_history(handle: &StoreHandle, id: Uuid) -> Result<(), Box<dyn Error>> {
     let db = Arc::clone(handle.db());
     tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
         let txn = db
@@ -4917,15 +4939,7 @@ async fn corrupt_history(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
             .begin_write()?;
         {
             let mut history = txn.open_table(HISTORY_TABLE)?;
-            let key = {
-                let mut rows = history.iter()?;
-                let Some(entry) = rows.next() else {
-                    return Ok(());
-                };
-                let (key, _value) = entry?;
-                key.value()
-            };
-            drop(history.insert(key, b"twenty-bytes-long-value".as_slice())?);
+            drop(history.insert(id, b"twenty-bytes-long-value".as_slice())?);
         }
         txn.commit()?;
         Ok(())
@@ -4934,13 +4948,15 @@ async fn corrupt_history(handle: &StoreHandle) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Pins that an undecryptable history row is removed by the sweep and
-/// counted in `history_deleted`.
+/// Pins that an undecryptable history row stays through the sweep while a
+/// readable row without a rule is removed.
 ///
-/// A history row is written, corrupted (undecryptable) and the sweep runs
-/// with an empty list of rules: the row is gone and `history_deleted` is 1.
+/// Two history rows are written, the one with the text `OLD-ROW` is
+/// corrupted by its exact key and the sweep runs with an empty list of
+/// rules: the damaged row stays in the table and `history_deleted` is 1 for
+/// the readable row that no rule keeps.
 #[tokio::test]
-async fn undecryptable_history_row_is_removed_by_the_sweep() -> Result<(), Box<dyn Error>> {
+async fn undecryptable_history_row_stays() -> Result<(), Box<dyn Error>> {
     let (_data, store) = open_store(&TempDir::new()?)?;
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
@@ -4949,11 +4965,17 @@ async fn undecryptable_history_row_is_removed_by_the_sweep() -> Result<(), Box<d
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;
-    let row_id = store_row(&handle, base, b"OLD-ROW").await?;
-    deliver_row(&handle, row_id, 61_i64, true).await?;
+    let damaged_id = store_row(&handle, base, b"OLD-ROW").await?;
+    deliver_row(&handle, damaged_id, 61_i64, true).await?;
+    let readable_id = store_row(&handle, base, b"READABLE-ROW").await?;
+    deliver_row(&handle, readable_id, 62_i64, true).await?;
     let rows = read_history(&handle).await?;
-    assert_eq!(rows.len(), 1_usize, "the row must be written: {rows:?}");
-    corrupt_history(&handle).await?;
+    assert_eq!(rows.len(), 2_usize, "both rows must be written: {rows:?}");
+    let Some(damaged) = rows.iter().find(|row| row.text == "OLD-ROW") else {
+        panic!("the damaged row is required, got {rows:?}");
+    };
+    let damaged_key = damaged.id;
+    corrupt_history(&handle, damaged_key).await?;
 
     let result = handle
         .send(StoreCommand::Sweep {
@@ -4969,10 +4991,18 @@ async fn undecryptable_history_row_is_removed_by_the_sweep() -> Result<(), Box<d
     };
     assert_eq!(
         report.history_deleted, 1_u64,
-        "the undecryptable row must be counted"
+        "the readable row must be counted"
     );
-    let rows = read_history(&handle).await?;
-    assert!(rows.is_empty(), "the row must be gone: {rows:?}");
+    let remaining = count_rows(&handle, "history").await?;
+    assert_eq!(
+        remaining, 1_u64,
+        "the damaged row must stay, the readable one must go"
+    );
+    assert_eq!(
+        history_keys(&handle).await?,
+        vec![damaged_key],
+        "exactly the damaged row must be left"
+    );
     Ok(())
 }
 

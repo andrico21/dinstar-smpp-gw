@@ -1929,7 +1929,8 @@ impl StoreWriter {
         Ok(expired_count)
     }
 
-    /// Runs the retention sweep (§R8.7).
+    /// Runs the retention sweep (§R8.7). A history row that cannot be
+    /// decrypted stays: another key may open it later.
     fn sweep(
         &self,
         txn: &WriteTransaction,
@@ -2030,26 +2031,24 @@ impl StoreWriter {
         drop(rate_counters);
 
         let mut history = txn.open_table(HISTORY_TABLE)?;
-        let history_rows: Vec<(Uuid, Option<HistoryRecord>)> = history
+        let history_rows: Vec<(Uuid, HistoryRecord)> = history
             .range(..)
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
                 let id = uuid_from_slice(key.value().as_ref());
-                let record = open_record(self, "history", key.value().as_ref(), value.value()).ok();
+                let record: HistoryRecord =
+                    open_record(self, "history", key.value().as_ref(), value.value()).ok()?;
                 Some((id, record))
             })
             .collect();
         let mut history_keys: Vec<Uuid> = Vec::new();
         for (id, record) in &history_rows {
-            let kept = record.as_ref().is_some_and(|record| {
-                policy.history.iter().any(|rule| {
-                    rule.matches(&record.line, &record.remote)
-                        && record.created_at.as_second()
-                            >= now_secs.saturating_sub(i64::from(
-                                rule.keep_days.saturating_mul(86_400_u32),
-                            ))
-                })
+            let kept = policy.history.iter().any(|rule| {
+                rule.matches(&record.line, &record.remote)
+                    && record.created_at.as_second()
+                        >= now_secs
+                            .saturating_sub(i64::from(rule.keep_days.saturating_mul(86_400_u32)))
             });
             if !kept {
                 history_keys.push(*id);
