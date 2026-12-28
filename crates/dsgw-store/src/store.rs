@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     envelope::open_bytes,
     error::StoreError,
+    export::DumpReport,
     keyring::KeyRing,
     records::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
@@ -853,6 +854,16 @@ impl Store {
     #[must_use]
     pub fn keyring(&self) -> &Arc<KeyRing> {
         &self.keyring
+    }
+
+    /// Dumps every readable row of every table as JSON lines (§R8.6).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] on a write error; the redb and envelope errors
+    /// propagate otherwise.
+    pub fn dump_rows(&self, out: &mut dyn std::io::Write) -> Result<DumpReport, StoreError> {
+        crate::export::dump_rows(&self.db, &self.keyring, out)
     }
 }
 

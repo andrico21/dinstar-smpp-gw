@@ -5679,7 +5679,8 @@ fn conversation_bytes(line: &str, source: &str) -> Vec<u8> {
     bytes
 }
 
-/// Reads every unsealed value of `table` (postcard-decoded to `Vec<u8>`).
+/// Reads every unsealed value of `table` (postcard-decoded to `TgMapEntry`,
+/// then the conversation bytes).
 async fn tg_map_values(
     fixture: &PipelineFixture,
     table: redb::TableDefinition<'static, &[u8], &[u8]>,
@@ -5701,9 +5702,42 @@ async fn tg_map_values(
             let plaintext: Vec<u8> =
                 open_envelope_for_test(&keyring, &owned_aad, key.value(), value.value())
                     .unwrap_or_else(|_| unreachable!());
-            let conversation: Vec<u8> =
+            let decoded: dsgw_store::TgMapEntry =
                 postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
-            values.push(conversation);
+            values.push(decoded.conversation);
+        }
+        values
+    })
+    .await
+    .unwrap_or_else(|_| unreachable!())
+}
+
+/// Reads every unsealed value of `table` (postcard-decoded to `TgMapEntry`,
+/// keeping the whole entry).
+async fn tg_map_entries(
+    fixture: &PipelineFixture,
+    table: redb::TableDefinition<'static, &[u8], &[u8]>,
+    aad: &str,
+) -> Vec<dsgw_store::TgMapEntry> {
+    let db = Arc::clone(fixture.handle.db());
+    let keyring = Arc::clone(fixture.handle.keyring());
+    let owned_aad = aad.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let txn = db
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_read()
+            .unwrap_or_else(|_| unreachable!());
+        let open_table = txn.open_table(table).unwrap_or_else(|_| unreachable!());
+        let mut values = Vec::new();
+        for entry in open_table.range(..).unwrap_or_else(|_| unreachable!()) {
+            let (key, value) = entry.unwrap_or_else(|_| unreachable!());
+            let plaintext: Vec<u8> =
+                open_envelope_for_test(&keyring, &owned_aad, key.value(), value.value())
+                    .unwrap_or_else(|_| unreachable!());
+            let decoded: dsgw_store::TgMapEntry =
+                postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
+            values.push(decoded);
         }
         values
     })
@@ -6444,6 +6478,87 @@ async fn pipeline_conversation_key_is_line_and_sender() {
         ],
         "the stored conversation bytes must be line \\0 sender"
     );
+    cancel.cancel();
+    drop(pipeline);
+    drop(worker);
+}
+
+/// The stored `tg_msg_map` rows carry the whole `TgMapEntry`: the schema
+/// version, the chat, the message id and the conversation bytes, not only
+/// the conversation bytes.
+#[tokio::test]
+async fn pipeline_tg_msg_map_entry_carries_every_field() {
+    let fixture = PipelineFixture::new();
+    fixture
+        .messenger
+        .script(vec![DeliverScript::Ok(1), DeliverScript::Ok(2)]);
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    let worker = fixture.worker(cancel.clone());
+    events_tx
+        .send(deliver_event(deliver_command(
+            1_u32,
+            b"56982337484",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    events_tx
+        .send(deliver_event(deliver_command(
+            2_u32,
+            b"56982337499",
+            b"00000000000",
+            0_u8,
+            0_u8,
+            gsm7("hi").as_slice(),
+            Vec::new(),
+        )))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let rows = wait_rows(&fixture, |rows| {
+        rows.iter()
+            .filter(|row| row.state == InboundState::Delivered)
+            .count()
+            == 2
+    })
+    .await;
+    assert_eq!(rows.len(), 2, "exactly two rows must exist");
+    let mut entries = tg_map_entries(&fixture, dsgw_store::TG_MSG_MAP_TABLE, "tg_msg_map").await;
+    entries.sort_by_key(|entry| entry.conversation.clone());
+    assert_eq!(
+        entries.len(),
+        2_usize,
+        "exactly two tg_msg_map entries must exist"
+    );
+    let expected_conversations = [
+        conversation_bytes(LINE_ID, "+56982337484"),
+        conversation_bytes(LINE_ID, "+56982337499"),
+    ];
+    for (index, entry) in entries.iter().enumerate() {
+        assert_eq!(
+            entry.schema,
+            dsgw_store::SCHEMA_VERSION,
+            "the entry carries the schema version"
+        );
+        assert_eq!(
+            entry.conversation, expected_conversations[index],
+            "the entry carries the conversation bytes of its sender"
+        );
+        assert_eq!(
+            entry.chat, 0_i64,
+            "the entry carries the chat of the delivery"
+        );
+        assert_eq!(
+            entry.id,
+            i64::try_from(index + 1).unwrap_or(0_i64),
+            "the entry carries the message id of the delivery"
+        );
+    }
     cancel.cancel();
     drop(pipeline);
     drop(worker);
