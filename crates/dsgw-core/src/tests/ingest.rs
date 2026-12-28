@@ -1494,6 +1494,76 @@ async fn ingest_sms_line_selection_disabled() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins that `/sms @personal` with nothing behind it answers
+/// `MissingNumber` with the exact usage text: the `@personal` word is
+/// pushed to the args, the empty number word is not, and the row stays
+/// empty.
+#[tokio::test]
+async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut config = fixture.config.clone();
+    config.users[0].may_select_line = true;
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(config)),
+        status,
+        fixture.time_source(),
+    );
+    let update = text_update(521, 520, "/sms @personal");
+    let outcome = ingester.process(&update).await?.outcome;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    assert_eq!(replies.len(), 1, "exactly one reply");
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "Usage: /sms <number> <text>");
+    assert_eq!(reply.reply_to, Some(520));
+    assert!(rows(&fixture).await?.is_empty(), "no row");
+    Ok(())
+}
+
+/// Pins the positive path of the `@`-prefix parsing: `/sms @personal
+/// +79991234567 hi there` with `may_select_line = true` inserts exactly one
+/// row on line "personal" with the exact number and text, an empty outbox
+/// and the moved offset. Deleting the `!` at ingest.rs:1214 makes
+/// `@personal` the number word, so the row is never inserted and the
+/// outcome is `Done` instead of `Inserted`.
+#[tokio::test]
+async fn ingest_sms_line_selection_inserts_the_selected_line() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let mut config = fixture.config.clone();
+    config.users[0].may_select_line = true;
+    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
+        state: TransportState::Bound { tlvs_allowed: true },
+        bound: None,
+    });
+    let ingester = UpdateIngest::new(
+        fixture.port(),
+        Arc::new(Shared::new(config)),
+        status,
+        fixture.time_source(),
+    );
+    let update = text_update(531, 530, "/sms @personal +79991234567 hi there");
+    let outcome = ingester.process(&update).await?.outcome;
+    assert_eq!(outcome, IngestOutcome::Inserted);
+    let outbound = rows(&fixture).await?;
+    assert_eq!(outbound.len(), 1, "exactly one row");
+    let row = outbound.first().ok_or("the outbound row is missing")?;
+    assert_eq!(row.line, "personal", "the @word is the line selector");
+    assert_eq!(row.destination, "+79991234567");
+    assert_eq!(row.text, "hi there");
+    assert_eq!(row.user, OWNER);
+    assert_eq!(row.chat, OWNER);
+    assert_eq!(row.tg_message, 530);
+    assert_eq!(row.state, OutboundState::Pending);
+    assert!(outbox(&fixture).await?.is_empty(), "no reply");
+    assert_eq!(offset(&fixture).await?, Some(532));
+    Ok(())
+}
+
 /// Pins the `/sms` usage and bad-number denials: the exact texts, no rows.
 #[tokio::test]
 async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
@@ -2171,6 +2241,73 @@ async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
     assert_eq!(attempts, 1, "exactly one attempt: {log}");
     assert!(log.contains("retry=true"), "the attempt is a retry: {log}");
     assert_eq!(offset(&fixture).await?, Some(1134));
+    Ok(())
+}
+
+/// Pins that a row whose line is not a destination of the user in the
+/// callback chat is denied `ChatNotDestination`: the reply "Not sent",
+/// the button stays and the row stays Unknown.
+#[tokio::test]
+async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = LogCapture::start();
+    let mut record = retry_row();
+    record.line = "work".to_owned();
+    let id = insert_row(&fixture, record).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1171, OWNER, OWNER, Some(button.callback_data()));
+    let processed = ingest(&fixture).process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done);
+    let answer = processed.callback.ok_or("the callback answer is missing")?;
+    assert_eq!(answer.text, "Not sent");
+    assert_eq!(answer.remove_button, None, "the button stays");
+    let replies = outbox(&fixture).await?;
+    assert_eq!(replies.len(), 1, "exactly one reply");
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This chat is not bound to you");
+    assert_eq!(reply.reply_to, Some(42), "the reply names the row message");
+    assert_eq!(reply.chat, OWNER);
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
+    Ok(())
+}
+
+/// Pins the second `&&` of the destination check (ingest.rs:515:66): the
+/// row line is a destination of the user, the row user is the callback
+/// user, but the row chat is not a destination of the user. The predicate
+/// is `user && chat && line`; with `||` at 515:66 the predicate becomes
+/// `user || (chat && line)`, true for this row, so the retry proceeds and
+/// answers "Retrying" instead of "Not sent".
+#[tokio::test]
+async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let capture = LogCapture::start();
+    let mut record = retry_row();
+    record.chat = -100;
+    let id = insert_row(&fixture, record).await;
+    to_unknown(&fixture, id).await;
+    let button = RetryButton::for_outbound(id);
+    let update = callback_update(1181, OWNER, -100, Some(button.callback_data()));
+    let processed = ingest(&fixture).process(&update).await?;
+    assert_eq!(processed.outcome, IngestOutcome::Done);
+    let answer = processed.callback.ok_or("the callback answer is missing")?;
+    assert_eq!(answer.text, "Not sent");
+    assert_eq!(answer.remove_button, None, "the button stays");
+    let replies = outbox(&fixture).await?;
+    assert_eq!(replies.len(), 1, "exactly one reply");
+    let reply = replies.first().ok_or("the denial reply is missing")?;
+    assert_eq!(reply.text, "This chat is not bound to you");
+    assert_eq!(reply.reply_to, Some(42), "the reply names the row message");
+    assert_eq!(reply.chat, -100, "the reply names the row chat");
+    let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
+    assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
+    let log = capture.text();
+    assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
+    assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     Ok(())
 }
 
