@@ -72,10 +72,11 @@ use dsgw_store::{
     HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE, InboundRecord, InboundState, IngestAction,
     IngestOutcome, KeyRing, META_TABLE, NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE,
     OutboundRecord, OutboundState, PENDING_DLR_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
-    RateCheckOutcome, RateCounter, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest,
-    SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy,
-    SweepReport, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord,
-    TransitionOutcome, instance_locked, open_envelope_for_test,
+    RateCheckOutcome, RateCounter, RateScope, ReassemblyGroup, ReassemblyPart, ReceiptRecord,
+    ReceiptState, RetryCasRequest, SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store,
+    StoreError, StoreHandle, SweepPolicy, SweepReport, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
+    TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord, TransitionOutcome, instance_locked,
+    open_envelope_for_test,
 };
 
 /// The history table definition (the facade does not export it).
@@ -5387,6 +5388,390 @@ async fn recover_delivering_rebuilds_the_open_index() -> Result<(), Box<dyn Erro
     assert_eq!(
         backlog, 1_u64,
         "the recovered row stays open, the delivered row does not"
+    );
+    Ok(())
+}
+/// Stores one reassembly part through `RecordDeliver`.
+async fn store_part(handle: &StoreHandle, part: DeliverRequest) -> Result<(), Box<dyn Error>> {
+    let stored = handle
+        .send(StoreCommand::RecordDeliver { delivery: part })
+        .await?;
+    assert!(
+        matches!(
+            stored,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "the part must be pending: {stored:?}"
+    );
+    Ok(())
+}
+
+/// Lists the reassembly groups whose oldest part is older than the cutoff.
+async fn list_groups(
+    handle: &StoreHandle,
+    older_than: Timestamp,
+) -> Result<Vec<ReassemblyGroup>, Box<dyn Error>> {
+    let groups = handle
+        .send(StoreCommand::ReassemblyGroups { older_than })
+        .await?;
+    let CommandResult::ReassemblyGroups(groups) = groups else {
+        panic!("expected ReassemblyGroups, got {groups:?}");
+    };
+    Ok(groups)
+}
+
+/// Peeks one reassembly group and returns its parts.
+async fn peek_parts(
+    handle: &StoreHandle,
+    line: &str,
+    source: &str,
+    reference: u16,
+    total: u16,
+) -> Result<Vec<ReassemblyPart>, Box<dyn Error>> {
+    let peeked = handle
+        .send(StoreCommand::ReassemblyPeek {
+            line: line.to_owned(),
+            source: source.to_owned(),
+            reference,
+            total,
+        })
+        .await?;
+    let CommandResult::ReassemblyGroup(parts) = peeked else {
+        panic!("expected ReassemblyGroup, got {peeked:?}");
+    };
+    Ok(parts)
+}
+
+/// Pins that `reassembly_parts` matches the whole group key: every part
+/// of one group is its own row, and a part of another line, source,
+/// reference or total never joins the group (§R5.5).
+#[tokio::test]
+async fn reassembly_parts_match_the_whole_group_key() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    // The group (line-a, fixture source, ref 7, total 2): two parts.
+    let part_a = fixture_part(base, 7_u16, 2_u16, 1_u16, b"AAA".to_vec())?;
+    let group_source = part_a.source.clone();
+    store_part(&handle, part_a).await?;
+    let part_b = fixture_part(base, 7_u16, 2_u16, 2_u16, b"BBB".to_vec())?;
+    store_part(&handle, part_b).await?;
+
+    // A part of another line, source, reference and total: one row each.
+    let mut other_line = fixture_part(base, 7_u16, 2_u16, 1_u16, b"CCC".to_vec())?;
+    other_line.line = "line-b".to_owned();
+    store_part(&handle, other_line).await?;
+    let mut other_source = fixture_part(base, 7_u16, 2_u16, 1_u16, b"DDD".to_vec())?;
+    other_source.source = "380679999999".to_owned();
+    store_part(&handle, other_source).await?;
+    let other_reference = fixture_part(base, 8_u16, 2_u16, 1_u16, b"EEE".to_vec())?;
+    store_part(&handle, other_reference).await?;
+    let other_total = fixture_part(base, 7_u16, 3_u16, 1_u16, b"FFF".to_vec())?;
+    store_part(&handle, other_total).await?;
+
+    // The peek of the group returns exactly its two parts, in sequence
+    // order, and never a part of another group.
+    let parts = peek_parts(&handle, "line-a", &group_source, 7_u16, 2_u16).await?;
+    assert_eq!(
+        parts.len(),
+        2_usize,
+        "only the two parts of the group: {parts:?}"
+    );
+    let segments: Vec<u16> = parts.iter().map(|part| part.segment).collect();
+    assert_eq!(segments, vec![1_u16, 2_u16], "the parts in sequence order");
+    let user_data: Vec<Vec<u8>> = parts.iter().map(|part| part.user_data.clone()).collect();
+    assert_eq!(
+        user_data,
+        vec![b"AAA".to_vec(), b"BBB".to_vec()],
+        "the parts carry their own user data"
+    );
+    let lines: Vec<&str> = parts.iter().map(|part| part.line.as_str()).collect();
+    assert_eq!(lines, vec!["line-a", "line-a"], "the group line matches");
+    let sources: Vec<&str> = parts.iter().map(|part| part.source.as_str()).collect();
+    assert_eq!(
+        sources,
+        vec![group_source.as_str(), group_source.as_str()],
+        "the group source matches"
+    );
+    let references: Vec<u16> = parts.iter().map(|part| part.reference).collect();
+    assert_eq!(
+        references,
+        vec![7_u16, 7_u16],
+        "the group reference matches"
+    );
+    let totals: Vec<u16> = parts.iter().map(|part| part.total).collect();
+    assert_eq!(totals, vec![2_u16, 2_u16], "the group total matches");
+
+    // A peek of each other group returns only its own part: the other
+    // line, source, reference and total rows stay out of this group.
+    let parts = peek_parts(&handle, "line-b", &group_source, 7_u16, 2_u16).await?;
+    assert_eq!(
+        parts.len(),
+        1_usize,
+        "the other line has its own group: {parts:?}"
+    );
+    let parts = peek_parts(&handle, "line-a", "380679999999", 7_u16, 2_u16).await?;
+    assert_eq!(
+        parts.len(),
+        1_usize,
+        "the other source has its own group: {parts:?}"
+    );
+    let parts = peek_parts(&handle, "line-a", &group_source, 8_u16, 2_u16).await?;
+    assert_eq!(
+        parts.len(),
+        1_usize,
+        "the other reference has its own group: {parts:?}"
+    );
+    let parts = peek_parts(&handle, "line-a", &group_source, 7_u16, 3_u16).await?;
+    assert_eq!(
+        parts.len(),
+        1_usize,
+        "the other total has its own group: {parts:?}"
+    );
+    Ok(())
+}
+
+/// Pins that `reassembly_groups` reports the oldest part of every group.
+///
+/// The group's `oldest` is the earliest `received_at` of its parts, and a
+/// group whose parts all arrived after the cutoff is not listed; a group
+/// whose oldest part is exactly at the cutoff is not listed either
+/// (§R5.5).
+#[tokio::test]
+async fn reassembly_groups_report_the_oldest_part() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let later = base + jiff::SignedDuration::from_secs(100_i64);
+    let cutoff = base + jiff::SignedDuration::from_secs(50_i64);
+
+    // Group (ref 7, total 2): part 1 at `base`, part 2 at `later`.
+    let part_a = fixture_part(base, 7_u16, 2_u16, 1_u16, b"AAA".to_vec())?;
+    let stored_a = handle
+        .send(StoreCommand::RecordDeliver { delivery: part_a })
+        .await?;
+    assert!(
+        matches!(
+            stored_a,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "group part 1 must be pending: {stored_a:?}"
+    );
+    let part_b = fixture_part(later, 7_u16, 2_u16, 2_u16, b"BBB".to_vec())?;
+    let stored_b = handle
+        .send(StoreCommand::RecordDeliver { delivery: part_b })
+        .await?;
+    assert!(
+        matches!(
+            stored_b,
+            CommandResult::Deliver(DeliverOutcome::ReassemblyPending)
+        ),
+        "group part 2 must be pending: {stored_b:?}"
+    );
+
+    // Group (ref 9, total 2): both parts at `later`, so the whole group
+    // is newer than the cutoff and must not be listed.
+    let part_c = fixture_part(later, 9_u16, 2_u16, 1_u16, b"CCC".to_vec())?;
+    store_part(&handle, part_c).await?;
+    let part_d = fixture_part(later, 9_u16, 2_u16, 2_u16, b"DDD".to_vec())?;
+    store_part(&handle, part_d).await?;
+
+    // Group (ref 11, total 2): segment 1 at `later`, segment 2 at `base`.
+    // The rows are keyed by a blind hash, so the part read FIRST carries
+    // `later` and the part read SECOND carries `base`: only a real
+    // comparison of every part finds `oldest` = `base`. The cutoff is
+    // after it, so the group is listed.
+    let part_e = fixture_part(later, 11_u16, 2_u16, 1_u16, b"EEE".to_vec())?;
+    store_part(&handle, part_e).await?;
+    let part_f = fixture_part(base, 11_u16, 2_u16, 2_u16, b"FFF".to_vec())?;
+    store_part(&handle, part_f).await?;
+
+    // Group (ref 13, total 2): segment 1 at exactly the cutoff, segment 2
+    // at `later`. The group's oldest is exactly at the cutoff, so the
+    // strict group filter does not list it.
+    let part_g = fixture_part(cutoff, 13_u16, 2_u16, 1_u16, b"GGG".to_vec())?;
+    store_part(&handle, part_g).await?;
+    let part_h = fixture_part(later, 13_u16, 2_u16, 2_u16, b"HHH".to_vec())?;
+    store_part(&handle, part_h).await?;
+
+    // The cutoff is after the first part of groups 7 and 11, before both
+    // parts of group 9, and exactly at the oldest part of group 13: the
+    // first two are listed, groups 9 and 13 are not.
+    let groups = list_groups(&handle, cutoff).await?;
+    assert_eq!(
+        groups.len(),
+        2_usize,
+        "only the groups with a part older than the cutoff: {groups:?}"
+    );
+    let references: Vec<u16> = groups.iter().map(|group| group.reference).collect();
+    assert_eq!(
+        references,
+        vec![7_u16, 11_u16],
+        "groups 9 and 13 are not older than the cutoff"
+    );
+    let group = groups
+        .first()
+        .ok_or_else(|| std::io::Error::other("no group returned"))?;
+    assert_eq!(group.reference, 7_u16, "the group must be ref 7");
+    assert_eq!(group.total, 2_u16);
+    assert_eq!(
+        group.oldest, base,
+        "the oldest part is the first one, not the last"
+    );
+    assert_eq!(group.parts.len(), 2_usize, "both parts of the group");
+    let segments: Vec<u16> = group.parts.iter().map(|part| part.segment).collect();
+    assert_eq!(segments, vec![1_u16, 2_u16], "the parts in sequence order");
+    let group = groups
+        .get(1_usize)
+        .ok_or_else(|| std::io::Error::other("no group returned"))?;
+    assert_eq!(group.reference, 11_u16, "the group must be ref 11");
+    assert_eq!(
+        group.oldest, base,
+        "the oldest part is the second one, whatever the read order"
+    );
+
+    // A cutoff after every part lists all four groups, each with its own
+    // oldest part.
+    let cutoff_after_all = later + jiff::SignedDuration::from_secs(1_i64);
+    let groups = list_groups(&handle, cutoff_after_all).await?;
+    assert_eq!(
+        groups.len(),
+        4_usize,
+        "every group is older than the cutoff: {groups:?}"
+    );
+    let all_references: Vec<u16> = groups.iter().map(|group| group.reference).collect();
+    assert_eq!(
+        all_references,
+        vec![7_u16, 9_u16, 11_u16, 13_u16],
+        "every group is listed in reference order"
+    );
+    let oldests: Vec<Timestamp> = groups.iter().map(|group| group.oldest).collect();
+    assert_eq!(
+        oldests,
+        vec![base, later, base, cutoff],
+        "each group reports its own oldest part"
+    );
+    Ok(())
+}
+
+/// Pins the `pause_started_at` cutoff of `list_throttle_resume_older_than`
+/// on the equality boundary: a row whose pause started exactly at the
+/// cutoff is NOT listed, a row one second before it is (§R7.1).
+#[tokio::test]
+async fn throttle_resume_cutoff_is_strict() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+    let pause_started_at = base + jiff::SignedDuration::from_secs(10_i64);
+
+    let equal_id = Uuid::now_v7();
+    let mut equal_record = fixture_outbound(equal_id, OutboundState::Submitting);
+    equal_record.created_at = base;
+    equal_record.next_segment = Some(2_u16);
+    equal_record.pause_started_at = Some(pause_started_at);
+    ingest_outbound(&handle, equal_record, 11_i64, 22_i64).await?;
+
+    let older_id = Uuid::now_v7();
+    let mut older_record = fixture_outbound(older_id, OutboundState::Submitting);
+    older_record.created_at = base;
+    older_record.next_segment = Some(2_u16);
+    older_record.pause_started_at = Some(pause_started_at - jiff::SignedDuration::from_secs(1_i64));
+    ingest_outbound(&handle, older_record, 12_i64, 23_i64).await?;
+
+    // The cutoff at `pause_started_at`: the equal row is not older than
+    // the cutoff, the older row is.
+    let matched = handle
+        .send(StoreCommand::ListThrottleResumeOlderThan {
+            older_than: pause_started_at,
+        })
+        .await?;
+    let CommandResult::SubmittingRows(rows) = matched else {
+        panic!("expected SubmittingRows, got {matched:?}");
+    };
+    let ids: Vec<Uuid> = rows.iter().map(|record| record.id).collect();
+    assert_eq!(
+        ids,
+        vec![older_id],
+        "a row paused exactly at the cutoff is not older than it"
+    );
+    Ok(())
+}
+
+/// Pins that `lookup_tg_message` checks both the chat and the message id
+/// of the opened row: a row whose stored pair differs from the queried
+/// pair finds None, even though its blind key was found (§R8.6).
+#[tokio::test]
+async fn lookup_tg_message_checks_the_stored_pair() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let mut conversation = b"line-a".to_vec();
+    conversation.push(0_u8);
+    conversation.extend_from_slice(FIXTURE_NUMBER.as_bytes());
+    let resolved = handle
+        .send(StoreCommand::ResolveConversation {
+            line: "line-a".to_owned(),
+            remote: FIXTURE_NUMBER.to_owned(),
+            owner: 7_i64,
+        })
+        .await?;
+    let CommandResult::Conversation(resolved) = resolved else {
+        panic!("expected a conversation, got {resolved:?}");
+    };
+    assert_eq!(resolved.remote, FIXTURE_NUMBER);
+
+    // Map (chat 11, msg 22) to the conversation, then overwrite the row
+    // under the blind key of (chat 11, msg 22) with an entry naming
+    // (chat 11, msg 23): the chat matches, the message id does not.
+    map_message(&handle, 11_i64, 22_i64, conversation.clone()).await?;
+    let mut msg_key = 11_i64.to_le_bytes().to_vec();
+    msg_key.extend_from_slice(&22_i64.to_le_bytes());
+    let entry = TgMapEntry {
+        schema: SCHEMA_VERSION,
+        chat: 11_i64,
+        id: 23_i64,
+        conversation: conversation.clone(),
+    };
+    let keyring = Arc::clone(handle.keyring());
+    let blind = keyring.blind(DOMAIN_TGMSG, &msg_key);
+    let sealed = Envelope::seal(
+        &keyring,
+        "tg_msg_map",
+        &blind,
+        &postcard::to_allocvec(&entry)?,
+    )?;
+    let sealed_bytes = sealed.bytes().to_vec();
+    {
+        let db = Arc::clone(handle.db());
+        tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
+            let txn = db
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .begin_write()?;
+            {
+                let mut table = txn.open_table(TG_MSG_MAP_TABLE)?;
+                drop(table.insert(blind.as_slice(), sealed_bytes.as_slice())?);
+            }
+            txn.commit()?;
+            Ok(())
+        })
+        .await??;
+    }
+
+    // The blind key of (11, 22) is found, but the entry names (11, 23):
+    // the lookup must return None.
+    let found = handle
+        .send(StoreCommand::LookupTgMessage {
+            chat: 11_i64,
+            msg_id: 22_i64,
+        })
+        .await?;
+    let CommandResult::Lookup(found) = found else {
+        panic!("expected a lookup, got {found:?}");
+    };
+    assert!(
+        found.is_none(),
+        "a row naming another pair must find None: {found:?}"
     );
     Ok(())
 }
