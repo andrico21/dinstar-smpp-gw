@@ -18,10 +18,10 @@ mod tests {
 
     use dsgw_store::{
         Command as StoreCommand, CommandResult, ConversationRecord, DeliverOutcome, DeliverRequest,
-        DumpReport, HistoryPolicy, InboundState, IngestAction, IngestOutcome, KeyRing,
-        NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, OutboundRecord, OutboundState,
-        RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RestoreReport, SCHEMA_VERSION,
-        Store, StoreError, StoreHandle, TgOutboxRecord, TransitionOutcome,
+        DumpReport, HistoryPolicy, INBOUND_TABLE, InboundState, IngestAction, IngestOutcome,
+        KeyRing, NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, OutboundRecord,
+        OutboundState, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState, RestoreReport,
+        SCHEMA_VERSION, Store, StoreError, StoreHandle, TgOutboxRecord, TransitionOutcome,
     };
     use jiff::Timestamp;
     use redb::{ReadableDatabase as _, ReadableTable as _, TableHandle as _};
@@ -1205,6 +1205,172 @@ mod tests {
                 .is_some_and(|line| line.contains("\"table\":\"meta\"")),
             "the only line is the meta row"
         );
+        Ok(())
+    }
+
+    /// Pins that a restore with the SAME key gives the same dump.
+    ///
+    /// Every table comes back complete, the index rows are skipped, the
+    /// uncertain count is zero and the sorted dump lines of the second
+    /// store equal the first one.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn restore_with_the_same_key_gives_the_same_dump() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        // The outbound SMS of `fill` reaches a final state, so the
+        // restore keeps it as it is and no row is uncertain.
+        let listed = handle.send(StoreCommand::ListSubmitting).await?;
+        let CommandResult::SubmittingRows(submitting_rows) = listed else {
+            return Err("the submitting rows must be listed".into());
+        };
+        let outbound_row = submitting_rows
+            .iter()
+            .find(|row| row.state == OutboundState::Submitting)
+            .ok_or("the outbound row must be Submitting")?;
+        let outbound_id = outbound_row.id;
+        let delivered = handle
+            .send(StoreCommand::Transition {
+                id: outbound_id,
+                from: vec![OutboundState::Submitting],
+                to: OutboundState::Delivered,
+                reply: None,
+            })
+            .await?;
+        assert!(
+            matches!(
+                delivered,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            ),
+            "the row must reach Delivered: {delivered:?}"
+        );
+
+        let mut buffer = Vec::new();
+        let dump_report: DumpReport = store.dump_rows(&mut buffer)?;
+        let text = String::from_utf8(buffer)?;
+        let mut first_lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        first_lines.sort();
+        assert!(
+            !first_lines.is_empty(),
+            "the first dump must hold at least one line"
+        );
+
+        // Restore into a second store with the SAME key.
+        let (_data2, store2) = open_store(&outer)?;
+        let mut cursor = Cursor::new(text);
+        let restore_report = store2.restore_rows(&mut cursor)?;
+        assert_eq!(
+            restore_report.skipped, 3_u64,
+            "the index rows are skipped: outbound_by_tg, smpp_msgid, inbound_open"
+        );
+        assert_eq!(restore_report.uncertain, 0_u64, "no row is uncertain");
+
+        let mut buffer2 = Vec::new();
+        let second_report: DumpReport = store2.dump_rows(&mut buffer2)?;
+        let second_text = String::from_utf8(buffer2)?;
+        let mut second_lines: Vec<String> = second_text.lines().map(str::to_owned).collect();
+        second_lines.sort();
+        assert_eq!(
+            second_lines, first_lines,
+            "the dump of the second store has the same lines as the first one"
+        );
+        assert_eq!(
+            second_report.rows, dump_report.rows,
+            "both dumps hold the same number of rows"
+        );
+        Ok(())
+    }
+
+    /// Pins that the restore report counts every restored row: the
+    /// restored-row count equals the dump-row count minus the three index
+    /// rows and the meta line, and every restored table really holds its
+    /// row.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors and the timestamp conversions.
+    #[tokio::test]
+    async fn restore_report_counts_every_restored_row() -> Result<(), Box<dyn Error>> {
+        let outer = TempDir::new()?;
+        let (_data, store) = open_store(&outer)?;
+        let handle = store.handle();
+        fill(&handle).await?;
+
+        let listed = handle.send(StoreCommand::ListSubmitting).await?;
+        let CommandResult::SubmittingRows(submitting_rows) = listed else {
+            return Err("the submitting rows must be listed".into());
+        };
+        let outbound_row = submitting_rows
+            .iter()
+            .find(|row| row.state == OutboundState::Submitting)
+            .ok_or("the outbound row must be Submitting")?;
+        let outbound_id = outbound_row.id;
+        let delivered = handle
+            .send(StoreCommand::Transition {
+                id: outbound_id,
+                from: vec![OutboundState::Submitting],
+                to: OutboundState::Delivered,
+                reply: None,
+            })
+            .await?;
+        assert!(
+            matches!(
+                delivered,
+                CommandResult::Transition(TransitionOutcome::Transitioned)
+            ),
+            "the row must reach Delivered: {delivered:?}"
+        );
+
+        let mut buffer = Vec::new();
+        let dump_report: DumpReport = store.dump_rows(&mut buffer)?;
+        let text = String::from_utf8(buffer)?;
+        let mut index_rows = 0_u64;
+        for line in text.lines() {
+            let value: serde_json::Value = serde_json::from_str(line)?;
+            let table = value
+                .get("table")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if table == "outbound_by_tg" || table == "smpp_msgid" || table == "inbound_open" {
+                index_rows = index_rows.saturating_add(1_u64);
+            }
+        }
+        let (_data2, store2) = open_store(&outer)?;
+        let mut cursor = Cursor::new(text);
+        let restore_report = store2.restore_rows(&mut cursor)?;
+        assert_eq!(
+            restore_report.rows,
+            dump_report
+                .rows
+                .saturating_sub(index_rows.saturating_add(1_u64)),
+            "every restored row is counted: the dump rows minus the index rows and the meta line"
+        );
+        assert_eq!(
+            restore_report.skipped, index_rows,
+            "the index rows are skipped: outbound_by_tg, smpp_msgid, inbound_open"
+        );
+        assert_eq!(restore_report.uncertain, 0_u64, "no row is uncertain");
+
+        // Every restored table really holds its row.
+        let handle2 = store2.handle();
+        let db = Arc::clone(handle2.db());
+        let inbound_count = spawn_blocking(move || -> Result<u64, redb::Error> {
+            let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+            let txn = guard.begin_read()?;
+            let inbound = txn.open_table(INBOUND_TABLE)?;
+            let count = inbound.iter()?.count();
+            drop(guard);
+            Ok(u64::try_from(count).unwrap_or(u64::MAX))
+        })
+        .await
+        .map_err(|err| -> Box<dyn Error> { Box::new(err) })??;
+        assert_eq!(inbound_count, 2_u64, "both restored inbound rows");
         Ok(())
     }
 

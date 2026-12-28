@@ -19,19 +19,26 @@ use uuid::Uuid;
 use crate::{
     envelope::{Envelope, open_bytes},
     error::StoreError,
-    keyring::{DOMAIN_OUTBOUND_BY_TG, KeyRing},
+    keyring::{
+        DOMAIN_CONV, DOMAIN_OUTBOUND_BY_TG, DOMAIN_RATE, DOMAIN_REASSEMBLY, DOMAIN_TGMSG,
+        DOMAIN_TGTOPIC, KeyRing,
+    },
     records::{
         ConversationRecord, DedupEntry, HistoryRecord, InboundRecord, InboundState, MsgIdEntry,
         OutboundRecord, OutboundState, QuarantineRecord, RateCounter, ReassemblyPart,
         ReceiptRecord, SCHEMA_VERSION, TgMapEntry, TgOutboxRecord,
     },
+    store::RateScope,
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
         META_SCHEMA, META_TABLE, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE,
         OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
         SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
     },
-    writer::{msgid_blind, tg_key_bytes},
+    writer::{
+        conversation_key, msgid_blind, part_key_bytes, rate_key_bytes, tg_key_bytes,
+        topic_key_bytes,
+    },
 };
 
 /// The blind-index domain of the dump key mark.
@@ -166,6 +173,8 @@ pub(crate) fn restore_rows(
             supported: SCHEMA_VERSION,
         });
     }
+    let dump_mark = keyring.blind(DUMP_DOMAIN, b"");
+    let same_key = meta_row.key_mark == dump_mark;
     let mut line = 2_u64;
     loop {
         let mut text = String::new();
@@ -179,7 +188,7 @@ pub(crate) fn restore_rows(
         }
         let dump_row: DumpRow =
             serde_json::from_str(trimmed).map_err(|_| StoreError::Dump { line })?;
-        restore_row(&txn, keyring, dump_row, line, &mut report)?;
+        restore_row(&txn, keyring, dump_row, line, &mut report, same_key)?;
         line = line.saturating_add(1_u64);
     }
     restore_meta(&txn, keyring, &meta_row)?;
@@ -227,13 +236,16 @@ fn ensure_empty(txn: &WriteTransaction) -> Result<(), StoreError> {
     Err(StoreError::NotEmpty)
 }
 
-/// Restores one dump row.
+/// Restores one dump row. `same_key` is true when the dump was made with
+/// the same active key: the blind keys of the dump are then the blind keys
+/// of this store and every row is restored under them.
 fn restore_row(
     txn: &WriteTransaction,
     keyring: &KeyRing,
     dump_row: DumpRow,
     line: u64,
     report: &mut RestoreReport,
+    same_key: bool,
 ) -> Result<(), StoreError> {
     match dump_row {
         DumpRow::Outbound(record) => {
@@ -248,18 +260,229 @@ fn restore_row(
             report.skipped = report.skipped.saturating_add(1_u64);
             Ok(())
         }
-        DumpRow::Meta(_)
-        | DumpRow::PendingDlr(_)
-        | DumpRow::Reassembly(_)
-        | DumpRow::Conversations(_)
-        | DumpRow::TgMsgMap(_)
-        | DumpRow::TgTopicMap(_)
-        | DumpRow::RateCounters(_)
-        | DumpRow::InboundDedup(_)
-        | DumpRow::Quarantine(_)
-        | DumpRow::TgOutbox(_)
-        | DumpRow::History(_) => Err(StoreError::Dump { line }),
+        DumpRow::Meta(_) => Err(StoreError::Dump { line }),
+        DumpRow::PendingDlr(receipt) => {
+            restore_pending_dlr(txn, keyring, *receipt, report)?;
+            Ok(())
+        }
+        DumpRow::Reassembly(part) => {
+            restore_reassembly(txn, keyring, *part, report)?;
+            Ok(())
+        }
+        DumpRow::Conversations(record) => {
+            restore_conversation(txn, keyring, *record, report)?;
+            Ok(())
+        }
+        DumpRow::TgMsgMap(entry) => {
+            restore_tg_msg_map(txn, keyring, *entry, report)?;
+            Ok(())
+        }
+        DumpRow::TgTopicMap(entry) => {
+            restore_tg_topic_map(txn, keyring, *entry, report)?;
+            Ok(())
+        }
+        DumpRow::RateCounters(counter) => {
+            restore_rate_counter(txn, keyring, *counter, report)?;
+            Ok(())
+        }
+        DumpRow::InboundDedup(dedup_row) => {
+            restore_inbound_dedup(txn, keyring, *dedup_row, report, same_key)?;
+            Ok(())
+        }
+        DumpRow::Quarantine(record) => {
+            restore_quarantine(txn, keyring, *record, report)?;
+            Ok(())
+        }
+        DumpRow::TgOutbox(record) => {
+            restore_tg_outbox(txn, keyring, *record, report)?;
+            Ok(())
+        }
+        DumpRow::History(record) => {
+            restore_history(txn, keyring, *record, report)?;
+            Ok(())
+        }
     }
+}
+
+/// Restores one pending DLR row: the blind key is the message id, so a
+/// row without one is skipped.
+fn restore_pending_dlr(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    receipt: ReceiptRecord,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let Some(message_id) = receipt.message_id.as_ref() else {
+        report.skipped = report.skipped.saturating_add(1_u64);
+        return Ok(());
+    };
+    let Some(blind) = msgid_blind(keyring, message_id) else {
+        report.skipped = report.skipped.saturating_add(1_u64);
+        return Ok(());
+    };
+    let sealed = seal_row(keyring, "pending_dlr", &blind, &receipt)?;
+    let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
+    drop(pending_dlr.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(pending_dlr);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one reassembly part: the blind key is the part key.
+fn restore_reassembly(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    part: ReassemblyPart,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let blind = keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(&part));
+    let sealed = seal_row(keyring, "reassembly", &blind, &part)?;
+    let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
+    drop(reassembly.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(reassembly);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one conversation row: the blind key is the conversation key.
+fn restore_conversation(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    record: ConversationRecord,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let conv_key = conversation_key(&record.line, &record.remote);
+    let blind = keyring.blind(DOMAIN_CONV, &conv_key);
+    let sealed = seal_row(keyring, "conversations", &blind, &record)?;
+    let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
+    drop(conversations.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(conversations);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one Telegram message map row: the blind key is the
+/// `(chat, id)` pair.
+fn restore_tg_msg_map(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    entry: TgMapEntry,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let blind = keyring.blind(DOMAIN_TGMSG, &tg_key_bytes(entry.chat, entry.id));
+    let sealed = seal_row(keyring, "tg_msg_map", &blind, &entry)?;
+    let mut tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
+    drop(tg_msg_map.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(tg_msg_map);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one Telegram topic map row: the blind key is the
+/// `(chat, topic)` pair; an id that is no `i32` is skipped.
+fn restore_tg_topic_map(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    entry: TgMapEntry,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let Ok(topic_id) = i32::try_from(entry.id) else {
+        report.skipped = report.skipped.saturating_add(1_u64);
+        return Ok(());
+    };
+    let blind = keyring.blind(DOMAIN_TGTOPIC, &topic_key_bytes(entry.chat, topic_id));
+    let sealed = seal_row(keyring, "tg_topic_map", &blind, &entry)?;
+    let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
+    drop(tg_topic_map.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(tg_topic_map);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one rate counter row: the blind key is the scope key.
+fn restore_rate_counter(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    counter: RateCounter,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let scope = RateScope {
+        name: counter.scope.clone(),
+        day: counter.day,
+    };
+    let blind = keyring.blind(DOMAIN_RATE, &rate_key_bytes(&scope));
+    let sealed = seal_row(keyring, "rate_counters", &blind, &counter)?;
+    let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
+    drop(rate_counters.insert(blind.as_slice(), sealed.as_slice())?);
+    drop(rate_counters);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one inbound dedup row: the blind key cannot be made new, so
+/// the old key is used only when the dump was made with the same key.
+fn restore_inbound_dedup(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    dedup_row: DedupRow,
+    report: &mut RestoreReport,
+    same_key: bool,
+) -> Result<(), StoreError> {
+    if !same_key {
+        report.skipped = report.skipped.saturating_add(1_u64);
+        return Ok(());
+    }
+    let sealed = seal_row(keyring, "inbound_dedup", &dedup_row.key, &dedup_row.entry)?;
+    let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
+    drop(dedup.insert(dedup_row.key.as_slice(), sealed.as_slice())?);
+    drop(dedup);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one quarantine row under its id.
+fn restore_quarantine(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    record: QuarantineRecord,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let sealed = seal_row(keyring, "quarantine", record.id.as_bytes(), &record)?;
+    let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
+    drop(quarantine.insert(record.id, sealed.as_slice())?);
+    drop(quarantine);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one Telegram outbox row under its id.
+fn restore_tg_outbox(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    record: TgOutboxRecord,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let sealed = seal_row(keyring, "tg_outbox", record.id.as_bytes(), &record)?;
+    let mut tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
+    drop(tg_outbox.insert(record.id, sealed.as_slice())?);
+    drop(tg_outbox);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
+}
+
+/// Restores one history row under its id.
+fn restore_history(
+    txn: &WriteTransaction,
+    keyring: &KeyRing,
+    record: HistoryRecord,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let sealed = seal_row(keyring, "history", record.id.as_bytes(), &record)?;
+    let mut history = txn.open_table(HISTORY_TABLE)?;
+    drop(history.insert(record.id, sealed.as_slice())?);
+    drop(history);
+    report.rows = report.rows.saturating_add(1_u64);
+    Ok(())
 }
 
 /// Restores the meta row: the schema version, the UDH references and the
