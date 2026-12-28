@@ -60,7 +60,7 @@
 )]
 
 use alloc::sync::Arc;
-use core::{error::Error, time::Duration};
+use core::{error::Error, future::poll_fn, pin::Pin, task::Poll, time::Duration};
 use std::{fs, path::PathBuf};
 
 extern crate alloc;
@@ -1070,38 +1070,57 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// QA: a store handle dropped mid-write leaves no partial row.
+/// QA: an update whose sender is gone mid-write is stored whole.
+///
+/// The future is polled once, so the command is in the writer's queue, and
+/// then dropped together with the handle and the store.
 #[tokio::test]
 async fn dropped_handle_mid_write_leaves_no_partial_row() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
     let data = TempDir::new_in(dir.path())?;
-    let keyring = Arc::new(KeyRing::load(&fixture_keys(&dir))?);
-    let store = Store::open(data.path(), keyring)?;
+    let keys = fixture_keys(&dir);
+    let store = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
     let handle = store.handle();
-    // Send one command, then drop the handle before awaiting: the writer
-    // still processes it (the channel is unbounded), and the reopened store
-    // sees either the full row or nothing - never a partial one.
-    let id = Uuid::now_v7();
-    let task = tokio::spawn(async move {
-        handle
-            .send(StoreCommand::IngestUpdate {
-                offset: 5_i64,
-                action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
-                    record: fixture_outbound(id, OutboundState::Pending),
-                    chat: 11_i64,
-                    tg_message: 22_i64,
-                })),
-                tg_replies: Vec::new(),
-            })
-            .await
-    });
-    let _task_result = task.await?;
-    let rows = count_rows(&store.handle(), "outbound").await?;
+    let mut sending = Box::pin(handle.send(StoreCommand::IngestUpdate {
+        offset: 5_i64,
+        action: IngestAction::NewOutbound(Box::new(NewOutboundRequest {
+            record: fixture_outbound(Uuid::now_v7(), OutboundState::Pending),
+            chat: 11_i64,
+            tg_message: 22_i64,
+        })),
+        tg_replies: Vec::new(),
+    }));
     assert!(
-        rows == 0_u64 || rows == 1_u64,
-        "the row must be whole or absent, got {rows}"
+        !poll_once(&mut sending).await,
+        "the first poll must enqueue the command and then wait for the reply"
+    );
+    drop(sending);
+    drop(handle);
+    // The drop of the store waits for the writer thread.
+    drop(store);
+
+    let reopened = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
+    let reader = reopened.handle();
+    assert_eq!(count_rows(&reader, "outbound").await?, 1_u64, "the row");
+    assert_eq!(
+        count_rows(&reader, "outbound_by_tg").await?,
+        1_u64,
+        "the row that stops a second SMS for the same message"
+    );
+    let offset = reader.send(StoreCommand::TgOffset).await?;
+    assert!(
+        matches!(offset, CommandResult::TgOffset(Some(5_i64))),
+        "the offset belongs to the same write: {offset:?}"
     );
     Ok(())
+}
+
+/// Polls `future` exactly once and says whether it was ready.
+async fn poll_once<F>(future: &mut Pin<Box<F>>) -> bool
+where
+    F: Future,
+{
+    poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_ready())).await
 }
 
 /// (k) After a row is marked `Delivered`, `due_inbound` no longer returns it.
