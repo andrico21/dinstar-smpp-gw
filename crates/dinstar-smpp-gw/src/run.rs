@@ -689,3 +689,160 @@ async fn close_store(handle: StoreHandle, store: Store) {
     }
     let _joined = spawn_blocking(move || drop(store)).await;
 }
+
+#[cfg(test)]
+mod tests {
+    #![expect(
+        clippy::missing_errors_doc,
+        clippy::missing_panics_doc,
+        reason = "test code is not rendered API documentation"
+    )]
+    #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+
+    use alloc::sync::Arc;
+    use core::error::Error;
+    use std::{
+        fs, io,
+        path::PathBuf,
+        sync::{Mutex, PoisonError},
+    };
+
+    use dsgw_core::{PiiMode, ValidConfig};
+    use dsgw_observe::set_number_hasher;
+    use dsgw_store::KeyRing;
+    use tempfile::TempDir;
+    use tracing::dispatcher::with_default;
+    use tracing_subscriber::{fmt as tracing_fmt, fmt::MakeWriter};
+
+    use super::install_pii;
+    use crate::config_load::load_valid;
+
+    /// The storage key line of these tests.
+    const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
+
+    /// The debug message [`install_pii`] logs when a number hasher was
+    /// already installed.
+    const ALREADY_INSTALLED: &str = "a number hasher is already installed";
+
+    /// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
+    #[derive(Clone)]
+    struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedWriter {
+        /// A fresh shared writer with an empty buffer.
+        fn new() -> Self {
+            Self(Arc::new(Mutex::new(Vec::new())))
+        }
+
+        /// The text written so far.
+        fn text(&self) -> String {
+            let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+    }
+
+    impl io::Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.extend_from_slice(buf);
+            drop(guard);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'writer> MakeWriter<'writer> for SharedWriter {
+        type Writer = Self;
+
+        fn make_writer(&'writer self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Writes one secret file with mode 0o600 inside `dir`, returns its path.
+    fn secret_path(dir: &TempDir, name: &str) -> Result<PathBuf, Box<dyn Error>> {
+        let path = dir.path().join(name);
+        fs::write(&path, "secret\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600_u32))?;
+        }
+        Ok(path)
+    }
+
+    /// The base `ValidConfig` for the `install_pii` tests: the example
+    /// config loaded and validated through the same path `reload` uses,
+    /// with the PII mode pinned to masked so the global mode is known.
+    fn base_config() -> Result<ValidConfig, Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/config.example.toml"
+        );
+        let text = fs::read_to_string(source)?;
+        let document = text
+            .replace(
+                "/run/secrets/dsgw_smpp_password",
+                &secret_path(&dir, "smpp_password")?.display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_telegram_bot_token",
+                &secret_path(&dir, "telegram_bot_token")?
+                    .display()
+                    .to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_storage_keys",
+                &secret_path(&dir, "storage_keys")?.display().to_string(),
+            );
+        let path = dir.path().join("config.toml");
+        fs::write(&path, &document)?;
+        let mut config = load_valid(&path)?;
+        config.logging.pii = PiiMode::Masked;
+        Ok(config)
+    }
+
+    /// Pins that [`install_pii`] logs "a number hasher is already installed"
+    /// on every call once a hasher is installed.
+    ///
+    /// The test installs a hasher first (via [`set_number_hasher`]), so both
+    /// [`install_pii`] calls find one installed and log. Deleting the `!` of
+    /// the guard inverts this: the mutated code logs on neither call.
+    #[test]
+    fn install_pii_logs_only_when_a_hasher_is_installed() -> Result<(), Box<dyn Error>> {
+        let config = base_config()?;
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        // Own the global hasher state: install a hasher so that every
+        // `install_pii` call finds one already installed.
+        assert!(set_number_hasher(Box::new(|_digits: &str| String::new())));
+        let writer = SharedWriter::new();
+        let subscriber = tracing_fmt()
+            .with_writer(writer.clone())
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        with_default(&dispatch, || {
+            install_pii(&keyring, &config);
+        });
+        let after_first = writer.text();
+        assert_eq!(
+            after_first.matches(ALREADY_INSTALLED).count(),
+            1_usize,
+            "the first call must log: {after_first}"
+        );
+        with_default(&dispatch, || {
+            install_pii(&keyring, &config);
+        });
+        let after_second = writer.text();
+        assert_eq!(
+            after_second.matches(ALREADY_INSTALLED).count(),
+            2_usize,
+            "the second call must log exactly once more: {after_second}"
+        );
+        Ok(())
+    }
+}
