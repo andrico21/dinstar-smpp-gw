@@ -609,8 +609,20 @@ fn validate_api_base_url(url: &str) -> Result<(), TelegramError> {
         return Ok(());
     }
     if let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split(['/', ':']).next().unwrap_or_default();
-        if matches!(authority, "127.0.0.1" | "::1" | "localhost") {
+        let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+        // An IPv6 literal is bracketed (`[::1]:8080`); a bare `::1` has no port.
+        let host = match authority.chars().next() {
+            Some('[') => authority
+                .strip_prefix('[')
+                .unwrap_or_default()
+                .split(']')
+                .next()
+                .unwrap_or_default(),
+            Some(':') => authority,
+            _ => authority.split(':').next().unwrap_or_default(),
+        };
+        // `localhost:x@other.example` is a request to `other.example`.
+        if !authority.contains('@') && matches!(host, "127.0.0.1" | "::1" | "localhost") {
             return Ok(());
         }
     }

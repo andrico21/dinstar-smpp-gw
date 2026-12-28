@@ -3095,6 +3095,26 @@ fn api_base_url_is_https_classifies() {
         !api_base_url_is_https("http://api.telegram.org"),
         "non-loopback http must fail"
     );
+    assert!(
+        api_base_url_is_https("http://localhost/base"),
+        "a loopback address with a path must pass"
+    );
+    for url in [
+        "http://localhost:x@other.example",
+        "http://127.0.0.1@other.example",
+        "http://other.example/@localhost",
+        "http://other.example?localhost",
+    ] {
+        assert!(!api_base_url_is_https(url), "{url} is not loopback");
+    }
+    assert!(
+        api_base_url_is_https("http://[::1]:8080/bot123:ABC"),
+        "a bracketed IPv6 loopback with a path and port must pass"
+    );
+    assert!(
+        api_base_url_is_https("http://::1/bot"),
+        "a bare IPv6 loopback must pass"
+    );
 }
 
 /// `listen_port` parses the port.

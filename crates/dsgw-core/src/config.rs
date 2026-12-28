@@ -2257,14 +2257,26 @@ pub fn api_base_url_is_https(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(HTTP_SCHEME) else {
         return false;
     };
-    let Some(authority) = rest.strip_prefix("://") else {
+    let Some(address) = rest.strip_prefix("://") else {
         return false;
     };
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(host, _)| host)
-        .trim_start_matches('/');
-    LOOPBACK_HOSTS.contains(&host)
+    let authority = address
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // An IPv6 literal is bracketed (`[::1]:8080`); a bare `::1` has no port.
+    let host = match authority.chars().next() {
+        Some('[') => authority
+            .strip_prefix('[')
+            .unwrap_or_default()
+            .split(']')
+            .next()
+            .unwrap_or_default(),
+        Some(':') => authority,
+        _ => authority.split(':').next().unwrap_or_default(),
+    };
+    // `localhost:x@other.example` is a request to `other.example`.
+    !authority.contains('@') && LOOPBACK_HOSTS.contains(&host)
 }
 
 /// Parses the port of a `host:port` listen address.

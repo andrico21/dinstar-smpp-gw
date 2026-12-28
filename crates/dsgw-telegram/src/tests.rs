@@ -1689,3 +1689,25 @@ async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
     server.abort();
     Ok(())
 }
+
+/// Only a real loopback host may use `http` (§R12).
+///
+/// # Errors
+///
+/// Propagates the TLS-config errors.
+#[tokio::test]
+async fn http_needs_a_real_loopback_host() -> Result<(), Box<dyn Error>> {
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let _client = build_client("http://127.0.0.1:8080/base", None, &system_clock, None).await?;
+    for url in [
+        "http://localhost:x@other.example",
+        "http://127.0.0.1@other.example",
+        "http://other.example/@localhost",
+    ] {
+        let result = build_client(url, None, &system_clock, None).await;
+        assert!(result.is_err(), "{url} is not loopback");
+    }
+    let _bracketed = build_client("http://[::1]:8080/base", None, &system_clock, None).await?;
+    let _bare = build_client("http://::1/base", None, &system_clock, None).await?;
+    Ok(())
+}
