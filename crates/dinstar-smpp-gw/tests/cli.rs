@@ -32,17 +32,18 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     net::TcpListener,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{PoisonError, mpsc},
+    sync::{MutexGuard, PoisonError, mpsc},
     thread,
     time::Instant,
 };
 
-use dinstar_smpp_gw::{TestEnv, cli_main};
+use dinstar_smpp_gw::{Env, Harden, HardenDrop, HardenError, HardenLandlock, TestEnv, cli_main};
+use dsgw_harden::{LandlockMode, LandlockPlan};
 use tempfile::TempDir;
 
 /// A `/proc/self/status` fixture for a bare-host user (UID 1000, full
@@ -164,6 +165,158 @@ fn run_cli_capture_env(
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     (code, out, err, calls, rules)
+}
+
+/// An environment whose Landlock step removes `config`: the config file is
+/// gone after the step, so any read of it fails while the ruleset that names
+/// it (read-only) is still recorded.
+///
+/// With `seal_fails`, the config is removed before the step instead, so the
+/// step's own removal fails and the error must name the config file.
+struct SealedEnv {
+    /// The recording environment that does everything else.
+    inner: TestEnv,
+    /// The config file that is gone after the Landlock step.
+    config: PathBuf,
+    /// When true, the config is removed before the Landlock step, so the
+    /// step's own removal of it fails.
+    seal_fails: bool,
+}
+
+impl Env for SealedEnv {
+    fn read_status(&self) -> io::Result<String> {
+        self.inner.read_status()
+    }
+
+    fn stdout(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.inner.stdout()
+    }
+
+    fn stderr(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.inner.stderr()
+    }
+
+    fn harden(&self) -> &dyn Harden {
+        self
+    }
+}
+
+impl Harden for SealedEnv {
+    fn refuse_privileged_identity(&self, status: &str) -> Result<(), HardenError> {
+        self.inner.harden.refuse_privileged_identity(status)
+    }
+
+    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+        self.inner.harden.check_gid(status, allow_gid_zero)
+    }
+
+    fn drop_privileges(&self) -> Result<HardenDrop, HardenError> {
+        self.inner.harden.drop_privileges()
+    }
+
+    fn verify(&self, bounding_cleared: bool) -> Result<(), HardenError> {
+        self.inner.harden.verify(bounding_cleared)?;
+        if self.seal_fails {
+            // The config is gone before the Landlock step, so the step's
+            // own removal of it fails.
+            let _removed = fs::remove_file(&self.config);
+        }
+        Ok(())
+    }
+
+    fn apply_landlock(
+        &self,
+        plan: &LandlockPlan,
+        mode: LandlockMode,
+    ) -> Result<HardenLandlock, HardenError> {
+        fs::remove_file(&self.config).map_err(|source| HardenError::RemoveFailed {
+            path: self.config.clone(),
+            source,
+        })?;
+        self.inner.harden.apply_landlock(plan, mode)
+    }
+}
+
+/// `check-config` reads nothing after the Landlock step, and its ruleset
+/// names the config file.
+#[test]
+fn check_config_reads_nothing_after_landlock() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let config_text = config.display().to_string();
+    let env = SealedEnv {
+        inner: TestEnv::new(BARE_HOST),
+        config: config.clone(),
+        seal_fails: false,
+    };
+    let code = cli_main(
+        ["dinstar-smpp-gw", "check-config", "--config", &config_text]
+            .into_iter()
+            .map(OsString::from),
+        &env,
+    );
+    let err = env.inner.stderr_bytes();
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(code, ExitCode::SUCCESS, "check-config must pass: {stderr}");
+    let out = env.inner.stdout_bytes();
+    assert!(
+        String::from_utf8_lossy(&out).starts_with("OK"),
+        "stdout must start with OK"
+    );
+    let rules = env
+        .inner
+        .harden
+        .last_plan_rules
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.path == config && !rule.read_write),
+        "the ruleset must name the config file read-only: {rules:?}"
+    );
+    Ok(())
+}
+
+/// The seal failure of [`SealedEnv`] names the config file, not
+/// `/proc/self/status`: a removed config file exits 4 and the stderr line
+/// carries the config path.
+#[test]
+fn check_config_seal_failure_names_the_config_file() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let config_text = config.display().to_string();
+    let env = SealedEnv {
+        inner: TestEnv::new(BARE_HOST),
+        config: config.clone(),
+        seal_fails: true,
+    };
+    // The config is removed before the Landlock step, so the step's own
+    // removal of it fails.
+    let code = cli_main(
+        ["dinstar-smpp-gw", "check-config", "--config", &config_text]
+            .into_iter()
+            .map(OsString::from),
+        &env,
+    );
+    assert!(!config.exists(), "the config must be gone after the run");
+    let err = env.inner.stderr_bytes();
+    let stderr = String::from_utf8_lossy(&err);
+    assert_eq!(
+        code,
+        ExitCode::from(4_u8),
+        "the seal failure must exit 4: {stderr}"
+    );
+    assert!(
+        stderr.contains(&config.display().to_string()),
+        "stderr must name the config file: {stderr}"
+    );
+    assert!(
+        !stderr.contains("/proc/self/status"),
+        "stderr must not name /proc/self/status: {stderr}"
+    );
+    Ok(())
 }
 
 /// `check-config` on the example config (temp secrets) exits 0 and prints OK.

@@ -33,7 +33,7 @@ use dsgw_harden::{
 };
 
 use crate::{
-    check_config::run_check_config,
+    check_config::{print_invalid, run_check_config},
     cli::{Command, ProbeKind, parse_args},
     config_load::{EXIT_INVALID_CONFIG, LoadError, LoadedConfig, load_config},
     env::{Env, HardenError, HardenLandlock},
@@ -375,7 +375,7 @@ fn run_check_config_subcommand(
             path: _,
             count: _,
         }) => {
-            return run_check_config_invalid(&violations, out_path, env);
+            return print_invalid(&violations, out_path, env);
         }
         Err(other) => {
             let _write = env.stderr().write_all(format!("{other}\n").as_bytes());
@@ -417,43 +417,16 @@ fn run_check_config_subcommand(
     }
 
     // Step 7: apply Landlock.
-    let plan =
-        LandlockPlan::for_check_config(config_files(loaded.valid()), out_path.map(PathBuf::from));
+    let mut files = config_files(loaded.valid());
+    files.push(config_path.to_path_buf());
+    let plan = LandlockPlan::for_check_config(files, out_path.map(PathBuf::from));
     if let Err(error) = enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
         return ExitCode::from(EXIT_PRIVILEGE);
     }
 
     // Steps 8-10: the check-config output.
-    run_check_config(config_path, out_path, env)
-}
-
-/// Prints the `INVALID` transcript for a check-config violation.
-fn run_check_config_invalid(
-    violations: &[dsgw_core::ConfigViolation],
-    out_path: Option<&Path>,
-    env: &dyn Env,
-) -> ExitCode {
-    let mut lines: Vec<String> = Vec::new();
-    lines.push("INVALID".to_owned());
-    lines.push(format!("violations: {}", violations.len()));
-    for violation in violations.iter().take(24_usize) {
-        lines.push(format!("  {violation}"));
-    }
-    if let Some(out) = out_path {
-        lines.push(format!("full report: {}", out.display()));
-    }
-    if lines.len() > 24_usize {
-        lines.truncate(24_usize);
-        lines.push("... (truncated)".to_owned());
-    }
-    let mut stdout = env.stdout();
-    for line in &lines {
-        let _w1 = stdout.write_all(line.as_bytes());
-        let _w2 = stdout.write_all(b"\n");
-    }
-    drop(stdout);
-    ExitCode::from(2_u8)
+    run_check_config(&loaded, out_path, env)
 }
 
 /// Runs the `healthcheck` subcommand through steps 2-7 (§R10.1).

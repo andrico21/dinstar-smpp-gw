@@ -49,6 +49,16 @@ pub enum HardenError {
         field: &'static str,
     },
 
+    /// A file the hardening step needed could not be removed.
+    #[error("startup rejected: {path} could not be removed: {source}")]
+    RemoveFailed {
+        /// The file that could not be removed.
+        path: PathBuf,
+        /// The underlying remove failure.
+        #[source]
+        source: io::Error,
+    },
+
     /// A `dsgw-harden` privilege failure.
     #[error(transparent)]
     Privilege(#[from] PrivilegeError),

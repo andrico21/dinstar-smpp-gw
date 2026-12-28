@@ -12,42 +12,20 @@ use std::{fs, io::Write as _, path::Path, process::ExitCode};
 
 use dsgw_core::ConfigViolation;
 
-use crate::{
-    config_load::{LoadError, load_config},
-    env::Env,
-    warnings::StartupWarning,
-};
+use crate::{config_load::LoadedConfig, env::Env, warnings::StartupWarning};
 
 /// The maximum number of stdout lines (§R12).
 const MAX_OUTPUT_LINES: usize = 24_usize;
 
-/// Runs the `check-config` subcommand.
+/// Runs the `check-config` subcommand on the valid config `loaded`.
 ///
-/// # Errors
-///
-/// Never; the exit code encodes the outcome.
+/// The config was read before Landlock (§R10.1 step 3); nothing is read
+/// here, because the ruleset is already enforced.
 pub(crate) fn run_check_config(
-    config_path: &Path,
+    loaded: &LoadedConfig,
     out_path: Option<&Path>,
     env: &dyn Env,
 ) -> ExitCode {
-    let loaded = match load_config(config_path) {
-        Ok(loaded) => loaded,
-        Err(LoadError::Violations {
-            violations,
-            path: _,
-            count: _,
-        }) => {
-            return print_invalid(&violations, out_path, env);
-        }
-        Err(other) => {
-            let _write = env
-                .stderr()
-                .write_all(format!("check-config: {other}\n").as_bytes());
-            return ExitCode::from(other.exit_code());
-        }
-    };
-
     let warnings = loaded.warnings();
     print_ok(loaded.valid(), warnings, out_path, env);
 
@@ -88,7 +66,7 @@ fn print_ok(
 }
 
 /// Prints the `INVALID` transcript (§R12, at most [`MAX_OUTPUT_LINES`] lines).
-fn print_invalid(
+pub(crate) fn print_invalid(
     violations: &[ConfigViolation],
     out_path: Option<&Path>,
     env: &dyn Env,
