@@ -1232,3 +1232,377 @@ async fn reply_queued_only_wakes_the_sender() -> Result<(), Box<dyn Error>> {
     drop(timeout(TEST_TIMEOUT, outbox).await);
     Ok(())
 }
+
+/// A `StorePort` wrapper that counts `ListTgOutbox` calls.
+struct ListCountingStore {
+    /// The inner store.
+    inner: Arc<dyn StorePort>,
+    /// The number of `ListTgOutbox` calls answered so far.
+    lists: Arc<AtomicUsize>,
+}
+
+impl ListCountingStore {
+    /// Wraps `inner` and the shared counter.
+    fn new(inner: Arc<dyn StorePort>, lists: Arc<AtomicUsize>) -> Self {
+        Self { inner, lists }
+    }
+}
+
+impl std::fmt::Debug for ListCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListCountingStore")
+    }
+}
+
+impl StorePort for ListCountingStore {
+    fn send(
+        &self,
+        command: StoreCommand,
+    ) -> Pin<Box<dyn Future<Output = Result<CommandResult, StoreError>> + Send + '_>> {
+        let inner = &self.inner;
+        if matches!(command, StoreCommand::ListTgOutbox) {
+            let _counted = self.lists.fetch_add(1, Ordering::SeqCst);
+        }
+        Box::pin(async move { inner.send(command).await })
+    }
+
+    fn due_inbound(
+        &self,
+        now: Timestamp,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Vec<(Uuid, dsgw_store::InboundRecord)>, StoreError>>
+                + Send
+                + '_,
+        >,
+    > {
+        let inner = &self.inner;
+        Box::pin(async move { inner.due_inbound(now).await })
+    }
+}
+
+/// Pins that `reply_queued` wakes the sender: a row queued after the
+/// sender's first (empty) round is sent within 3 s, before the 5 s round
+/// interval could explain it.
+#[tokio::test]
+async fn reply_queued_wakes_the_sender_within_three_seconds() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let lists = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(ListCountingStore::new(
+        fixture.inner_port(),
+        Arc::clone(&lists),
+    ));
+    let port: Arc<dyn StorePort> = store;
+    let (messenger, sender) = fixture.messenger_on(port);
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Wait until the sender's first round has listed (an empty outbox):
+    // the row queued below can then only be sent by a wake.
+    let list_deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        if lists.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < list_deadline,
+            "the sender must list the outbox"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox {
+            record: TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: CHAT,
+                thread: None,
+                text: "wake row".to_owned(),
+                reply_to: None,
+                keyboard: None,
+            },
+        })
+        .await?;
+
+    messenger.reply_queued(CHAT, 42, SmsText::new("wake row"), None);
+
+    // The row must be sent within 3 s: the next scheduled round is 5 s
+    // away, so only the wake can explain it.
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(3))
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let requests = fixture.api.requests();
+        if requests.iter().any(|request| {
+            request.method == "sendMessage" && request.body["text"].as_str() == Some("wake row")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reply_queued must wake the sender within 3 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that a failing reaction is retried exactly 3 times
+/// (`REACTION_TRIES`) and then only warns: exactly 3
+/// `setMessageReaction` calls and no `sendMessage`.
+#[tokio::test]
+async fn reaction_fails_after_three_tries() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    fixture.api.script_sequence(
+        "setMessageReaction",
+        vec![
+            ScriptedResponse::ServerError {
+                description: "Internal Server Error".to_owned(),
+            },
+            ScriptedResponse::ServerError {
+                description: "Internal Server Error".to_owned(),
+            },
+            ScriptedResponse::ServerError {
+                description: "Internal Server Error".to_owned(),
+            },
+            ScriptedResponse::ServerError {
+                description: "Internal Server Error".to_owned(),
+            },
+            ScriptedResponse::ServerError {
+                description: "Internal Server Error".to_owned(),
+            },
+        ],
+    );
+
+    messenger.react(CHAT, 42, Reaction::ThumbsUp);
+    fixture.wait_method_after(2, "setMessageReaction").await;
+
+    let requests = fixture.api.requests();
+    let reactions = requests
+        .iter()
+        .filter(|request| request.method == "setMessageReaction")
+        .count();
+    assert_eq!(reactions, 3, "must try the reaction exactly 3 times");
+    let sends = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .count();
+    assert_eq!(sends, 0, "a failed reaction must not send a message");
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that the retry without `reply_to` happens only for a
+/// `BadRequest`: a row with `reply_to` answered 500 is sent once per
+/// round, so the second recorded send still carries `reply_parameters`.
+#[tokio::test]
+async fn server_error_does_not_retry_without_reply_to() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    fixture.api.script_response(
+        "sendMessage",
+        ScriptedResponse::ServerError {
+            description: "Internal Server Error".to_owned(),
+        },
+    );
+
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox {
+            record: TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: CHAT,
+                thread: None,
+                text: "retry row".to_owned(),
+                reply_to: Some(42),
+                keyboard: None,
+            },
+        })
+        .await?;
+    messenger.outbox_wake();
+
+    // Two rounds, one send each: the row is never retried without
+    // `reply_to`.
+    fixture.wait_method_after(0, "sendMessage").await;
+    messenger.outbox_wake();
+    fixture.wait_method_after(1, "sendMessage").await;
+
+    let requests = fixture.api.requests();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .collect();
+    assert_eq!(sends.len(), 2, "one send per round");
+    assert!(
+        sends[1].body["reply_parameters"]["message_id"].is_i64(),
+        "the second round must still send with reply_parameters"
+    );
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that a second `BadRequest` acks the row: after the retry without
+/// `reply_to` also fails with 400, the row leaves `tg_outbox` and no
+/// third send follows.
+#[tokio::test]
+async fn second_bad_request_acks_the_row() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    fixture.api.script_sequence(
+        "sendMessage",
+        vec![
+            ScriptedResponse::BadRequest {
+                description: "Bad Request: message to reply not found".to_owned(),
+            },
+            ScriptedResponse::BadRequest {
+                description: "Bad Request: message to reply not found".to_owned(),
+            },
+        ],
+    );
+
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox {
+            record: TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: CHAT,
+                thread: None,
+                text: "double bad".to_owned(),
+                reply_to: Some(42),
+                keyboard: None,
+            },
+        })
+        .await?;
+    messenger.outbox_wake();
+
+    fixture.wait_method_after(0, "sendMessage").await;
+    fixture.wait_method_after(1, "sendMessage").await;
+
+    // The row must leave the outbox; with a `&&` the row would wait and
+    // a third send would follow.
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let rows = fixture.tg_outbox_rows().await;
+        if rows.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the row must be acked, rows: {}",
+            rows.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let requests = fixture.api.requests();
+    let sends = requests
+        .iter()
+        .filter(|request| request.method == "sendMessage")
+        .count();
+    assert_eq!(sends, 2, "exactly the send and its retry");
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
+
+/// Pins that a permanent error acks the row even without `reply_to`: a
+/// `Forbidden` send leaves no row in `tg_outbox`.
+#[tokio::test]
+async fn permanent_error_acks_the_row_without_reply_to() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+    let outbox = run_outbox(sender, cancel.clone());
+
+    // Every round answers 403: the row can only leave the outbox through
+    // the permanent-error branch.
+    fixture.api.script_sequence(
+        "sendMessage",
+        vec![
+            ScriptedResponse::Forbidden {
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+            },
+            ScriptedResponse::Forbidden {
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+            },
+            ScriptedResponse::Forbidden {
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+            },
+            ScriptedResponse::Forbidden {
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+            },
+            ScriptedResponse::Forbidden {
+                description: "Forbidden: bot was blocked by the user".to_owned(),
+            },
+        ],
+    );
+
+    let _queue = fixture
+        .fixture
+        .handle
+        .send(StoreCommand::QueueTgOutbox {
+            record: TgOutboxRecord {
+                schema: SCHEMA_VERSION,
+                id: Uuid::now_v7(),
+                chat: CHAT,
+                thread: None,
+                text: "forbidden row".to_owned(),
+                reply_to: None,
+                keyboard: None,
+            },
+        })
+        .await?;
+    messenger.outbox_wake();
+
+    fixture.wait_method_after(0, "sendMessage").await;
+
+    // The row must leave the outbox; with a `&&` it would wait for the
+    // next round forever (every round answers 403).
+    let deadline = Instant::now()
+        .checked_add(TEST_TIMEOUT)
+        .unwrap_or_else(|| unreachable!());
+    loop {
+        let rows = fixture.tg_outbox_rows().await;
+        if rows.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the row must be acked, rows: {}",
+            rows.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
+}
