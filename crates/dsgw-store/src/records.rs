@@ -381,10 +381,12 @@ pub struct MsgIdEntry {
 redact_debug!(MsgIdEntry);
 
 /// The rate counter value (§R8.6).
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RateCounter {
     /// The record schema version.
     pub schema: u16,
+    /// The name of the `RateScope`: the key is made of it and `day`.
+    pub scope: String,
     /// The UTC day the count belongs to: the number of days since
     /// 1970-01-01 UTC.
     pub day: i64,

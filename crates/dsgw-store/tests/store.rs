@@ -71,11 +71,11 @@ use dsgw_store::{
     DOMAIN_TGTOPIC, DeliverOutcome, DeliverRequest, Envelope, HistoryDirection, HistoryPolicy,
     HistoryRecord, INBOUND_OPEN_TABLE, INBOUND_TABLE, InboundRecord, InboundState, IngestAction,
     IngestOutcome, KeyRing, META_TABLE, NewOutboundRequest, OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE,
-    OutboundRecord, OutboundState, PENDING_DLR_TABLE, REASSEMBLY_TABLE, RateCheckOutcome,
-    RateScope, ReceiptRecord, ReceiptState, RetryCasRequest, SCHEMA_VERSION, SMPP_MSGID_TABLE,
-    StatusReply, Store, StoreError, StoreHandle, SweepPolicy, SweepReport, TG_MSG_MAP_TABLE,
-    TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord, TransitionOutcome,
-    open_envelope_for_test,
+    OutboundRecord, OutboundState, PENDING_DLR_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
+    RateCheckOutcome, RateCounter, RateScope, ReceiptRecord, ReceiptState, RetryCasRequest,
+    SCHEMA_VERSION, SMPP_MSGID_TABLE, StatusReply, Store, StoreError, StoreHandle, SweepPolicy,
+    SweepReport, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE, TgMapEntry, TgOutboxRecord,
+    TransitionOutcome, open_envelope_for_test,
 };
 
 /// The history table definition (the facade does not export it).
@@ -679,6 +679,58 @@ async fn rate_counter_is_per_day() -> Result<(), Box<dyn Error>> {
         ),
         "next day must be allowed: {fourth:?}"
     );
+    Ok(())
+}
+
+/// Pins that a counter row names its scope: after one `CheckAndIncrement`
+/// the opened `rate_counters` row carries the scope name, the day and
+/// count 1 (§R8.6).
+#[tokio::test]
+async fn counter_row_names_its_scope() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let scope = RateScope {
+        name: "u:7".to_owned(),
+        day: 20_000_i64,
+    };
+    let first = handle
+        .send(StoreCommand::CheckAndIncrement {
+            scopes: vec![scope.clone()],
+            limits: vec![2_u32],
+        })
+        .await?;
+    assert!(
+        matches!(
+            first,
+            CommandResult::CheckAndIncrement(RateCheckOutcome::Allowed)
+        ),
+        "the first call must be allowed: {first:?}"
+    );
+    let db = Arc::clone(handle.db());
+    let keyring = Arc::clone(handle.keyring());
+    let counter = tokio::task::spawn_blocking(move || {
+        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let txn = guard.begin_read()?;
+        let counters = txn.open_table(RATE_COUNTERS_TABLE)?;
+        let mut key = scope.name.as_bytes().to_vec();
+        key.push(0_u8);
+        key.extend_from_slice(&scope.day.to_le_bytes());
+        let blind = keyring.blind(b"rate", &key);
+        let value = counters
+            .get(blind.as_slice())?
+            .ok_or(StoreError::Envelope {
+                reason: "the counter row must exist".to_owned(),
+            })?;
+        let plaintext =
+            open_envelope_for_test(&keyring, "rate_counters", blind.as_slice(), value.value())?;
+        Ok::<_, StoreError>(postcard::from_bytes::<RateCounter>(&plaintext)?)
+    })
+    .await
+    .map_err(|error| StoreError::Writer(error.to_string()))??;
+    assert_eq!(counter.schema, SCHEMA_VERSION);
+    assert_eq!(counter.scope, "u:7");
+    assert_eq!(counter.day, 20_000_i64);
+    assert_eq!(counter.count, 1_u32);
     Ok(())
 }
 

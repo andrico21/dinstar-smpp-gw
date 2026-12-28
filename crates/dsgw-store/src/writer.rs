@@ -103,10 +103,7 @@ impl StoreWriter {
     ) -> Result<CommandResult, StoreError> {
         match command {
             Command::LookupConversation { line, remote } => {
-                let mut key = line.as_bytes().to_vec();
-                key.push(0_u8);
-                key.extend_from_slice(remote.as_bytes());
-                self.lookup_conversation(txn, &key)
+                self.lookup_conversation(txn, &conversation_key(&line, &remote))
             }
             Command::IngestUpdate {
                 offset,
@@ -293,10 +290,8 @@ impl StoreWriter {
         }
         drop(outbound_by_tg);
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
-        let mut key = request.record.line.as_bytes().to_vec();
-        key.push(0_u8);
-        key.extend_from_slice(request.record.destination.as_bytes());
-        let conv_blind = self.keyring.blind(DOMAIN_CONV, &key);
+        let conv_key = conversation_key(&request.record.line, &request.record.destination);
+        let conv_blind = self.keyring.blind(DOMAIN_CONV, &conv_key);
         let conversation = read_blind_record::<ConversationRecord>(
             self,
             &conversations,
@@ -507,14 +502,7 @@ impl StoreWriter {
     /// The blind-index key of a message id (§R8.6): whitespace and NUL
     /// characters trimmed, lowercased; `None` when nothing is left.
     fn msgid_key(&self, message_id: &str) -> Option<[u8; BLIND_LEN]> {
-        let trimmed = message_id.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
-        if trimmed.is_empty() {
-            return None;
-        }
-        Some(
-            self.keyring
-                .blind(DOMAIN_SMPP_MSGID, trimmed.to_lowercase().as_bytes()),
-        )
+        msgid_blind(&self.keyring, message_id)
     }
 
     /// Records a receipt into pending_dlr (§R4.12, §R8.6): the key is the
@@ -1170,9 +1158,7 @@ impl StoreWriter {
         owner: i64,
     ) -> Result<CommandResult, StoreError> {
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
-        let mut key = line.as_bytes().to_vec();
-        key.push(0_u8);
-        key.extend_from_slice(remote.as_bytes());
+        let key = conversation_key(line, remote);
         let blind = self.keyring.blind(DOMAIN_CONV, &key);
         if let Some(existing) =
             read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?
@@ -1614,9 +1600,7 @@ impl StoreWriter {
         topic_id: Option<i32>,
     ) -> Result<CommandResult, StoreError> {
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
-        let mut key = line.as_bytes().to_vec();
-        key.push(0_u8);
-        key.extend_from_slice(remote.as_bytes());
+        let key = conversation_key(line, remote);
         let blind = self.keyring.blind(DOMAIN_CONV, &key);
         let Some(existing) =
             read_blind_record::<ConversationRecord>(self, &conversations, "conversations", &blind)?
@@ -1691,6 +1675,7 @@ impl StoreWriter {
             };
             let counter = RateCounter {
                 schema: SCHEMA_VERSION,
+                scope: scope.name.clone(),
                 day: scope.day,
                 count: value,
             };
@@ -2276,7 +2261,7 @@ pub(crate) fn topic_key_bytes(chat: i64, topic_id: i32) -> Vec<u8> {
 
 /// Builds the canonical reassembly-part key bytes (§R5.5): the group key plus
 /// the segment, so every part of one group is its own row.
-fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
+pub(crate) fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(part.line.as_bytes());
     bytes.push(0_u8);
@@ -2290,12 +2275,32 @@ fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
 
 /// Builds the canonical rate-counter key bytes (§R8.6): the scope name,
 /// one `0x00` octet and the UTC day as little-endian `i64`.
-fn rate_key_bytes(scope: &RateScope) -> Vec<u8> {
+pub(crate) fn rate_key_bytes(scope: &RateScope) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(scope.name.as_bytes());
     bytes.push(0_u8);
     bytes.extend_from_slice(&scope.day.to_le_bytes());
     bytes
+}
+
+/// Builds the canonical conversation key bytes (§R6.1): the line, one
+/// `0x00` octet and the remote address.
+pub(crate) fn conversation_key(line: &str, remote: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(0_u8);
+    bytes.extend_from_slice(remote.as_bytes());
+    bytes
+}
+
+/// The blind-index key of a message id (§R8.6): whitespace and NUL
+/// characters trimmed, lowercased; `None` when nothing is left.
+pub(crate) fn msgid_blind(keyring: &KeyRing, message_id: &str) -> Option<[u8; BLIND_LEN]> {
+    let trimmed = message_id.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(keyring.blind(DOMAIN_SMPP_MSGID, trimmed.to_lowercase().as_bytes()))
 }
 
 /// Builds the canonical dedup key bytes (§R4.14).
