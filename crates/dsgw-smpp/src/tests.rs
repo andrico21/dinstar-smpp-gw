@@ -1237,6 +1237,54 @@ async fn scenario_2_bind_ok_negotiates_version() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the device case of decision 0001 (todo 36): the fake answers the
+/// bind 0x50 with status 0, `system_id` "DWG" and no TLV; the session is
+/// `Bound` with `tlvs_allowed = false` (no `sc_interface_version` means
+/// the peer is v3.4 and sends no TLVs).
+#[tokio::test(start_paused = true)]
+async fn device_bind_without_the_version_tlv_means_no_tlvs() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"DWG"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle
+        .events()
+        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    assert!(!tlvs_allowed, "the negotiated tlvs_allowed is false");
+    drop(handle);
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    Ok(())
+}
+
 /// Pins that a `submit_sm` carrying a TLV on a connection whose bind did
 /// not negotiate TLVs is refused with `ESME_RINVTLVSTREAM` (0xC0) without
 /// closing the connection, and that the next submit on the same connection

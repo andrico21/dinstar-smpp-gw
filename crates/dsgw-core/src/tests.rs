@@ -2713,6 +2713,74 @@ fn example_config_validates() {
 }
 
 // ---------------------------------------------------------------------------
+// §R12: the example config carries the values of decision 0001.
+// ---------------------------------------------------------------------------
+
+/// Pins the example config to the "Resulting config values" table of
+/// decision 0001 (todo 36): every key of that table carries the exact
+/// value, so a changed default fails this test.
+#[test]
+fn example_config_has_the_values_of_decision_0001() {
+    let document = std::fs::read_to_string(EXAMPLE_CONFIG).unwrap_or_else(|_| unreachable!());
+    let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
+    let password = secret_file(temp.path(), "smpp_password", "pw\n");
+    let bot_token = secret_file(temp.path(), "bot_token", "token\n");
+    let storage_keys = secret_file(
+        temp.path(),
+        "storage_keys",
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+    );
+    let substituted = document
+        .replace(
+            "/run/secrets/dsgw_smpp_password",
+            &password.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_telegram_bot_token",
+            &bot_token.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_storage_keys",
+            &storage_keys.display().to_string(),
+        )
+        .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
+    let config = parse_config(&substituted);
+    assert_eq!(
+        config.gateway.interface_version,
+        crate::config::InterfaceVersion::Auto,
+        "interface_version"
+    );
+    assert_eq!(config.gateway.bind, BindMode::Transceiver, "bind");
+    assert_eq!(
+        config.gateway.inbound_line_resolution,
+        InboundLineResolution::OnlyLine,
+        "inbound_line_resolution"
+    );
+    assert_eq!(config.gateway.inbound_line_tlv, None, "inbound_line_tlv");
+    assert_eq!(
+        config.gateway.dc0_alphabet,
+        Dc0Alphabet::Gsm7Unpacked,
+        "dc0_alphabet"
+    );
+    assert!(!config.gateway.outbound_gsm7, "outbound_gsm7");
+    assert_eq!(
+        config.gateway.long_message,
+        crate::config::LongMessageMode::Udh8,
+        "long_message"
+    );
+    assert_eq!(config.gateway.dest_ton, 0_u8, "dest_ton");
+    assert_eq!(config.gateway.dest_npi, 1_u8, "dest_npi");
+    assert!(!config.gateway.dest_plus, "dest_plus");
+    let first_line = config
+        .lines
+        .first()
+        .unwrap_or_else(|| unreachable!("the first line"));
+    assert_eq!(first_line.routing_prefix.as_str(), "", "routing_prefix");
+}
+
+// ---------------------------------------------------------------------------
 // QA failure scenario: a forbidden `[gateway]` key.
 // ---------------------------------------------------------------------------
 

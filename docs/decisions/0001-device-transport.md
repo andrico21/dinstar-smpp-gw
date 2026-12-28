@@ -102,3 +102,11 @@ fixtures come from `0001-probe-report.json` structural data.
 ## Approval
 
 Approved by owner on 2026-12-24.
+
+## Todo 36
+
+SMPP defaults unchanged: every value of the table above was already the
+default. Golden PDUs: `crates/dsgw-smpp-codec/tests/fixtures/dinstar-*.hex`.
+The probe saw no inbound PDU (`inbound[]` is empty), so there are no
+inbound fixtures from the device; a second probe run (open item above)
+would provide them.

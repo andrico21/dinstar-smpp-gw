@@ -38,7 +38,7 @@ port = 2775
 system_id = "dsgw"
 password_file = "/run/secrets/dsgw_smpp_password"
 system_type = ""
-interface_version = "auto"          # auto | 3.4 | 5.0
+interface_version = "auto"          # auto | 3.4 | 5.0; from probe report: bind[0].interface_version_sent
 bind = "transceiver"
 window = 1
 bind_timeout = "15s"
@@ -57,7 +57,7 @@ source_ton = 0
 source_npi = 0
 dc0_alphabet = "gsm7-unpacked"      # gsm7-unpacked | gsm7-packed | latin1
 outbound_gsm7 = false
-long_message = "udh8"               # udh8 | udh16 | sar | payload
+long_message = "udh8"               # udh8 | udh16 | sar | payload; from probe report: sends[2].status
 registered_delivery = true
 inbound_line_resolution = "only-line"  # only-line | destination-addr | tlv  (set by decision 0001)
 # inbound_line_tlv = 0x1401          # when inbound_line_resolution = "tlv"

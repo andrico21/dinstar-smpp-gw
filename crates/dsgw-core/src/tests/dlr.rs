@@ -1311,3 +1311,49 @@ async fn dlr_failed_apply_does_not_block_the_others() {
     cancel.cancel();
     drop(processor);
 }
+
+/// Pins that a message id stored as a UUID and a receipt carrying the same
+/// id in UPPER case with one trailing NUL still find the row (todo 36,
+/// decision 0001): the row becomes Delivered.
+#[tokio::test]
+async fn receipt_with_a_uuid_id_finds_its_sms() {
+    let harness = DlrFixture::new();
+    let id = harness.insert(outbound_row("hello")).await;
+    transition(
+        &harness.fixture,
+        id,
+        vec![OutboundState::Pending],
+        OutboundState::Submitting,
+    )
+    .await;
+    record_message_id(
+        &harness.fixture,
+        id,
+        1,
+        "01234567-89ab-cdef-0123-456789abcdef",
+    )
+    .await;
+    transition(
+        &harness.fixture,
+        id,
+        vec![OutboundState::Submitting],
+        OutboundState::Submitted,
+    )
+    .await;
+    harness
+        .record_receipt(
+            "01234567-89AB-CDEF-0123-456789ABCDEF\u{00}",
+            ReceiptState::Delivered,
+            None,
+        )
+        .await;
+    let counting = Arc::new(ListCounter::new(harness.port()));
+    let shared: Arc<ListCounter> = Arc::clone(&counting);
+    let port: Arc<dyn StorePort> = shared;
+    let cancel = CancellationToken::new();
+    let processor = harness.processor_on(port, cancel.clone());
+    counting.full_pass(&harness.dlr_wake()).await;
+    harness.wait_state(id, OutboundState::Delivered).await;
+    cancel.cancel();
+    drop(processor);
+}
