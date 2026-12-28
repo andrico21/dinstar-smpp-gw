@@ -226,7 +226,7 @@ mod tests {
 
     use core::error::Error;
 
-    use super::{TELEGRAM_MAX_UNITS, sanitize_for_telegram, split_for_telegram};
+    use super::{TELEGRAM_MAX_UNITS, count_chunks, sanitize_for_telegram, split_for_telegram};
 
     /// Pins that CRLF/CR become LF and C0 controls except LF and TAB are
     /// removed (§R5.7).
@@ -452,6 +452,21 @@ mod tests {
             format!("(cont. 3/2) {}", "a".repeat(25)),
             "third chunk must be the prefix plus 25 units"
         );
+    }
+
+    /// Pins that `count_chunks` carries the overflow of a grapheme wider
+    /// than the budget into the running units: a 6-unit grapheme followed
+    /// by two `aaa` graphemes at budget 4 counts 3 chunks (the carry
+    /// pushes the first `aaa` over the budget and the second `aaa` fits
+    /// the fresh chunk), not 2.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the wide-grapheme overflow carry changes.
+    #[test]
+    fn count_chunks_carries_wide_grapheme_overflow() {
+        let graphemes = ["e\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}", "aaa", "aaa"];
+        assert_eq!(count_chunks(&graphemes, 4), 3, "overflow must carry");
     }
 
     /// Pins that a wide grapheme's overflow carries into the continuation
