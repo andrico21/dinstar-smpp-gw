@@ -9805,6 +9805,12 @@ async fn pipeline_esm_class_receipts() {
         })
         .count();
     assert_eq!(delivers, 0, "an SME ack is never delivered");
+    let ack_quarantine = fixture.quarantine_rows().await;
+    assert_eq!(
+        ack_quarantine.len(),
+        0,
+        "an SME ack is never quarantined: {ack_quarantine:?}"
+    );
     // esm_class 0x20: an EnRoute receipt. The `message_state` TLV (state 0,
     // EnRoute) is the authoritative state source (§R4.12); the
     // `receipted_message_id` TLV is the correlation id (§R8.6).
@@ -9873,6 +9879,63 @@ async fn pipeline_esm_class_receipts() {
     assert!(
         receipt_wake.is_ok(),
         "a stored receipt wakes the DLR processor"
+    );
+    // esm_class 0x10: the second SME ack type, acked and never delivered.
+    let (ack10_tx, mut ack10_rx) = mpsc::channel(4);
+    let ack10_command = deliver_command(
+        3_u32,
+        b"56982337484",
+        b"00000000000",
+        0x10_u8,
+        0_u8,
+        &gsm7("ack"),
+        Vec::new(),
+    );
+    let Pdu::DeliverSm(ack10_pdu) = ack10_command.pdu else {
+        unreachable!("the command is a deliver_sm")
+    };
+    let ack10_event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu: ack10_pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(ack10_tx),
+    };
+    events_tx
+        .send(ack10_event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let ack10_status = tokio::time::timeout(PIPELINE_TIMEOUT, ack10_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(
+        ack10_status.raw(),
+        0x0000_0000_u32,
+        "the 0x10 SME ack is acked OK"
+    );
+    let ack10_wake =
+        tokio::time::timeout(Duration::from_millis(50), fixture.dlr_wake.notified()).await;
+    assert!(ack10_wake.is_err(), "a 0x10 SME ack wakes nobody");
+    let ack10_calls = fixture.messenger.calls();
+    let ack10_delivers = ack10_calls
+        .iter()
+        .filter(|call| {
+            matches!(
+                call,
+                MessengerCall::Deliver {
+                    destination: _,
+                    render: _
+                }
+            )
+        })
+        .count();
+    assert_eq!(ack10_delivers, 0, "a 0x10 SME ack is never delivered");
+    let ack10_quarantine = fixture.quarantine_rows().await;
+    assert_eq!(
+        ack10_quarantine.len(),
+        0,
+        "a 0x10 SME ack is never quarantined: {ack10_quarantine:?}"
     );
     cancel.cancel();
     drop(pipeline);
@@ -9976,6 +10039,123 @@ async fn pipeline_receipt_without_id_is_dropped() -> Result<(), Box<dyn core::er
         status.raw(),
         0x0000_0000_u32,
         "the receipt without an id is acknowledged OK"
+    );
+    let receipts = fixture.pending_receipts().await;
+    assert_eq!(receipts.len(), 0, "no pending receipt is stored");
+    let rows = fixture.inbound_rows().await;
+    assert_eq!(rows.len(), 0, "no inbound row is stored");
+    let quarantined = fixture.quarantine_rows().await;
+    assert_eq!(quarantined.len(), 0, "no quarantine row is stored");
+    let wake = tokio::time::timeout(Duration::from_millis(50), fixture.dlr_wake.notified()).await;
+    assert!(wake.is_err(), "a dropped receipt wakes nobody");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// A receipt whose correlation id is only whitespace (the `TLV value is
+/// empty after the trim`) is dropped like a missing id: no pending receipt,
+/// no inbound row, no quarantine row, no wake.
+#[tokio::test]
+async fn pipeline_receipt_whitespace_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        &gsm7("stat:DELIVRD err:000"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ReceiptedMessageId),
+            Bytes::from_static(b"   "),
+        )],
+    );
+    let Pdu::DeliverSm(pdu) = command.pdu else {
+        unreachable!("the command is a deliver_sm")
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(
+        status.raw(),
+        0x0000_0000_u32,
+        "the whitespace-id receipt is acknowledged OK"
+    );
+    let receipts = fixture.pending_receipts().await;
+    assert_eq!(receipts.len(), 0, "no pending receipt is stored");
+    let rows = fixture.inbound_rows().await;
+    assert_eq!(rows.len(), 0, "no inbound row is stored");
+    let quarantined = fixture.quarantine_rows().await;
+    assert_eq!(quarantined.len(), 0, "no quarantine row is stored");
+    let wake = tokio::time::timeout(Duration::from_millis(50), fixture.dlr_wake.notified()).await;
+    assert!(wake.is_err(), "a dropped receipt wakes nobody");
+    cancel.cancel();
+    drop(pipeline);
+    Ok(())
+}
+
+/// A receipt whose correlation id is only a NUL byte (the second operand
+/// of the trim predicate, `ch == '\0'`, while `ch.is_whitespace()` is
+/// false) is dropped like a missing id: no pending receipt, no inbound
+/// row, no quarantine row, no wake.
+#[tokio::test]
+async fn pipeline_receipt_nul_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
+    let fixture = PipelineFixture::new();
+    let (events_tx, events_rx) = mpsc::channel(16);
+    let cancel = CancellationToken::new();
+    let (status_tx, mut status_rx) = mpsc::channel(4);
+    let command = deliver_command(
+        1_u32,
+        b"56982337484",
+        b"00000000000",
+        0x04_u8,
+        0_u8,
+        &gsm7("stat:DELIVRD err:000"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ReceiptedMessageId),
+            Bytes::from_static(b"\0"),
+        )],
+    );
+    let Pdu::DeliverSm(pdu) = command.pdu else {
+        unreachable!("the command is a deliver_sm")
+    };
+    let event = TransportEvent::Deliver {
+        raw: Box::new(RawDeliver {
+            pdu,
+            line: line_id(),
+        }),
+        ack: AckHandle::new(status_tx),
+    };
+    let pipeline = fixture.pipeline(events_rx, cancel.clone());
+    events_tx
+        .send(event)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let status = tokio::time::timeout(PIPELINE_TIMEOUT, status_rx.recv())
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|| unreachable!("the ack must arrive"));
+    assert_eq!(
+        status.raw(),
+        0x0000_0000_u32,
+        "the NUL-id receipt is acknowledged OK"
     );
     let receipts = fixture.pending_receipts().await;
     assert_eq!(receipts.len(), 0, "no pending receipt is stored");
@@ -10143,6 +10323,17 @@ async fn pipeline_intermediate_receipt_defaults() {
     );
     cancel.cancel();
     drop(pipeline);
+}
+
+/// Pins `Decoded::is_text` exactly: a text payload reports `true`,
+/// binary, unsupported and broken payloads report `false`.
+#[test]
+fn decoded_is_text_is_exact() {
+    assert!(decode_user_data(0x00, Dc0Alphabet::Gsm7Unpacked, &gsm7("hi")).is_text());
+    assert!(decode_user_data(0x08, Dc0Alphabet::Gsm7Unpacked, &ucs2("hi")).is_text());
+    assert!(!decode_user_data(0x02, Dc0Alphabet::Gsm7Unpacked, &[0x01, 0x02]).is_text());
+    assert!(!decode_user_data(0x0F, Dc0Alphabet::Gsm7Unpacked, &[0x01]).is_text());
+    assert!(!decode_user_data(0x08, Dc0Alphabet::Gsm7Unpacked, &[0x00, 0x41, 0x00]).is_text());
 }
 
 /// `decode_user_data` covers the whole `data_coding` table (todo 28 (l)).
@@ -10860,6 +11051,10 @@ async fn reassembly_split_surrogate_pair_is_not_lost() {
     let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
     assert_eq!(rows.len(), 1, "one row must exist");
     assert_eq!(rows[0].text, text, "the joined text must be whole");
+    assert_eq!(
+        rows[0].segments_missing, None,
+        "a complete group carries no missing marker"
+    );
     cancel.cancel();
     drop(pipeline);
 }
