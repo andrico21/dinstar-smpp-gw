@@ -259,6 +259,8 @@ fn mask_digits(digits: &str) -> String {
 #[cfg(test)]
 mod tests {
 
+    use core::error::Error;
+
     use super::{Address, AddressError, MaskedNumber, MsisdnE164, normalize_national_8};
 
     /// Pins the masked form of `+79991234512` (§R11.3).
@@ -374,6 +376,27 @@ mod tests {
             matches!(result, Err(AddressError::NotE164)),
             "must be NotE164"
         );
+    }
+    /// Pins the digit-count bounds of `MsisdnE164::parse`: exactly 15
+    /// digits parse and keep the exact input, 16 digits are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the parse error when 15 digits are rejected.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the bounds change.
+    #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+    #[test]
+    fn parse_enforces_digit_count_bounds() -> Result<(), Box<dyn Error>> {
+        let max = MsisdnE164::parse("+123456789012345");
+        assert!(max.is_ok());
+        let max_number = max.map_err(|err| err.to_string())?;
+        assert_eq!(max_number.as_str(), "+123456789012345");
+        let too_long = MsisdnE164::parse("+1234567890123456");
+        assert!(too_long.is_err(), "16 digits must be rejected");
+        Ok(())
     }
 
     /// Pins the E.164 validation: a valid number parses.
