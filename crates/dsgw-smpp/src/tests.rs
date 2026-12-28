@@ -79,6 +79,7 @@ use tracing_subscriber::fmt as tracing_fmt;
 
 use crate::{
     Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState, SmppFrameCodec,
+    jitter::{JitterSource as _, SystemJitter},
     session_state_gauge,
     types::{Outbound, SessionEvent},
 };
@@ -3955,4 +3956,23 @@ fn state_gauge_and_name_are_exact() {
         assert_eq!(session_state_gauge(state), gauge);
         assert_eq!(state.name(), name, "name of {state:?}");
     }
+}
+/// Pins that `SystemJitter::jitter` returns exactly `0` for `half == 0`
+/// and, for `half > 0`, a value in `[0, half)` drawn from `getrandom`:
+/// no draw reaches `half` and at least one of 64 draws is nonzero
+/// (plan §R4.8).
+#[test]
+fn system_jitter_is_bounded_and_nonzero_sometimes() {
+    assert_eq!(SystemJitter.jitter(0), 0);
+    let draws: Vec<u64> = core::iter::repeat_with(|| SystemJitter.jitter(1_000))
+        .take(64)
+        .collect();
+    assert!(
+        draws.iter().all(|&draw| draw < 1_000),
+        "every draw is below half: {draws:?}"
+    );
+    assert!(
+        draws.iter().any(|&draw| draw > 0),
+        "at least one draw of 64 is nonzero: {draws:?}"
+    );
 }
