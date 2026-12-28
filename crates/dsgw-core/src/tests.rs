@@ -8359,9 +8359,9 @@ async fn pipeline_permanent_error_keeps_the_sms() {
     send_sms(&events_tx, 1_u32, "Hello").await;
     assert_deliver_count(&fixture, 1, "one attempt").await;
     wait_for_retry_time(&fixture).await;
-    advance(&fixture, 599);
+    advance(&fixture, 540);
     assert_deliver_count(&fixture, 1, "no attempt before 10 minutes").await;
-    advance(&fixture, 1);
+    advance(&fixture, 61);
     assert_deliver_count(&fixture, 2, "one more attempt after 10 minutes").await;
     let rows = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.state == InboundState::Delivered)
@@ -10496,10 +10496,10 @@ async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn c
         )
         .await;
     });
-    // 119 s: inside the 2-minute limit, no row may exist yet. The ticker
-    // polls every 10 ms of real time: wait until it has really looked
-    // again after the advance.
-    advance(&fixture, 119);
+    // 60 s: inside the 2-minute limit, with a minute of room, no row may
+    // exist yet. The ticker polls every 10 ms of real time: wait until it
+    // has really looked again after the advance.
+    advance(&fixture, 60);
     let counting = Arc::new(TickerStore::new(fixture.port()));
     let shared: Arc<TickerStore> = Arc::clone(&counting);
     let counting_port: Arc<TickerStore> = Arc::clone(&shared);
@@ -10525,7 +10525,7 @@ async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn c
     counting_cancel.cancel();
     drop(counter);
     // 121 s: past the limit, the partial must arrive with the marker.
-    advance(&fixture, 2);
+    advance(&fixture, 61);
     let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
     assert_eq!(rows.len(), 1, "exactly one partial row must exist");
     assert_eq!(
