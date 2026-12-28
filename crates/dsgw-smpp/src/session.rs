@@ -290,6 +290,7 @@ impl SessionShared {
     }
 
     /// Emits a session event (best effort; a full channel drops it).
+    // NOT cancel-safe: a cancelled emit drops the event.
     async fn emit(&self, event: SessionEvent) {
         drop(self.events.send(event).await);
     }
@@ -457,6 +458,7 @@ impl SessionHandle {
     /// this future is ready when the task has ended: after a graceful stop,
     /// but also after a panic. The event channel does not show it, because
     /// the shared state holds a sender.
+    // cancel-safe: it only waits for the end of the task.
     #[inline]
     pub async fn closed(&self) {
         self.submit_tx.closed().await;
@@ -594,6 +596,8 @@ impl Session {
 /// A response of an old connection is dropped (that connection is gone,
 /// the MC sends the PDU again). Returns `false` when the transport failed
 /// (the peer closed).
+// NOT cancel-safe: a cancelled write may leave half a frame on the wire; the
+// caller then drops the connection.
 async fn write_response(
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     outbound: &Outbound,
@@ -630,6 +634,8 @@ enum Written {
 ///
 /// A PDU that cannot be encoded never closes the connection: the encode
 /// error returns [`Written::NotEncodable`] and writes nothing.
+// NOT cancel-safe: a cancelled write may leave half a frame on the wire; the
+// caller then drops the connection.
 async fn write_command(
     framed: &mut Framed<&mut BoxedStream, SmppFrameCodec>,
     command: &Command,
@@ -679,6 +685,7 @@ enum ConnectOutcome {
 /// Connects with `bind_timeout` and the cancel token (plan §R4.8): a
 /// cancel stops as during the backoff, a timeout or a failed connect is
 /// an `IoError`.
+// cancel-safe: a cancelled connect drops the unfinished stream.
 async fn connect_with_timeout(
     shared: &SessionShared,
     connector: &dyn Connector,
@@ -846,6 +853,7 @@ async fn graceful_stop(
 
 /// The connection task (plan §R4.8): the connection lifecycle, bind
 /// negotiation, dispatch, timers, reconnect and the queued responses.
+// NOT cancel-safe: it runs as its own task and ends through the cancel token.
 async fn reader_loop(
     shared: Arc<SessionShared>,
     connector: Arc<dyn Connector>,
@@ -943,6 +951,10 @@ async fn reader_loop(
 /// During the wait the queued submits are refused at once, without
 /// starting the backoff again. Returns `true` when the backoff elapsed
 /// and the session should connect, `false` when the session is stopping.
+// cancel-safe: it awaits only sleeps and `recv`; a cancelled backoff is
+// rebuilt from the counter, a submit received in this select is refused in
+// the arm body, and a submit still queued when the cancel branch wins
+// (`biased;`) stays in the channel and ends with the session.
 async fn wait_for_backoff(
     shared: &SessionShared,
     config: &SessionConfig,
@@ -967,6 +979,7 @@ async fn wait_for_backoff(
 }
 
 /// The equal-jitter backoff sleep for attempt `n` (plan §R4.8).
+// cancel-safe: it only sleeps.
 async fn reconnect_backoff(attempt: u32, config: &SessionConfig, jitter: &dyn JitterSource) {
     if attempt == 0 {
         return;
@@ -1019,6 +1032,8 @@ async fn read_bind_response(
 }
 
 /// One connection: bind, then read/dispatch until the connection drops.
+// NOT cancel-safe: a cancelled loop may leave half a frame on the wire; it ends
+// through the cancel token.
 #[expect(
     clippy::too_many_lines,
     reason = "the connection loop is one state machine; splitting it hides the flow"
@@ -1289,6 +1304,7 @@ fn expire_pending(shared: &Arc<SessionShared>) {
 }
 
 /// Sleeps until `deadline` (plan §R4.8); `None` sleeps forever.
+// cancel-safe: it only sleeps.
 async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(until) => sleep_until(until).await,
@@ -1434,6 +1450,7 @@ async fn nack_invalid_length(
 /// Returns `true` when the connection must close: the MC unbind
 /// (§R4.8: `unbind` -> `unbind_resp`, then close and reconnect) or a
 /// write failure (the peer closed the connection).
+// NOT cancel-safe: a cancelled answer may leave half a frame on the wire.
 #[expect(
     clippy::too_many_lines,
     reason = "the dispatch is one match over the PDU variants; splitting it hides the flow"
@@ -1666,6 +1683,8 @@ where
 /// pause are checked by the connection loop before this runs.
 ///
 /// Returns `false` when the write failed (the peer closed the connection).
+// NOT cancel-safe: a cancelled write may leave half a frame on the wire; the
+// caller then drops the connection.
 async fn handle_submit(
     shared: &Arc<SessionShared>,
     config: &SessionConfig,
