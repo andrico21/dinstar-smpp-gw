@@ -19,6 +19,9 @@ pub(crate) struct SmppReport {
     /// Why the probe ended early; the rest of the report holds what it saw
     /// until then.
     pub error: Option<String>,
+    /// Why the wait for inbound SMS ended early, for example because the
+    /// gateway closed the connection.
+    pub wait_error: Option<String>,
     /// The bind attempts, in order.
     pub bind: Vec<BindAttempt>,
     /// The `enquire_link` round-trip times, in milliseconds.

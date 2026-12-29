@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod config;
+mod link;
 mod report;
 mod runner;
 mod telegram;
@@ -101,7 +102,7 @@ pub(crate) fn run_probe_smpp(
             return fail(&format!("runtime: {error}"), env);
         }
     };
-    let report = runtime.block_on(run_smpp_probe(loaded, &config, wait));
+    let report = runtime.block_on(run_smpp_probe(loaded, &config, wait, env));
 
     let written = write_report(file, out, &report, env);
     print_summary(&report, env);

@@ -1,6 +1,6 @@
 //! The probe step runner (§R14): the SMPP probe over `SmppFrameCodec`.
 //!
-//! The runner uses [`SmppFrameCodec`] directly (not the reconnecting
+//! The runner uses [`Link`](link::Link) directly (not the reconnecting
 //! session): sequential steps, every PDU recorded. The redaction (§R14,
 //! Metis M18) replaces address octets and address-like TLV values with a
 //! salted SHA-256-8 hash (the salt is per report, random, not stored, so
@@ -9,17 +9,19 @@
 //! marker or a probe-sent test text.
 
 use alloc::sync::Arc;
-use core::time::Duration;
-use std::{io::Error as IoError, time::Instant};
+use core::{fmt::Write as _, time::Duration};
+use std::{
+    io::{Error as IoError, Write as _},
+    time::Instant,
+};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use dsgw_core::ValidConfig;
-use dsgw_smpp::{BoxedStream, SmppFrameCodec};
 use dsgw_smpp_codec::{
     AlertNotification, BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm,
-    DeliverSmResponse, Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm,
-    SubmitSmSpecific, Tlv, TlvTag, esm_class_udhi,
+    Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific,
+    Tlv, TlvTag, esm_class_udhi,
 };
 use dsgw_sms::{
     ConcatMode, ConcatRef, Encoding, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
@@ -27,18 +29,17 @@ use dsgw_sms::{
 };
 use dsgw_store::{KeyRing, Store};
 use dsgw_tls::TlsError;
-use futures_util::{SinkExt as _, StreamExt as _};
 use secrecy::ExposeSecret as _;
-use tokio::time::timeout;
-use tokio_util::codec::Framed;
 
 use crate::{
     config_load::LoadedConfig,
     device::connector,
+    env::Env,
     probe::{
         BindAttempt, InboundFields, InboundRecord, NoopKxObserver, ProbeConfig, SendRecord,
         SmppReport, TlvRecord, VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag,
         is_probe_marker,
+        link::{Link, Recorder},
     },
 };
 
@@ -51,10 +52,10 @@ const INTERFACE_VERSION_34: u8 = 0x34_u8;
 /// The redaction hash length in hex chars (§R14).
 const REDACTION_HASH_HEX_LEN: usize = 8_usize;
 
-/// The `command_status` sentinel for a send with no response: the
+/// The `command_status` sentinel for a request with no response: the
 /// connection closed or the response timed out before the response
 /// arrived (§R14).
-const SEND_NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
+const NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
 
 /// The probe error (§R14).
 #[derive(Debug, thiserror::Error)]
@@ -101,9 +102,10 @@ pub(crate) async fn run_smpp_probe(
     loaded: &LoadedConfig,
     probe_config: &ProbeConfig,
     wait: Duration,
+    env: &dyn Env,
 ) -> SmppReport {
     let mut report = SmppReport::default();
-    if let Err(error) = run_steps(loaded, probe_config, wait, &mut report).await {
+    if let Err(error) = run_steps(loaded, probe_config, wait, &mut report, env).await {
         report.error = Some(error.to_string());
     }
     compute_observations(&mut report);
@@ -120,6 +122,7 @@ async fn run_steps(
     probe_config: &ProbeConfig,
     wait: Duration,
     report: &mut SmppReport,
+    env: &dyn Env,
 ) -> Result<(), ProbeError> {
     let valid = loaded.valid();
     let connector = connector(valid, Arc::new(NoopKxObserver))?;
@@ -130,41 +133,65 @@ async fn run_steps(
     let keyring = Arc::new(KeyRing::load(&valid.crypto.storage_keys_file)?);
     let _store = Store::open(&valid.instance.data_dir, keyring)?;
 
-    let stream = connector.connect().await?;
-    let mut framed = Framed::new(stream, SmppFrameCodec::new(valid.gateway.max_pdu_len));
-
     let mut redactor = Redactor::new()?;
     for marker in &probe_config.expected_inbound_markers {
         redactor.register_marker(marker);
     }
+    let mut recorder = Recorder {
+        redactor,
+        msisdns: valid
+            .lines
+            .iter()
+            .filter_map(|line| line.msisdn.clone())
+            .collect(),
+    };
 
     // Step 2: bind (0x50 then 0x34, then transmitter/receiver).
-    let bind_result = bind_phase(&mut framed, valid, password, report).await?;
+    let mut link = Link::open(connector.as_ref(), valid.gateway.max_pdu_len).await?;
+    let bind_result = bind_phase(&mut link, valid, password, &recorder, report).await?;
 
     // Step 3: three enquire_links, recording RTT.
-    enquire_link_phase(&mut framed, report).await?;
+    enquire_link_phase(&mut link, &recorder, report).await?;
 
-    // Step 4: wait for MC-initiated PDUs.
-    inbound_phase(&mut framed, valid, wait, report, &redactor).await?;
+    // Step 4: wait for MC-initiated PDUs. A gateway that closes the
+    // connection here is a result; the send tests then have no answer.
+    print_prompt(valid, wait, env);
+    if let Err(error) = link.listen(wait, &recorder, report).await {
+        report.wait_error = Some(error.to_string());
+    }
 
     // Step 5: send tests.
     send_phase(
-        &mut framed,
+        &mut link,
         valid,
         probe_config,
         report,
-        &mut redactor,
+        &mut recorder,
         bind_result.tlvs_allowed,
     )
-    .await?;
+    .await;
 
     // Step 6: unbind.
-    unbind_phase(&mut framed).await
+    unbind_phase(&mut link, &recorder, report).await;
+    Ok(())
+}
+
+/// Asks the owner on stderr for one SMS per line (§R14 step 4).
+fn print_prompt(valid: &ValidConfig, wait: Duration, env: &dyn Env) {
+    let mut text = format!("waiting {} s for inbound SMS\n", wait.as_secs());
+    for line in &valid.lines {
+        let port = line.port;
+        let _unused = writeln!(
+            text,
+            "Send an SMS with text `probe-port-{port}` to the SIM in port {port} now."
+        );
+    }
+    let _write = env.stderr().write_all(text.as_bytes());
 }
 
 /// The redactor: a per-report random salt and the SHA-256-8 hash (§R14).
 #[derive(Debug)]
-struct Redactor {
+pub(crate) struct Redactor {
     /// The per-report salt.
     salt: [u8; 16],
     /// The probe-sent test texts (kept in the report).
@@ -218,7 +245,6 @@ impl Redactor {
         let hex = digest.as_ref();
         let mut out = String::with_capacity(REDACTION_HASH_HEX_LEN);
         for &byte in hex.iter().take(REDACTION_HASH_HEX_LEN.div_ceil(2)) {
-            use core::fmt::Write as _;
             let _unused = write!(out, "{byte:02x}");
         }
         out.truncate(REDACTION_HASH_HEX_LEN);
@@ -245,9 +271,10 @@ struct BindResult {
 ///
 /// [`ProbeError`] when the transport, codec or bind fails.
 async fn bind_phase(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
+    link: &mut Link,
     valid: &ValidConfig,
     password: &str,
+    recorder: &Recorder,
     report: &mut SmppReport,
 ) -> Result<BindResult, ProbeError> {
     let system_id = Bytes::copy_from_slice(valid.gateway.system_id.as_bytes());
@@ -274,7 +301,7 @@ async fn bind_phase(
             ),
             Pdu::BindTransceiver(request),
         );
-        let response = send_and_await(framed, &command).await?;
+        let response = link.exchange(&command, recorder, report).await?;
         let attempt = record_bind("bind_transceiver", version, &response, report);
         if attempt.status == 0_u32 {
             return Ok(BindResult {
@@ -306,7 +333,7 @@ async fn bind_phase(
             ),
             pdu_variant.to_pdu(request),
         );
-        let response = send_and_await(framed, &command).await?;
+        let response = link.exchange(&command, recorder, report).await?;
         let attempt = record_bind(pdu_variant.name(), INTERFACE_VERSION_34, &response, report);
         if attempt.status == 0_u32 {
             return Ok(BindResult {
@@ -375,6 +402,17 @@ fn record_bind(
     attempt
 }
 
+/// A request PDU with its header.
+const fn request_command(pdu: Pdu, sequence: u32) -> Command {
+    let header = Header::new(
+        0_u32,
+        CommandId::from_raw(pdu.command_id_raw()),
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        sequence,
+    );
+    Command::new(header, pdu)
+}
+
 /// The fields of a bind response (§R14).
 fn bind_attempt_fields(resp: &BindResponse) -> (Option<u8>, String, bool) {
     let sc_interface_version = resp.tlvs.iter().find_map(Tlv::sc_interface_version);
@@ -389,69 +427,22 @@ fn bind_attempt_fields(resp: &BindResponse) -> (Option<u8>, String, bool) {
 ///
 /// [`ProbeError`] when the transport or codec fails.
 async fn enquire_link_phase(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
+    link: &mut Link,
+    recorder: &Recorder,
     report: &mut SmppReport,
 ) -> Result<(), ProbeError> {
     for sequence in 1_u32..=3_u32 {
-        let command = Command::new(
-            Header::new(
-                0_u32,
-                CommandId::Known(KnownCommand::EnquireLink),
-                CommandStatus::Known(KnownStatus::EsmeRok),
-                sequence,
-            ),
-            Pdu::EnquireLink,
-        );
+        let command = request_command(Pdu::EnquireLink, sequence);
         let start = Instant::now();
-        let _response = send_and_await(framed, &command).await?;
-        let elapsed = start.elapsed();
-        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let _response = link.exchange(&command, recorder, report).await?;
+        let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         report.enquire_link_rtt_ms.push(millis);
     }
     Ok(())
 }
 
-/// The inbound phase (§R14 step 4).
-///
-/// # Errors
-///
-/// [`ProbeError`] when the transport or codec fails.
-async fn inbound_phase(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
-    valid: &ValidConfig,
-    wait: Duration,
-    report: &mut SmppReport,
-    redactor: &Redactor,
-) -> Result<(), ProbeError> {
-    let deadline = Instant::now()
-        .checked_add(wait)
-        .unwrap_or_else(Instant::now);
-    let msisdns: Vec<String> = valid
-        .lines
-        .iter()
-        .filter_map(|line| line.msisdn.clone())
-        .collect();
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let read = timeout(remaining, framed.next()).await;
-        let Ok(result) = read else {
-            break;
-        };
-        let Some(command) = result.transpose()? else {
-            break;
-        };
-        record_inbound(&command, &msisdns, report, redactor);
-        // Answer the MC-initiated PDU.
-        answer_inbound(framed, &command).await?;
-    }
-    Ok(())
-}
-
 /// Records one inbound PDU (§R14).
-fn record_inbound(
+pub(crate) fn record_inbound(
     command: &Command,
     msisdns: &[String],
     report: &mut SmppReport,
@@ -619,17 +610,15 @@ fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
 
 /// The send phase (§R14 step 5).
 ///
-/// # Errors
-///
-/// Never at the moment: a send without an answer is recorded, not an error.
+/// A send without an answer is recorded, it does not end the probe.
 async fn send_phase(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
+    link: &mut Link,
     valid: &ValidConfig,
     probe_config: &ProbeConfig,
     report: &mut SmppReport,
-    redactor: &mut Redactor,
+    recorder: &mut Recorder,
     tlvs_allowed: bool,
-) -> Result<(), ProbeError> {
+) {
     let mut sequence = 100_u32;
     for line in &valid.lines {
         let Some(number) = probe_config.destination_for(line.id.as_str()) else {
@@ -637,7 +626,7 @@ async fn send_phase(
         };
         for test in probe_config.send_tests_for(line.id.as_str()) {
             let text = test.text(line);
-            redactor.register_test_text(&text);
+            recorder.redactor.register_test_text(&text);
             let submit = build_submit(valid, number, &test, &text, tlvs_allowed);
             let command = Command::new(
                 Header::new(
@@ -650,7 +639,7 @@ async fn send_phase(
             );
             sequence = sequence.saturating_add(1);
             let start = Instant::now();
-            let response = match send_and_await(framed, &command).await {
+            let response = match link.exchange(&command, recorder, report).await {
                 Ok(response) => response,
                 // The device closed the connection (or the response timed
                 // out): record the send with a no-response sentinel and
@@ -661,8 +650,8 @@ async fn send_phase(
                     report.sends.push(SendRecord {
                         line: line.id.to_string(),
                         test: test.name,
-                        destination: redactor.address(number.as_bytes(), 1_u8, 1_u8),
-                        status: SEND_NO_RESPONSE,
+                        destination: recorder.redactor.address(number.as_bytes(), 1_u8, 1_u8),
+                        status: NO_RESPONSE,
                         message_id: String::new(),
                         elapsed_ms: millis,
                     });
@@ -685,14 +674,13 @@ async fn send_phase(
             report.sends.push(SendRecord {
                 line: line.id.to_string(),
                 test: test.name,
-                destination: redactor.address(number.as_bytes(), 1_u8, 1_u8),
+                destination: recorder.redactor.address(number.as_bytes(), 1_u8, 1_u8),
                 status,
                 message_id,
                 elapsed_ms: millis,
             });
         }
     }
-    Ok(())
 }
 
 /// Builds the `submit_sm` for one send test (§R14 step 5).
@@ -773,122 +761,11 @@ fn build_submit(
     SubmitSm::new(fields, specific, tlvs)
 }
 
-/// The unbind phase (§R14 step 6).
-///
-/// The unbind is best-effort: a closed connection is not an error (the
-/// probe is a diagnostic tool; the device may close before the unbind).
-///
-/// # Errors
-///
-/// Never: a closed connection is tolerated.
-async fn unbind_phase(framed: &mut Framed<BoxedStream, SmppFrameCodec>) -> Result<(), ProbeError> {
-    let command = Command::new(
-        Header::new(
-            0_u32,
-            CommandId::Known(KnownCommand::Unbind),
-            CommandStatus::Known(KnownStatus::EsmeRok),
-            0xFFFF_FFFF_u32,
-        ),
-        Pdu::Unbind,
-    );
-    let _response = send_and_await(framed, &command).await.ok();
-    Ok(())
-}
-
-/// The response timeout for the probe's `send_and_await` (§R14).
-///
-/// The probe is a diagnostic tool: a silent gateway must not hang the
-/// probe forever. 30 seconds is generous for a LAN SMSC and short enough
-/// that the owner's `timeout` wrapper never fires first.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30_u64);
-
-/// Sends `command` and waits for the response with the same sequence.
-///
-/// A bind request is answered by any of the three bind response variants
-/// (the fake SMSC always answers `bind_transmitter_resp`, S5 section
-/// 4.1.1.2), so the bind response is matched by the sequence number and the
-/// bind response command id family, not by the exact request command id.
-///
-/// # Errors
-///
-/// [`ProbeError`] when the transport, codec or response timeout fails.
-async fn send_and_await(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
-    command: &Command,
-) -> Result<Command, ProbeError> {
-    framed.send(command.clone()).await?;
-    loop {
-        let received = timeout(RESPONSE_TIMEOUT, framed.next())
-            .await
-            .map_err(|_elapsed| ProbeError::ResponseTimeout(RESPONSE_TIMEOUT))?
-            .transpose()?;
-        let Some(frame) = received else {
-            return Err(ProbeError::ConnectionClosed);
-        };
-        if frame.header.sequence_number != command.header.sequence_number {
-            continue;
-        }
-        let is_bind = matches!(
-            command.header.command_id,
-            CommandId::Known(
-                KnownCommand::BindTransceiver
-                    | KnownCommand::BindTransmitter
-                    | KnownCommand::BindReceiver
-            )
-        );
-        if is_bind {
-            // Any bind response variant answers a bind request.
-            let is_bind_resp = matches!(
-                frame.header.command_id,
-                CommandId::Known(
-                    KnownCommand::BindTransceiver
-                        | KnownCommand::BindTransmitter
-                        | KnownCommand::BindReceiver
-                )
-            );
-            if is_bind_resp {
-                return Ok(frame);
-            }
-            continue;
-        }
-        // `decode_pdu` strips bit 31 from the decoded `command_id` (the
-        // response bit is only used to pick the PDU variant), so the
-        // response's `command_id.raw()` equals the REQUEST's `command_id.raw()`.
-        if frame.header.command_id.raw() == command.header.command_id.raw() {
-            return Ok(frame);
-        }
-    }
-}
-
-/// Answers an MC-initiated PDU (§R14 step 4).
-///
-/// # Errors
-///
-/// [`ProbeError`] when the transport fails.
-async fn answer_inbound(
-    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
-    command: &Command,
-) -> Result<(), ProbeError> {
-    let response_id = CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000);
-    let response = Command::new(
-        Header::new(
-            0_u32,
-            response_id,
-            CommandStatus::Known(KnownStatus::EsmeRok),
-            command.header.sequence_number,
-        ),
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "Pdu is non_exhaustive with 30+ variants; the wildcard answers the rest with generic_nack"
-        )]
-        match &command.pdu {
-            Pdu::DeliverSm(_) => Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
-            Pdu::EnquireLink => Pdu::EnquireLinkResp,
-            _ => Pdu::GenericNack,
-        },
-    );
-    framed.send(response).await?;
-    Ok(())
+/// The unbind phase (§R14 step 6): best effort, the gateway may have closed
+/// the connection already.
+async fn unbind_phase(link: &mut Link, recorder: &Recorder, report: &mut SmppReport) {
+    let command = request_command(Pdu::Unbind, 0xFFFF_FFFF_u32);
+    let _response = link.exchange(&command, recorder, report).await.ok();
 }
 
 /// Computes the observations (§R14).
@@ -933,7 +810,6 @@ fn compute_observations(report: &mut SmppReport) {
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2_usize));
     for &byte in bytes {
-        use core::fmt::Write as _;
         let _unused = write!(out, "{byte:02x}");
     }
     out
