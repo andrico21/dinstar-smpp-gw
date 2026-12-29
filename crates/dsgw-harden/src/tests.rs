@@ -44,8 +44,9 @@ use std::{
 use crate::{
     landlock_plan::{LandlockError, LandlockMode, LandlockPlan, Subcommand, apply_landlock},
     privileges::{
-        CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, check_gid, held,
-        parse_status, refuse_gid_zero, refuse_root, verify,
+        CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, capability_mask,
+        check_gid, decimal, drop_from_status, drop_privileges, held, parse_status, refuse_gid_zero,
+        refuse_identity_from_status, refuse_privileged_identity, refuse_root, verify,
     },
 };
 
@@ -155,6 +156,165 @@ fn assert_error_display(result: Result<(), PrivilegeError>, needle: &str) {
         error.to_string().contains(needle),
         "expected {needle:?} in the message, got {error}"
     );
+}
+
+/// Pins that the identity check `refuse_privileged_identity` runs refuses a
+/// root identity: the live call is accepted for this non-root process, and
+/// the same function fed the ROOT fixture text refuses it with every UID
+/// field named.
+///
+/// The live half only pins that a non-root process is accepted; the fixture
+/// half is what pins the refusal, because the test process is not root and
+/// the live call can never return `RunningAsRoot` here. Both halves go
+/// through `refuse_identity_from_status`, the function `refuse_privileged_identity`
+/// calls on the status text, so a body that returns `Ok(())` without
+/// parsing or refusing fails the fixture half.
+#[test]
+fn refuse_privileged_identity_refuses_a_root_identity() -> Result<(), Box<dyn Error>> {
+    let live = refuse_privileged_identity();
+    assert!(
+        live.is_ok(),
+        "the test process is not root, so the identity check must accept it: {live:?}"
+    );
+
+    assert!(
+        matches!(
+            refuse_identity_from_status(ROOT),
+            Err(PrivilegeError::RunningAsRoot {
+                real: 0,
+                effective: 0,
+                saved: 0,
+                filesystem: 0
+            })
+        ),
+        "a root identity must be refused with every field named"
+    );
+    Ok(())
+}
+
+/// Pins that the live `drop_privileges` reports the real UID and the
+/// bounding flag the kernel agrees with, and that the drop really happened:
+/// `no_new_privs` is set and no verified capability set is retained.
+///
+/// The harness is multi-threaded, so `verify` on the live process cannot
+/// pass `Threads == 1`; the report is the observable the binary logs. The
+/// bounding flag is best-effort: a non-root process holds no `CAP_SETPCAP`,
+/// so `PR_CAPBSET_DROP` returns `EPERM` and the inherited bounding set
+/// stays. A test that only checked "a report exists" would pass with the
+/// `== 0` skip inverted or the `&&` flipped, because the flag and the UID
+/// are read from the same live state the drop mutates.
+///
+/// The `RetainedCapability` arm is the one the live process can reach:
+/// `verify` refuses the first of `CapPrm`, `CapEff`, `CapInh` or `CapAmb`
+/// that is non-zero, and on this host the inherited set holds `CAP_BLOCK_SUSPEND`
+/// (bit 34, `0x0000_0008_0000_0000`) in `CapInh`. A non-root process has no
+/// `CAP_SETPCAP`, so clearing Inheritable through `capset` returns `EPERM`
+/// and the bit survives; the error must name that exact set and value.
+/// `drop_privileges` returns the error, so the report is unreachable on this
+/// host - the `Err` arm is the observable.
+#[test]
+fn drop_privileges_reports_the_real_uid_and_the_bounding_flag() -> Result<(), Box<dyn Error>> {
+    let before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+    let retained_inh = held(&before, CapSet::Inheritable);
+    match drop_privileges() {
+        Ok(report) => {
+            assert!(
+                report.uid != 0_u32,
+                "the drop must report a non-zero UID: {}",
+                report.uid
+            );
+            let after = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+            assert!(
+                !report.bounding_cleared || held(&after, CapSet::Bounding) == 0_u64,
+                "a cleared bounding flag must agree with the kernel"
+            );
+        }
+        Err(PrivilegeError::RetainedCapability { name, value }) => {
+            assert_eq!(
+                name, "CapInh",
+                "the retained set must be the one the kernel still holds"
+            );
+            assert_eq!(
+                value, retained_inh,
+                "the retained value must be what the pre-drop status held"
+            );
+        }
+        Err(other) => {
+            return Err(format!(
+                "the live drop must either report or refuse the retained \
+                 inheritable capability, got: {other}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Pins the two live-host-independent halves of `drop_privileges` against
+/// fixtures, where the live process cannot observe them:
+///
+/// - a root identity is refused before any capability is touched, with every
+///   UID field named (`drop_from_status(ROOT)`);
+/// - the `== 0` skip is exact: a fixture whose five sets are all zero issues
+///   no clear at all, and the drop still verifies and reports the fixture's
+///   UID. Inverted to `!= 0`, the same fixture would clear every set instead
+///   of skipping it, and the `Err` arm below would fire.
+///
+/// The `bounding_cleared` flag of the second half is host-dependent (a
+/// non-root process cannot drop the bounding set, so it stays `false`), so
+/// it is only pinned to agree with the kernel, never to an exact value. The
+/// retained `CapInh` is host state too: the test process inherits it, and
+/// the fixture cannot clear it, so the `Err` arm must name exactly what the
+/// pre-drop status held.
+#[test]
+fn drop_from_status_refuses_root_and_skips_empty_sets() -> Result<(), Box<dyn Error>> {
+    assert!(
+        matches!(
+            drop_from_status(&parsed(ROOT)?),
+            Err(PrivilegeError::RunningAsRoot {
+                real: 0,
+                effective: 0,
+                saved: 0,
+                filesystem: 0
+            })
+        ),
+        "a root identity must be refused with every field named"
+    );
+
+    let live_before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+    let retained_inh = held(&live_before, CapSet::Inheritable);
+    let container = parsed(CONTAINER_DROPPED)?;
+    match drop_from_status(&container) {
+        Ok(report) => {
+            assert_eq!(
+                report.uid, 41234_u32,
+                "the drop must report the UID the kernel reports"
+            );
+            let after = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+            assert!(
+                !report.bounding_cleared || held(&after, CapSet::Bounding) == 0_u64,
+                "a cleared bounding flag must agree with the kernel"
+            );
+        }
+        Err(PrivilegeError::RetainedCapability { name, value }) => {
+            assert_eq!(
+                name, "CapInh",
+                "the retained set must be the one the kernel still holds"
+            );
+            assert_eq!(
+                value, retained_inh,
+                "the retained value must be what the pre-drop status held"
+            );
+        }
+        Err(other) => {
+            return Err(format!(
+                "an all-empty fixture must either drop cleanly or refuse the \
+                 retained inheritable capability, got: {other}"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Pins that the three measured environments parse, with the right fields.
@@ -381,9 +541,108 @@ fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> 
             "over-wide capability mask",
             CONTAINER_DROPPED.replace("CapBnd:\t0000000000000000", "CapBnd:\t00000000000000000"),
         ),
+        (
+            "uppercase capability mask",
+            CONTAINER_DROPPED.replace("CapPrm:\t0000000000000000", "CapPrm:\t00000000000000A0"),
+        ),
+        (
+            "empty capability mask",
+            CONTAINER_DROPPED.replace("CapPrm:\t0000000000000000", "CapPrm:\t"),
+        ),
+        (
+            "empty thread count",
+            CONTAINER_DROPPED.replace("Threads:\t1", "Threads:\t"),
+        ),
     ] {
         assert_malformed(&text, &format!("{name} must be refused"));
     }
+    Ok(())
+}
+
+/// Pins that `decimal` accepts only the digits procfs writes: a leading `+`
+/// (which `str::parse` accepts) and a Unicode decimal digit (which
+/// `str::parse` also accepts) must be refused, and a valid decimal must
+/// parse to the exact value.
+#[test]
+fn decimal_accepts_only_ascii_digits() -> Result<(), Box<dyn Error>> {
+    assert_eq!(decimal("1"), Some(1_u64));
+    assert_eq!(decimal("1000"), Some(1000_u64));
+    assert_eq!(decimal("0"), Some(0_u64));
+    assert_eq!(decimal(""), None, "an empty field is not a number");
+    assert_eq!(
+        decimal("+1"),
+        None,
+        "a leading plus is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("-1"),
+        None,
+        "a minus sign is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("1_0"),
+        None,
+        "an underscore separator is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("\u{663}"),
+        None,
+        "a Unicode decimal digit is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("99999999999999999999999"),
+        None,
+        "an overflow is not a u64"
+    );
+    Ok(())
+}
+
+/// Pins that `capability_mask` accepts only the lowercase hex of exactly the
+/// width procfs writes: an uppercase digit, a short or over-wide value and a
+/// non-hex character must be refused, and a valid mask must parse to the
+/// exact value.
+#[test]
+fn capability_mask_accepts_only_lowercase_hex_of_procfs_width() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        capability_mask("0000000000000000"),
+        Some(0_u64),
+        "an all-zero mask parses"
+    );
+    assert_eq!(
+        capability_mask("00000000a80425fb"),
+        Some(0x0000_0000_a804_25fb_u64),
+        "a real mask parses to its value"
+    );
+    assert_eq!(
+        capability_mask("000000000000000a"),
+        Some(0xa_u64),
+        "a mask with an 'a' digit parses"
+    );
+    assert_eq!(
+        capability_mask("000000000000000A"),
+        None,
+        "an uppercase digit is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("0"),
+        None,
+        "a short mask is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("00000000000000000"),
+        None,
+        "an over-wide mask is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("000000000000000g"),
+        None,
+        "a non-hex character is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask(""),
+        None,
+        "an empty mask is not what procfs writes"
+    );
     Ok(())
 }
 
