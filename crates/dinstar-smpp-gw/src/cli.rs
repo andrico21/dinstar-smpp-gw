@@ -112,9 +112,10 @@ pub(crate) enum ProbeKind {
         #[arg(long)]
         out: PathBuf,
 
-        /// How long to wait for inbound PDUs.
-        #[arg(long, default_value = "10m")]
-        wait_inbound: String,
+        /// How long to wait for inbound PDUs; wins over `inbound_wait` of the
+        /// probe configuration. The default is 10m.
+        #[arg(long)]
+        wait_inbound: Option<String>,
     },
 
     /// The Telegram PQ handshake probe.

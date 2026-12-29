@@ -389,33 +389,110 @@ fn probe_smpp_full_run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Test (d): send tests without test destinations exit 2 with the message.
+/// Runs `probe smpp` with `probe_config` against a listener that nobody
+/// serves; returns the exit code, stderr and whether anybody connected.
+fn run_refused(
+    probe_config: &str,
+    wait_inbound: &str,
+) -> Result<(ExitCode, String, bool), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, addr) = bind_loopback()?;
+    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    let probe_path = probe_toml(&dir, "probe.toml", probe_config);
+    let report = dir.path().join("report.json");
+    let env = TestEnv::new(BARE_HOST);
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
+            "probe",
+            "smpp",
+            "--config",
+            &config.display().to_string(),
+            "--probe-config",
+            &probe_path.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+            "--wait-inbound",
+            wait_inbound,
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&env.stderr_bytes()).into_owned();
+    Ok((code, stderr, listener.accept().is_ok()))
+}
+
+/// Test (d): send tests without test destinations exit 2 with the message,
+/// before the probe connects to the gateway.
 #[test]
 fn probe_smpp_send_without_destinations() -> Result<(), Box<dyn Error>> {
-    let script = vec![
-        ScriptStep::ExpectBind {
-            version: 0x50_u8,
-            respond_status: KnownStatus::EsmeRok,
-            system_id: Bytes::from_static(b"mc"),
-            tlvs: vec![sc_interface_version_tlv()],
-        },
-        ScriptStep::ExpectEnquireLink,
-        ScriptStep::ExpectEnquireLink,
-        ScriptStep::ExpectEnquireLink,
-        ScriptStep::DropConnection,
-    ];
-    let (_dir, code, _out, err, _report) =
-        run_probe_cli(script, "send_tests = [\"ucs2-short\"]\n", "1s")?;
+    let (code, stderr, connected) = run_refused("send_tests = [\"ucs2-short\"]\n", "1s")?;
     assert_eq!(
         code,
         ExitCode::from(2_u8),
         "send tests without destinations must exit 2"
     );
-    let stderr = String::from_utf8_lossy(&err);
-    assert!(
-        stderr.contains("send tests configured without"),
-        "stderr must name the refusal: {stderr}"
+    assert_eq!(
+        stderr,
+        "probe config: send tests configured without [[test_destinations]]\n"
     );
+    assert!(!connected, "the probe must not connect");
+    Ok(())
+}
+
+/// The other mistakes of a probe config: exit 2 with the reason,
+/// before the probe connects to the gateway.
+#[test]
+fn probe_smpp_refuses_a_wrong_probe_config() -> Result<(), Box<dyn Error>> {
+    let dest = "[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n";
+    let cases = [
+        (
+            format!("send_tests = [\"ucs2-shrt\"]\n{dest}"),
+            "1s",
+            "send_tests names the unknown test \"ucs2-shrt\"",
+        ),
+        (
+            format!(
+                "send_tests = [\"ucs2-short\", \"ucs2-short\", \"ucs2-short\", \"ucs2-short\", \"ucs2-short\"]\n{dest}"
+            ),
+            "1s",
+            "send_tests has 5 entries, at most 4 are allowed",
+        ),
+        (
+            dest.replace("personal", "other"),
+            "1s",
+            "test_destinations names the unknown line \"other\"",
+        ),
+        (
+            format!("{dest}{dest}"),
+            "1s",
+            "test_destinations names the line \"personal\" twice",
+        ),
+        (
+            dest.replace("+79990000001", "89990000001"),
+            "1s",
+            "the test destination of line \"personal\" is no number of the form +<digits>",
+        ),
+        (
+            String::new(),
+            "10x",
+            "the inbound wait \"10x\" is no duration such as 10m",
+        ),
+        // The file carries a good `inbound_wait`, the flag a bad one: the
+        // flag wins, so the probe refuses with the flag's value.
+        (
+            "inbound_wait = \"1s\"\n".to_owned(),
+            "10x",
+            "the inbound wait \"10x\" is no duration such as 10m",
+        ),
+    ];
+    for (probe_config, wait, reason) in cases {
+        let (code, stderr, connected) = run_refused(&probe_config, wait)?;
+        assert_eq!(code, ExitCode::from(2_u8), "exit code for {reason}");
+        assert_eq!(stderr, format!("probe config: {reason}\n"));
+        assert!(!connected, "the probe connected in spite of: {reason}");
+    }
     Ok(())
 }
 

@@ -4,18 +4,23 @@
 //! The probe refuses send tests without `[[test_destinations]]` (§R14: the
 //! probe "refuses send tests without it").
 
+use core::{str::FromStr as _, time::Duration};
 use std::{
     fs,
     io::Error as IoError,
     path::{Path, PathBuf},
 };
 
+use dsgw_core::{DurationStr, MsisdnE164, ValidConfig};
 use serde::Deserialize;
 
 use crate::{
     config_load::broken_at,
     probe::{MAX_SEND_TESTS, SendTest},
 };
+
+/// How long the probe waits for inbound PDUs without a setting (§R14).
+const DEFAULT_INBOUND_WAIT: Duration = Duration::from_mins(10_u64);
 
 /// The probe configuration (`deploy/probe.example.toml`, §R14).
 #[derive(Clone, Debug, Deserialize)]
@@ -68,6 +73,66 @@ impl ProbeConfig {
             }
         })?;
         Ok(config)
+    }
+
+    /// Refuses a probe config that cannot do what it says (§R14): the probe
+    /// checks it before it connects or sends anything.
+    ///
+    /// # Errors
+    ///
+    /// The first mistake found, as a [`ProbeConfigError`].
+    pub(crate) fn check(&self, valid: &ValidConfig) -> Result<(), ProbeConfigError> {
+        if self.send_tests.len() > MAX_SEND_TESTS {
+            return Err(ProbeConfigError::TooManyTests {
+                count: self.send_tests.len(),
+            });
+        }
+        if let Some(name) = self
+            .send_tests
+            .iter()
+            .find(|name| send_test_for(name).is_none())
+        {
+            return Err(ProbeConfigError::UnknownTest { name: name.clone() });
+        }
+        if !self.send_tests.is_empty() && self.test_destinations.is_empty() {
+            return Err(ProbeConfigError::NoDestinations);
+        }
+        for (index, dest) in self.test_destinations.iter().enumerate() {
+            if !valid.lines.iter().any(|line| line.id.as_str() == dest.line) {
+                return Err(ProbeConfigError::UnknownLine {
+                    line: dest.line.clone(),
+                });
+            }
+            let earlier = self.test_destinations.iter().take(index);
+            if earlier.into_iter().any(|other| other.line == dest.line) {
+                return Err(ProbeConfigError::DoubledLine {
+                    line: dest.line.clone(),
+                });
+            }
+            if MsisdnE164::parse(&dest.number).is_err() {
+                return Err(ProbeConfigError::BadNumber {
+                    line: dest.line.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// How long to wait for inbound PDUs: the `--wait-inbound` flag, else
+    /// `inbound_wait`, else 10 minutes (§R14).
+    ///
+    /// # Errors
+    ///
+    /// [`ProbeConfigError::BadWait`] when the value is no duration.
+    pub(crate) fn wait(&self, flag: Option<&str>) -> Result<Duration, ProbeConfigError> {
+        let Some(value) = flag.or(self.inbound_wait.as_deref()) else {
+            return Ok(DEFAULT_INBOUND_WAIT);
+        };
+        DurationStr::from_str(value)
+            .map(|wait| Duration::from_secs(wait.as_secs()))
+            .map_err(|_violation| ProbeConfigError::BadWait {
+                value: value.to_owned(),
+            })
     }
 
     /// The destination number for `line`.
@@ -137,5 +202,51 @@ pub(crate) enum ProbeConfigError {
         line: usize,
         /// The invalid column, from 1.
         column: usize,
+    },
+
+    /// Send tests were configured without test destinations.
+    #[error("send tests configured without [[test_destinations]]")]
+    NoDestinations,
+
+    /// More send tests than the probe may send per line.
+    #[error("send_tests has {count} entries, at most {MAX_SEND_TESTS} are allowed")]
+    TooManyTests {
+        /// The number of configured tests.
+        count: usize,
+    },
+
+    /// A send test that does not exist.
+    #[error("send_tests names the unknown test {name:?}")]
+    UnknownTest {
+        /// The configured name.
+        name: String,
+    },
+
+    /// A test destination for a line that the config does not have.
+    #[error("test_destinations names the unknown line {line:?}")]
+    UnknownLine {
+        /// The configured line id.
+        line: String,
+    },
+
+    /// Two test destinations for one line.
+    #[error("test_destinations names the line {line:?} twice")]
+    DoubledLine {
+        /// The configured line id.
+        line: String,
+    },
+
+    /// A test destination that is no E.164 number; the number is not shown.
+    #[error("the test destination of line {line:?} is no number of the form +<digits>")]
+    BadNumber {
+        /// The configured line id.
+        line: String,
+    },
+
+    /// The inbound wait is no duration.
+    #[error("the inbound wait {value:?} is no duration such as 10m")]
+    BadWait {
+        /// The given value.
+        value: String,
     },
 }

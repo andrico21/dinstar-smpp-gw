@@ -16,7 +16,6 @@
 //! payload bytes with their length, unless the decoded text is a probe
 //! marker or a probe-sent test text.
 
-use core::time::Duration;
 use std::{
     fs::{self, OpenOptions},
     io::{Error as IoError, Write as _},
@@ -70,11 +69,16 @@ pub(crate) fn run_probe_smpp(
     loaded: &LoadedConfig,
     probe_config: &Path,
     out: &Path,
-    wait_inbound: &str,
+    wait_inbound: Option<&str>,
     env: &dyn Env,
 ) -> ExitCode {
-    let config = match ProbeConfig::load(probe_config) {
-        Ok(config) => config,
+    let checked = ProbeConfig::load(probe_config).and_then(|config| {
+        config.check(loaded.valid())?;
+        let wait = config.wait(wait_inbound)?;
+        Ok((config, wait))
+    });
+    let (config, wait) = match checked {
+        Ok(pair) => pair,
         Err(error) => {
             let _write = env
                 .stderr()
@@ -83,7 +87,6 @@ pub(crate) fn run_probe_smpp(
         }
     };
 
-    let wait = parse_wait_inbound(config.inbound_wait.as_deref().unwrap_or(wait_inbound));
     let outcome = Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -154,30 +157,13 @@ pub(crate) fn run_probe_dispatch(
             out,
             wait_inbound,
             config: _,
-        } => run_probe_smpp(loaded, probe_config, out, wait_inbound, env),
+        } => run_probe_smpp(loaded, probe_config, out, wait_inbound.as_deref(), env),
         ProbeKind::TelegramTls {
             out,
             attempts,
             config: _,
         } => run_probe_telegram_tls(loaded, out, *attempts, env),
     }
-}
-
-/// Parses the `--wait-inbound` duration (§R14).
-fn parse_wait_inbound(value: &str) -> Duration {
-    let (digits, unit) = value.split_at(
-        value
-            .find(|ch: char| !ch.is_ascii_digit())
-            .unwrap_or(value.len()),
-    );
-    let seconds: u64 = digits.parse().unwrap_or(600_u64);
-    let multiplier = match unit {
-        "s" => 1_u64,
-        "h" => 3_600_u64,
-        "d" => 86_400_u64,
-        _ => 60_u64,
-    };
-    Duration::from_secs(seconds.saturating_mul(multiplier))
 }
 
 /// Writes the SMPP report to `out` (mode 0o600, `create_new`).

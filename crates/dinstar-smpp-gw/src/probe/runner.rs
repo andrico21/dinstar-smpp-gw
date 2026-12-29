@@ -89,10 +89,6 @@ pub(crate) enum ProbeError {
     #[error("connection closed before the response arrived")]
     ConnectionClosed,
 
-    /// Send tests were configured without test destinations.
-    #[error("send tests configured without [[test_destinations]]")]
-    SendWithoutDestinations,
-
     /// The response to a command did not arrive within the timeout.
     #[error("response timeout: no response within {0:?}")]
     ResponseTimeout(Duration),
@@ -634,8 +630,7 @@ fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
 ///
 /// # Errors
 ///
-/// [`ProbeError::SendWithoutDestinations`] when send tests are configured
-/// without `[[test_destinations]]`.
+/// Never at the moment: a send without an answer is recorded, not an error.
 async fn send_phase(
     framed: &mut Framed<TcpStream, SmppFrameCodec>,
     valid: &ValidConfig,
@@ -644,12 +639,6 @@ async fn send_phase(
     redactor: &mut Redactor,
     tlvs_allowed: bool,
 ) -> Result<(), ProbeError> {
-    if probe_config.send_tests.is_empty() {
-        return Ok(());
-    }
-    if probe_config.test_destinations.is_empty() {
-        return Err(ProbeError::SendWithoutDestinations);
-    }
     let mut sequence = 100_u32;
     for line in &valid.lines {
         let Some(number) = probe_config.destination_for(line.id.as_str()) else {
@@ -1294,6 +1283,63 @@ history = []
                 "probe config {} is invalid at line 3, column 10",
                 path.display()
             )
+        );
+        Ok(())
+    }
+
+    /// Pins the inbound-wait precedence: the `--wait-inbound` flag wins
+    /// over `inbound_wait` of the file, the file wins over the 10-minute
+    /// default, and no setting means the 10-minute default.
+    ///
+    /// # Panics
+    ///
+    /// When the precedence is another one.
+    #[test]
+    fn wait_precedence_flag_over_file_over_default() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("probe.toml");
+        fs::write(&path, "inbound_wait = \"1s\"\n")?;
+        let configured = ProbeConfig::load(&path)?;
+        assert_eq!(
+            configured.wait(Some("10m"))?.as_secs(),
+            600_u64,
+            "the flag must win over the file"
+        );
+        assert_eq!(
+            configured.wait(None)?.as_secs(),
+            1_u64,
+            "the file must win over the default"
+        );
+        let empty = dir.path().join("empty.toml");
+        fs::write(&empty, "")?;
+        let bare = ProbeConfig::load(&empty)?;
+        assert_eq!(
+            bare.wait(None)?.as_secs(),
+            600_u64,
+            "no setting must mean the 10-minute default"
+        );
+        Ok(())
+    }
+
+    /// Pins the inbound-wait grammar: `s`, `m`, `h` and `d` units parse,
+    /// a unitless value is refused (the removed parser read it as minutes).
+    ///
+    /// # Panics
+    ///
+    /// When the grammar is another one.
+    #[test]
+    fn wait_grammar_pins_units_and_refuses_unitless() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("probe.toml");
+        fs::write(&path, "")?;
+        let config = ProbeConfig::load(&path)?;
+        assert_eq!(config.wait(Some("1s"))?.as_secs(), 1_u64, "seconds");
+        assert_eq!(config.wait(Some("10m"))?.as_secs(), 600_u64, "minutes");
+        assert_eq!(config.wait(Some("2h"))?.as_secs(), 7_200_u64, "hours");
+        assert_eq!(config.wait(Some("1d"))?.as_secs(), 86_400_u64, "days");
+        assert!(
+            config.wait(Some("600")).is_err(),
+            "a unitless value must be refused"
         );
         Ok(())
     }
