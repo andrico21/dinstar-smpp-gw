@@ -810,7 +810,7 @@ mod tests {
     use dsgw_core::{Config, ValidConfig, validate};
     use dsgw_smpp::{BoxedStream, Connector};
     use dsgw_smpp_codec::{KnownStatus, KnownTag, SubmitSm, TlvTag};
-    use dsgw_sms::encode_utf16be;
+    use dsgw_sms::{ConcatRef, encode_utf16be, plan_segments};
     use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
     use tempfile::TempDir;
     use tokio::{
@@ -825,7 +825,7 @@ mod tests {
     };
     use crate::probe::{
         MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
-        config::TestDestination,
+        config::{TestDestination, send_test_for},
         link::{Link, Recorder},
         record::redacted_address,
         report::ReceiptRecord,
@@ -1053,6 +1053,33 @@ history = []
             all_final(&report),
             "the final receipt of the reassembled message ends the wait"
         );
+    }
+
+    /// Pins that both long texts need exactly two SMS.
+    ///
+    /// # Panics
+    ///
+    /// When a text is shorter or longer.
+    #[test]
+    fn long_texts_need_two_parts() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let line = valid.lines.first().ok_or("no line")?;
+        for name in ["ucs2-long-udh8", "ucs2-long-payload"] {
+            // The test the probe actually configures for this name, so the
+            // payload test carries its `message_payload` TLV here too.
+            let configured = send_test_for(name).ok_or("no configured test")?;
+            let body = configured.text(line);
+            let units = body.encode_utf16().count();
+            assert!((71..=134).contains(&units), "{name} has {units} units");
+            // The real planner, not a length window: both texts plan exactly
+            // two segments at their configured capacity (67 with the 6-octet
+            // concat UDH, 70 without).
+            let (encoding, concat) = configured.encoding_concat();
+            let segments =
+                plan_segments(&body, encoding, concat, ConcatRef::Eight(0x2A_u8), 6_usize)?;
+            assert_eq!(segments.len(), 2_usize, "{name} plans {segments:?}");
+        }
+        Ok(())
     }
 
     /// Pins that a configured destination that is no E.164 number is

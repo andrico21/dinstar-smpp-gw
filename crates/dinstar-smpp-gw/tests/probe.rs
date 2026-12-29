@@ -45,7 +45,7 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::{error::Error, iter};
+use core::{error::Error, iter, time::Duration};
 use std::{
     ffi::OsString,
     fs,
@@ -809,6 +809,171 @@ fn probe_smpp_close_before_submit_resp() -> Result<(), Box<dyn Error>> {
         sends[0]["message_id"].as_str(),
         Some(""),
         "the no-response record carries no message id"
+    );
+    assert_ne!(
+        sends[0]["error"],
+        serde_json::Value::Null,
+        "the record names the reason"
+    );
+    Ok(())
+}
+
+/// Accepts a `submit_sm` with `message_id`.
+const fn accept_submit(message_id: &'static [u8]) -> ScriptStep {
+    ScriptStep::RespondSubmit {
+        status: KnownStatus::EsmeRok,
+        message_id: Bytes::from_static(message_id),
+        tlvs: Vec::new(),
+        delay: Duration::ZERO,
+    }
+}
+
+/// A delivery receipt for `id` with the state `stat`.
+fn receipt_cmd(sequence: u32, id: &str, stat: &str) -> Command {
+    let text = format!(
+        "id:{id} sub:001 dlvrd:001 submit date:2612290700 done date:2612290701 stat:{stat} err:000 text:"
+    );
+    let mut command = deliver_cmd(sequence, FIXTURE_NUMBER.as_bytes(), &text);
+    if let Pdu::DeliverSm(deliver) = &mut command.pdu {
+        deliver.fields.esm_class = 0x04_u8;
+    }
+    command
+}
+
+/// Both parts of a long SMS are sent, the test that the gateway cannot take
+/// is named, and the probe ends as soon as every part has its last receipt.
+#[test]
+fn probe_smpp_sends_every_part_and_waits_for_the_receipts() -> Result<(), Box<dyn Error>> {
+    let mut script = bound_script(0x50_u8, None);
+    script.truncate(4_usize);
+    script.extend([
+        accept_submit(b"m1"),
+        // Faster than the answer to the second part.
+        ScriptStep::InjectDeliver(receipt_cmd(201_u32, "m1", "ENROUTE")),
+        accept_submit(b"m2"),
+        ScriptStep::InjectDeliver(receipt_cmd(202_u32, "m2", "UNDELIV")),
+        ScriptStep::InjectDeliver(receipt_cmd(203_u32, "m1", "DELIVRD")),
+        ScriptStep::ExpectUnbind,
+        ScriptStep::DropConnection,
+    ]);
+    let start = std::time::Instant::now();
+    let (_dir, code, _out, err, report, _outcomes) = run_probe_cli(
+        script,
+        "send_tests = [\"ucs2-long-udh8\", \"ucs2-long-payload\"]\n\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n",
+        "2s",
+    )?;
+    let elapsed = start.elapsed();
+    assert_eq!(code, ExitCode::SUCCESS);
+    // The step-4 inbound wait is the full 2 s; the receipts wait ends at the
+    // last receipt, so the whole run stays well under the 4 s a burned
+    // receipts wait would add.
+    assert!(
+        elapsed < Duration::from_millis(3500_u64),
+        "the receipts wait must end at the last receipt, took {elapsed:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&err).ends_with("waiting up to 2 s for receipts\n"),
+        "the owner knows what the probe waits for"
+    );
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert_send_records(&json)?;
+    assert_receipt_records(&json)?;
+    assert_eq!(
+        json.get("receipts_error"),
+        Some(&serde_json::Value::Null),
+        "the report records the receipts error as null, not absent"
+    );
+    assert_eq!(
+        json["observations"]["receipt_id_matches_submit_id"].as_bool(),
+        Some(true)
+    );
+    Ok(())
+}
+
+/// Pins the `sends[]` records of the long-SMS probe: both parts of the UDH8
+/// test are sent with their message ids, the payload test is named as not
+/// sent, and every record carries the `error` key (null when there is no
+/// error).
+///
+/// # Panics
+///
+/// When a record is missing, reordered or silent.
+fn assert_send_records(json: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+    let sends: Vec<_> = json["sends"]
+        .as_array()
+        .ok_or("sends is no array")?
+        .iter()
+        .map(|send| {
+            (
+                send["test"].as_str(),
+                send["part"].as_u64(),
+                send["parts"].as_u64(),
+                send["message_id"].as_str(),
+                send["error"].as_str(),
+                send.get("error").is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sends,
+        vec![
+            (
+                Some("ucs2-long-udh8"),
+                Some(1),
+                Some(2),
+                Some("m1"),
+                None,
+                true
+            ),
+            (
+                Some("ucs2-long-udh8"),
+                Some(2),
+                Some(2),
+                Some("m2"),
+                None,
+                true
+            ),
+            (
+                Some("ucs2-long-payload"),
+                Some(1),
+                Some(1),
+                Some(""),
+                Some("not sent: the gateway does not allow TLVs"),
+                true
+            ),
+        ],
+        "the sends records are the two parts and the named payload test"
+    );
+    Ok(())
+}
+
+/// Pins the `receipts[]` records of the long-SMS probe: the three receipts
+/// in arrival order, with their line, message id and state.
+///
+/// # Panics
+///
+/// When a receipt is missing, reordered or stated wrong.
+fn assert_receipt_records(json: &serde_json::Value) -> Result<(), Box<dyn Error>> {
+    let receipts: Vec<_> = json["receipts"]
+        .as_array()
+        .ok_or("receipts is no array")?
+        .iter()
+        .map(|receipt| {
+            (
+                receipt["line"].as_str(),
+                receipt["receipted_message_id"].as_str(),
+                receipt["state"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        receipts,
+        vec![
+            (Some("personal"), Some("m1"), Some("EnRoute")),
+            (Some("personal"), Some("m2"), Some("Failed")),
+            (Some("personal"), Some("m1"), Some("Delivered")),
+        ],
+        "the receipts are the three in arrival order"
     );
     Ok(())
 }
