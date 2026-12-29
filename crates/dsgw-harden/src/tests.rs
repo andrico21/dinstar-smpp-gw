@@ -195,82 +195,36 @@ fn refuse_privileged_identity_refuses_a_root_identity() -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// Pins that the live `drop_privileges` reports the real UID and the
-/// bounding flag the kernel agrees with, and that the drop really happened:
-/// `no_new_privs` is set and no verified capability set is retained.
+/// Pins that `drop_privileges` really drops: afterwards the calling thread
+/// has `no_new_privs` and four empty capability sets.
 ///
-/// The harness is multi-threaded, so `verify` on the live process cannot
-/// pass `Threads == 1`; the report is the observable the binary logs. The
-/// bounding flag is best-effort: a non-root process holds no `CAP_SETPCAP`,
-/// so `PR_CAPBSET_DROP` returns `EPERM` and the inherited bounding set
-/// stays. A test that only checked "a report exists" would pass with the
-/// `== 0` skip inverted or the `&&` flipped, because the flag and the UID
-/// are read from the same live state the drop mutates.
-///
-/// The `RetainedCapability` arm is the one the live process can reach:
-/// `verify` refuses the first of `CapPrm`, `CapEff`, `CapInh` or `CapAmb`
-/// that is non-zero, and on this host the inherited set holds `CAP_BLOCK_SUSPEND`
-/// (bit 34, `0x0000_0008_0000_0000`) in `CapInh`. A non-root process has no
-/// `CAP_SETPCAP`, so clearing Inheritable through `capset` returns `EPERM`
-/// and the bit survives; the error must name that exact set and value.
-/// `drop_privileges` returns the error, so the report is unreachable on this
-/// host - the `Err` arm is the observable.
+/// The test runs on a thread of the harness, while `drop_privileges` verifies
+/// the main thread through `/proc/self/status`, so its result depends on the
+/// harness and is only printed. `/proc/thread-self` shows the thread that
+/// dropped.
 #[test]
-fn drop_privileges_reports_the_real_uid_and_the_bounding_flag() -> Result<(), Box<dyn Error>> {
-    let before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
-    let retained_inh = held(&before, CapSet::Inheritable);
-    match drop_privileges() {
-        Ok(report) => {
-            assert!(
-                report.uid != 0_u32,
-                "the drop must report a non-zero UID: {}",
-                report.uid
-            );
-            let after = parse_status(&fs::read_to_string("/proc/self/status")?)?;
-            assert!(
-                !report.bounding_cleared || held(&after, CapSet::Bounding) == 0_u64,
-                "a cleared bounding flag must agree with the kernel"
-            );
-        }
-        Err(PrivilegeError::RetainedCapability { name, value }) => {
-            assert_eq!(
-                name, "CapInh",
-                "the retained set must be the one the kernel still holds"
-            );
-            assert_eq!(
-                value, retained_inh,
-                "the retained value must be what the pre-drop status held"
-            );
-        }
-        Err(other) => {
-            return Err(format!(
-                "the live drop must either report or refuse the retained \
-                 inheritable capability, got: {other}"
-            )
-            .into());
-        }
+fn drop_privileges_drops_the_calling_thread() -> Result<(), Box<dyn Error>> {
+    let result = drop_privileges();
+    let after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    assert!(after.no_new_privs, "no_new_privs is set: {result:?}");
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(held(&after, set), 0_u64, "{set:?} is empty: {result:?}");
     }
     Ok(())
 }
 
-/// Pins the two live-host-independent halves of `drop_privileges` against
-/// fixtures, where the live process cannot observe them:
-///
-/// - a root identity is refused before any capability is touched, with every
-///   UID field named (`drop_from_status(ROOT)`);
-/// - the `== 0` skip is exact: a fixture whose five sets are all zero issues
-///   no clear at all, and the drop still verifies and reports the fixture's
-///   UID. Inverted to `!= 0`, the same fixture would clear every set instead
-///   of skipping it, and the `Err` arm below would fire.
-///
-/// The `bounding_cleared` flag of the second half is host-dependent (a
-/// non-root process cannot drop the bounding set, so it stays `false`), so
-/// it is only pinned to agree with the kernel, never to an exact value. The
-/// retained `CapInh` is host state too: the test process inherits it, and
-/// the fixture cannot clear it, so the `Err` arm must name exactly what the
-/// pre-drop status held.
+/// Pins that a root identity is refused before anything is dropped, with
+/// every UID field named: the calling thread keeps its `no_new_privs` flag
+/// and every capability set it holds, because the refusal returns before the
+/// first `capset` or `prctl`.
 #[test]
-fn drop_from_status_refuses_root_and_skips_empty_sets() -> Result<(), Box<dyn Error>> {
+fn drop_from_status_refuses_root() -> Result<(), Box<dyn Error>> {
+    let before = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
     assert!(
         matches!(
             drop_from_status(&parsed(ROOT)?),
@@ -283,38 +237,85 @@ fn drop_from_status_refuses_root_and_skips_empty_sets() -> Result<(), Box<dyn Er
         ),
         "a root identity must be refused with every field named"
     );
+    let after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    assert_eq!(
+        after.no_new_privs, before.no_new_privs,
+        "nothing is dropped before the refusal"
+    );
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(
+            held(&after, set),
+            held(&before, set),
+            "nothing is dropped before the refusal: {set:?} is untouched"
+        );
+    }
+    Ok(())
+}
 
-    let live_before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
-    let retained_inh = held(&live_before, CapSet::Inheritable);
-    let container = parsed(CONTAINER_DROPPED)?;
-    match drop_from_status(&container) {
+/// Pins that the `== 0` skip is exact: an all-empty fixture issues no clear
+/// at all, so the calling thread keeps every capability set it holds, and a
+/// drop that reports success never claims a bounding drop it did not attempt.
+///
+/// Inverted to `!= 0`, the same fixture would clear every set instead of
+/// skipping it: the calling thread would lose the sets it holds, and the
+/// bounding flag would be marked unverified by the `PR_CAPBSET_DROP` that a
+/// non-root process cannot run.
+#[test]
+fn an_all_empty_fixture_issues_no_clear() -> Result<(), Box<dyn Error>> {
+    let thread_before = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    let main_before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+    let result = drop_from_status(&parsed(CONTAINER_DROPPED)?);
+    let thread_after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(
+            held(&thread_after, set),
+            held(&thread_before, set),
+            "an all-empty fixture issues no clear, so {set:?} keeps what it held: {result:?}"
+        );
+    }
+    match result {
         Ok(report) => {
             assert_eq!(
                 report.uid, 41234_u32,
                 "the drop must report the UID the kernel reports"
             );
-            let after = parse_status(&fs::read_to_string("/proc/self/status")?)?;
             assert!(
-                !report.bounding_cleared || held(&after, CapSet::Bounding) == 0_u64,
-                "a cleared bounding flag must agree with the kernel"
+                report.bounding_cleared,
+                "an all-empty fixture issues no bounding drop, so the flag stays true"
+            );
+        }
+        Err(PrivilegeError::BoundingDropUnverified { value }) => {
+            assert_eq!(
+                value,
+                held(&main_before, CapSet::Bounding),
+                "the unverified bounding value is what the kernel reports"
             );
         }
         Err(PrivilegeError::RetainedCapability { name, value }) => {
+            let retained = match name {
+                "CapPrm" => main_before.permitted,
+                "CapEff" => main_before.effective,
+                "CapInh" => main_before.inheritable,
+                "CapAmb" => main_before.ambient,
+                _ => 0_u64,
+            };
             assert_eq!(
-                name, "CapInh",
-                "the retained set must be the one the kernel still holds"
-            );
-            assert_eq!(
-                value, retained_inh,
-                "the retained value must be what the pre-drop status held"
+                value, retained,
+                "the retained value is what the kernel reports for {name}"
             );
         }
         Err(other) => {
-            return Err(format!(
-                "an all-empty fixture must either drop cleanly or refuse the \
-                 retained inheritable capability, got: {other}"
-            )
-            .into());
+            return Err(format!("an all-empty fixture must skip every clear, got: {other}").into());
         }
     }
     Ok(())
