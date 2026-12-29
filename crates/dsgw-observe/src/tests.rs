@@ -779,6 +779,11 @@ fn command_label_mapping() {
         Command::Other,
         "unknown command mapping"
     );
+    assert_eq!(
+        command_from_raw(0x0000_0113_u32),
+        Command::CancelBroadcastSm,
+        "cancel_broadcast_sm wire id maps to its own label, not `other`"
+    );
 }
 
 /// Pins every `KnownCommand` -> `Command` mapping of `command_from_known`:
@@ -843,7 +848,8 @@ fn command_from_known_maps_every_variant() {
     );
     assert_eq!(
         command_from_known(KnownCommand::CancelBroadcastSm),
-        Command::CancelBroadcastSm
+        Command::CancelBroadcastSm,
+        "cancel_broadcast_sm maps to its own label, not `other`"
     );
 }
 
