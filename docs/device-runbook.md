@@ -23,8 +23,8 @@ The probe is a static musl binary; build it in a container and copy it out.
 No Rust toolchain is needed on the gateway host.
 
 ```sh
-# 1. Build the static binary (the Containerfile.draft builder stage).
-podman build -f deploy/Containerfile.draft -t dsgw-probe .
+# 1. Build the static binary.
+podman build -f deploy/Containerfile -t dsgw-probe .
 
 # 2. Copy the binary out of the image.
 podman create --name dsgw-probe-extract dsgw-probe

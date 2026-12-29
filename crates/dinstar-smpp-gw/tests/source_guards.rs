@@ -366,4 +366,37 @@ mod tests {
         assert!(files.len() > 50, "the walk found too few source files");
         Ok(())
     }
+
+    /// The last line of each container file, exactly as todo 37 wrote it.
+    const CONTAINER_LAST_LINES: [(&str, &str); 2] = [
+        (
+            "deploy/Containerfile",
+            r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
+        ),
+        (".containerignore", "**/*.bak"),
+    ];
+
+    /// Pins that `deploy/Containerfile` and `.containerignore` end with one
+    /// newline after their exact last line, so any appended line starts on
+    /// a new line instead of gluing onto the last pattern.
+    #[test]
+    fn container_files_end_with_a_newline() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        for (rel, last_line) in CONTAINER_LAST_LINES {
+            let text = fs::read_to_string(root.join(rel))?;
+            let without_final_newline = text
+                .strip_suffix('\n')
+                .ok_or_else(|| format!("{rel} does not end with a newline"))?;
+            assert!(
+                !without_final_newline.ends_with('\n'),
+                "{rel} ends with a blank line"
+            );
+            let actual_last = without_final_newline
+                .lines()
+                .last()
+                .ok_or_else(|| format!("{rel} has no lines"))?;
+            assert_eq!(actual_last, last_line, "{rel} last line drifted");
+        }
+        Ok(())
+    }
 }
