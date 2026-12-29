@@ -131,9 +131,10 @@ mod tests {
     #[test]
     fn decode_unpaired_high_surrogate() {
         let decoded = decode_utf16be(&[0xD8, 0x00]);
-        assert!(
-            matches!(decoded, Err(Ucs2Error::UnpairedSurrogate(_))),
-            "unpaired high surrogate must error, got {decoded:?}"
+        assert_eq!(
+            decoded,
+            Err(Ucs2Error::UnpairedSurrogate(1)),
+            "unpaired high surrogate must report the code-unit count, got {decoded:?}"
         );
     }
 
