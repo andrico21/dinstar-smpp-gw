@@ -115,9 +115,6 @@ fn safe_problem(error: &ConfigError) -> String {
             return format!("a value is not allowed, expected {expected}");
         }
     }
-    if let ConfigError::Foreign(cause) = error {
-        return cause.to_string();
-    }
     "a value is not allowed".to_owned()
 }
 
@@ -686,8 +683,8 @@ mod tests {
     }
 
     /// Pins that `safe_problem` names the key and what was expected without
-    /// the value: a duplicate field keeps its key, a foreign error keeps its
-    /// cause, and a message with neither is "a value is not allowed".
+    /// the value: a duplicate field keeps its key, a foreign error and a
+    /// message with neither are "a value is not allowed".
     #[test]
     fn safe_problem_names_the_key_without_the_value() {
         let duplicate = ConfigError::Message("duplicate field `password`".to_owned());
@@ -702,14 +699,11 @@ mod tests {
             "unknown field `password`",
             "the unknown field must name the key"
         );
-        let foreign = ConfigError::Foreign(Box::new(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the file is gone",
-        )));
+        let foreign = ConfigError::Foreign(Box::new(io::Error::other("password = my-secret-pw")));
         assert_eq!(
             safe_problem(&foreign),
-            "the file is gone",
-            "the foreign cause must be kept"
+            "a value is not allowed",
+            "the text of a foreign error must not be printed"
         );
         let structural = ConfigError::Message(
             "value of enum GatewayTransport should be represented by either string or table with exactly one key".to_owned(),
