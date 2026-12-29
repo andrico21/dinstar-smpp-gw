@@ -550,7 +550,8 @@ struct Families {
 }
 
 /// Registers every §R11.4 metric family in `registry` and returns the
-/// handles; `dsgw_build_info` is registered separately by the caller.
+/// handles; `dsgw_build` (exposed as `dsgw_build_info`) is registered
+/// separately by the caller.
 fn register_families(registry: &mut Registry) -> Families {
     let smpp_pdus = register_counter_family(
         registry,
@@ -608,7 +609,7 @@ fn register_families(registry: &mut Registry) -> Families {
     let tls_pq_fallback = register_counter_family(
         registry,
         "dsgw_tls_pq_fallback",
-        "TLS handshakes that fell back to the PQ-only policy, by endpoint",
+        "Fallbacks to the classical-only TLS policy, by endpoint",
     );
     let syslog_dropped = register_counter(
         registry,
@@ -673,8 +674,10 @@ impl Metrics {
         let build_info = BuildLabels {
             version: version.to_owned(),
         };
+        // The exposition adds the suffix: the name on the wire is
+        // `dsgw_build_info`.
         registry.register(
-            "dsgw_build_info",
+            "dsgw_build",
             "Build information",
             Info::new(build_info.clone()),
         );

@@ -94,7 +94,7 @@ pub(crate) async fn probe(
         handshakes.push(TlsHandshake {
             attempt,
             group,
-            post_quantum: negotiated.map(|kx| kx.post_quantum_secure()),
+            post_quantum: negotiated.map(is_post_quantum),
             elapsed_ms,
             error: result.err(),
         });
@@ -189,6 +189,14 @@ fn group_name(group: NamedGroup) -> String {
         .map_or_else(|| format!("{group:?}"), str::to_owned)
 }
 
+/// Whether `group` has a post-quantum part.
+///
+/// [`NamedGroup::post_quantum_secure`] of rustls 0.23.49 leaves
+/// `secp384r1MLKEM1024` out, which `pq_mode = "require"` offers.
+fn is_post_quantum(group: NamedGroup) -> bool {
+    group.post_quantum_secure() || group == NamedGroup::secp384r1MLKEM1024
+}
+
 /// Keeps the group of the last completed key exchange.
 #[derive(Debug, Default)]
 struct LastGroup {
@@ -222,7 +230,28 @@ impl KxObserver for NoopKxObserver {
 
 #[cfg(test)]
 mod tests {
-    use super::host_and_port;
+    use rustls::NamedGroup;
+
+    use super::{host_and_port, is_post_quantum};
+
+    /// Pins which of the offered groups count as post-quantum.
+    ///
+    /// # Panics
+    ///
+    /// When one differs.
+    #[test]
+    fn hybrids_are_post_quantum_and_curves_are_not() {
+        for (group, expected) in [
+            (NamedGroup::X25519MLKEM768, true),
+            (NamedGroup::secp256r1MLKEM768, true),
+            (NamedGroup::secp384r1MLKEM1024, true),
+            (NamedGroup::X25519, false),
+            (NamedGroup::secp256r1, false),
+            (NamedGroup::secp384r1, false),
+        ] {
+            assert_eq!(is_post_quantum(group), expected, "{group:?}");
+        }
+    }
 
     /// Pins the scheme, the host and the port of every form of
     /// `api_base_url`.

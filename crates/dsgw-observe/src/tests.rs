@@ -598,7 +598,7 @@ fn metrics_encode_every_family() -> Result<(), Box<dyn Error>> {
         );
     }
     assert!(
-        encoded.contains("dsgw_build_info_info{version=\"0.1.0-test\"} 1"),
+        encoded.contains("\ndsgw_build_info{version=\"0.1.0-test\"} 1"),
         "build info label missing from the exposition"
     );
     assert!(
@@ -615,6 +615,7 @@ fn kx_observer_records_group() -> Result<(), Box<dyn Error>> {
     let metrics: Metrics = Metrics::new("0.1.0-test");
     KxObserver::completed(&metrics, "smpp", NamedGroup::X25519);
     KxObserver::completed(&metrics, "telegram", NamedGroup::Unknown(0x0010_u16));
+    KxObserver::completed(&metrics, "telegram", NamedGroup::X25519MLKEM768);
     let encoded: String = metrics
         .encode_text()
         .map_err(|error| IoError::other(error.to_string()))?;
@@ -625,6 +626,12 @@ fn kx_observer_records_group() -> Result<(), Box<dyn Error>> {
     assert!(
         encoded.contains("dsgw_tls_kx_completed_total{endpoint=\"telegram\",group=\"unknown\"} 1"),
         "unknown group missing from the exposition"
+    );
+    assert!(
+        encoded.contains(
+            "dsgw_tls_kx_completed_total{endpoint=\"telegram\",group=\"X25519MLKEM768\"} 1"
+        ),
+        "the hybrid group keeps its name: {encoded}"
     );
     Ok(())
 }
