@@ -18,6 +18,7 @@ use std::{
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use dsgw_core::ValidConfig;
+use dsgw_smpp::Connector;
 use dsgw_smpp_codec::{
     AlertNotification, BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm,
     Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific,
@@ -147,8 +148,8 @@ async fn run_steps(
     };
 
     // Step 2: bind (0x50 then 0x34, then transmitter/receiver).
-    let mut link = Link::open(connector.as_ref(), valid.gateway.max_pdu_len).await?;
-    let bind_result = bind_phase(&mut link, valid, password, &recorder, report).await?;
+    let (mut link, tlvs_allowed) =
+        bind_phase(connector.as_ref(), valid, password, &recorder, report).await?;
 
     // Step 3: three enquire_links, recording RTT.
     enquire_link_phase(&mut link, &recorder, report).await?;
@@ -167,7 +168,7 @@ async fn run_steps(
         probe_config,
         report,
         &mut recorder,
-        bind_result.tlvs_allowed,
+        tlvs_allowed,
     )
     .await;
 
@@ -258,148 +259,100 @@ impl Redactor {
     }
 }
 
-/// The bind phase result (§R14 step 2).
-#[derive(Clone, Copy, Debug)]
-struct BindResult {
-    /// Whether the peer negotiated TLV support.
-    tlvs_allowed: bool,
-}
+/// The bind attempts of §R14 step 2, in order.
+const BIND_ATTEMPTS: [(BindKind, u8); 4] = [
+    (BindKind::Transceiver, INTERFACE_VERSION_50),
+    (BindKind::Transceiver, INTERFACE_VERSION_34),
+    (BindKind::Transmitter, INTERFACE_VERSION_34),
+    (BindKind::Receiver, INTERFACE_VERSION_34),
+];
 
-/// The bind phase (§R14 step 2).
+/// The bind phase (§R14 step 2): the first accepted `bind_transceiver` ends
+/// it. Without one, transmitter and receiver are both tried, each on its own
+/// connection when the first was accepted.
+///
+/// Returns the bound connection and whether the gateway allows TLVs.
 ///
 /// # Errors
 ///
-/// [`ProbeError`] when the transport, codec or bind fails.
+/// [`ProbeError::BindFailed`] when no attempt was accepted. A connection
+/// that cannot be opened or a refused bind is recorded in `report.bind` with
+/// `status` `0xFFFF_FFFF` and the attempt goes on.
 async fn bind_phase(
-    link: &mut Link,
+    connector: &dyn Connector,
     valid: &ValidConfig,
     password: &str,
     recorder: &Recorder,
     report: &mut SmppReport,
-) -> Result<BindResult, ProbeError> {
-    let system_id = Bytes::copy_from_slice(valid.gateway.system_id.as_bytes());
-    let password_bytes = Bytes::copy_from_slice(password.as_bytes());
-    let system_type = Bytes::copy_from_slice(valid.gateway.system_type.as_bytes());
-
-    // bind_transceiver 0x50, then 0x34 if not OK.
-    for version in [INTERFACE_VERSION_50, INTERFACE_VERSION_34] {
-        let request = BindRequest::new(
-            system_id.clone(),
-            password_bytes.clone(),
-            system_type.clone(),
-            version,
-            0_u8,
-            0_u8,
-            Bytes::new(),
-        );
-        let command = Command::new(
-            Header::new(
-                0_u32,
-                CommandId::Known(KnownCommand::BindTransceiver),
-                CommandStatus::Known(KnownStatus::EsmeRok),
-                1_u32,
-            ),
-            Pdu::BindTransceiver(request),
-        );
-        let response = link.exchange(&command, recorder, report).await?;
-        let attempt = record_bind("bind_transceiver", version, &response, report);
-        if attempt.status == 0_u32 {
-            return Ok(BindResult {
-                tlvs_allowed: attempt.tlvs_allowed,
-            });
+) -> Result<(Link, bool), ProbeError> {
+    let max_pdu_len = valid.gateway.max_pdu_len;
+    let mut idle: Option<Link> = None;
+    let mut bound: Option<(Link, bool)> = None;
+    for (kind, version) in BIND_ATTEMPTS {
+        let command = bind_command(kind, version, valid, password);
+        let mut link = match idle.take() {
+            Some(link) => link,
+            None => match Link::open(connector, max_pdu_len).await {
+                Ok(link) => link,
+                Err(error) => {
+                    // The gateway cannot be reached: record the attempt
+                    // and go on; an accepted bind already in `bound`
+                    // survives this failure.
+                    report
+                        .bind
+                        .push(bind_attempt(kind.name(), version, Err(error)));
+                    continue;
+                }
+            },
+        };
+        let mut answer = link.exchange(&command, recorder, report).await;
+        let mut dead = false;
+        if answer.is_err() && link.answered() {
+            // Some gateways close the connection after a refused bind.
+            match Link::open(connector, max_pdu_len).await {
+                Ok(fresh) => {
+                    link = fresh;
+                    answer = link.exchange(&command, recorder, report).await;
+                }
+                Err(error) => {
+                    // The reopen failed: the old link is dead and the
+                    // attempt is recorded with the open error.
+                    dead = true;
+                    answer = Err(error);
+                }
+            }
         }
-    }
-
-    // Both transceiver binds failed: try transmitter and receiver.
-    for (command_id, pdu_variant) in [
-        (KnownCommand::BindTransmitter, PduKind::BindTransmitter),
-        (KnownCommand::BindReceiver, PduKind::BindReceiver),
-    ] {
-        let request = BindRequest::new(
-            system_id.clone(),
-            password_bytes.clone(),
-            system_type.clone(),
-            INTERFACE_VERSION_34,
-            0_u8,
-            0_u8,
-            Bytes::new(),
-        );
-        let command = Command::new(
-            Header::new(
-                0_u32,
-                CommandId::Known(command_id),
-                CommandStatus::Known(KnownStatus::EsmeRok),
-                1_u32,
-            ),
-            pdu_variant.to_pdu(request),
-        );
-        let response = link.exchange(&command, recorder, report).await?;
-        let attempt = record_bind(pdu_variant.name(), INTERFACE_VERSION_34, &response, report);
-        if attempt.status == 0_u32 {
-            return Ok(BindResult {
-                tlvs_allowed: attempt.tlvs_allowed,
-            });
+        // Only a closed connection is dead: a timeout or a codec error
+        // leaves the link usable.
+        let closed = dead || matches!(answer, Err(ProbeError::ConnectionClosed));
+        let attempt = bind_attempt(kind.name(), version, answer);
+        let accepted = attempt.status == 0_u32;
+        let tlvs_allowed = attempt.tlvs_allowed;
+        report.bind.push(attempt);
+        if !accepted {
+            idle = (!closed).then_some(link);
+            continue;
         }
+        if kind == BindKind::Transceiver {
+            return Ok((link, tlvs_allowed));
+        }
+        let _first = bound.get_or_insert((link, tlvs_allowed));
     }
-
-    Err(ProbeError::BindFailed)
+    bound.ok_or(ProbeError::BindFailed)
 }
 
-/// The PDU kind of a bind request (§R14 step 2).
-#[derive(Clone, Copy, Debug)]
-enum PduKind {
-    /// `bind_transmitter`.
-    BindTransmitter,
-    /// `bind_receiver`.
-    BindReceiver,
-}
-
-impl PduKind {
-    /// The command name.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::BindTransmitter => "bind_transmitter",
-            Self::BindReceiver => "bind_receiver",
-        }
-    }
-
-    /// The PDU variant.
-    const fn to_pdu(self, request: BindRequest) -> Pdu {
-        match self {
-            Self::BindTransmitter => Pdu::BindTransmitter(request),
-            Self::BindReceiver => Pdu::BindReceiver(request),
-        }
-    }
-}
-
-/// Records one bind attempt (§R14).
-fn record_bind(
-    command: &'static str,
-    version: u8,
-    response: &Command,
-    report: &mut SmppReport,
-) -> BindAttempt {
-    let status = response.header.command_status.raw();
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Pdu is non_exhaustive with 30+ variants; only bind responses carry bind fields"
-    )]
-    let (sc_interface_version, system_id, tlvs_allowed) = match &response.pdu {
-        Pdu::BindTransceiverResp(resp)
-        | Pdu::BindTransmitterResp(resp)
-        | Pdu::BindReceiverResp(resp) => bind_attempt_fields(resp),
-        _ => (None, String::new(), false),
-    };
-    let attempt = BindAttempt {
-        command,
-        interface_version_sent: version,
-        status,
-        sc_interface_version,
-        system_id,
-        tlvs_allowed,
-    };
-    report.bind.push(attempt.clone());
-    attempt
+/// The bind request of one attempt (§R14 step 2).
+fn bind_command(kind: BindKind, version: u8, valid: &ValidConfig, password: &str) -> Command {
+    let request = BindRequest::new(
+        Bytes::copy_from_slice(valid.gateway.system_id.as_bytes()),
+        Bytes::copy_from_slice(password.as_bytes()),
+        Bytes::copy_from_slice(valid.gateway.system_type.as_bytes()),
+        version,
+        0_u8,
+        0_u8,
+        Bytes::new(),
+    );
+    request_command(kind.to_pdu(request), 1_u32)
 }
 
 /// A request PDU with its header.
@@ -411,6 +364,78 @@ const fn request_command(pdu: Pdu, sequence: u32) -> Command {
         sequence,
     );
     Command::new(header, pdu)
+}
+
+/// The kind of a bind request (§R14 step 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindKind {
+    /// `bind_transceiver`.
+    Transceiver,
+    /// `bind_transmitter`.
+    Transmitter,
+    /// `bind_receiver`.
+    Receiver,
+}
+
+impl BindKind {
+    /// The command name.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Transceiver => "bind_transceiver",
+            Self::Transmitter => "bind_transmitter",
+            Self::Receiver => "bind_receiver",
+        }
+    }
+
+    /// The PDU variant.
+    const fn to_pdu(self, request: BindRequest) -> Pdu {
+        match self {
+            Self::Transceiver => Pdu::BindTransceiver(request),
+            Self::Transmitter => Pdu::BindTransmitter(request),
+            Self::Receiver => Pdu::BindReceiver(request),
+        }
+    }
+}
+
+/// The record of one bind attempt (§R14).
+fn bind_attempt(
+    command: &'static str,
+    version: u8,
+    answer: Result<Command, ProbeError>,
+) -> BindAttempt {
+    let response = match answer {
+        Ok(response) => response,
+        Err(error) => {
+            return BindAttempt {
+                command,
+                interface_version_sent: version,
+                status: NO_RESPONSE,
+                sc_interface_version: None,
+                system_id: String::new(),
+                tlvs_allowed: false,
+                error: Some(error.to_string()),
+            };
+        }
+    };
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "Pdu is non_exhaustive with 30+ variants; only bind responses carry bind fields"
+    )]
+    let (sc_interface_version, system_id, tlvs_allowed) = match &response.pdu {
+        Pdu::BindTransceiverResp(resp)
+        | Pdu::BindTransmitterResp(resp)
+        | Pdu::BindReceiverResp(resp) => bind_attempt_fields(resp),
+        _ => (None, String::new(), false),
+    };
+    BindAttempt {
+        command,
+        interface_version_sent: version,
+        status: response.header.command_status.raw(),
+        sc_interface_version,
+        system_id,
+        tlvs_allowed,
+        error: None,
+    }
 }
 
 /// The fields of a bind response (§R14).
@@ -863,22 +888,38 @@ impl SendTest {
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 mod tests {
 
-    use core::error::Error;
+    use alloc::{collections::VecDeque, sync::Arc};
+    use core::{
+        error::Error,
+        pin::Pin,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
     use std::{
         fs::{self, File},
-        io::Write as _,
+        io::{Error as IoError, Write as _},
         path::{Path, PathBuf},
     };
 
     use bytes::Bytes;
     use dsgw_core::{Config, ValidConfig, validate};
-    use dsgw_smpp_codec::{KnownTag, TlvTag};
+    use dsgw_smpp::{BoxedStream, Connector};
+    use dsgw_smpp_codec::{KnownStatus, KnownTag, TlvTag};
     use dsgw_sms::encode_utf16be;
+    use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
     use tempfile::TempDir;
+    use tokio::{
+        io::{DuplexStream, duplex},
+        sync::Mutex,
+    };
     use toml::from_str;
 
-    use super::{SendTest, build_submit};
-    use crate::probe::{MAX_SUMMARY_LINES, ProbeConfig, truncate_lines};
+    use super::{
+        INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, Redactor, SendTest, bind_phase,
+        build_submit,
+    };
+    use crate::probe::{
+        MAX_SUMMARY_LINES, ProbeConfig, SmppReport, link::Recorder, truncate_lines,
+    };
 
     /// The base config document of the probe test fixture: one line, one
     /// user, one direct destination. The secret paths are substituted by
@@ -1026,6 +1067,192 @@ history = []
             )
         })?;
         Ok(valid)
+    }
+
+    /// A test connector that hands out the given streams in order; when
+    /// none is left, `connect` fails.
+    struct TestConnector {
+        /// The client halves still to hand out.
+        streams: Arc<Mutex<VecDeque<DuplexStream>>>,
+        /// The number of `connect` calls.
+        connects: AtomicUsize,
+    }
+
+    impl TestConnector {
+        /// Builds a connector over `streams`.
+        fn new(streams: Vec<DuplexStream>) -> Self {
+            Self {
+                streams: Arc::new(Mutex::new(streams.into())),
+                connects: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Connector for TestConnector {
+        /// Hands out the next stream; fails when none is left.
+        fn connect(&self) -> Pin<Box<dyn Future<Output = Result<BoxedStream, IoError>> + Send>> {
+            let shared = Arc::clone(&self.streams);
+            let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async move {
+                let taken = {
+                    let mut streams = shared.lock().await;
+                    streams.pop_front()
+                };
+                let Some(stream) = taken else {
+                    return Err(IoError::other("no stream was left"));
+                };
+                let boxed: BoxedStream = Box::new(stream);
+                Ok(boxed)
+            })
+        }
+    }
+
+    /// The recorder of the bind-phase tests: a fresh redactor, no lines.
+    fn test_recorder() -> Result<Recorder, Box<dyn Error>> {
+        Ok(Recorder {
+            redactor: Redactor::new()?,
+            msisdns: Vec::new(),
+        })
+    }
+
+    /// Pins that a bind accepted as transmitter survives a later failed
+    /// connection: the receiver attempt is recorded with its error and the
+    /// bound session is returned (§R14 step 2).
+    ///
+    /// # Panics
+    ///
+    /// When a bind attempt is lost or an accepted bind is dropped.
+    #[tokio::test]
+    async fn bind_phase_keeps_an_accepted_bind_when_a_later_connect_fails()
+    -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let _fake = FakeSmsc::spawn(
+            server,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: INTERFACE_VERSION_50,
+                    respond_status: KnownStatus::EsmeRinvPaswd,
+                    system_id: Bytes::new(),
+                    tlvs: Vec::new(),
+                },
+                ScriptStep::ExpectBind {
+                    version: INTERFACE_VERSION_34,
+                    respond_status: KnownStatus::EsmeRinvPaswd,
+                    system_id: Bytes::new(),
+                    tlvs: Vec::new(),
+                },
+                ScriptStep::ExpectBind {
+                    version: INTERFACE_VERSION_34,
+                    respond_status: KnownStatus::EsmeRok,
+                    system_id: Bytes::from_static(b"mc"),
+                    tlvs: vec![sc_interface_version_tlv()],
+                },
+            ],
+        );
+        let recorder = test_recorder()?;
+        let mut report = SmppReport::default();
+        let (_link, tlvs_allowed) =
+            bind_phase(&connector, &valid, "pw", &recorder, &mut report).await?;
+        assert!(
+            tlvs_allowed,
+            "the accepted transmitter bind negotiated TLVs"
+        );
+        assert_eq!(report.bind.len(), 4_usize);
+        let accepted = report
+            .bind
+            .get(2)
+            .ok_or("missing the transmitter attempt")?;
+        assert_eq!(accepted.status, 0_u32);
+        assert!(accepted.tlvs_allowed);
+        let failed_open = report.bind.get(3).ok_or("missing the receiver attempt")?;
+        assert_eq!(failed_open.status, NO_RESPONSE);
+        assert!(failed_open.error.is_some());
+        Ok(())
+    }
+
+    /// Pins that a bind attempt whose connection is reopened after a
+    /// refused bind is recorded even when the reopen fails (§R14 step 2).
+    ///
+    /// # Panics
+    ///
+    /// When the reopened attempt vanishes from the report.
+    #[tokio::test]
+    async fn bind_phase_records_an_attempt_whose_reopen_fails() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let _fake = FakeSmsc::spawn(
+            server,
+            vec![
+                ScriptStep::ExpectBind {
+                    version: INTERFACE_VERSION_50,
+                    respond_status: KnownStatus::EsmeRinvPaswd,
+                    system_id: Bytes::new(),
+                    tlvs: Vec::new(),
+                },
+                ScriptStep::DropConnection,
+            ],
+        );
+        let recorder = test_recorder()?;
+        let mut report = SmppReport::default();
+        let result = bind_phase(&connector, &valid, "pw", &recorder, &mut report).await;
+        assert!(result.is_err(), "no attempt was accepted");
+        assert_eq!(report.bind.len(), 4_usize);
+        let refused = report.bind.first().ok_or("missing the first attempt")?;
+        assert_eq!(refused.status, KnownStatus::EsmeRinvPaswd.raw());
+        assert!(refused.error.is_none());
+        let reopened = report.bind.get(1).ok_or("missing the reopened attempt")?;
+        assert_eq!(reopened.status, NO_RESPONSE);
+        assert!(
+            reopened.error.is_some(),
+            "the failed reopen must be recorded"
+        );
+        assert_eq!(reopened.command, "bind_transceiver");
+        assert_eq!(reopened.interface_version_sent, INTERFACE_VERSION_34);
+        Ok(())
+    }
+
+    /// Pins that a response timeout keeps the connection: the probe reuses
+    /// the still-open link instead of opening a new one for every attempt
+    /// (§R14 step 2).
+    ///
+    /// # Panics
+    ///
+    /// When the timed-out connection is dropped instead of reused.
+    #[tokio::test(start_paused = true)]
+    async fn bind_phase_keeps_a_link_whose_answer_timed_out() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let (client1, server1) = duplex(64 * 1024);
+        let (client2, server2) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client1, client2]);
+        let _fake = FakeSmsc::spawn(
+            server1,
+            vec![ScriptStep::ExpectBind {
+                version: INTERFACE_VERSION_50,
+                respond_status: KnownStatus::EsmeRinvPaswd,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            }],
+        );
+        // The second server half stays open: the client's second connection
+        // gets no answer and burns the response timeout.
+        let _server2 = server2;
+        let recorder = test_recorder()?;
+        let mut report = SmppReport::default();
+        let result = bind_phase(&connector, &valid, "pw", &recorder, &mut report).await;
+        assert!(result.is_err(), "no attempt was accepted");
+        assert_eq!(
+            connector.connects.load(Ordering::Relaxed),
+            2_usize,
+            "the timed-out connection must be reused, not replaced by a new one"
+        );
+        assert_eq!(report.bind.len(), 4_usize);
+        let timed_out = report.bind.get(1).ok_or("missing the second attempt")?;
+        assert_eq!(timed_out.status, NO_RESPONSE);
+        assert!(timed_out.error.is_some());
+        Ok(())
     }
 
     /// Pins that the probe's `submit_sm` for a two-segment UCS-2 message

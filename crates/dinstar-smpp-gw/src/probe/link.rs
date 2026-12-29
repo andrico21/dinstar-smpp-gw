@@ -41,6 +41,8 @@ pub(crate) struct Recorder {
 pub(crate) struct Link {
     /// The framed transport.
     framed: Framed<BoxedStream, SmppFrameCodec>,
+    /// Whether the gateway answered a request on this connection.
+    answered: bool,
 }
 
 impl Link {
@@ -56,7 +58,13 @@ impl Link {
         let stream = connector.connect().await?;
         Ok(Self {
             framed: Framed::new(stream, SmppFrameCodec::new(max_pdu_len)),
+            answered: false,
         })
+    }
+
+    /// Whether the gateway answered a request on this connection.
+    pub(crate) const fn answered(&self) -> bool {
+        self.answered
     }
 
     /// Sends `request` and waits for its answer. Every other PDU that arrives
@@ -80,6 +88,7 @@ impl Link {
                 .map_err(|_elapsed| ProbeError::ResponseTimeout(RESPONSE_TIMEOUT))?
                 .ok_or(ProbeError::ConnectionClosed)??;
             if is_answer(&frame, request) {
+                self.answered = true;
                 return Ok(frame);
             }
             self.accept(&frame, recorder, report).await?;
@@ -142,15 +151,17 @@ fn after(wait: Duration) -> Instant {
 }
 
 /// Whether `frame` answers `request`: the same sequence and the exact
-/// response id of the request. A `generic_nack` is not an answer: it is
-/// recorded and answered like any other PDU.
+/// response id of the request. A `generic_nack` with the same sequence is
+/// the answer to any request.
 ///
 /// Any of the three bind responses answers a bind request.
 const fn is_answer(frame: &Command, request: &Command) -> bool {
     let response = frame.pdu.command_id_raw();
     let expected = request.pdu.command_id_raw() | RESPONSE_BIT;
     frame.header.sequence_number == request.header.sequence_number
-        && (response == expected || (is_bind_response(response) && is_bind_response(expected)))
+        && (response == expected
+            || response == KnownCommand::GenericNack.raw()
+            || (is_bind_response(response) && is_bind_response(expected)))
 }
 
 /// Whether `raw` is the id of a bind response.
@@ -213,5 +224,82 @@ fn answer_to(pdu: &Pdu) -> Option<(KnownStatus, Pdu)> {
             body: _,
         }
         | _ => Some((KnownStatus::EsmeRinvCmdId, Pdu::GenericNack)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use dsgw_smpp_codec::{
+        Command, CommandId, CommandStatus, DeliverSmResponse, Header, KnownCommand, KnownStatus,
+        MessageResponse, Pdu,
+    };
+
+    use super::{answer_to, is_answer};
+
+    /// A command with `sequence`.
+    fn command(pdu: Pdu, sequence: u32) -> Command {
+        let header = Header::new(
+            0_u32,
+            CommandId::from_raw(pdu.command_id_raw()),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            sequence,
+        );
+        Command::new(header, pdu)
+    }
+
+    /// Pins what answers a request: its own response or a `generic_nack` with
+    /// the same sequence, never a request of the gateway.
+    ///
+    /// # Panics
+    ///
+    /// When another PDU is taken for the answer.
+    #[test]
+    fn is_answer_needs_the_response_and_the_sequence() {
+        let request = command(Pdu::EnquireLink, 1_u32);
+        assert!(is_answer(&command(Pdu::EnquireLinkResp, 1_u32), &request));
+        assert!(is_answer(&command(Pdu::GenericNack, 1_u32), &request));
+        assert!(!is_answer(&command(Pdu::EnquireLinkResp, 2_u32), &request));
+        assert!(
+            !is_answer(&command(Pdu::EnquireLink, 1_u32), &request),
+            "an enquire_link of the gateway is no answer"
+        );
+        assert!(!is_answer(&command(Pdu::UnbindResp, 1_u32), &request));
+    }
+
+    /// Pins the answers to the PDUs of the gateway.
+    ///
+    /// # Panics
+    ///
+    /// When an answer changes.
+    #[test]
+    fn answer_to_follows_the_request() {
+        let ok = KnownStatus::EsmeRok;
+        assert_eq!(
+            answer_to(&Pdu::EnquireLink),
+            Some((ok, Pdu::EnquireLinkResp))
+        );
+        assert_eq!(answer_to(&Pdu::Unbind), Some((ok, Pdu::UnbindResp)));
+        assert_eq!(answer_to(&Pdu::EnquireLinkResp), None);
+        let broken = |command_id: u32| Pdu::Unknown {
+            command_id,
+            body: Bytes::from_static(b"x"),
+        };
+        assert_eq!(
+            answer_to(&broken(KnownCommand::DeliverSm.raw())),
+            Some((ok, Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())))),
+            "a broken SMS is acknowledged, else it comes again and again"
+        );
+        assert_eq!(
+            answer_to(&broken(KnownCommand::DataSm.raw())),
+            Some((
+                ok,
+                Pdu::DataSmResp(MessageResponse::new(Bytes::new(), Vec::new()))
+            ))
+        );
+        assert_eq!(
+            answer_to(&broken(0x0000_0777_u32)),
+            Some((KnownStatus::EsmeRinvCmdId, Pdu::GenericNack))
+        );
     }
 }

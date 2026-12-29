@@ -53,6 +53,8 @@ pub(crate) struct BindAttempt {
     pub system_id: String,
     /// Whether the peer negotiated TLV support.
     pub tlvs_allowed: bool,
+    /// Why there was no answer; `status` is then `0xFFFF_FFFF`.
+    pub error: Option<String>,
 }
 
 /// One inbound PDU (§R14).
