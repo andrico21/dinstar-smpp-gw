@@ -376,13 +376,11 @@ pub fn apply_landlock(
     plan: &LandlockPlan,
     mode: LandlockMode,
 ) -> Result<LandlockOutcome, LandlockError> {
-    let compat = match mode {
-        LandlockMode::BestEffort => CompatLevel::BestEffort,
-        LandlockMode::Required => CompatLevel::HardRequirement,
-    };
-
+    // `BestEffort` in both modes: a kernel without Landlock must reach the
+    // guard below, which turns it into `LandlockError::Unsupported` under
+    // `Required`, instead of failing in `create()` first.
     let mut ruleset = Ruleset::default()
-        .set_compatibility(compat)
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(handled_access())
         .map_err(|source| LandlockError::Ruleset { source })?
         .create()
@@ -405,7 +403,7 @@ pub fn apply_landlock(
     let status = ruleset
         .restrict_self()
         .map_err(|source| LandlockError::Ruleset { source })?;
-    if status.ruleset == RulesetStatus::NotEnforced && mode == LandlockMode::Required {
+    if unsupported_for_mode(&status.ruleset, mode) {
         return Err(LandlockError::Unsupported);
     }
     // The ruleset status reports the effective ABI of the ruleset call; the
@@ -420,9 +418,21 @@ pub fn apply_landlock(
     })
 }
 
+/// `true` when the ruleset was not enforced and the mode is
+/// [`LandlockMode::Required`]: the kernel has no Landlock, and the mode
+/// turns that into [`LandlockError::Unsupported`].
+///
+/// A kernel with Landlock always reports `FullyEnforced`, so the guard
+/// inside `apply_landlock` never fires there; the tests pin the three
+/// operators with synthetic statuses instead.
+#[inline]
+pub(crate) fn unsupported_for_mode(status: &RulesetStatus, mode: LandlockMode) -> bool {
+    *status == RulesetStatus::NotEnforced && mode == LandlockMode::Required
+}
+
 /// The numeric Landlock ABI version, for logging.
 #[inline]
-const fn abi_version(status: LandlockStatus) -> u32 {
+pub(crate) const fn abi_version(status: LandlockStatus) -> u32 {
     match status {
         LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => 0_u32,
         LandlockStatus::Available {

@@ -42,7 +42,10 @@ use std::{
 };
 
 use crate::{
-    landlock_plan::{LandlockError, LandlockMode, LandlockPlan, Subcommand, apply_landlock},
+    landlock_plan::{
+        LandlockError, LandlockMode, LandlockPlan, Subcommand, abi_version, apply_landlock,
+        unsupported_for_mode,
+    },
     privileges::{
         CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, capability_mask,
         check_gid, decimal, drop_from_status, drop_privileges, held, parse_status, refuse_gid_zero,
@@ -959,6 +962,99 @@ fn landlock_required_accepts_a_rule_on_a_file() -> Result<(), Box<dyn Error>> {
         read_error.kind(),
         ErrorKind::PermissionDenied,
         "reading outside the plan must be denied: {read_error}"
+    );
+    Ok(())
+}
+
+/// Pins the exact `abi_version` mapping for every `LandlockStatus` and every
+/// `ABI` variant, including `ABI::Unsupported` and the whole `V2..V9` range
+/// (a wrong value in the middle of the ladder is invisible otherwise).
+#[test]
+fn abi_version_maps_every_status_to_the_exact_number() -> Result<(), Box<dyn Error>> {
+    use landlock::{ABI, LandlockStatus};
+    assert_eq!(abi_version(LandlockStatus::NotEnabled), 0_u32);
+    assert_eq!(abi_version(LandlockStatus::NotImplemented), 0_u32);
+    for (abi, expected) in [
+        (ABI::Unsupported, 0_u32),
+        (ABI::V1, 1_u32),
+        (ABI::V2, 2_u32),
+        (ABI::V3, 3_u32),
+        (ABI::V4, 4_u32),
+        (ABI::V5, 5_u32),
+        (ABI::V6, 6_u32),
+        (ABI::V7, 7_u32),
+        (ABI::V8, 8_u32),
+        (ABI::V9, 9_u32),
+        (ABI::V10, 10_u32),
+    ] {
+        assert_eq!(
+            abi_version(LandlockStatus::Available {
+                effective_abi: abi,
+                kernel_abi: None,
+            }),
+            expected,
+            "the numeric ABI of {abi:?} is pinned"
+        );
+    }
+    Ok(())
+}
+
+/// Pins the three operators of the guard inside `apply_landlock`
+/// (`status.ruleset == NotEnforced && mode == Required`) with synthetic
+/// statuses: `&&` -> `||`, `==` -> `!=` on the status, and `==` -> `!=` on
+/// the mode each flip exactly one of the four combinations. The CI kernel
+/// (Landlock ABI v7) always reports `FullyEnforced`, so no live `apply_landlock`
+/// run can reach the guard; these combinations are the only ones that can.
+#[test]
+fn the_unsupported_guard_fires_only_for_not_enforced_and_required() -> Result<(), Box<dyn Error>> {
+    use landlock::RulesetStatus;
+    assert!(
+        unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::Required),
+        "a kernel without Landlock in required mode must be refused"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::BestEffort),
+        "a kernel without Landlock in best-effort mode must keep going"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::FullyEnforced, LandlockMode::Required),
+        "an enforced ruleset in required mode must keep going"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::Required),
+        "a partially enforced ruleset is not the unsupported case"
+    );
+    Ok(())
+}
+
+/// Pins that `apply_landlock` reports the exact kernel ABI and the enforced
+/// status of the running kernel: the outcome must carry the kernel's Landlock
+/// ABI (never `0` and never a wrong number) and `enforced == true` on a
+/// kernel with Landlock.
+#[test]
+fn apply_landlock_reports_the_exact_kernel_abi_and_enforcement() -> Result<(), Box<dyn Error>> {
+    use landlock::{ABI, LandlockStatus};
+    let plan = LandlockPlan::default();
+    let outcome = apply_landlock(&plan, LandlockMode::Required)?;
+    assert_eq!(
+        outcome.abi, 7_u32,
+        "the CI kernel reports Landlock ABI v7: {outcome:?}"
+    );
+    assert!(
+        outcome.enforced,
+        "a kernel with Landlock must enforce: {outcome:?}"
+    );
+    assert!(
+        outcome.no_new_privs,
+        "the ruleset call must report no_new_privs: {outcome:?}"
+    );
+    assert_eq!(
+        outcome.abi,
+        abi_version(LandlockStatus::Available {
+            effective_abi: ABI::V7,
+            kernel_abi: None,
+        }),
+        "the reported ABI is the kernel's own, not a constant"
     );
     Ok(())
 }
