@@ -11,7 +11,7 @@ use dsgw_smpp_codec::{
     MessageResponse, Pdu,
 };
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use tokio_util::codec::Framed;
 
 use crate::probe::{
@@ -69,8 +69,9 @@ impl Link {
     }
 
     /// Sends `request` and waits for its answer. Every other PDU that arrives
-    /// in the meantime is recorded and answered; each one restarts the
-    /// response timeout, so a chatty gateway cannot starve the answer.
+    /// in the meantime is recorded and answered. None of them extends the
+    /// response timeout, else a gateway that sends `enquire_link` regularly
+    /// but never answers would keep the probe waiting for ever.
     ///
     /// # Errors
     ///
@@ -83,8 +84,9 @@ impl Link {
         report: &mut SmppReport,
     ) -> Result<Command, ProbeError> {
         self.framed.send(request.clone()).await?;
+        let deadline = after(RESPONSE_TIMEOUT);
         loop {
-            let frame = timeout(RESPONSE_TIMEOUT, self.framed.next())
+            let frame = timeout_at(deadline, self.framed.next())
                 .await
                 .map_err(|_elapsed| ProbeError::ResponseTimeout(RESPONSE_TIMEOUT))?
                 .ok_or(ProbeError::ConnectionClosed)??;
@@ -97,7 +99,8 @@ impl Link {
     }
 
     /// Records and answers what the gateway sends for the time `wait`, and
-    /// stops early when `done` reports the wait over.
+    /// stops early as soon as `done` reports the wait over, also when that is
+    /// so from the start.
     ///
     /// # Errors
     ///
@@ -111,16 +114,14 @@ impl Link {
         done: impl Fn(&SmppReport) -> bool,
     ) -> Result<(), ProbeError> {
         let deadline = after(wait);
-        loop {
+        while !done(report) {
             let Ok(received) = timeout_at(deadline, self.framed.next()).await else {
                 return Ok(());
             };
             let frame = received.ok_or(ProbeError::ConnectionClosed)??;
             self.accept(&frame, recorder, report).await?;
-            if done(report) {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 
     /// Records one PDU of the gateway and answers it.

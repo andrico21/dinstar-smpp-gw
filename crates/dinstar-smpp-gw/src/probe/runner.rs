@@ -58,6 +58,10 @@ const NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
 /// `enquire_link`s.
 const FIRST_SUBMIT_SEQUENCE: u32 = 100_u32;
 
+/// The sequence of the `unbind`: the largest one SMPP allows (S5 section
+/// 3.2.1.4), so it never meets that of a submit.
+const UNBIND_SEQUENCE: u32 = 0x7FFF_FFFF_u32;
+
 /// The failure of [`build_submits`]: the text cannot be planned, or the
 /// configured destination is no E.164 number.
 #[derive(Debug, thiserror::Error)]
@@ -326,7 +330,6 @@ async fn bind_phase(
             },
         };
         let mut answer = link.exchange(&command, recorder, report).await;
-        let mut dead = false;
         if answer.is_err() && link.answered() {
             // Some gateways close the connection after a refused bind.
             match Link::open(connector, max_pdu_len).await {
@@ -334,23 +337,20 @@ async fn bind_phase(
                     link = fresh;
                     answer = link.exchange(&command, recorder, report).await;
                 }
-                Err(error) => {
-                    // The reopen failed: the old link is dead and the
-                    // attempt is recorded with the open error.
-                    dead = true;
-                    answer = Err(error);
-                }
+                // The reopen failed: the attempt is recorded with that error.
+                Err(error) => answer = Err(error),
             }
         }
-        // Only a closed connection is dead: a timeout or a codec error
-        // leaves the link usable.
-        let closed = dead || matches!(answer, Err(ProbeError::ConnectionClosed));
+        // A connection without an answer is never used again: every bind has
+        // the sequence 1, so a late answer would be taken for the answer to
+        // the next attempt.
+        let failed = answer.is_err();
         let attempt = bind_attempt(kind.name(), version, answer);
         let accepted = attempt.status == 0_u32;
         let tlvs_allowed = attempt.tlvs_allowed;
         report.bind.push(attempt);
         if !accepted {
-            idle = (!closed).then_some(link);
+            idle = (!failed).then_some(link);
             continue;
         }
         if kind == BindKind::Transceiver {
@@ -690,7 +690,7 @@ fn build_submits(
 /// The unbind phase (§R14 step 6): best effort, the gateway may have closed
 /// the connection already.
 async fn unbind_phase(link: &mut Link, recorder: &Recorder, report: &mut SmppReport) {
-    let command = request_command(Pdu::Unbind, 0xFFFF_FFFF_u32);
+    let command = request_command(Pdu::Unbind, UNBIND_SEQUENCE);
     let _response = link.exchange(&command, recorder, report).await.ok();
 }
 
@@ -808,20 +808,23 @@ mod tests {
 
     use bytes::Bytes;
     use dsgw_core::{Config, ValidConfig, validate};
-    use dsgw_smpp::{BoxedStream, Connector};
-    use dsgw_smpp_codec::{KnownStatus, KnownTag, SubmitSm, TlvTag};
+    use dsgw_smpp::{BoxedStream, Connector, SmppFrameCodec};
+    use dsgw_smpp_codec::{KnownStatus, KnownTag, Pdu, SubmitSm, TlvTag};
     use dsgw_sms::{ConcatRef, encode_utf16be, plan_segments};
     use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
+    use futures_util::SinkExt as _;
     use tempfile::TempDir;
     use tokio::{
         io::{DuplexStream, duplex},
         sync::Mutex,
+        time::{Instant, interval, timeout},
     };
+    use tokio_util::codec::Framed;
     use toml::from_str;
 
     use super::{
-        INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, Redactor, SendTest, all_final,
-        bind_phase, build_submits, send_phase,
+        INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, ProbeError, Redactor, SendTest,
+        all_final, bind_phase, build_submits, request_command, send_phase, unbind_phase,
     };
     use crate::probe::{
         MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
@@ -1373,44 +1376,146 @@ history = []
         Ok(())
     }
 
-    /// Pins that a response timeout keeps the connection: the probe reuses
-    /// the still-open link instead of opening a new one for every attempt
-    /// (§R14 step 2).
+    /// Pins that a connection whose bind got no answer in time is not used
+    /// again (§R14 step 2).
+    ///
+    /// Every bind has the sequence 1: on the same connection a late answer
+    /// would be recorded as the answer to the next attempt.
     ///
     /// # Panics
     ///
-    /// When the timed-out connection is dropped instead of reused.
+    /// When the next attempt runs on the silent connection.
     #[tokio::test(start_paused = true)]
-    async fn bind_phase_keeps_a_link_whose_answer_timed_out() -> Result<(), Box<dyn Error>> {
+    async fn bind_phase_leaves_a_connection_that_did_not_answer() -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
-        let (client1, server1) = duplex(64 * 1024);
-        let (client2, server2) = duplex(64 * 1024);
-        let connector = TestConnector::new(vec![client1, client2]);
+        let (silent, _silent_server) = duplex(64 * 1024);
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![silent, client]);
         let _fake = FakeSmsc::spawn(
-            server1,
+            server,
             vec![ScriptStep::ExpectBind {
-                version: INTERFACE_VERSION_50,
-                respond_status: KnownStatus::EsmeRinvPaswd,
-                system_id: Bytes::new(),
+                version: INTERFACE_VERSION_34,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
                 tlvs: Vec::new(),
             }],
         );
-        // The second server half stays open: the client's second connection
-        // gets no answer and burns the response timeout.
-        let _server2 = server2;
         let recorder = test_recorder()?;
         let mut report = SmppReport::default();
-        let result = bind_phase(&connector, &valid, "pw", &recorder, &mut report).await;
-        assert!(result.is_err(), "no attempt was accepted");
+        let (_link, tlvs_allowed) =
+            bind_phase(&connector, &valid, "pw", &recorder, &mut report).await?;
+        assert!(!tlvs_allowed, "the gateway named no interface version");
+        assert_eq!(connector.connects.load(Ordering::Relaxed), 2_usize);
+        let attempts: Vec<_> = report
+            .bind
+            .iter()
+            .map(|attempt| (attempt.interface_version_sent, attempt.status))
+            .collect();
         assert_eq!(
-            connector.connects.load(Ordering::Relaxed),
-            2_usize,
-            "the timed-out connection must be reused, not replaced by a new one"
+            attempts,
+            vec![
+                (INTERFACE_VERSION_50, NO_RESPONSE),
+                (INTERFACE_VERSION_34, 0_u32),
+            ]
         );
-        assert_eq!(report.bind.len(), 4_usize);
-        let timed_out = report.bind.get(1).ok_or("missing the second attempt")?;
-        assert_eq!(timed_out.status, NO_RESPONSE);
-        assert!(timed_out.error.is_some());
+        let timed_out = report.bind.first().ok_or("missing the timed-out attempt")?;
+        assert!(
+            timed_out.error.is_some(),
+            "the timed-out attempt must record why it got no answer"
+        );
+        Ok(())
+    }
+
+    /// Pins the sequence of the `unbind`: SMPP allows 1 to `0x7FFF_FFFF`.
+    ///
+    /// # Panics
+    ///
+    /// When another sequence is sent.
+    #[tokio::test]
+    async fn unbind_has_an_allowed_sequence() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let fake = FakeSmsc::spawn(server, vec![ScriptStep::ExpectUnbind]);
+        let mut link = Link::open(&connector, valid.gateway.max_pdu_len).await?;
+        let mut report = SmppReport::default();
+        unbind_phase(&mut link, &test_recorder()?, &mut report).await;
+        let sequences: Vec<_> = fake
+            .received()
+            .into_iter()
+            .filter_map(|pdu| pdu.command)
+            .map(|command| command.header.sequence_number)
+            .collect();
+        assert_eq!(sequences, vec![0x7FFF_FFFF_u32]);
+        Ok(())
+    }
+
+    /// Pins that the answer has 30 seconds, whatever else the gateway sends.
+    ///
+    /// # Panics
+    ///
+    /// When an `enquire_link` of the gateway extends the time.
+    #[tokio::test(start_paused = true)]
+    async fn other_pdus_do_not_extend_the_response_timeout() -> Result<(), Box<dyn Error>> {
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let mut link = Link::open(&connector, 4_096_u32).await?;
+        let _gateway = tokio::spawn(async move {
+            let mut gateway = Framed::new(server, SmppFrameCodec::new(4_096_u32));
+            let mut ticks = interval(Duration::from_secs(10_u64));
+            for sequence in 1_u32.. {
+                let _tick = ticks.tick().await;
+                let ping = request_command(Pdu::EnquireLink, sequence);
+                if gateway.send(ping).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let start = Instant::now();
+        let mut report = SmppReport::default();
+        let answer = timeout(
+            Duration::from_secs(300_u64),
+            link.exchange(
+                &request_command(Pdu::Unbind, 9_000_u32),
+                &test_recorder()?,
+                &mut report,
+            ),
+        )
+        .await?;
+        assert!(matches!(answer, Err(ProbeError::ResponseTimeout(_))));
+        assert_eq!(start.elapsed(), Duration::from_secs(30_u64));
+        // The gateway really sent `enquire_link`s while the probe waited:
+        // every one reached `Link::exchange` and was recorded, so the test
+        // pins the timeout against a chatty gateway, not a silent one.
+        let enquire_links = report
+            .inbound
+            .iter()
+            .filter(|record| record.command == "enquire_link")
+            .count();
+        assert!(
+            enquire_links >= 2_usize,
+            "the gateway must have sent at least two enquire_links"
+        );
+        Ok(())
+    }
+
+    /// Pins that nothing is waited for when everything is there already, for
+    /// example receipts that came before the last submit was answered.
+    ///
+    /// # Panics
+    ///
+    /// When the wait runs on.
+    #[tokio::test(start_paused = true)]
+    async fn listen_ends_at_once_when_nothing_is_missing() -> Result<(), Box<dyn Error>> {
+        let (client, _server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let mut link = Link::open(&connector, 4_096_u32).await?;
+        let start = Instant::now();
+        let mut report = SmppReport::default();
+        let wait = Duration::from_secs(600_u64);
+        link.listen(wait, &test_recorder()?, &mut report, |_report| true)
+            .await?;
+        assert_eq!(start.elapsed(), Duration::ZERO);
         Ok(())
     }
 
