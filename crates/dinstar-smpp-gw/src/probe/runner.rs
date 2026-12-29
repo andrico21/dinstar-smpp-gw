@@ -17,14 +17,13 @@ use std::{
 
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
-use dsgw_core::ValidConfig;
+use dsgw_core::{Line, ModelError, MsisdnE164, ValidConfig, destination_address};
 use dsgw_smpp::Connector;
 use dsgw_smpp_codec::{
-    BindRequest, BindResponse, Command, CommandId, CommandStatus, Header, KnownCommand,
-    KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag,
-    esm_class_udhi,
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, Header, KnownStatus, KnownTag,
+    MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag, esm_class_udhi,
 };
-use dsgw_sms::{ConcatMode, ConcatRef, Encoding, plan_segments};
+use dsgw_sms::{ConcatMode, ConcatRef, Encoding, encode_with_length, plan_segments};
 use dsgw_store::{KeyRing, Store};
 use dsgw_tls::TlsError;
 use secrecy::ExposeSecret as _;
@@ -54,6 +53,26 @@ const REDACTION_HASH_HEX_LEN: usize = 8_usize;
 /// connection closed or the response timed out before the response
 /// arrived (§R14).
 const NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
+
+/// The sequence number of the first `submit_sm`, above those of the
+/// `enquire_link`s.
+const FIRST_SUBMIT_SEQUENCE: u32 = 100_u32;
+
+/// The failure of [`build_submits`]: the text cannot be planned, or the
+/// configured destination is no E.164 number.
+#[derive(Debug, thiserror::Error)]
+enum BuildError {
+    /// The text needs more parts than `max_segments` allows, or a character
+    /// is not encodable.
+    #[error(transparent)]
+    Segment(#[from] dsgw_sms::SegmentError),
+    /// The configured destination is no E.164 number.
+    #[error(transparent)]
+    Number(#[from] ModelError),
+    /// The text plans no part at all.
+    #[error("the text plans no part")]
+    Empty,
+}
 
 /// The probe error (§R14).
 #[derive(Debug, thiserror::Error)]
@@ -154,7 +173,7 @@ async fn run_steps(
     // Step 4: wait for MC-initiated PDUs. A gateway that closes the
     // connection here is a result; the send tests then have no answer.
     print_prompt(valid, wait, env);
-    if let Err(error) = link.listen(wait, &recorder, report).await {
+    if let Err(error) = link.listen(wait, &recorder, report, never).await {
         report.wait_error = Some(error.to_string());
     }
 
@@ -168,6 +187,15 @@ async fn run_steps(
         tlvs_allowed,
     )
     .await;
+
+    if report.sends.iter().any(accepted) {
+        let _write = env
+            .stderr()
+            .write_all(format!("waiting up to {} s for receipts\n", wait.as_secs()).as_bytes());
+        if let Err(error) = link.listen(wait, &recorder, report, all_final).await {
+            report.receipts_error = Some(error.to_string());
+        }
+    }
 
     // Step 6: unbind.
     unbind_phase(&mut link, &recorder, report).await;
@@ -458,7 +486,35 @@ async fn enquire_link_phase(
     Ok(())
 }
 
-/// The send phase (§R14 step 5).
+/// Whether the gateway accepted this part.
+const fn accepted(send: &SendRecord) -> bool {
+    send.status == 0_u32
+}
+
+/// The wait of step 4 ends only with its timeout: no receipt has been sent
+/// yet.
+const fn never(_report: &SmppReport) -> bool {
+    false
+}
+
+/// Whether every accepted part has its last receipt.
+///
+/// A part with no message id of its own (a response that is not a
+/// `submit_sm_resp`) has no receipt to wait for.
+fn all_final(report: &SmppReport) -> bool {
+    report
+        .sends
+        .iter()
+        .filter(|send| accepted(send) && !send.message_id.is_empty())
+        .all(|send| {
+            report.receipts.iter().any(|receipt| {
+                receipt.is_final
+                    && receipt.receipted_message_id.as_deref() == Some(&send.message_id)
+            })
+        })
+}
+
+/// The send phase (§R14 step 5): every part of every enabled test.
 ///
 /// A send without an answer is recorded, it does not end the probe.
 async fn send_phase(
@@ -469,156 +525,166 @@ async fn send_phase(
     recorder: &mut Recorder,
     tlvs_allowed: bool,
 ) {
-    let mut sequence = 100_u32;
     for line in &valid.lines {
-        let Some(number) = probe_config.destination_for(line.id.as_str()) else {
-            continue;
-        };
+        let destination = probe_config.destination_for(line.id.as_str());
         for test in probe_config.send_tests_for(line.id.as_str()) {
             let text = test.text(line);
             recorder.redactor.register_test_text(&text);
-            let submit = build_submit(valid, number, &test, &text, tlvs_allowed);
-            let command = Command::new(
-                Header::new(
-                    0_u32,
-                    CommandId::Known(KnownCommand::SubmitSm),
-                    CommandStatus::Known(KnownStatus::EsmeRok),
-                    sequence,
-                ),
-                Pdu::SubmitSm(submit),
-            );
-            sequence = sequence.saturating_add(1);
-            let start = Instant::now();
-            let response = match link.exchange(&command, recorder, report).await {
-                Ok(response) => response,
-                // The device closed the connection (or the response timed
-                // out): record the send with a no-response sentinel and
-                // continue to the next test (§R14: the probe is a
-                // diagnostic tool, a silent gateway must not abort it).
-                Err(_error) => {
-                    let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    report.sends.push(SendRecord {
-                        line: line.id.to_string(),
-                        test: test.name,
-                        destination: redacted_address(
-                            &recorder.redactor,
-                            number.as_bytes(),
-                            valid.gateway.dest_ton,
-                            valid.gateway.dest_npi,
-                        ),
-                        status: NO_RESPONSE,
-                        message_id: String::new(),
-                        elapsed_ms: millis,
-                    });
-                    continue;
-                }
-            };
-            let elapsed = start.elapsed();
-            let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "Pdu is non_exhaustive with 30+ variants; only submit_sm_resp carries a message id"
-            )]
-            let (status, message_id) = match &response.pdu {
-                Pdu::SubmitSmResp(resp) => (
-                    response.header.command_status.raw(),
-                    String::from_utf8_lossy(&resp.message_id).into_owned(),
-                ),
-                _ => (response.header.command_status.raw(), String::new()),
-            };
-            report.sends.push(SendRecord {
+            let mut record = SendRecord {
                 line: line.id.to_string(),
                 test: test.name,
-                destination: redacted_address(
-                    &recorder.redactor,
-                    number.as_bytes(),
-                    valid.gateway.dest_ton,
-                    valid.gateway.dest_npi,
-                ),
-                status,
-                message_id,
-                elapsed_ms: millis,
-            });
+                part: 1_u32,
+                parts: 1_u32,
+                destination: String::new(),
+                status: NO_RESPONSE,
+                message_id: String::new(),
+                elapsed_ms: 0_u64,
+                error: None,
+            };
+            if test.uses_payload && !tlvs_allowed {
+                record.error = Some("not sent: the gateway does not allow TLVs".to_owned());
+                report.sends.push(record);
+                continue;
+            }
+            match build_submits(valid, line, destination, test, &text) {
+                Ok(built) => {
+                    let (ton, npi, address) =
+                        destination_address(&valid.gateway, line, &built.number);
+                    record.destination =
+                        redacted_address(&recorder.redactor, address.as_bytes(), ton, npi);
+                    record.parts = u32::try_from(built.submits.len()).unwrap_or(u32::MAX);
+                    for submit in built.submits {
+                        send_part(link, submit, record.clone(), recorder, report).await;
+                        record.part = record.part.saturating_add(1_u32);
+                    }
+                }
+                Err(error) => {
+                    record.error = Some(format!("not sent: {error}"));
+                    report.sends.push(record);
+                }
+            }
         }
     }
 }
 
-/// Builds the `submit_sm` for one send test (§R14 step 5).
-fn build_submit(
+/// Sends one part and records the answer in `record`.
+async fn send_part(
+    link: &mut Link,
+    submit: SubmitSm,
+    mut record: SendRecord,
+    recorder: &Recorder,
+    report: &mut SmppReport,
+) {
+    let earlier = u32::try_from(report.sends.len()).unwrap_or(u32::MAX);
+    let command = request_command(
+        Pdu::SubmitSm(submit),
+        FIRST_SUBMIT_SEQUENCE.saturating_add(earlier),
+    );
+    let start = Instant::now();
+    match link.exchange(&command, recorder, report).await {
+        Ok(response) => {
+            record.status = response.header.command_status.raw();
+            if let Pdu::SubmitSmResp(resp) = &response.pdu {
+                record.message_id = String::from_utf8_lossy(&resp.message_id).into_owned();
+            }
+        }
+        // The device closed the connection or did not answer: the record
+        // says so and the next test follows (§R14: the probe is a
+        // diagnostic tool, a silent gateway must not abort it).
+        Err(error) => record.error = Some(error.to_string()),
+    }
+    record.elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report.sends.push(record);
+}
+
+/// The `submit_sm`s of one send test, with the destination number they carry
+/// (§R14 step 5).
+#[derive(Clone)]
+struct BuiltSubmits {
+    /// The destination number the submits carry.
+    number: MsisdnE164,
+    /// The `submit_sm`s, one per part, or one with the whole text in the
+    /// `message_payload` TLV.
+    submits: Vec<SubmitSm>,
+}
+
+/// Builds the `submit_sm`s for one send test (§R14 step 5): one per part, or
+/// a single one with the whole text in the `message_payload` TLV.
+///
+/// `destination` is the configured test destination of the line, verbatim:
+/// it is parsed here, so a destination that is no E.164 number is a recorded
+/// error, never a line that vanishes.
+///
+/// # Errors
+///
+/// [`BuildError::Segment`] when the text needs more parts than `max_segments`;
+/// [`BuildError::Number`] when `destination` is no E.164 number;
+/// [`BuildError::Empty`] when the text plans no part at all.
+fn build_submits(
     valid: &ValidConfig,
-    number: &str,
-    test: &SendTest,
+    line: &Line,
+    destination: Option<&str>,
+    test: SendTest,
     body: &str,
-    tlvs_allowed: bool,
-) -> SubmitSm {
+) -> Result<BuiltSubmits, BuildError> {
     let (encoding, concat) = test.encoding_concat();
     let reference = ConcatRef::Eight(0x2A_u8);
     let max_segments = usize::try_from(valid.limits.max_segments).unwrap_or(6_usize);
-    let segments =
-        plan_segments(body, encoding, concat, reference, max_segments).unwrap_or_default();
-    let payload: Vec<u8> = if test.uses_payload && tlvs_allowed {
-        let mut joined: Vec<u8> = Vec::new();
-        for planned in &segments {
-            joined.extend_from_slice(&planned.user_data);
-        }
-        joined
-    } else {
-        Vec::new()
+    let segments = plan_segments(body, encoding, concat, reference, max_segments)?;
+    if segments.is_empty() {
+        return Err(BuildError::Empty);
+    }
+    let number = destination.map_or(Err(ModelError::NotE164), MsisdnE164::parse)?;
+    let (ton, npi, address) = destination_address(&valid.gateway, line, &number);
+    let build = |esm_class: u8, user_data: Vec<u8>, tlvs: Vec<Tlv>| {
+        let fields = MessageFields::new(
+            Bytes::new(),
+            valid.gateway.source_ton,
+            valid.gateway.source_npi,
+            Bytes::copy_from_slice(valid.gateway.source_addr.as_bytes()),
+            ton,
+            npi,
+            Bytes::copy_from_slice(address.as_bytes()),
+            esm_class,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            1_u8,
+            0_u8,
+            test.data_coding(),
+            0_u8,
+            u8::try_from(user_data.len()).unwrap_or(u8::MAX),
+            Bytes::from(user_data),
+        );
+        let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
+        SubmitSm::new(fields, specific, tlvs)
     };
-    let segment = segments.first();
-    let user_data = segment.map_or_else(Vec::new, |first| {
-        let mut bytes = first.user_data.clone();
-        if let Some(udh) = &first.udh {
-            let udh_bytes = dsgw_sms::encode_with_length(udh);
-            let _splice = bytes.splice(..0, udh_bytes);
-        }
-        bytes
-    });
-    let data_coding = test.data_coding();
-    let esm_class = if segment.is_some_and(|first| first.udh.is_some()) {
-        0x40_u8
-    } else {
-        0_u8
-    };
-    let payload_only = test.uses_payload && tlvs_allowed;
-    let fields = MessageFields::new(
-        Bytes::new(),
-        valid.gateway.source_ton,
-        valid.gateway.source_npi,
-        Bytes::copy_from_slice(valid.gateway.source_addr.as_bytes()),
-        valid.gateway.dest_ton,
-        valid.gateway.dest_npi,
-        Bytes::copy_from_slice(number.as_bytes()),
-        esm_class,
-        0_u8,
-        0_u8,
-        Bytes::new(),
-        Bytes::new(),
-        1_u8,
-        0_u8,
-        data_coding,
-        0_u8,
-        if payload_only {
-            0_u8
-        } else {
-            u8::try_from(user_data.len()).unwrap_or(u8::MAX)
-        },
-        if payload_only {
-            Bytes::new()
-        } else {
-            Bytes::copy_from_slice(&user_data)
-        },
-    );
-    let specific = SubmitSmSpecific::new(0_u8, 0_u8, Bytes::new(), Bytes::new(), 0_u8, 0_u8);
-    let tlvs = if test.uses_payload && tlvs_allowed {
-        vec![Tlv::new(
-            TlvTag::Known(KnownTag::MessagePayload),
-            Bytes::copy_from_slice(&payload),
-        )]
-    } else {
-        Vec::new()
-    };
-    SubmitSm::new(fields, specific, tlvs)
+    if test.uses_payload {
+        let whole: Vec<u8> = segments
+            .into_iter()
+            .flat_map(|segment| segment.user_data)
+            .collect();
+        let payload = Tlv::new(TlvTag::Known(KnownTag::MessagePayload), Bytes::from(whole));
+        return Ok(BuiltSubmits {
+            number,
+            submits: vec![build(0_u8, Vec::new(), vec![payload])],
+        });
+    }
+    Ok(BuiltSubmits {
+        number,
+        submits: segments
+            .into_iter()
+            .map(|segment| match segment.udh {
+                Some(udh) => {
+                    let mut user_data = encode_with_length(&udh);
+                    user_data.extend_from_slice(&segment.user_data);
+                    build(0x40_u8, user_data, Vec::new())
+                }
+                None => build(0_u8, segment.user_data, Vec::new()),
+            })
+            .collect(),
+    })
 }
 
 /// The unbind phase (§R14 step 6): best effort, the gateway may have closed
@@ -630,6 +696,17 @@ async fn unbind_phase(link: &mut Link, recorder: &Recorder, report: &mut SmppRep
 
 /// Computes the observations (§R14).
 fn compute_observations(report: &mut SmppReport) {
+    // A receipt can be faster than the answer that names its message id.
+    for receipt in &mut report.receipts {
+        if receipt.line.is_empty() {
+            let id = receipt.receipted_message_id.as_deref();
+            let send = report
+                .sends
+                .iter()
+                .find(|send| accepted(send) && id == Some(send.message_id.as_str()));
+            receipt.line = send.map_or_else(String::new, |found| found.line.clone());
+        }
+    }
     report.observations.tlvs_allowed = report.bind.iter().any(|attempt| attempt.tlvs_allowed);
     report.observations.dest_addr_matches_line_msisdn = report
         .inbound
@@ -679,12 +756,12 @@ pub(crate) struct SendTest {
 
 impl SendTest {
     /// The test text for `line`.
-    fn text(self, line: &dsgw_core::Line) -> String {
+    fn text(self, line: &Line) -> String {
         match self.name {
             "ucs2-short" => format!("probe-ucs2-short {}", line.id.as_str()),
             "gsm7-short" => format!("probe-gsm7-short {}", line.id.as_str()),
-            "ucs2-long-udh8" => "probe-ucs2-long-udh8 text that exceeds the single-segment capacity of UCS-2 with an 8-bit UDH reference and forces at least two segments to be planned and submitted by the probe".to_owned(),
-            "ucs2-long-payload" => "probe-ucs2-long-payload text that exceeds the single-segment capacity of UCS-2 with the message_payload TLV and forces at least two segments to be planned and submitted by the probe".to_owned(),
+            "ucs2-long-udh8" => "probe-ucs2-long-udh8: longer than one SMS, it is sent in two parts and must arrive as one message".to_owned(),
+            "ucs2-long-payload" => "probe-ucs2-long-payload: longer than one SMS, it is sent in one request and must arrive as one message".to_owned(),
             _ => format!("probe-{}", self.name),
         }
     }
@@ -721,6 +798,7 @@ mod tests {
         error::Error,
         pin::Pin,
         sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
     };
     use std::{
         fs::{self, File},
@@ -731,7 +809,7 @@ mod tests {
     use bytes::Bytes;
     use dsgw_core::{Config, ValidConfig, validate};
     use dsgw_smpp::{BoxedStream, Connector};
-    use dsgw_smpp_codec::{KnownStatus, KnownTag, TlvTag};
+    use dsgw_smpp_codec::{KnownStatus, KnownTag, SubmitSm, TlvTag};
     use dsgw_sms::encode_utf16be;
     use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
     use tempfile::TempDir;
@@ -742,11 +820,16 @@ mod tests {
     use toml::from_str;
 
     use super::{
-        INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, Redactor, SendTest, bind_phase,
-        build_submit,
+        INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, Redactor, SendTest, all_final,
+        bind_phase, build_submits, send_phase,
     };
     use crate::probe::{
-        MAX_SUMMARY_LINES, ProbeConfig, SmppReport, link::Recorder, truncate_lines,
+        MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
+        config::TestDestination,
+        link::{Link, Recorder},
+        record::redacted_address,
+        report::ReceiptRecord,
+        truncate_lines,
     };
 
     /// The base config document of the probe test fixture: one line, one
@@ -895,6 +978,227 @@ history = []
             )
         })?;
         Ok(valid)
+    }
+
+    /// The `submit_sm`s of `test` with the text `body` for the only line,
+    /// through the probe-config destination of that line.
+    fn submits(
+        valid: &ValidConfig,
+        test: SendTest,
+        body: &str,
+    ) -> Result<Vec<SubmitSm>, Box<dyn Error>> {
+        let line = valid.lines.first().ok_or("no line")?;
+        let probe_config = probe_config()?;
+        let destination = probe_config.destination_for(line.id.as_str());
+        Ok(build_submits(valid, line, destination, test, body)?.submits)
+    }
+
+    /// The probe config of the tests: one test destination for the only
+    /// line, `+10000000000`.
+    fn probe_config() -> Result<ProbeConfig, Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("probe.toml");
+        fs::write(
+            &path,
+            "send_tests = [\"ucs2-short\"]\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+10000000000\"\n",
+        )?;
+        Ok(ProbeConfig::load(&path)?)
+    }
+
+    /// Pins that a final receipt for one accepted part ends the receipts
+    /// wait.
+    ///
+    /// The other parts of a concatenated message share the one message id
+    /// of the reassembled SMS, so a part with no id of its own must not
+    /// keep the wait running.
+    ///
+    /// # Panics
+    ///
+    /// When the wait runs on for a part that can never answer.
+    #[test]
+    fn all_final_stops_when_a_final_receipt_covers_the_accepted_parts() {
+        let mut report = SmppReport::default();
+        report.sends.push(SendRecord {
+            line: "personal".to_owned(),
+            test: "ucs2-long-udh8",
+            part: 1_u32,
+            parts: 2_u32,
+            destination: String::new(),
+            status: 0_u32,
+            message_id: "id-1".to_owned(),
+            elapsed_ms: 0_u64,
+            error: None,
+        });
+        report.sends.push(SendRecord {
+            line: "personal".to_owned(),
+            test: "ucs2-long-udh8",
+            part: 2_u32,
+            parts: 2_u32,
+            destination: String::new(),
+            status: 0_u32,
+            message_id: String::new(),
+            elapsed_ms: 0_u64,
+            error: None,
+        });
+        assert!(!all_final(&report), "no receipt yet: the wait must run on");
+        report.receipts.push(ReceiptRecord {
+            line: "personal".to_owned(),
+            receipted_message_id: Some("id-1".to_owned()),
+            message_state: None,
+            state: "Delivered".to_owned(),
+            is_final: true,
+            text: String::new(),
+        });
+        assert!(
+            all_final(&report),
+            "the final receipt of the reassembled message ends the wait"
+        );
+    }
+
+    /// Pins that a configured destination that is no E.164 number is
+    /// recorded as an error, not dropped: the line stays in `sends[]` with
+    /// `NO_RESPONSE` and the reason (§R14 step 5).
+    ///
+    /// # Panics
+    ///
+    /// When the line vanishes or the record is silent.
+    #[tokio::test]
+    async fn send_phase_records_a_bad_destination() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let line = valid.lines.first().ok_or("no line")?;
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let _fake = FakeSmsc::spawn(server, vec![ScriptStep::DropConnection]);
+        let mut connection = Link::open(&connector, valid.gateway.max_pdu_len).await?;
+        let mut recorder = test_recorder()?;
+        let mut report = SmppReport::default();
+        let probe_config = ProbeConfig {
+            test_destinations: vec![TestDestination {
+                line: line.id.to_string(),
+                number: "10000000000".to_owned(),
+            }],
+            send_tests: vec!["ucs2-short".to_owned()],
+            inbound_wait: None,
+            expected_inbound_markers: Vec::new(),
+        };
+        send_phase(
+            &mut connection,
+            &valid,
+            &probe_config,
+            &mut report,
+            &mut recorder,
+            true,
+        )
+        .await;
+        let [record] = report.sends.as_slice() else {
+            return Err("one send record expected".into());
+        };
+        assert_eq!(record.line, "personal");
+        assert_eq!(record.test, "ucs2-short");
+        assert_eq!(record.status, NO_RESPONSE);
+        assert!(
+            record.error.is_some(),
+            "the bad destination must be recorded"
+        );
+        Ok(())
+    }
+
+    /// Pins the whole send path of a good configured destination.
+    ///
+    /// The probe-config number is parsed, `destination_address` builds the
+    /// daemon form and `redacted_address` records it, so the number shared
+    /// between `send_phase` and `build_submits` is exercised by the real
+    /// parts, not written by the test (§R14 step 5).
+    ///
+    /// # Panics
+    ///
+    /// When the destination is lost, the record is silent or the number is
+    /// no longer the daemon form.
+    #[tokio::test]
+    async fn send_phase_records_the_configured_destination() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let line = valid.lines.first().ok_or("no line")?;
+        let (client, server) = duplex(64 * 1024);
+        let connector = TestConnector::new(vec![client]);
+        let _fake = FakeSmsc::spawn(
+            server,
+            vec![
+                ScriptStep::RespondSubmit {
+                    status: KnownStatus::EsmeRok,
+                    message_id: Bytes::from_static(b"msg-1"),
+                    tlvs: Vec::new(),
+                    delay: Duration::ZERO,
+                },
+                ScriptStep::DropConnection,
+            ],
+        );
+        let mut connection = Link::open(&connector, valid.gateway.max_pdu_len).await?;
+        let mut recorder = test_recorder()?;
+        let mut report = SmppReport::default();
+        let probe_config = ProbeConfig {
+            test_destinations: vec![TestDestination {
+                line: line.id.to_string(),
+                number: "+10000000000".to_owned(),
+            }],
+            send_tests: vec!["ucs2-short".to_owned()],
+            inbound_wait: None,
+            expected_inbound_markers: Vec::new(),
+        };
+        send_phase(
+            &mut connection,
+            &valid,
+            &probe_config,
+            &mut report,
+            &mut recorder,
+            true,
+        )
+        .await;
+        let [record] = report.sends.as_slice() else {
+            return Err("one send record expected".into());
+        };
+        assert_eq!(record.line, "personal");
+        assert_eq!(record.test, "ucs2-short");
+        assert_eq!(record.status, 0_u32);
+        assert_eq!(record.message_id, "msg-1");
+        assert_eq!(record.parts, 1_u32);
+        assert_eq!(record.part, 1_u32);
+        assert!(record.error.is_none());
+        // The configured number is `+10000000000`; `dest_plus = false` and
+        // the line has no routing prefix, so the daemon form is the digits.
+        assert_eq!(
+            record.destination,
+            redacted_address(&recorder.redactor, b"10000000000", 0_u8, 1_u8),
+            "the destination is the redacted daemon form of the configured number"
+        );
+        Ok(())
+    }
+
+    /// Pins that a text that plans no part is recorded as an error, not
+    /// dropped: the test stays in `sends[]` with `NO_RESPONSE` and the
+    /// reason, like every other outcome of `build_submits` (§R14 step 5).
+    ///
+    /// # Panics
+    ///
+    /// When the test vanishes or the record is silent.
+    #[test]
+    fn build_submits_refuses_an_empty_plan() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let line = valid.lines.first().ok_or("no line")?;
+        let probe_config = probe_config()?;
+        let destination = probe_config.destination_for(line.id.as_str());
+        let test = SendTest {
+            name: "ucs2-short",
+            uses_payload: false,
+        };
+        let error = build_submits(&valid, line, destination, test, "")
+            .err()
+            .ok_or("an empty text must not plan a part")?;
+        assert_eq!(
+            error.to_string(),
+            "the text plans no part",
+            "the empty plan must be a named error"
+        );
+        Ok(())
     }
 
     /// A test connector that hands out the given streams in order; when
@@ -1098,15 +1402,35 @@ history = []
             uses_payload: false,
         };
         let body = "\u{043F}".repeat(71);
-        let submit = build_submit(&valid, "+10000000000", &test, &body, false);
-        let expected_prefix: [u8; 6] = [0x05, 0x00, 0x03, 0x2A, 0x02, 0x01];
-        assert!(
-            submit.fields.short_message.starts_with(&expected_prefix),
-            "short_message must start with the UDHL-prefixed UDH"
-        );
+        let parts = submits(&valid, test, &body)?;
+        assert_eq!(parts.len(), 2_usize, "every part is sent");
+        let mut joined = Vec::new();
+        for (submit, sequence) in parts.iter().zip([1_u8, 2_u8]) {
+            let (header, user_data) = submit
+                .fields
+                .short_message
+                .split_at_checked(6_usize)
+                .ok_or("no header")?;
+            assert_eq!(
+                header,
+                [0x05, 0x00, 0x03, 0x2A, 0x02, sequence],
+                "short_message must start with the UDHL-prefixed UDH"
+            );
+            joined.extend_from_slice(user_data);
+            assert_eq!(
+                submit.fields.esm_class, 0x40_u8,
+                "esm_class must carry the UDHI bit for a UDH segment"
+            );
+            assert_eq!(
+                submit.fields.destination_addr,
+                Bytes::from_static(b"10000000000"),
+                "the number has the form of the daemon: no `+` without dest_plus"
+            );
+        }
         assert_eq!(
-            submit.fields.esm_class, 0x40_u8,
-            "esm_class must carry the UDHI bit for a UDH segment"
+            joined,
+            encode_utf16be(&body),
+            "the parts hold the whole text"
         );
         Ok(())
     }
@@ -1125,7 +1449,9 @@ history = []
             uses_payload: false,
         };
         let body = "probe-ucs2-short";
-        let submit = build_submit(&valid, "+10000000000", &test, body, false);
+        let parts = submits(&valid, test, body)?;
+        assert_eq!(parts.len(), 1_usize);
+        let submit = parts.first().ok_or("no part")?;
         assert_eq!(
             submit.fields.esm_class, 0_u8,
             "esm_class must be 0 without a UDH"
@@ -1152,8 +1478,11 @@ history = []
             name: "ucs2-long-payload",
             uses_payload: true,
         };
-        let body = "probe-ucs2-long-payload text that exceeds the single-segment capacity of UCS-2 with the message_payload TLV and forces at least two segments to be planned and submitted by the probe";
-        let submit = build_submit(&valid, "+10000000000", &test, body, true);
+        let line = valid.lines.first().ok_or("no line")?;
+        let body = test.text(line);
+        let parts = submits(&valid, test, &body)?;
+        assert_eq!(parts.len(), 1_usize);
+        let submit = parts.first().ok_or("no part")?;
         assert_eq!(
             submit.fields.sm_length, 0_u8,
             "sm_length must be 0 for a payload-only message"
@@ -1175,7 +1504,7 @@ history = []
         );
         assert_eq!(
             tlv.value,
-            Bytes::copy_from_slice(&encode_utf16be(body)),
+            Bytes::copy_from_slice(&encode_utf16be(&body)),
             "the TLV must carry the complete text"
         );
         Ok(())

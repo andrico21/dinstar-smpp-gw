@@ -96,7 +96,8 @@ impl Link {
         }
     }
 
-    /// Records and answers what the gateway sends for the time `wait`.
+    /// Records and answers what the gateway sends for the time `wait`, and
+    /// stops early when `done` reports the wait over.
     ///
     /// # Errors
     ///
@@ -107,6 +108,7 @@ impl Link {
         wait: Duration,
         recorder: &Recorder,
         report: &mut SmppReport,
+        done: impl Fn(&SmppReport) -> bool,
     ) -> Result<(), ProbeError> {
         let deadline = after(wait);
         loop {
@@ -115,6 +117,9 @@ impl Link {
             };
             let frame = received.ok_or(ProbeError::ConnectionClosed)??;
             self.accept(&frame, recorder, report).await?;
+            if done(report) {
+                return Ok(());
+            }
         }
     }
 

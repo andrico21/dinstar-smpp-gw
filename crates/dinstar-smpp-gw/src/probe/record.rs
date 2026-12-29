@@ -9,8 +9,8 @@ use dsgw_smpp_codec::{
     esm_class_udhi,
 };
 use dsgw_sms::{
-    MessageState, Receipt, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
-    parse_receipt_text,
+    MessageState, Receipt, ReceiptState, decode_ia5, decode_latin1, decode_unpacked,
+    decode_utf16be, parse_receipt_text,
 };
 
 use crate::probe::{
@@ -270,6 +270,7 @@ fn receipt_record(
         line,
         receipted_message_id: id,
         message_state,
+        is_final: matches!(state, ReceiptState::Delivered | ReceiptState::Failed),
         state: format!("{state:?}"),
         text: redacted_text(message, body, redactor),
     }

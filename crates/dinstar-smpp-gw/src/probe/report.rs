@@ -22,6 +22,8 @@ pub(crate) struct SmppReport {
     /// Why the wait for inbound SMS ended early, for example because the
     /// gateway closed the connection.
     pub wait_error: Option<String>,
+    /// Why the wait for receipts ended early.
+    pub receipts_error: Option<String>,
     /// The bind attempts, in order.
     pub bind: Vec<BindAttempt>,
     /// The `enquire_link` round-trip times, in milliseconds.
@@ -136,7 +138,11 @@ pub(crate) struct SendRecord {
     pub line: String,
     /// The send-test name.
     pub test: &'static str,
-    /// The destination number (redacted).
+    /// The number of this part, from 1.
+    pub part: u32,
+    /// How many parts the text has.
+    pub parts: u32,
+    /// The destination as it was sent (redacted).
     pub destination: String,
     /// The `command_status` of the response.
     pub status: u32,
@@ -144,6 +150,9 @@ pub(crate) struct SendRecord {
     pub message_id: String,
     /// The elapsed time in milliseconds.
     pub elapsed_ms: u64,
+    /// Why the part was not sent or has no answer; `status` is then
+    /// `0xFFFF_FFFF`.
+    pub error: Option<String>,
 }
 
 /// One delivery receipt (§R14).
@@ -158,6 +167,8 @@ pub(crate) struct ReceiptRecord {
     pub message_state: Option<u8>,
     /// The parsed receipt state name.
     pub state: String,
+    /// Whether no later receipt can follow: delivered or failed.
+    pub is_final: bool,
     /// The receipt text (redacted).
     pub text: String,
 }
