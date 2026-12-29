@@ -269,8 +269,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        BASIC_TABLE, ESCAPE_SEPTET, decode_unpacked, encodable, extension_septet_to_char, pack,
-        septet_len, unpack,
+        BASIC_TABLE, ESCAPE_SEPTET, decode_unpacked, encodable, extension_septet_to_char,
+        is_char_encodable, pack, septet_len, unpack,
     };
 
     /// Pins every one of the 128 basic codes round-tripping through
@@ -433,6 +433,33 @@ mod tests {
         );
     }
 
+    /// Pins that `is_char_encodable` accepts base and extension characters
+    /// and rejects characters outside both tables.
+    ///
+    /// # Panics
+    ///
+    /// Fails if an encodable character is rejected or a foreign one accepted.
+    #[test]
+    fn is_char_encodable_accepts_base_and_extension() {
+        assert!(is_char_encodable('a'), "a base character must be encodable");
+        assert!(
+            is_char_encodable('{'),
+            "an extension character must be encodable"
+        );
+        assert!(
+            is_char_encodable('\u{20AC}'),
+            "the euro sign must be encodable"
+        );
+        assert!(
+            !is_char_encodable('\u{0416}'),
+            "Cyrillic must not be encodable"
+        );
+        assert!(
+            encodable("a\u{20AC}{"),
+            "a string mixing base and extension characters must be encodable"
+        );
+    }
+
     /// Pins that an unknown extension code decodes as the base-table char.
     ///
     /// # Panics
@@ -478,6 +505,31 @@ mod tests {
         assert!(
             unpack(&packed, 0_u32, septets.len() + 1).is_none(),
             "one septet too many must be rejected"
+        );
+    }
+
+    /// Pins the fill-bit boundary of `unpack`: `fill_bits == 7` is valid and
+    /// round-trips, `fill_bits == 8` and `9` are above 7 and are rejected.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the fill-bit boundary moves.
+    #[test]
+    fn unpack_fill_bits_boundary() {
+        let packed = pack(&[0x61], 7_u32);
+        assert_eq!(packed, vec![0x80, 0x30], "7 fill bits pack as 0x80 0x30");
+        assert_eq!(
+            unpack(&packed, 7_u32, 1),
+            Some(vec![0x61]),
+            "fill_bits 7 is valid and must round-trip"
+        );
+        assert!(
+            unpack(&[0xFF, 0x7F], 8_u32, 1).is_none(),
+            "fill_bits 8 is above 7 and must be rejected"
+        );
+        assert!(
+            unpack(&[0xFF, 0x7F], 9_u32, 1).is_none(),
+            "fill_bits 9 is above 7 and must be rejected"
         );
     }
 
