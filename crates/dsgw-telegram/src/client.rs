@@ -475,7 +475,7 @@ impl BotClient {
     /// `before` is the completion count at the start of the request.
     fn classify_network(&self, error: reqwest::Error, method: &str, before: u32) -> TelegramError {
         self.count_result(method, TelegramResult::Network);
-        let reset = error.is_connect() && is_handshake_reset(&error);
+        let reset = error.is_connect() || is_handshake_reset(&error);
         let downgraded = self.off.is_some() && self.pq.record(before, self.observer.count(), reset);
         if downgraded {
             warn!(
