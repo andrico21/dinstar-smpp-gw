@@ -51,5 +51,5 @@ mod tests;
 
 pub use facade::{
     ClientAuth, KxObserver, ObservedKxGroup, PqMode, Roots, Tls12, TlsError, TlsPolicy,
-    client_config, is_handshake_reset, observed_provider, server_verifier,
+    client_config, is_handshake_reset, observed_provider, server_config, server_verifier,
 };

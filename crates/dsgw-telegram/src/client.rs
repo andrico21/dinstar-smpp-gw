@@ -598,6 +598,32 @@ fn build_client(proxy_url: Option<&str>, tls: &Arc<ClientConfig>) -> reqwest::Re
     builder.build()
 }
 
+/// Opens a new connection to `origin` (`https://host:port`) as the
+/// [`BotClient`] does and sends one `HEAD /` without a token (§R14).
+///
+/// Every HTTP answer is a success: the probe asks only for the connection.
+///
+/// # Errors
+///
+/// Returns [`TelegramError::Network`] when the client cannot be built or
+/// no answer arrives within `limit`.
+#[inline]
+pub async fn try_connection(
+    origin: &str,
+    proxy_url: Option<&str>,
+    tls: &Arc<ClientConfig>,
+    limit: Duration,
+) -> Result<(), TelegramError> {
+    let network = |error: reqwest::Error| TelegramError::Network {
+        kind: io_error_kind(&error),
+        source: error.without_url(),
+    };
+    let client = build_client(proxy_url, tls).map_err(network)?;
+    let request = client.head(origin).timeout(limit);
+    let _response = request.send().await.map_err(network)?;
+    Ok(())
+}
+
 /// Validates the `api_base_url` (§R12: https unless loopback).
 ///
 /// # Errors

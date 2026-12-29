@@ -17,8 +17,9 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedCipherSuite,
     SupportedProtocolVersion, client,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{CryptoProvider, SupportedKxGroup},
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    server::ServerConfig,
     version::{TLS12, TLS13},
 };
 #[cfg(test)]
@@ -220,6 +221,34 @@ pub fn client_config(
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Arc::new(config))
+}
+
+/// Builds the [`ServerConfig`] for `cert`/`key` with the default provider
+/// and the safe protocol versions, and offers `http/1.1` in ALPN.
+///
+/// This is the server half of the TLS policy: the workspace's only
+/// `ServerConfig` builder (the source guard in the binary crate enforces
+/// that `ClientConfig::builder` and `ServerConfig::builder` live only in
+/// this crate and the sanctioned test code).
+///
+/// # Errors
+///
+/// Returns [`TlsError::Config`] when the rustls builder rejects the
+/// configuration.
+#[inline]
+pub fn server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, TlsError> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|source| TlsError::Config { source })?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|source| TlsError::Config { source })?;
+    let mut config = builder;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 /// Builds the [`CryptoProvider`] for `policy`: observed `kx_groups` per

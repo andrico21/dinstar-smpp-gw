@@ -7,7 +7,7 @@ pub use crate::{
         DeleteWebhook, EditMessageReplyMarkup, GetChat, GetChatMember, GetChatMemberCount, GetMe,
         GetUpdates, SendMessage, SetMessageReaction, SetMyCommands, UnbanChatMember,
     },
-    client::{BotClient, DEFAULT_PQ_COOLDOWN, TELEGRAM_ENDPOINT},
+    client::{BotClient, DEFAULT_PQ_COOLDOWN, TELEGRAM_ENDPOINT, try_connection},
     clock::{Clock, SystemClock},
     error::{ApiError, TelegramError},
     limiter::RateLimiter,

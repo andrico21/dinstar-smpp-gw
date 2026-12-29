@@ -66,7 +66,10 @@ use dsgw_smpp_codec::{
 };
 use dsgw_testkit::{FakeSmsc, Script, ScriptOutcome, ScriptStep, sc_interface_version_tlv};
 use tempfile::TempDir;
-use tokio::runtime::Runtime;
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncReadExt as _},
+    runtime::Runtime,
+};
 
 /// A `/proc/self/status` fixture for a bare-host user (UID 1000, full
 /// bounding set, `no_new_privs` set): the normal `cargo run` case.
@@ -1047,16 +1050,24 @@ fn probe_telegram_tls_attempts() -> Result<(), Box<dyn Error>> {
 /// A failed TLS probe leaves no report behind: the file created before the
 /// probe connects is removed on the error path, so the same `--out` can be
 /// retried instead of failing with "File exists".
+///
+/// The failure is the TLS policy: a Bot API URL without a host makes
+/// `probe` return `TlsProbeError` before any attempt.
 #[test]
 fn probe_telegram_tls_removes_the_report_when_the_probe_fails() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
-    let (listener, addr) = bind_loopback()?;
-    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    let config = probe_config_file(&dir, "127.0.0.1", 1_u16);
     let report = dir.path().join("tls-report.json");
-
-    // Nothing listens on the Bot API port: the probe's connect fails and
-    // the probe errors before any handshake is recorded.
-    drop(listener);
+    let before = fs::read_to_string(&config)?;
+    let broken = before.replace(
+        "api_base_url = \"http://127.0.0.1:1\"",
+        "api_base_url = \"https://\"",
+    );
+    assert_ne!(
+        broken, before,
+        "the config must hold the broken `api_base_url`"
+    );
+    fs::write(&config, &broken)?;
 
     let env = TestEnv::new(BARE_HOST);
     let config_arg = config.display().to_string();
@@ -1085,4 +1096,239 @@ fn probe_telegram_tls_removes_the_report_when_the_probe_fails() -> Result<(), Bo
         report.display()
     );
     Ok(())
+}
+
+/// Runs `probe telegram-tls` with one attempt; returns the exit code and the
+/// report.
+fn run_tls_probe(
+    dir: &TempDir,
+    config: &Path,
+) -> Result<(ExitCode, serde_json::Value), Box<dyn Error>> {
+    let report = dir.path().join("tls-report.json");
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
+            "probe",
+            "telegram-tls",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+            "--attempts",
+            "1",
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &TestEnv::new(BARE_HOST),
+    );
+    Ok((code, serde_json::from_str(&fs::read_to_string(&report)?)?))
+}
+
+/// With a proxy the probe asks the proxy for the real host, and the report
+/// does not show the proxy URL.
+#[test]
+fn probe_telegram_tls_goes_through_the_proxy() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, proxy_addr) = bind_loopback()?;
+    let proxy = format!("http://user:proxy-pass@{proxy_addr}\n");
+    let proxy_file = secret_file(&dir, "telegram_proxy", &proxy);
+    let config = probe_config_file(&dir, "127.0.0.1", 1_u16);
+    let changed = rewrite_tls_probe_config(&config, "https://bot.invalid", Some(&proxy_file))?;
+    assert_eq!(
+        changed, 2_usize,
+        "both the `api_base_url` and the `proxy_url_file` must be rewritten"
+    );
+    // A timeout keeps the test failing instead of hanging when the probe
+    // never reaches the fake proxy.
+    let accept = thread::spawn(move || -> std::io::Result<String> {
+        let runtime = Runtime::new().unwrap_or_else(|error| panic!("runtime: {error}"));
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .unwrap_or_else(|error| panic!("from_std: {error}"));
+            let (stream, _peer) =
+                tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+                    .await
+                    .map_err(|_elapsed| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the probe never reached the fake proxy",
+                        )
+                    })?
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let mut line = String::new();
+            let _count = tokio::io::BufReader::new(stream)
+                .read_line(&mut line)
+                .await?;
+            Ok(line)
+        })
+    });
+    let (code, json) = run_tls_probe(&dir, &config)?;
+    assert_eq!(code, ExitCode::SUCCESS, "a failed attempt is a result");
+    let line = accept
+        .join()
+        .map_err(|_panic| "the proxy thread failed")??;
+    assert_eq!(line, "CONNECT bot.invalid:443 HTTP/1.1\r\n");
+    assert_eq!(json["via_proxy"].as_bool(), Some(true));
+    assert!(json["handshakes"][0]["error"].is_string());
+    assert!(!json.to_string().contains("proxy-pass"));
+    Ok(())
+}
+
+/// Without a proxy an attempt that cannot connect is recorded too.
+#[test]
+fn probe_telegram_tls_records_a_refused_connection() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = probe_config_file(&dir, "127.0.0.1", 1_u16);
+    let (code, json) = run_tls_probe(&dir, &config)?;
+    assert_eq!(code, ExitCode::SUCCESS, "a failed attempt is a result");
+    assert_eq!(json["via_proxy"].as_bool(), Some(false));
+    assert_eq!(json["handshakes"][0]["group"], serde_json::Value::Null);
+    assert!(json["handshakes"][0]["error"].is_string());
+    Ok(())
+}
+
+/// A key exchange that completes but whose connection then fails (a
+/// certificate the client does not trust) is recorded with its error and no
+/// group: the group and the error are mutually exclusive, and the group
+/// counters stay empty.
+#[test]
+fn probe_telegram_tls_records_the_group_only_when_the_connection_completes()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, addr) = bind_loopback()?;
+    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    // The self-signed certificate of the fake server is not in the webpki
+    // roots: the client negotiates the key exchange, then fails verification.
+    let text = fs::read_to_string(&config)?;
+    let rewritten = text.replace(
+        &format!("api_base_url = \"http://127.0.0.1:{}\"", addr.port()),
+        &format!("api_base_url = \"https://127.0.0.1:{}\"", addr.port()),
+    );
+    assert_ne!(
+        rewritten, text,
+        "the config must hold the fake server address"
+    );
+    fs::write(&config, rewritten)?;
+    let serve = thread::spawn(move || -> std::io::Result<()> {
+        let runtime = Runtime::new().unwrap_or_else(|error| panic!("runtime: {error}"));
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .unwrap_or_else(|error| panic!("from_std: {error}"));
+            let (stream, _peer) =
+                tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
+                    .await
+                    .map_err(|_elapsed| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the probe never reached the fake server",
+                        )
+                    })?
+                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let (cert, key) =
+                tls_server_identity().map_err(|error| std::io::Error::other(error.to_string()))?;
+            let server = dsgw_tls::server_config(cert, key)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let accepted = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(stream)
+                .await;
+            // The client fails the certificate and sends the alert: the
+            // server sees the end of the connection, which is the result
+            // the test asserts on.
+            match accepted {
+                Ok(mut tls) => {
+                    let mut sink = [0_u8; 4096];
+                    while tokio::time::timeout(Duration::from_secs(10_u64), tls.read(&mut sink))
+                        .await
+                        .map_err(|_elapsed| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "the client went silent",
+                            )
+                        })?
+                        .map_err(|error| std::io::Error::other(error.to_string()))?
+                        > 0_usize
+                    {}
+                }
+                Err(_error) => {}
+            }
+            Ok(())
+        })
+    });
+    let (code, json) = run_tls_probe(&dir, &config)?;
+    assert_eq!(code, ExitCode::SUCCESS, "a failed attempt is a result");
+    assert_eq!(json["handshakes"][0]["group"], serde_json::Value::Null);
+    assert_eq!(
+        json["handshakes"][0]["post_quantum"],
+        serde_json::Value::Null
+    );
+    assert!(json["handshakes"][0]["error"].is_string());
+    assert_eq!(json["groups"], serde_json::json!({}), "no group is counted");
+    serve
+        .join()
+        .map_err(|_panic| "the server thread failed")??;
+    Ok(())
+}
+
+/// The certificate and the private key of the fake TLS server: a
+/// self-signed certificate for `127.0.0.1` with the IP SAN the client
+/// verifies against.
+///
+/// # Panics
+///
+/// When the key or the certificate cannot be generated.
+fn tls_server_identity() -> Result<
+    (
+        rustls::pki_types::CertificateDer<'static>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ),
+    Box<dyn Error>,
+> {
+    let mut params = rcgen::CertificateParams::default();
+    params.subject_alt_names = vec![rcgen::SanType::IpAddress(
+        "127.0.0.1"
+            .parse()
+            .unwrap_or_else(|error| panic!("IP address: {error}")),
+    )];
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "127.0.0.1");
+    let key = rcgen::KeyPair::generate()?;
+    let certificate = params.self_signed(&key)?;
+    let key: rustls::pki_types::PrivateKeyDer<'static> = key.into();
+    Ok((certificate.der().clone(), key))
+}
+
+/// Rewrites `api_base_url` and, when `proxy_file` is given, the commented
+/// `proxy_url_file` of the config at `config`; writes the result back.
+///
+/// Returns how many of the two rewrites changed the file, so a test can fail
+/// when the config it drives is not the one it names.
+fn rewrite_tls_probe_config(
+    config: &Path,
+    api_base_url: &str,
+    proxy_file: Option<&Path>,
+) -> Result<usize, Box<dyn Error>> {
+    let text = fs::read_to_string(config)?;
+    let after_api = text.replace(
+        "api_base_url = \"http://127.0.0.1:1\"",
+        &format!("api_base_url = \"{api_base_url}\""),
+    );
+    let after_proxy = proxy_file.map_or_else(
+        || after_api.clone(),
+        |proxy| {
+            after_api.replace(
+                "# proxy_url_file = \"/run/secrets/dsgw_telegram_proxy\"",
+                &format!("proxy_url_file = \"{}\"", proxy.display()),
+            )
+        },
+    );
+    let changed =
+        usize::from(after_api != text).saturating_add(usize::from(after_proxy != after_api));
+    fs::write(config, after_proxy)?;
+    Ok(changed)
 }

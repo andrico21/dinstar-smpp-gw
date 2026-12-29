@@ -137,7 +137,7 @@ pub(crate) fn run_probe_telegram_tls(
     let outcome = Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(TlsProbeError::Io)
+        .map_err(|source| TlsProbeError::Runtime { source })
         .and_then(|runtime| runtime.block_on(run_tls_probe(loaded.telegram(), proxy, attempts)));
 
     match outcome {
