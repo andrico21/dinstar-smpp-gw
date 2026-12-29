@@ -306,8 +306,9 @@ pub struct DeliverSm {
 pub struct DataSm {
     /// The mandatory fields shared with `submit_sm` and `deliver_sm`;
     /// `protocol_id`, `priority_flag`, the time fields,
-    /// `replace_if_present_flag` and `sm_default_msg_id` are not part of
-    /// the `data_sm` layout.
+    /// `replace_if_present_flag`, `sm_default_msg_id`, `sm_length` and
+    /// `short_message` are not part of the `data_sm` layout: the text of a
+    /// `data_sm` is always in the `message_payload` TLV.
     pub fields: MessageFields,
     /// The optional message submission TLVs, in wire order
     /// (S5 section 4.2.4).
@@ -757,7 +758,9 @@ impl DataSm {
     }
 
     /// Decodes the `data_sm` body after the 16-octet header: the reduced
-    /// field set of S5 section 4.2.2.1.
+    /// field set of S5 section 4.2.2.1. The text of a `data_sm` is always in
+    /// the `message_payload` TLV, so `short_message` stays empty and
+    /// `sm_length` stays zero.
     ///
     /// # Errors
     ///
@@ -775,8 +778,6 @@ impl DataSm {
         let esm_class = reader.u8()?;
         let registered_delivery = reader.u8()?;
         let data_coding = reader.u8()?;
-        let sm_length = reader.u8()?;
-        let short_message = reader.octets(usize::from(sm_length), "short_message")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self {
             fields: MessageFields {
@@ -796,8 +797,8 @@ impl DataSm {
                 replace_if_present_flag: 0_u8,
                 data_coding,
                 sm_default_msg_id: 0_u8,
-                sm_length,
-                short_message,
+                sm_length: 0_u8,
+                short_message: Bytes::new(),
             },
             tlvs,
         })
@@ -807,13 +808,25 @@ impl DataSm {
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError::PayloadConflict`] when a `message_payload` TLV
-    /// is present while `short_message` is non-empty (§R4.6),
-    /// [`EncodeError::FieldTooLong`] for an oversize field, and propagates
-    /// the TLV encoder errors.
+    /// Returns [`EncodeError::FieldTooLong`] for an oversize field, for a
+    /// non-empty `short_message` and for a non-zero `sm_length`, which a
+    /// `data_sm` does not have, and propagates the TLV encoder errors.
     #[inline]
     pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
-        reject_payload_conflict(&self.fields.short_message, &self.tlvs)?;
+        if !self.fields.short_message.is_empty() {
+            return Err(EncodeError::FieldTooLong {
+                field: "short_message",
+                have: self.fields.short_message.len(),
+                max: 0_usize,
+            });
+        }
+        if self.fields.sm_length != 0_u8 {
+            return Err(EncodeError::FieldTooLong {
+                field: "sm_length",
+                have: usize::from(self.fields.sm_length),
+                max: 0_usize,
+            });
+        }
         encode_c_octet(
             writer,
             &self.fields.service_type,
@@ -839,8 +852,6 @@ impl DataSm {
         writer.u8(self.fields.esm_class);
         writer.u8(self.fields.registered_delivery);
         writer.u8(self.fields.data_coding);
-        writer.u8(self.fields.sm_length);
-        writer.raw(&self.fields.short_message);
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
 }

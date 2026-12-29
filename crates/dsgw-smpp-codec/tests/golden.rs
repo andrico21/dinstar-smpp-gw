@@ -43,8 +43,8 @@ use std::fs;
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    Command, CommandId, DestFlag, EncodeOptions, KnownCommand, KnownStatus, Pdu, decode_pdu,
-    encode_pdu,
+    Command, CommandId, DestFlag, EncodeOptions, KnownCommand, KnownStatus, KnownTag, Pdu, Tlv,
+    TlvTag, decode_pdu, encode_pdu,
 };
 
 /// The `max_pdu_len` used across the workspace tests (config default, §R4.5).
@@ -623,11 +623,15 @@ fn golden_data_sm() -> Result<(), Box<dyn Error>> {
     match decoded.pdu {
         Pdu::DataSm(ref data_sm) => {
             assert_eq!(
-                data_sm.fields.short_message,
-                Bytes::from_static(b"ABC"),
-                "short_message"
+                data_sm.tlvs,
+                vec![Tlv::new(
+                    TlvTag::Known(KnownTag::MessagePayload),
+                    Bytes::from_static(b"ABC")
+                )],
+                "the text is in the message_payload TLV"
             );
-            assert_eq!(data_sm.fields.sm_length, 3_u8, "sm_length");
+            assert!(data_sm.fields.short_message.is_empty(), "short_message");
+            assert_eq!(data_sm.fields.data_coding, 0_u8, "data_coding");
         }
         other => panic!("expected got {other:?}"),
     }

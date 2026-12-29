@@ -369,6 +369,46 @@ fn tlvs_not_allowed_is_rejected() {
     );
 }
 
+/// Pins that a `data_sm` with a `short_message` is an error: the layout has no
+/// place for it, and the text must not vanish (S5 section 4.2.2.1).
+#[test]
+fn data_sm_refuses_a_short_message() {
+    let mut pdu = sample_pdu_for(KnownCommand::DataSm);
+    if let Pdu::DataSm(data_sm) = &mut pdu {
+        data_sm.fields.short_message = bytes::Bytes::from_static(b"ABC");
+        data_sm.fields.sm_length = 3_u8;
+    }
+    let command = session_command(0x0000_0103_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 3_usize,
+            max: 0_usize,
+        })
+    );
+}
+
+/// Pins that a `data_sm` with a non-zero `sm_length` is an error: the layout
+/// has no place for it, and the value must not vanish (S5 section 4.2.2.1).
+#[test]
+fn data_sm_refuses_a_nonzero_sm_length() {
+    let mut pdu = sample_pdu_for(KnownCommand::DataSm);
+    if let Pdu::DataSm(data_sm) = &mut pdu {
+        data_sm.fields.sm_length = 3_u8;
+    }
+    let command = session_command(0x0000_0103_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "sm_length",
+            have: 3_usize,
+            max: 0_usize,
+        })
+    );
+}
 /// Pins the wire form of a TLV: tag 2 octets, length 2 octets, value.
 ///
 /// The octets are written by hand from the field tables of the standard (SMPP
@@ -1017,8 +1057,7 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
                         .saturating_add(data_sm.fields.source_addr.len().saturating_add(1))
                         .saturating_add(2_usize)
                         .saturating_add(data_sm.fields.destination_addr.len().saturating_add(1))
-                        .saturating_add(4_usize)
-                        .saturating_add(data_sm.fields.short_message.len()),
+                        .saturating_add(3_usize),
                 )
                 .unwrap_or(u32::MAX),
             ),
@@ -1939,23 +1978,8 @@ proptest! {
         esm_class in any::<u8>(),
         registered_delivery in any::<u8>(),
         data_coding in any::<u8>(),
-        (arb_short_message, tlvs) in prop::collection::vec(any::<u8>(), 0..255)
-            .prop_flat_map(|raw_short_message| {
-                let short_message: bytes::Bytes = bytes::Bytes::from(raw_short_message);
-                let sm_length = u8::try_from(short_message.len()).unwrap_or(u8::MAX);
-                let filtered = short_message.clone();
-                (
-                    Just((sm_length, short_message)),
-                    arb_tlvs().prop_filter(
-                        "no message_payload TLV alongside a non-empty short_message",
-                        move |tlvs| {
-                            filtered.is_empty() || !tlvs.iter().any(Tlv::is_message_payload)
-                        },
-                    ),
-                )
-            }),
+        tlvs in arb_tlvs(),
     ) {
-        let (sm_length, short_message) = arb_short_message;
         let data_sm = DataSm {
             fields: MessageFields {
                 service_type,
@@ -1974,8 +1998,8 @@ proptest! {
                 replace_if_present_flag: 0_u8,
                 data_coding,
                 sm_default_msg_id: 0_u8,
-                sm_length,
-                short_message,
+                sm_length: 0_u8,
+                short_message: bytes::Bytes::new(),
             },
             tlvs,
         };
