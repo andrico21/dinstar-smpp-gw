@@ -17,12 +17,14 @@
 //! marker or a probe-sent test text.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{Error as IoError, Write as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::Path,
     process::ExitCode,
 };
 
+use serde::Serialize;
 use tokio::runtime::Builder;
 
 use crate::{
@@ -38,11 +40,14 @@ mod telegram;
 
 pub(crate) use config::ProbeConfig;
 pub(crate) use report::{
-    BindAttempt, InboundFields, InboundRecord, Observations, SendRecord, SmppReport, TlsHandshake,
+    BindAttempt, InboundFields, InboundRecord, SendRecord, SmppReport, TlsHandshake,
     TlsProbeReport, TlvRecord,
 };
-pub(crate) use runner::{ProbeError, SendTest, run_smpp_probe};
+pub(crate) use runner::{SendTest, run_smpp_probe};
 pub(crate) use telegram::{TlsProbeError, probe as run_tls_probe};
+
+/// The exit code of a probe that could not finish or lost its report (§R10.4).
+const EXIT_FAILED: u8 = 1_u8;
 
 /// The maximum number of stdout summary lines (§R14).
 const MAX_SUMMARY_LINES: usize = 24_usize;
@@ -57,7 +62,6 @@ const VENDOR_TLV_MIN: u16 = 0x1400_u16;
 const VENDOR_TLV_MAX: u16 = 0x3FFF_u16;
 
 /// The report file mode (§R14).
-#[cfg(unix)]
 const REPORT_MODE: u32 = 0o600_u32;
 
 /// Runs the `probe smpp` subcommand (§R14).
@@ -87,22 +91,24 @@ pub(crate) fn run_probe_smpp(
         }
     };
 
-    let outcome = Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|_err| ProbeError::ConnectionClosed)
-        .and_then(|runtime| runtime.block_on(run_smpp_probe(loaded, &config, wait)));
-
-    match outcome {
-        Ok(report) => {
-            write_report(out, &report, env);
-            print_summary(&report, env);
-            ExitCode::SUCCESS
-        }
+    let Some(file) = create_report(out, env) else {
+        return ExitCode::from(EXIT_FAILED);
+    };
+    let runtime = match Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
         Err(error) => {
-            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-            ExitCode::from(EXIT_INVALID_CONFIG)
+            let _remove = fs::remove_file(out);
+            return fail(&format!("runtime: {error}"), env);
         }
+    };
+    let report = runtime.block_on(run_smpp_probe(loaded, &config, wait));
+
+    let written = write_report(file, out, &report, env);
+    print_summary(&report, env);
+    match &report.error {
+        Some(error) => fail(error, env),
+        None if written => ExitCode::SUCCESS,
+        None => ExitCode::from(EXIT_FAILED),
     }
 }
 
@@ -122,23 +128,36 @@ pub(crate) fn run_probe_telegram_tls(
         .telegram_proxy_url
         .as_ref()
         .map(secrecy::ExposeSecret::expose_secret);
+    let Some(file) = create_report(out, env) else {
+        return ExitCode::from(EXIT_FAILED);
+    };
     let outcome = Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|_err| TlsProbeError::Io(IoError::other("runtime build failed")))
+        .map_err(TlsProbeError::Io)
         .and_then(|runtime| runtime.block_on(run_tls_probe(loaded.telegram(), proxy, attempts)));
 
     match outcome {
         Ok(report) => {
-            write_tls_report(out, &report, env);
+            let written = write_report(file, out, &report, env);
             print_tls_summary(&report, env);
-            ExitCode::SUCCESS
+            if written {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_FAILED)
+            }
         }
         Err(error) => {
-            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-            ExitCode::from(EXIT_INVALID_CONFIG)
+            let _remove = fs::remove_file(out);
+            fail(&error.to_string(), env)
         }
     }
+}
+
+/// Prints `reason` on stderr; the exit code of a failed probe.
+fn fail(reason: &str, env: &dyn Env) -> ExitCode {
+    let _write = env.stderr().write_all(format!("{reason}\n").as_bytes());
+    ExitCode::from(EXIT_FAILED)
 }
 
 /// Runs the probe dispatch from `cli_main` (§R10.1 step 10).
@@ -166,37 +185,43 @@ pub(crate) fn run_probe_dispatch(
     }
 }
 
-/// Writes the SMPP report to `out` (mode 0o600, `create_new`).
-fn write_report(out: &Path, report: &SmppReport, env: &dyn Env) {
-    let json = serde_json::to_vec_pretty(report).unwrap_or_default();
-    write_report_file(out, &json, env);
-}
-
-/// Writes the TLS report to `out` (mode 0o600, `create_new`).
-fn write_tls_report(out: &Path, report: &TlsProbeReport, env: &dyn Env) {
-    let json = serde_json::to_vec_pretty(report).unwrap_or_default();
-    write_report_file(out, &json, env);
-}
-
-/// Writes `bytes` to `out` with mode 0o600 and `create_new`.
-fn write_report_file(out: &Path, bytes: &[u8], env: &dyn Env) {
-    let opened = OpenOptions::new().create_new(true).write(true).open(out);
-    let mut file = match opened {
-        Ok(file) => file,
+/// Creates the report file with mode 0o600 (§R14). An existing file is never
+/// overwritten.
+///
+/// The probe does this before it connects: a report that cannot be written
+/// must not cost a maintenance window or real SMS.
+fn create_report(out: &Path, env: &dyn Env) -> Option<File> {
+    match OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(REPORT_MODE)
+        .open(out)
+    {
+        Ok(file) => Some(file),
         Err(source) => {
             let _write = env
                 .stderr()
                 .write_all(format!("report {}: {source}\n", out.display()).as_bytes());
-            return;
+            None
         }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _set = file.set_permissions(fs::Permissions::from_mode(REPORT_MODE));
     }
-    let _write = file.write_all(bytes);
-    let _flush = file.flush();
+}
+
+/// Writes `report` as JSON; `false` (with the reason on stderr) when it is
+/// lost.
+fn write_report<T>(mut file: File, out: &Path, report: &T, env: &dyn Env) -> bool
+where
+    T: Serialize,
+{
+    let written = serde_json::to_vec_pretty(report)
+        .map_err(IoError::from)
+        .and_then(|json| file.write_all(&json));
+    if let Err(source) = &written {
+        let _write = env
+            .stderr()
+            .write_all(format!("report {}: {source}\n", out.display()).as_bytes());
+    }
+    written.is_ok()
 }
 
 /// Prints the SMPP stdout summary (at most [`MAX_SUMMARY_LINES`] lines).
@@ -259,12 +284,12 @@ fn print_tls_summary(report: &TlsProbeReport, env: &dyn Env) {
     }
 }
 
-/// Truncates `lines` to at most `max` lines, appending a truncation marker.
+/// Truncates `lines` to at most `max` lines, the truncation marker included.
 fn truncate_lines(lines: &mut Vec<String>, max: usize) {
     if lines.len() <= max {
         return;
     }
-    lines.truncate(max);
+    lines.truncate(max.saturating_sub(1_usize));
     lines.push("... (truncated)".to_owned());
 }
 

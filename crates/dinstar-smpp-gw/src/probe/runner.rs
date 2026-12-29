@@ -37,9 +37,8 @@ use tokio_util::codec::Framed;
 use crate::{
     config_load::LoadedConfig,
     probe::{
-        BindAttempt, InboundFields, InboundRecord, Observations, ProbeConfig, SendRecord,
-        SmppReport, TlvRecord, VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag,
-        is_probe_marker,
+        BindAttempt, InboundFields, InboundRecord, ProbeConfig, SendRecord, SmppReport, TlvRecord,
+        VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag, is_probe_marker,
     },
 };
 
@@ -96,14 +95,32 @@ pub(crate) enum ProbeError {
 
 /// Runs the SMPP probe (§R14 steps 1-6).
 ///
-/// # Errors
-///
-/// [`ProbeError`] when the transport, codec, store or bind fails.
+/// A failure ends the probe, not the report: what was seen until then stays
+/// in it, and [`SmppReport::error`] names the reason.
 pub(crate) async fn run_smpp_probe(
     loaded: &LoadedConfig,
     probe_config: &ProbeConfig,
     wait: Duration,
-) -> Result<SmppReport, ProbeError> {
+) -> SmppReport {
+    let mut report = SmppReport::default();
+    if let Err(error) = run_steps(loaded, probe_config, wait, &mut report).await {
+        report.error = Some(error.to_string());
+    }
+    compute_observations(&mut report);
+    report
+}
+
+/// The steps 1-6 of the SMPP probe (§R14), recorded in `report`.
+///
+/// # Errors
+///
+/// [`ProbeError`] when the transport, codec, store or bind fails.
+async fn run_steps(
+    loaded: &LoadedConfig,
+    probe_config: &ProbeConfig,
+    wait: Duration,
+    report: &mut SmppReport,
+) -> Result<(), ProbeError> {
     let valid = loaded.valid();
     let address = gateway_address(valid)?;
     let password = loaded.secrets().smpp_password.expose_secret();
@@ -121,40 +138,29 @@ pub(crate) async fn run_smpp_probe(
     for marker in &probe_config.expected_inbound_markers {
         redactor.register_marker(marker);
     }
-    let mut report = SmppReport {
-        bind: Vec::new(),
-        enquire_link_rtt_ms: Vec::new(),
-        inbound: Vec::new(),
-        sends: Vec::new(),
-        receipts: Vec::new(),
-        observations: Observations::default(),
-    };
 
     // Step 2: bind (0x50 then 0x34, then transmitter/receiver).
-    let bind_result = bind_phase(&mut framed, valid, password, &mut report).await?;
+    let bind_result = bind_phase(&mut framed, valid, password, report).await?;
 
     // Step 3: three enquire_links, recording RTT.
-    enquire_link_phase(&mut framed, &mut report).await?;
+    enquire_link_phase(&mut framed, report).await?;
 
     // Step 4: wait for MC-initiated PDUs.
-    inbound_phase(&mut framed, valid, wait, &mut report, &redactor).await?;
+    inbound_phase(&mut framed, valid, wait, report, &redactor).await?;
 
     // Step 5: send tests.
     send_phase(
         &mut framed,
         valid,
         probe_config,
-        &mut report,
+        report,
         &mut redactor,
         bind_result.tlvs_allowed,
     )
     .await?;
 
     // Step 6: unbind.
-    unbind_phase(&mut framed).await?;
-
-    compute_observations(&mut report);
-    Ok(report)
+    unbind_phase(&mut framed).await
 }
 
 /// Resolves the gateway address from the config.
@@ -1011,7 +1017,7 @@ mod tests {
     use toml::from_str;
 
     use super::{SendTest, build_submit};
-    use crate::probe::ProbeConfig;
+    use crate::probe::{MAX_SUMMARY_LINES, ProbeConfig, truncate_lines};
 
     /// The base config document of the probe test fixture: one line, one
     /// user, one direct destination. The secret paths are substituted by
@@ -1257,6 +1263,26 @@ history = []
             "the TLV must carry the complete text"
         );
         Ok(())
+    }
+
+    /// Pins that the summary has at most `MAX_SUMMARY_LINES` lines, the
+    /// truncation marker included: the limit the program passes is the one
+    /// the test uses, so changing the constant changes the test.
+    ///
+    /// # Panics
+    ///
+    /// When it has more, or a line is lost without the marker.
+    #[test]
+    fn truncate_lines_counts_its_marker() {
+        let max = MAX_SUMMARY_LINES;
+        let mut exact = vec!["x".to_owned(); max];
+        truncate_lines(&mut exact, max);
+        assert_eq!(exact, vec!["x".to_owned(); max]);
+
+        let mut long = vec!["x".to_owned(); max.saturating_add(1_usize)];
+        truncate_lines(&mut long, max);
+        assert_eq!(long.len(), max);
+        assert_eq!(long.last().map(String::as_str), Some("... (truncated)"));
     }
 
     /// Pins that a broken probe config is reported by its position, never

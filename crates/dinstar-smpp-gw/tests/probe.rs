@@ -52,7 +52,7 @@ use std::{
     fs,
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     thread,
 };
@@ -396,10 +396,19 @@ fn run_refused(
     wait_inbound: &str,
 ) -> Result<(ExitCode, String, bool), Box<dyn Error>> {
     let dir = TempDir::new()?;
+    run_unserved(probe_config, wait_inbound, &dir.path().join("report.json"))
+}
+
+/// [`run_refused`] with `report` as the `--out` file.
+fn run_unserved(
+    probe_config: &str,
+    wait_inbound: &str,
+    report: &Path,
+) -> Result<(ExitCode, String, bool), Box<dyn Error>> {
+    let dir = TempDir::new()?;
     let (listener, addr) = bind_loopback()?;
     let config = probe_config_file(&dir, "127.0.0.1", addr.port());
     let probe_path = probe_toml(&dir, "probe.toml", probe_config);
-    let report = dir.path().join("report.json");
     let env = TestEnv::new(BARE_HOST);
     let code = cli_main(
         [
@@ -493,6 +502,69 @@ fn probe_smpp_refuses_a_wrong_probe_config() -> Result<(), Box<dyn Error>> {
         assert_eq!(stderr, format!("probe config: {reason}\n"));
         assert!(!connected, "the probe connected in spite of: {reason}");
     }
+    Ok(())
+}
+
+/// A refused bind is a result, not a lost run: exit 1, and the report holds
+/// all four attempts and the reason.
+#[test]
+fn probe_smpp_reports_a_refused_bind() -> Result<(), Box<dyn Error>> {
+    let refuse = |version: u8| ScriptStep::ExpectBind {
+        version,
+        respond_status: KnownStatus::EsmeRbindFail,
+        system_id: Bytes::new(),
+        tlvs: Vec::new(),
+    };
+    let script = vec![
+        refuse(0x50_u8),
+        refuse(0x34_u8),
+        refuse(0x34_u8),
+        refuse(0x34_u8),
+        ScriptStep::DropConnection,
+    ];
+    let (_dir, code, out, err, report) = run_probe_cli(script, "", "1s")?;
+    assert_eq!(code, ExitCode::from(1_u8), "a refused bind exits 1");
+    let reason = "bind failed: every attempt was rejected";
+    assert_eq!(String::from_utf8_lossy(&err), format!("{reason}\n"));
+    assert!(
+        String::from_utf8_lossy(&out).contains("bind attempts: 4\n"),
+        "the summary counts the attempts"
+    );
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert_eq!(json["error"].as_str(), Some(reason));
+    let commands: Vec<_> = json["bind"]
+        .as_array()
+        .ok_or("bind is no array")?
+        .iter()
+        .map(|attempt| (attempt["command"].as_str(), attempt["status"].as_u64()))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            (Some("bind_transceiver"), Some(0x0D_u64)),
+            (Some("bind_transceiver"), Some(0x0D_u64)),
+            (Some("bind_transmitter"), Some(0x0D_u64)),
+            (Some("bind_receiver"), Some(0x0D_u64)),
+        ]
+    );
+    let mode = fs::metadata(&report)?.permissions().mode() & 0o777_u32;
+    assert_eq!(mode, 0o600_u32, "only the owner reads the report");
+    Ok(())
+}
+
+/// An existing report is refused before the probe connects, and it is kept.
+#[test]
+fn probe_smpp_keeps_an_existing_report() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let old = probe_toml(&dir, "old.json", "old report");
+    let (code, stderr, connected) = run_unserved("", "1s", &old)?;
+    assert_eq!(code, ExitCode::from(1_u8));
+    assert!(
+        stderr.starts_with(&format!("report {}: ", old.display())),
+        "stderr names the file: {stderr}"
+    );
+    assert!(!connected, "the probe must not connect");
+    assert_eq!(fs::read_to_string(&old)?, "old report");
     Ok(())
 }
 
@@ -610,6 +682,49 @@ fn probe_telegram_tls_attempts() -> Result<(), Box<dyn Error>> {
             .map_or(0_usize, Vec::len),
         2_usize,
         "one handshake record per attempt"
+    );
+    Ok(())
+}
+
+/// A failed TLS probe leaves no report behind: the file created before the
+/// probe connects is removed on the error path, so the same `--out` can be
+/// retried instead of failing with "File exists".
+#[test]
+fn probe_telegram_tls_removes_the_report_when_the_probe_fails() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let (listener, addr) = bind_loopback()?;
+    let config = probe_config_file(&dir, "127.0.0.1", addr.port());
+    let report = dir.path().join("tls-report.json");
+
+    // Nothing listens on the Bot API port: the probe's connect fails and
+    // the probe errors before any handshake is recorded.
+    drop(listener);
+
+    let env = TestEnv::new(BARE_HOST);
+    let config_arg = config.display().to_string();
+    let report_arg = report.display().to_string();
+    let code = cli_main(
+        iter::once(OsString::from("dinstar-smpp-gw")).chain(
+            [
+                "probe",
+                "telegram-tls",
+                "--config",
+                &config_arg,
+                "--out",
+                &report_arg,
+                "--attempts",
+                "1",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        ),
+        &env,
+    );
+    assert_eq!(code, ExitCode::from(1_u8), "the failed probe exits 1");
+    assert!(
+        !report.exists(),
+        "the failed probe must not leave a report: {}",
+        report.display()
     );
     Ok(())
 }

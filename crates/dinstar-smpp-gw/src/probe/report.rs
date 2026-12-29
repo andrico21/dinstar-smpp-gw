@@ -13,9 +13,12 @@ use serde::Serialize;
 
 /// The SMPP probe report (§R14): `bind`, `enquire_link_rtt_ms`, `inbound[]`,
 /// `sends[]`, `receipts[]`, `observations`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[non_exhaustive]
 pub(crate) struct SmppReport {
+    /// Why the probe ended early; the rest of the report holds what it saw
+    /// until then.
+    pub error: Option<String>,
     /// The bind attempts, in order.
     pub bind: Vec<BindAttempt>,
     /// The `enquire_link` round-trip times, in milliseconds.
