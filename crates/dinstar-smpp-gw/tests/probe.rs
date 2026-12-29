@@ -1204,8 +1204,8 @@ fn the_example_probe_config_sends_no_sms() -> Result<(), Box<dyn Error>> {
 }
 
 /// The example file's `send_tests` list, un-commented as the runbook says,
-/// sends exactly two `submit_sm` requests: one SMS per test, inside the
-/// §R14 budget of 4 SMS per line.
+/// sends exactly four `submit_sm` requests, one per SMS: the §R14 budget of
+/// 4 SMS per line. The long test is part of it.
 ///
 /// # Panics
 ///
@@ -1228,14 +1228,18 @@ fn the_example_probe_config_send_list_fits_the_sms_budget() -> Result<(), Box<dy
     let config =
         format!("{list}\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n");
     // The receipts wait ends at the last receipt, so the script answers
-    // both submits and injects one final receipt for each message id.
+    // every submit and injects one final receipt for each message id.
     let mut script = bound_script(0x50_u8, None);
     script.truncate(4_usize);
     script.extend([
         accept_submit(b"m1"),
         accept_submit(b"m2"),
+        accept_submit(b"m3"),
+        accept_submit(b"m4"),
         ScriptStep::InjectDeliver(receipt_cmd(201_u32, "m1", "DELIVRD")),
         ScriptStep::InjectDeliver(receipt_cmd(202_u32, "m2", "DELIVRD")),
+        ScriptStep::InjectDeliver(receipt_cmd(203_u32, "m3", "DELIVRD")),
+        ScriptStep::InjectDeliver(receipt_cmd(204_u32, "m4", "DELIVRD")),
         ScriptStep::ExpectUnbind,
         ScriptStep::DropConnection,
     ]);
@@ -1259,8 +1263,10 @@ fn the_example_probe_config_send_list_fits_the_sms_budget() -> Result<(), Box<dy
         vec![
             (Some("ucs2-short"), Some(1), Some(1)),
             (Some("gsm7-short"), Some(1), Some(1)),
+            (Some("ucs2-long-udh8"), Some(1), Some(2)),
+            (Some("ucs2-long-udh8"), Some(2), Some(2)),
         ],
-        "the default list sends exactly one SMS per test"
+        "the list sends the four SMS that are allowed"
     );
     Ok(())
 }

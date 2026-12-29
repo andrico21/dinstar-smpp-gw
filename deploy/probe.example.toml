@@ -16,11 +16,10 @@
 #   ucs2-long-payload - a long UCS-2 message in one request (payload TLV);
 #                       not sent when the gateway does not allow TLVs
 # An unknown name is an error: the probe exits with 2 before it connects.
-# The list below stays inside the budget: one SMS each, four in all
-# (§R14). The long tests cost more requests per test (two for UDH8, one
-# for the payload TLV), so adding them here would send six requests
-# over the four-per-line budget.
-# send_tests = ["ucs2-short", "gsm7-short"]
+# The list below sends exactly the four SMS per line that §R14 allows: one,
+# one and two. ucs2-long-payload is two SMS as well: put it into a run of its
+# own.
+# send_tests = ["ucs2-short", "gsm7-short", "ucs2-long-udh8"]
 
 # How long the probe waits for MC-initiated PDUs (inbound delivers and
 # enquire_links) after the bind and the three enquire_links. Default 10m.

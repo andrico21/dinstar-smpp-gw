@@ -251,8 +251,9 @@ fn receipt_record(
         .iter()
         .find_map(Tlv::message_payload)
         .unwrap_or(&message.short_message);
-    let text = decode_user_data(message.data_coding, body);
-    let parsed = parse_receipt_text(&text);
+    // Read exactly as the daemon reads it (`dsgw_core` inbound), whatever
+    // `data_coding` says: the report must show what the daemon would see.
+    let parsed = parse_receipt_text(&String::from_utf8_lossy(body));
     let message_state = tlvs.iter().find_map(|tlv| tlv.message_state().ok());
     let state = message_state.map_or(parsed.state, |raw| {
         Receipt::state_from_message_state(MessageState::from_raw(raw))
@@ -542,21 +543,21 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that a receipt body is decoded with `data_coding` before it is
-    /// parsed: a `data_coding` 0 receipt yields its message id and state.
+    /// Pins that a receipt body is read as the daemon reads it, as UTF-8: the
+    /// `_` of the message id is no `_` in the GSM 7-bit table of
+    /// `data_coding` 0.
     ///
     /// # Panics
     ///
-    /// When the body is no longer decoded.
+    /// When the body is decoded with `data_coding`.
     #[test]
-    fn receipt_record_decodes_the_body_with_data_coding() -> Result<(), Box<dyn Error>> {
-        let text = "id:abc123 sub:001 dlvrd:001 submit date:2512290000 done date:2512290000 stat:DELIVRD err:000";
-        let body = encode_unpacked(text);
-        let frame = deliver_with(0x04_u8, Bytes::from(body), Vec::new());
+    fn receipt_record_reads_the_body_like_the_daemon() -> Result<(), Box<dyn Error>> {
+        let text = "id:abc_123 sub:001 dlvrd:001 submit date:2512290000 done date:2512290000 stat:DELIVRD err:000";
+        let frame = deliver_with(0x04_u8, Bytes::from_static(text.as_bytes()), Vec::new());
         let mut report = SmppReport::default();
         record_inbound(&frame, &recorder()?, &mut report);
         let receipt = report.receipts.first().ok_or("no receipt")?;
-        assert_eq!(receipt.receipted_message_id.as_deref(), Some("abc123"));
+        assert_eq!(receipt.receipted_message_id.as_deref(), Some("abc_123"));
         assert_eq!(receipt.state, "Delivered");
         Ok(())
     }

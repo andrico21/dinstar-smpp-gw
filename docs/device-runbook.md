@@ -193,9 +193,9 @@ F3). Only for SMPP with more than one line.
 Then run the probe **with send tests**. Copy `deploy/probe.example.toml` to
 `probe-send.toml`, remove the `#` before `send_tests` and
 `[[test_destinations]]` with its two keys, and enter **your own** number:
-the probe sends real SMS to it. The default list is two short tests, one
-SMS each; the §R14 budget is at most 4 SMS per line, so adding a long
-test (two requests for UDH8, one for the payload TLV) still fits.
+the probe sends real SMS to it. The list in the example sends four SMS per
+line, the most that §R14 allows: two short ones and a long one in two parts.
+To try `ucs2-long-payload` (two SMS), run it alone.
 
 ```sh
 ./dinstar-smpp-gw probe smpp \
