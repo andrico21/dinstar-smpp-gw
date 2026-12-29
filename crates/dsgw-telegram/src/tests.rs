@@ -62,10 +62,10 @@ use tokio::{
 };
 
 use crate::{
-    ApiError, BanChatMember, BotClient, ChatMember, Clock, CountingObserver, GetChat,
-    GetChatMember, GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback,
-    ReactionType, SendMessage, SetMessageReaction, SystemClock, TelegramError, UnbanChatMember,
-    limiter::RateLimiter,
+    AnswerCallbackQuery, ApiError, BanChatMember, BotClient, ChatMember, Clock, CountingObserver,
+    CreateForumTopic, EditMessageReplyMarkup, GetChat, GetChatMember, GetChatMemberCount,
+    InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType, SendMessage,
+    SetMessageReaction, SystemClock, TelegramError, UnbanChatMember, limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1074,6 +1074,116 @@ async fn metrics_record_the_request() -> Result<(), Box<dyn Error>> {
     assert!(
         text.contains(r#"result="ok""#),
         "the ok result label is recorded: {text}"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// Every `telegram_method` match arm maps its method name to the exact
+/// metric label: `deleteWebhook`, `sendMessage`, `setMessageReaction`,
+/// `answerCallbackQuery`, `editMessageReplyMarkup`, `createForumTopic`,
+/// `getChat` and `getChatMember` each count as their own
+/// `dsgw_telegram_requests_total{method=...}` label, never as `other`.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn every_method_maps_to_its_own_metric_label() -> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_chat(
+        -100_i64,
+        json!({
+            "id": -100_i64,
+            "type": "supergroup",
+            "title": "Ops",
+            "is_forum": true,
+        }),
+    );
+    fake.set_member(
+        -100_i64,
+        42_i64,
+        json!({
+            "status": "member",
+            "user": { "id": 42_i64, "first_name": "Ann" },
+        }),
+    );
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+
+    timeout(TEST_TIMEOUT, client.delete_webhook(false)).await??;
+    let sent = timeout(
+        TEST_TIMEOUT,
+        client.send_message(&SendMessage::new(-100_i64, "hi".to_owned())),
+    )
+    .await??;
+    assert_eq!(sent.message_id, 1_000_i64, "the fake answers the send");
+    let reacted = timeout(
+        TEST_TIMEOUT,
+        client.set_message_reaction(&SetMessageReaction::new(
+            -100_i64,
+            7_i64,
+            vec![ReactionType::Emoji {
+                emoji: "\u{1F44D}".to_owned(),
+            }],
+            None,
+        )),
+    )
+    .await??;
+    assert!(reacted, "the fake answers the reaction");
+    let answered = timeout(
+        TEST_TIMEOUT,
+        client.answer_callback_query(&AnswerCallbackQuery::new("cb-1".to_owned(), None, None)),
+    )
+    .await??;
+    assert!(answered, "the fake answers the callback query");
+    let edited = timeout(
+        TEST_TIMEOUT,
+        client.edit_message_reply_markup(&EditMessageReplyMarkup::new(-100_i64, 7_i64, None)),
+    )
+    .await??;
+    assert_eq!(edited.message_id, 7_i64, "the fake answers the edit");
+    let topic = timeout(
+        TEST_TIMEOUT,
+        client.create_forum_topic(&CreateForumTopic::new(-100_i64, "Ops".to_owned(), None)),
+    )
+    .await??;
+    assert_eq!(
+        topic.message_thread_id, 500_i32,
+        "the fake answers the topic"
+    );
+    let chat = timeout(TEST_TIMEOUT, client.get_chat(&GetChat::new(-100_i64))).await??;
+    assert_eq!(chat.id, -100_i64, "the fake answers the chat");
+    let member = timeout(
+        TEST_TIMEOUT,
+        client.get_chat_member(&GetChatMember::new(-100_i64, 42_i64)),
+    )
+    .await??;
+    assert_eq!(member.status, "member", "the fake answers the member");
+
+    let text = metrics.encode_text()?;
+    for method in [
+        "deleteWebhook",
+        "sendMessage",
+        "setMessageReaction",
+        "answerCallbackQuery",
+        "editMessageReplyMarkup",
+        "createForumTopic",
+        "getChat",
+        "getChatMember",
+    ] {
+        assert!(
+            text.lines().any(|line| line
+                == format!(r#"dsgw_telegram_requests_total{{method="{method}",result="ok"}} 1"#)),
+            "the {method} method label is recorded exactly once: {text}"
+        );
+    }
+    assert!(
+        !text.contains(r#"method="other""#),
+        "no method falls back to the other label: {text}"
     );
 
     fake.shutdown();
