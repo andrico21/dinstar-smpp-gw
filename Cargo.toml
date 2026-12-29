@@ -268,3 +268,13 @@ non_kebab_case_packages = "deny"
 # normalized manifest, where `readme` is always spelled out, and `manual_readme` denies it.
 # Remove this line when Cargo no longer lints the normalized manifest during verification.
 manual_readme = "allow"
+
+[profile.release]
+# The shipped binary (plan section R16.1): small, and an integer overflow or a
+# panic ends the process instead of going on with a wrong value.
+codegen-units = 1
+debug = false
+lto = "fat"
+overflow-checks = true
+panic = "abort"
+strip = "symbols"
