@@ -82,7 +82,7 @@ use crate::{
     LogFormat, LoggingConfig, MaskedNumber, Metrics, PiiMode, Severity, SmsKind, StoreOp,
     SubmitResult, SyslogConfig, SyslogSender, SyslogTransport, TelegramMethod, TelegramResult,
     build_logging, command_from_raw, format_rfc5424, hides_target, msgid_from_target, next_backoff,
-    octet_counting_frame, run_syslog_sender, truncate_udp,
+    octet_counting_frame, run_syslog_sender, syslog::is_char_boundary, truncate_udp,
 };
 
 /// The fixed timestamp of the golden test: 2026-12-16T10:00:00.000000Z.
@@ -455,6 +455,35 @@ fn truncate_udp_keeps_valid_utf8() {
     // A line at or below the limit passes through untouched.
     let short: Vec<u8> = truncate_udp(b"short", 2048_usize);
     assert_eq!(short, b"short", "short line was truncated");
+}
+
+/// Pins `is_char_boundary` exactly: empty bytes, an index at the end, an
+/// index past the end, a lead byte, and a continuation byte. The end-of-
+/// bytes case is what a `||` -> `&&` mutation in the guard changes.
+#[test]
+fn is_char_boundary_exact_values() {
+    assert!(is_char_boundary(b"", 0), "empty bytes are a boundary");
+    assert!(
+        is_char_boundary(b"abc", 3_usize),
+        "index at the end is a boundary"
+    );
+    assert!(
+        is_char_boundary(b"abc", 10_usize),
+        "index past the end clamps to the end and is a boundary"
+    );
+    let multibyte: Vec<u8> = "a\u{1F600}b".as_bytes().to_vec();
+    assert!(
+        is_char_boundary(&multibyte, 1_usize),
+        "lead byte of a multibyte char is a boundary"
+    );
+    assert!(
+        !is_char_boundary(&multibyte, 2_usize),
+        "continuation byte is not a boundary"
+    );
+    assert!(
+        is_char_boundary(&multibyte, 5_usize),
+        "byte after a multibyte char is a boundary"
+    );
 }
 
 /// A full channel drops the message, increments the counter, and the call

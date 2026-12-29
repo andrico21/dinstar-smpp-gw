@@ -378,7 +378,7 @@ pub fn truncate_udp(line: &[u8], max_message_len: usize) -> Vec<u8> {
 }
 
 /// Whether `index` is a UTF-8 char boundary of `bytes`.
-fn is_char_boundary(bytes: &[u8], index: usize) -> bool {
+pub(crate) fn is_char_boundary(bytes: &[u8], index: usize) -> bool {
     let clamped: usize = index.min(bytes.len());
     bytes.is_empty()
         || clamped == bytes.len()
