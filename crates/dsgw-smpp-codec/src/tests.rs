@@ -383,6 +383,24 @@ fn command_length_bounds() {
     );
 }
 
+/// Pins that `max_pdu_len` itself is an allowed `command_length` (§R4.5):
+/// a 16-octet frame passes with the limit 16 and fails with the limit 15.
+#[test]
+fn command_length_equal_to_the_limit_is_accepted() -> Result<(), Box<dyn Error>> {
+    let frame: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x10, 0x80, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ];
+    let decoded = decode_pdu(&frame, 16)?;
+    assert_eq!(decoded.pdu, Pdu::EnquireLinkResp, "the limit is inclusive");
+    assert_eq!(
+        decode_pdu(&frame, 15),
+        Err(DecodeError::InvalidCommandLength(16_u32, 15)),
+        "one octet above the limit must be rejected"
+    );
+    Ok(())
+}
+
 /// Pins the C-Octet string boundary table: max-1, max and max+1 (§R4.6).
 #[test]
 fn c_octet_string_boundaries() {
