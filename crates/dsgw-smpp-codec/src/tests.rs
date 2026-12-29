@@ -30,6 +30,198 @@ use crate::{
     tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlv, tlv_to_bytes},
 };
 
+/// Pins `Pdu::deliver`: it returns the exact `deliver_sm` body of a
+/// `DeliverSm` PDU and `None` for every other PDU.
+#[test]
+fn deliver_accessor_returns_the_exact_body() {
+    let deliver = sample_deliver_sm();
+    let pdu = Pdu::DeliverSm(deliver.clone());
+    assert_eq!(pdu.deliver(), Some(&deliver));
+    assert_eq!(Pdu::EnquireLink.deliver(), None);
+}
+
+/// Pins `Pdu::data_sm`: it returns the exact `data_sm` body of a `DataSm`
+/// PDU and `None` for every other PDU.
+#[test]
+fn data_sm_accessor_returns_the_exact_body() {
+    let data_sm = DataSm {
+        fields: MessageFields {
+            service_type: bytes::Bytes::new(),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"00000000000"),
+            dest_addr_ton: 1_u8,
+            dest_addr_npi: 1_u8,
+            destination_addr: bytes::Bytes::from_static(b"56982337484"),
+            esm_class: 0_u8,
+            protocol_id: 0_u8,
+            priority_flag: 0_u8,
+            schedule_delivery_time: bytes::Bytes::new(),
+            validity_period: bytes::Bytes::new(),
+            registered_delivery: 1_u8,
+            replace_if_present_flag: 0_u8,
+            data_coding: 0_u8,
+            sm_default_msg_id: 0_u8,
+            sm_length: 0_u8,
+            short_message: bytes::Bytes::new(),
+        },
+        tlvs: Vec::new(),
+    };
+    let pdu = Pdu::DataSm(data_sm.clone());
+    assert_eq!(pdu.data_sm(), Some(&data_sm));
+    assert_eq!(Pdu::EnquireLink.data_sm(), None);
+}
+
+/// The session-family PDU samples with their exact wire `command_id`
+/// (S5 section 3.2.1.2): request ids verbatim, response ids with bit 31
+/// set, and the verbatim id of `Pdu::Unknown`.
+fn command_id_raw_session_cases() -> Vec<(Pdu, u32)> {
+    vec![
+        (Pdu::GenericNack, 0x8000_0000_u32),
+        (
+            sample_bind_pdu_for(KnownCommand::BindTransmitter),
+            0x0000_0002_u32,
+        ),
+        (
+            sample_bind_pdu_for(KnownCommand::BindReceiver),
+            0x0000_0001_u32,
+        ),
+        (
+            sample_bind_pdu_for(KnownCommand::BindTransceiver),
+            0x0000_0009_u32,
+        ),
+        (
+            Pdu::BindTransmitterResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0002_u32,
+        ),
+        (
+            Pdu::BindReceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0001_u32,
+        ),
+        (
+            Pdu::BindTransceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0009_u32,
+        ),
+        (
+            Pdu::Outbind(Outbind {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                password: bytes::Bytes::from_static(b"pw"),
+            }),
+            0x0000_000B_u32,
+        ),
+        (Pdu::Unbind, 0x0000_0006_u32),
+        (Pdu::UnbindResp, 0x8000_0006_u32),
+        (Pdu::EnquireLink, 0x0000_0015_u32),
+        (Pdu::EnquireLinkResp, 0x8000_0015_u32),
+        (
+            Pdu::AlertNotification(AlertNotification {
+                source_addr_ton: 1_u8,
+                source_addr_npi: 1_u8,
+                source_addr: bytes::Bytes::from_static(b"+1234567890"),
+                esme_addr_ton: 1_u8,
+                esme_addr_npi: 1_u8,
+                esme_addr: bytes::Bytes::from_static(b"+0987654321"),
+                tlvs: Vec::new(),
+            }),
+            0x0000_0102_u32,
+        ),
+        (
+            Pdu::Unknown {
+                command_id: 0xDEAD_BEEF_u32,
+                body: bytes::Bytes::new(),
+            },
+            0xDEAD_BEEF_u32,
+        ),
+    ]
+}
+
+/// The message-family PDU samples with their exact wire `command_id`
+/// (S5 section 3.2.1.2): request ids verbatim, response ids with bit 31
+/// set.
+fn command_id_raw_message_cases() -> Vec<(Pdu, u32)> {
+    vec![
+        (sample_pdu_for(KnownCommand::SubmitSm), 0x0000_0004_u32),
+        (
+            sample_response_pdu_for(KnownCommand::SubmitSm),
+            0x8000_0004_u32,
+        ),
+        (sample_pdu_for(KnownCommand::SubmitMulti), 0x0000_0021_u32),
+        (
+            sample_response_pdu_for(KnownCommand::SubmitMulti),
+            0x8000_0021_u32,
+        ),
+        (Pdu::DeliverSm(sample_deliver_sm()), 0x0000_0005_u32),
+        (
+            sample_response_pdu_for(KnownCommand::DeliverSm),
+            0x8000_0005_u32,
+        ),
+        (sample_pdu_for(KnownCommand::DataSm), 0x0000_0103_u32),
+        (
+            sample_response_pdu_for(KnownCommand::DataSm),
+            0x8000_0103_u32,
+        ),
+        (Pdu::QuerySm(sample_query_sm()), 0x0000_0003_u32),
+        (
+            sample_response_pdu_for(KnownCommand::QuerySm),
+            0x8000_0003_u32,
+        ),
+        (Pdu::CancelSm(sample_cancel_sm()), 0x0000_0008_u32),
+        (Pdu::CancelSmResp(CancelSmResponse), 0x8000_0008_u32),
+        (Pdu::ReplaceSm(sample_replace_sm()), 0x0000_0007_u32),
+        (Pdu::ReplaceSmResp(ReplaceSmResponse), 0x8000_0007_u32),
+        (
+            sample_broadcast_pdu_for(KnownCommand::BroadcastSm),
+            0x0000_0111_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::BroadcastSm),
+            0x8000_0111_u32,
+        ),
+        (
+            sample_broadcast_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x0000_0112_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x8000_0112_u32,
+        ),
+        (
+            sample_broadcast_pdu_for(KnownCommand::CancelBroadcastSm),
+            0x0000_0113_u32,
+        ),
+        (
+            Pdu::CancelBroadcastSmResp(CancelBroadcastSmResponse),
+            0x8000_0113_u32,
+        ),
+    ]
+}
+
+/// Pins `Pdu::command_id_raw` against the exact wire id of every PDU
+/// variant: request ids verbatim, response ids with bit 31 set, and the
+/// verbatim id of `Pdu::Unknown` (S5 section 3.2.1.2).
+#[test]
+fn command_id_raw_returns_the_exact_wire_id() {
+    let cases = command_id_raw_session_cases()
+        .into_iter()
+        .chain(command_id_raw_message_cases());
+    for (pdu, expected) in cases {
+        assert_eq!(
+            pdu.command_id_raw(),
+            expected,
+            "command_id_raw of {pdu:?} must be 0x{expected:08X}"
+        );
+    }
+}
+
 /// Builds a PDU frame from its parts, computing `command_length`.
 fn frame(command_id: u32, command_status: u32, sequence_number: u32, body: &[u8]) -> BytesMut {
     let mut out = BytesMut::new();
