@@ -1862,6 +1862,26 @@ async fn require_never_falls_back() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A refused connection is a connect error but no handshake reset: no
+/// number of them switches the post-quantum key exchange off (§R9.6).
+///
+/// # Errors
+///
+/// Propagates the client errors.
+#[tokio::test]
+async fn refused_connections_never_fall_back() -> Result<(), Box<dyn Error>> {
+    let refused = SocketAddr::from(([127_u8, 0_u8, 0_u8, 1_u8], 1_u16));
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let (client, _counting) = fallback_client(refused, true, &metrics)?;
+
+    fail_times(&client, 4_u32).await?;
+    assert!(
+        !one_fallback(&metrics)?,
+        "a refused connection must not switch to the second TLS config"
+    );
+    Ok(())
+}
+
 /// With `tls_off = None` (`pq_mode = require`) exactly one client is
 /// built and the proxy still reaches it: the request goes through the
 /// `prefer` client and its CONNECT line is recorded (§R12).
