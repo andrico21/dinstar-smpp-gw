@@ -1314,6 +1314,106 @@ fn submit_sm_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the `short_message` boundary of `ReplaceSm::encode`: 254 and 255
+/// octets encode and round-trip, 255 is not rejected and 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn replace_sm_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+        if let Pdu::ReplaceSm(replace) = &mut pdu {
+            replace.short_message = short_message;
+            replace.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0007_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet replace_sm short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        replace.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet replace_sm short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Pins the C-Octet boundary of `encode_c_octet` on a field the ancillary
+/// encoders reach with the maximum (§R4.6).
+#[test]
+fn ancillary_c_octet_boundary_is_max_minus_one() -> Result<(), Box<dyn Error>> {
+    // max = 21: a 21-octet source_addr leaves no room for the NUL.
+    let mut pdu_over = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu_over {
+        replace.source_addr = bytes::Bytes::from_static(b"0123456789abcdefghijk");
+    }
+    let command_over = session_command(0x0000_0007_u32, pdu_over);
+    let mut out_over = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command_over, &mut out_over, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 21_usize,
+        }),
+        "a 21-octet source_addr leaves no room for the NUL"
+    );
+
+    // max - 1 = 20 octets: fits with its NUL and round-trips.
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.source_addr = bytes::Bytes::from_static(b"0123456789abcdefghij");
+    }
+    let expected = pdu.clone();
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(
+        decoded.pdu, expected,
+        "a 20-octet source_addr must round-trip"
+    );
+    Ok(())
+}
+
+/// Pins that `encode_tlvs_gated` rejects a non-empty TLV stream on an
+/// ancillary PDU when TLVs are not allowed (§R4.1).
+#[test]
+fn ancillary_tlvs_are_gated_by_tlvs_allowed() {
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.tlvs = vec![Tlv {
+            tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+            value: bytes::Bytes::from_static(b"4"),
+        }];
+    }
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::no_tlvs()),
+        Err(EncodeError::TlvNotAllowed),
+        "a non-empty TLV stream with tlvs_allowed == false must be rejected"
+    );
+}
+
 /// Pins the `short_message` boundary of `SubmitMulti::encode`: 254 and 255
 /// octets encode and round-trip, 256 is
 /// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
