@@ -101,6 +101,13 @@ impl FakeClock {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// Moves the clock forward by `delta` (the program time).
+    fn advance(&self, delta: Duration) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let advanced = now.checked_add(delta).unwrap_or(*now);
+        *now = advanced;
+    }
 }
 
 impl Clock for FakeClock {
@@ -977,6 +984,91 @@ async fn rate_limiter_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
         "the second send waits at least 1 s (private chat 1/s)"
     );
     Ok(())
+}
+
+/// The group bucket refills at 20 messages per minute: after one group
+/// send, 1.5 s of refill leave 0.5 tokens and the next send waits until
+/// exactly 3 s after the first one.
+///
+/// # Errors
+///
+/// Propagates the clock deadline arithmetic.
+#[tokio::test]
+async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(FakeClock::new(Instant::now()));
+    let limiter = RateLimiter::new(clock.clone());
+    limiter.record_send(100_i64, true);
+    let start = clock.now();
+    clock.advance(Duration::from_millis(1_500_u64));
+    let deadline = limiter.wait_until(100_i64, true);
+    let expected = start
+        .checked_add(Duration::from_secs(3_u64))
+        .ok_or("the clock is before the deadline")?;
+    let tolerance = Duration::from_micros(10_u64);
+    let lower = expected
+        .checked_sub(tolerance)
+        .ok_or("the deadline is before the tolerance")?;
+    let upper = expected
+        .checked_add(tolerance)
+        .ok_or("the clock is before the deadline")?;
+    assert!(
+        deadline >= lower && deadline <= upper,
+        "0.5 tokens refill in 1.5 s: {deadline:?} not within {tolerance:?} of {expected:?}"
+    );
+    Ok(())
+}
+
+/// record_global drains the global bucket: 31 calls on a frozen clock
+/// leave -1 tokens, so the next global wait is exactly 2 * 33 ms.
+///
+/// # Errors
+///
+/// Propagates the clock deadline arithmetic.
+#[tokio::test]
+async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(FakeClock::new(Instant::now()));
+    let limiter = RateLimiter::new(clock.clone());
+    let now = clock.now();
+    for _ in 0..31_u32 {
+        limiter.record_global();
+    }
+    let deadline = limiter.wait_until_global();
+    let expected = now
+        .checked_add(Duration::from_millis(66_u64))
+        .ok_or("the clock is before the deadline")?;
+    let tolerance = Duration::from_micros(10_u64);
+    let lower = expected
+        .checked_sub(tolerance)
+        .ok_or("the deadline is before the tolerance")?;
+    let upper = expected
+        .checked_add(tolerance)
+        .ok_or("the clock is before the deadline")?;
+    assert!(
+        deadline >= lower && deadline <= upper,
+        "2 missing tokens at 33 ms each: {deadline:?} not within {tolerance:?} of {expected:?}"
+    );
+    Ok(())
+}
+
+/// chat_buckets reports the exact per-chat token state: one private and
+/// one group send leave 0.0 tokens in each bucket, keyed by the chat id.
+#[tokio::test]
+async fn chat_buckets_reports_the_exact_token_state() {
+    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Instant::now()));
+    let limiter = RateLimiter::new(Arc::clone(&clock));
+    limiter.record_send(100_i64, false);
+    limiter.record_send(-100_i64, true);
+    let mut buckets = limiter
+        .chat_buckets()
+        .into_iter()
+        .map(|(id, tokens)| (id, tokens.to_bits()))
+        .collect::<Vec<_>>();
+    buckets.sort_unstable();
+    assert_eq!(
+        buckets,
+        vec![(-100_i64, 0.0_f64.to_bits()), (100_i64, 0.0_f64.to_bits())],
+        "both buckets are drained and keyed by chat id"
+    );
 }
 
 /// The membership calls (getChat, getChatMember, getChatMemberCount,
