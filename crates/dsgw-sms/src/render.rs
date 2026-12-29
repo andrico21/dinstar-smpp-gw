@@ -15,6 +15,12 @@ use unicode_segmentation::UnicodeSegmentation as _;
 /// The default Telegram message length limit, in UTF-16 code units (§R5.7).
 pub const TELEGRAM_MAX_UNITS: usize = 4_000;
 
+/// The most rounds of finding the `n` of `(cont. k/n) `.
+///
+/// A longer `n` leaves less room in every chunk, so the number of chunks can
+/// grow once more; two or three rounds are enough for every real text.
+const MAX_LABEL_ROUNDS: usize = 8;
+
 /// The bidi controls rendered as visible text (§R5.7): U+202A-U+202E and
 /// U+2066-U+2069.
 const BIDI_CONTROLS: &[char] = &[
@@ -70,14 +76,22 @@ pub fn split_for_telegram(text: &str, max_units: usize) -> Vec<String> {
     if graphemes.is_empty() {
         return Vec::new();
     }
-    // Pass 1: count the chunks without prefixes (the prefix counts against
-    // the budget, but for the common case of uniform-width graphemes the
-    // chunk count is stable; we compute it once to label the prefixes).
-    let total = count_chunks(&graphemes, max_units);
-    if total == 0 {
-        return Vec::new();
+    // The prefixes need the number of chunks, and the number depends on the
+    // room the prefixes take: split until both agree.
+    let mut total = count_chunks(&graphemes, max_units);
+    let mut chunks = split_labelled(&graphemes, max_units, total);
+    for _round in 1..MAX_LABEL_ROUNDS {
+        if chunks.len() == total {
+            break;
+        }
+        total = chunks.len();
+        chunks = split_labelled(&graphemes, max_units, total);
     }
-    // Pass 2: split with the continuation prefixes labelled by chunk count.
+    chunks
+}
+
+/// Splits `graphemes` once, with `total` as the `n` of `(cont. k/n) `.
+fn split_labelled(graphemes: &[&str], max_units: usize, total: usize) -> Vec<String> {
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut current_units: usize = 0;
@@ -404,9 +418,9 @@ mod tests {
         );
     }
 
-    /// Pins that the continuation prefix label uses the chunk count from
-    /// `count_chunks`: 7 emoji plus `a` at budget 13 splits into exactly
-    /// 4 chunks, the last labelled `(cont. 4/2) a`, not `(cont. 4/1) a`.
+    /// Pins that the continuation prefix label uses the real chunk count:
+    /// 7 emoji plus `a` at budget 13 splits into exactly 4 chunks, the last
+    /// labelled `(cont. 4/4) a`.
     ///
     /// # Panics
     ///
@@ -424,13 +438,13 @@ mod tests {
         assert_eq!(chunks[1], "", "second chunk must be an empty unit piece");
         assert_eq!(chunks[2], "", "third chunk must be an empty unit piece");
         assert_eq!(
-            chunks[3], "(cont. 4/2) a",
-            "last chunk must carry the (cont. 4/2) prefix"
+            chunks[3], "(cont. 4/4) a",
+            "last chunk must carry the (cont. 4/4) prefix"
         );
     }
 
     /// Pins that 8001 units at budget 4000 split into exactly 3 chunks:
-    /// 4000 units, `(cont. 2/2) ` plus 3976 units, and `(cont. 3/2) `
+    /// 4000 units, `(cont. 2/3) ` plus 3976 units, and `(cont. 3/3) `
     /// plus 25 units.
     ///
     /// # Panics
@@ -444,14 +458,45 @@ mod tests {
         assert_eq!(chunks[0], "a".repeat(4_000), "first chunk must be exact");
         assert_eq!(
             chunks[1],
-            format!("(cont. 2/2) {}", "a".repeat(3_976)),
+            format!("(cont. 2/3) {}", "a".repeat(3_976)),
             "second chunk must be the prefix plus 3976 units"
         );
         assert_eq!(
             chunks[2],
-            format!("(cont. 3/2) {}", "a".repeat(25)),
+            format!("(cont. 3/3) {}", "a".repeat(25)),
             "third chunk must be the prefix plus 25 units"
         );
+    }
+
+    /// Pins the labels when the real number is above the first count:
+    /// 35905 units are one more than nine chunks hold, so the text gets
+    /// ten, every label says `k/10`, no chunk is over the limit and no unit
+    /// is lost.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a label, a size or the text differs.
+    #[test]
+    fn split_labels_match_when_the_number_grows() -> Result<(), Box<dyn Error>> {
+        let text = "a".repeat(35_905);
+        let chunks = split_for_telegram(&text, TELEGRAM_MAX_UNITS);
+        assert_eq!(chunks.len(), 10, "the number of chunks");
+        let mut units: usize = 0;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let prefix = if index == 0 {
+                String::new()
+            } else {
+                format!("(cont. {}/10) ", index.saturating_add(1))
+            };
+            let body = chunk
+                .strip_prefix(prefix.as_str())
+                .ok_or("a label does not match")?;
+            assert!(body.chars().all(|unit| unit == 'a'), "a second label");
+            assert!(chunk.len() <= TELEGRAM_MAX_UNITS, "chunk {index} too long");
+            units = units.saturating_add(body.len());
+        }
+        assert_eq!(units, 35_905, "no unit is lost");
+        Ok(())
     }
 
     /// Pins that `count_chunks` carries the overflow of a grapheme wider
@@ -471,8 +516,7 @@ mod tests {
 
     /// Pins that a wide grapheme's overflow carries into the continuation
     /// labels: a 29-unit grapheme plus `aaa` at budget 15 yields chunks
-    /// labelled `(cont. 3/3) a`, `(cont. 4/3) a` and `(cont. 5/3) a`,
-    /// not 2-chunk labels.
+    /// labelled `(cont. 3/5) a`, `(cont. 4/5) a` and `(cont. 5/5) a`.
     ///
     /// # Panics
     ///
@@ -495,16 +539,16 @@ mod tests {
             "second chunk must hold the 14 overflow combining marks"
         );
         assert_eq!(
-            chunks[2], "(cont. 3/3) a",
-            "third chunk must carry the (cont. 3/3) prefix"
+            chunks[2], "(cont. 3/5) a",
+            "third chunk must carry the (cont. 3/5) prefix"
         );
         assert_eq!(
-            chunks[3], "(cont. 4/3) a",
-            "fourth chunk must carry the (cont. 4/3) prefix"
+            chunks[3], "(cont. 4/5) a",
+            "fourth chunk must carry the (cont. 4/5) prefix"
         );
         assert_eq!(
-            chunks[4], "(cont. 5/3) a",
-            "fifth chunk must carry the (cont. 5/3) prefix"
+            chunks[4], "(cont. 5/5) a",
+            "fifth chunk must carry the (cont. 5/5) prefix"
         );
     }
 }
