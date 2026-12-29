@@ -843,6 +843,60 @@ fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the `tlvs_allowed` threshold of `bind_resp` (§R4.1, S5 section
+/// 2.11.2): the `sc_interface_version` TLV enables TLVs only at or above
+/// `0x34`, and a `0x33` peer does not.
+#[test]
+fn tlvs_allowed_needs_sc_interface_version_at_or_above_0x34() {
+    let below = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x33_u8]),
+        )],
+    );
+    assert!(
+        !below.tlvs_allowed(),
+        "sc_interface_version 0x33 is below the 0x34 threshold"
+    );
+
+    let at_threshold = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x34_u8]),
+        )],
+    );
+    assert!(
+        at_threshold.tlvs_allowed(),
+        "sc_interface_version 0x34 is at the threshold"
+    );
+
+    let above = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x50_u8]),
+        )],
+    );
+    assert!(
+        above.tlvs_allowed(),
+        "sc_interface_version 0x50 is above the threshold"
+    );
+
+    let other_tag = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::MessagePayload),
+            bytes::Bytes::from_static(&[0x50_u8]),
+        )],
+    );
+    assert!(
+        !other_tag.tlvs_allowed(),
+        "a message_payload TLV is not sc_interface_version"
+    );
+}
+
 /// Pins that a refusal is read whatever its body holds (S5 section 3.2.1.3):
 /// no body, a single NUL, a whole body, or octets that make no sense.
 ///
@@ -1087,6 +1141,58 @@ fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
     assert!(
         response.tlvs_allowed(),
         "the decoded TLV stream enables TLVs"
+    );
+    Ok(())
+}
+
+/// Pins the C-Octet field boundary of the encoder.
+///
+/// A value of exactly `max - 1` octets (the maximum that fits with its
+/// NUL) encodes, and `max` octets is
+/// `EncodeError::FieldTooLong { field, have, max }` (§R4.6, S5 section
+/// 4.7.30).
+#[test]
+fn c_octet_field_boundary_is_max_minus_one() -> Result<(), Box<dyn Error>> {
+    // max - 1 = 15 octets: fits inside the 16-octet window with its NUL.
+    let request = BindRequest::new(
+        bytes::Bytes::from_static(b"abcdefghijklmno"),
+        bytes::Bytes::from_static(b"secret"),
+        bytes::Bytes::from_static(b""),
+        0x34_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    );
+    let command = session_command(0x0000_0009_u32, Pdu::BindTransceiver(request.clone()));
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(
+        decoded.pdu,
+        Pdu::BindTransceiver(request),
+        "the 15-octet system_id must round-trip"
+    );
+
+    // max = 16 octets: no room for the NUL, so the field is too long.
+    let request_over = BindRequest::new(
+        bytes::Bytes::from_static(b"abcdefghijklmnop"),
+        bytes::Bytes::from_static(b"secret"),
+        bytes::Bytes::from_static(b""),
+        0x34_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    );
+    let command_over = session_command(0x0000_0009_u32, Pdu::BindTransceiver(request_over));
+    let mut out_over = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command_over, &mut out_over, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "system_id",
+            have: 16_usize,
+            max: 16_usize,
+        }),
+        "a 16-octet system_id leaves no room for the NUL"
     );
     Ok(())
 }
