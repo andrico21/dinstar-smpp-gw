@@ -4,7 +4,8 @@
 //! paths the subcommand needs, read-only or read-write. [`apply_landlock`]
 //! turns a plan into a real ruleset on the running kernel. Landlock is best
 //! effort by default (the outcome records the ABI that was enforced);
-//! [`LandlockMode::Required`] turns "kernel too old" into a start-up failure.
+//! [`LandlockMode::Required`] refuses any ruleset that is not fully
+//! enforced, so a missing or partial enforcement is a start-up failure.
 //!
 //! Path rules need existing paths, so the binary creates `instance.data_dir`
 //! (mode `0o700`) before calling in, and a missing path is skipped rather
@@ -26,7 +27,7 @@ pub enum LandlockMode {
     /// Unsupported features are silently ignored; the outcome records what
     /// was enforced (the default, `instance.landlock = "best-effort"`).
     BestEffort,
-    /// An unsupported feature is a start-up failure
+    /// A ruleset that is not fully enforced is a start-up failure
     /// (`instance.landlock = "required"`).
     Required,
 }
@@ -303,9 +304,9 @@ impl fmt::Display for LandlockOutcome {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LandlockError {
-    /// The kernel does not implement Landlock and the mode is
+    /// The kernel does not enforce the whole ruleset and the mode is
     /// [`LandlockMode::Required`].
-    #[error("landlock required but the running kernel does not support it")]
+    #[error("landlock required but the running kernel does not fully support it")]
     Unsupported,
 
     /// A ruleset, rule or syscall failed.
@@ -368,17 +369,17 @@ fn rule_access(path: &Path, read_write: bool) -> BitFlags<AccessFs> {
 /// file reads also denies `/proc/self/status`.
 ///
 /// # Errors
-/// [`LandlockError::Unsupported`] when the kernel has no Landlock and the
-/// mode is [`LandlockMode::Required`]; [`LandlockError::Ruleset`] and
+/// [`LandlockError::Unsupported`] when the ruleset is not fully enforced and
+/// the mode is [`LandlockMode::Required`]; [`LandlockError::Ruleset`] and
 /// [`LandlockError::Path`] when a syscall or path rule fails.
 #[inline]
 pub fn apply_landlock(
     plan: &LandlockPlan,
     mode: LandlockMode,
 ) -> Result<LandlockOutcome, LandlockError> {
-    // `BestEffort` in both modes: a kernel without Landlock must reach the
-    // guard below, which turns it into `LandlockError::Unsupported` under
-    // `Required`, instead of failing in `create()` first.
+    // `BestEffort` in both modes, so that the crate reports what it could not
+    // enforce; under `Required` the guard below refuses everything but a
+    // fully enforced ruleset.
     let mut ruleset = Ruleset::default()
         .set_compatibility(CompatLevel::BestEffort)
         .handle_access(handled_access())
@@ -418,16 +419,11 @@ pub fn apply_landlock(
     })
 }
 
-/// `true` when the ruleset was not enforced and the mode is
-/// [`LandlockMode::Required`]: the kernel has no Landlock, and the mode
-/// turns that into [`LandlockError::Unsupported`].
-///
-/// A kernel with Landlock always reports `FullyEnforced`, so the guard
-/// inside `apply_landlock` never fires there; the tests pin the three
-/// operators with synthetic statuses instead.
+/// `true` when the mode is [`LandlockMode::Required`] and the ruleset is not
+/// fully enforced: a ruleset enforced only in part is refused like none.
 #[inline]
 pub(crate) fn unsupported_for_mode(status: &RulesetStatus, mode: LandlockMode) -> bool {
-    *status == RulesetStatus::NotEnforced && mode == LandlockMode::Required
+    *status != RulesetStatus::FullyEnforced && mode == LandlockMode::Required
 }
 
 /// The numeric Landlock ABI version, for logging.

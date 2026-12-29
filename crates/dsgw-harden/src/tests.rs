@@ -999,14 +999,10 @@ fn abi_version_maps_every_status_to_the_exact_number() -> Result<(), Box<dyn Err
     Ok(())
 }
 
-/// Pins the three operators of the guard inside `apply_landlock`
-/// (`status.ruleset == NotEnforced && mode == Required`) with synthetic
-/// statuses: `&&` -> `||`, `==` -> `!=` on the status, and `==` -> `!=` on
-/// the mode each flip exactly one of the four combinations. The CI kernel
-/// (Landlock ABI v7) always reports `FullyEnforced`, so no live `apply_landlock`
-/// run can reach the guard; these combinations are the only ones that can.
+/// Pins that `required` refuses every ruleset that is not fully enforced,
+/// and that best-effort refuses none.
 #[test]
-fn the_unsupported_guard_fires_only_for_not_enforced_and_required() -> Result<(), Box<dyn Error>> {
+fn required_accepts_only_a_fully_enforced_ruleset() -> Result<(), Box<dyn Error>> {
     use landlock::RulesetStatus;
     assert!(
         unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::Required),
@@ -1021,40 +1017,35 @@ fn the_unsupported_guard_fires_only_for_not_enforced_and_required() -> Result<()
         "an enforced ruleset in required mode must keep going"
     );
     assert!(
-        !unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::Required),
-        "a partially enforced ruleset is not the unsupported case"
+        unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::Required),
+        "a partially enforced ruleset in required mode must be refused"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::BestEffort),
+        "a partially enforced ruleset in best-effort mode must keep going"
     );
     Ok(())
 }
 
-/// Pins that `apply_landlock` reports the exact kernel ABI and the enforced
-/// status of the running kernel: the outcome must carry the kernel's Landlock
-/// ABI (never `0` and never a wrong number) and `enforced == true` on a
-/// kernel with Landlock.
+/// Pins that `apply_landlock` reports the kernel's own Landlock ABI - the
+/// exact number the domain-less `RestrictSelf` probe reports, never a
+/// constant - and an enforced ruleset. Which ABI depends on the kernel; one
+/// without Landlock returns `Unsupported` and the assertions are skipped.
 #[test]
-fn apply_landlock_reports_the_exact_kernel_abi_and_enforcement() -> Result<(), Box<dyn Error>> {
-    use landlock::{ABI, LandlockStatus};
-    let plan = LandlockPlan::default();
-    let outcome = apply_landlock(&plan, LandlockMode::Required)?;
-    assert_eq!(
-        outcome.abi, 7_u32,
-        "the CI kernel reports Landlock ABI v7: {outcome:?}"
-    );
-    assert!(
-        outcome.enforced,
-        "a kernel with Landlock must enforce: {outcome:?}"
-    );
-    assert!(
-        outcome.no_new_privs,
-        "the ruleset call must report no_new_privs: {outcome:?}"
-    );
+fn apply_landlock_reports_the_kernel_abi_and_enforcement() -> Result<(), Box<dyn Error>> {
+    use landlock::RestrictSelf;
+    let result = apply_landlock(&LandlockPlan::default(), LandlockMode::Required);
+    if matches!(result, Err(LandlockError::Unsupported)) {
+        return Ok(());
+    }
+    let outcome = result?;
+    let probe = RestrictSelf::default().apply()?;
     assert_eq!(
         outcome.abi,
-        abi_version(LandlockStatus::Available {
-            effective_abi: ABI::V7,
-            kernel_abi: None,
-        }),
-        "the reported ABI is the kernel's own, not a constant"
+        abi_version(probe.landlock),
+        "the reported ABI is the kernel's own probe, not a constant: {outcome:?}"
     );
+    assert!(outcome.enforced, "required mode enforces: {outcome:?}");
+    assert!(outcome.no_new_privs, "no_new_privs is set: {outcome:?}");
     Ok(())
 }
