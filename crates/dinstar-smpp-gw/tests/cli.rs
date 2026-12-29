@@ -460,6 +460,23 @@ fn version_prints_semver() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `version` prints exactly three lines: the version, the git sha and the
+/// rustc version of the build. A build without the two variables says
+/// `unknown` instead of inventing a value.
+#[test]
+fn version_prints_the_build_values() -> Result<(), Box<dyn Error>> {
+    let (code, out, _err) = run_cli_capture(BARE_HOST, &["version"]);
+    assert_eq!(code, ExitCode::SUCCESS, "version must succeed");
+    let expected = format!(
+        "{}\n{}\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("DSGW_GIT_SHA").unwrap_or("unknown"),
+        option_env!("DSGW_RUSTC_VERSION").unwrap_or("rustc unknown"),
+    );
+    assert_eq!(String::from_utf8(out)?, expected);
+    Ok(())
+}
+
 /// A broken config is reported by its position or its key, never with its
 /// text: the output of the daemon goes to the journal, and the broken line
 /// may hold a number or a secret.
