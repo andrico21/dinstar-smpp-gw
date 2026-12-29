@@ -1187,6 +1187,84 @@ fn probe_telegram_tls_records_a_refused_connection() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// The example file works as it is and sends nothing.
+#[test]
+fn the_example_probe_config_sends_no_sms() -> Result<(), Box<dyn Error>> {
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/probe.example.toml"
+    );
+    let script = bound_script(0x50_u8, None);
+    let (_dir, code, _out, _err, report, _outcomes) =
+        run_probe_cli(script, &fs::read_to_string(source)?, "1s")?;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert_eq!(json["sends"].as_array().map(Vec::len), Some(0_usize));
+    Ok(())
+}
+
+/// The example file's `send_tests` list, un-commented as the runbook says,
+/// sends exactly two `submit_sm` requests: one SMS per test, inside the
+/// §R14 budget of 4 SMS per line.
+///
+/// # Panics
+///
+/// When the list sends another number of requests.
+#[test]
+fn the_example_probe_config_send_list_fits_the_sms_budget() -> Result<(), Box<dyn Error>> {
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/probe.example.toml"
+    );
+    let text = fs::read_to_string(source)?;
+    let list = text
+        .lines()
+        .find_map(|line| {
+            line.trim_start()
+                .strip_prefix("# send_tests = ")
+                .map(|rest| format!("send_tests = {rest}"))
+        })
+        .ok_or("the example file carries no commented send_tests list")?;
+    let config =
+        format!("{list}\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n");
+    // The receipts wait ends at the last receipt, so the script answers
+    // both submits and injects one final receipt for each message id.
+    let mut script = bound_script(0x50_u8, None);
+    script.truncate(4_usize);
+    script.extend([
+        accept_submit(b"m1"),
+        accept_submit(b"m2"),
+        ScriptStep::InjectDeliver(receipt_cmd(201_u32, "m1", "DELIVRD")),
+        ScriptStep::InjectDeliver(receipt_cmd(202_u32, "m2", "DELIVRD")),
+        ScriptStep::ExpectUnbind,
+        ScriptStep::DropConnection,
+    ]);
+    let (_dir, code, _out, _err, report, _outcomes) = run_probe_cli(script, &config, "1s")?;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    let sends: Vec<_> = json["sends"]
+        .as_array()
+        .ok_or("sends is no array")?
+        .iter()
+        .map(|send| {
+            (
+                send["test"].as_str(),
+                send["part"].as_u64(),
+                send["parts"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sends,
+        vec![
+            (Some("ucs2-short"), Some(1), Some(1)),
+            (Some("gsm7-short"), Some(1), Some(1)),
+        ],
+        "the default list sends exactly one SMS per test"
+    );
+    Ok(())
+}
+
 /// A key exchange that completes but whose connection then fails (a
 /// certificate the client does not trust) is recorded with its error and no
 /// group: the group and the error are mutually exclusive, and the group

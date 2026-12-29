@@ -87,7 +87,8 @@ into an SMPP server the bridge binds to.
 
 **Expected output.**
 
-After the restart, run the probe (no send tests yet):
+After the restart, run the probe. The example file sends nothing: its
+`send_tests` are switched off until G3.
 
 ```sh
 ./dinstar-smpp-gw probe smpp \
@@ -116,7 +117,9 @@ observations: tlvs=true dest_match=true vendor=false dc0=true udh=false sar=fals
 
 The report file (`/tmp/probe-report.json`) contains `bind[]`,
 `enquire_link_rtt_ms[]`, `inbound[]`, `sends[]`, `receipts[]` and
-`observations`, with no clear phone numbers.
+`observations`, with no clear phone numbers. When something fails, `error`
+or `wait_error` names the reason. An existing report is never overwritten:
+delete it or choose another name before you run the probe again.
 
 **Revert.**
 
@@ -187,22 +190,30 @@ F3). Only for SMPP with more than one line.
    records which combination delivered).
 8. Save.
 
-Then run the probe **with send tests** (the `deploy/probe.example.toml`
-`send_tests` list):
+Then run the probe **with send tests**. Copy `deploy/probe.example.toml` to
+`probe-send.toml`, remove the `#` before `send_tests` and
+`[[test_destinations]]` with its two keys, and enter **your own** number:
+the probe sends real SMS to it. The default list is two short tests, one
+SMS each; the §R14 budget is at most 4 SMS per line, so adding a long
+test (two requests for UDH8, one for the payload TLV) still fits.
 
 ```sh
 ./dinstar-smpp-gw probe smpp \
   --config /etc/dinstar-smpp-gw/config.toml \
-  --probe-config deploy/probe.example.toml \
+  --probe-config probe-send.toml \
   --out /tmp/probe-report-send.json \
   --wait-inbound 10m
 ```
 
 **Expected output.**
 
-The report's `sends[]` shows which `dest_ton`/`dest_npi`/`dest_plus`/
-prefix-to-add combination delivered (the `message_id` of each accepted
-`submit_sm`), and `receipts[]` shows the delivery receipts.
+The report's `sends[]` shows every part with the number form and the
+TON/NPI that were really sent, its `status` and the `message_id`;
+`receipts[]` shows the delivery receipts. The number form follows
+`gateway.dest_ton`, `dest_npi`, `dest_plus` and the `routing_prefix` of the
+line. To try another combination, change the config and run the probe again
+with a new `--out` file. A combination works when the SMS arrives on the
+phone and its receipt says `Delivered`.
 
 **Revert.**
 
