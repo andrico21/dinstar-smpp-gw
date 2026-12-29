@@ -476,8 +476,8 @@ fn prefer_client_with_mlkem_server_negotiates_hybrid() -> Result<(), Box<dyn Err
         }
     };
     assert!(
-        *group == NamedGroup::X25519,
-        "the hybrid must report its classical component X25519, got {group:?}"
+        *group == NamedGroup::X25519MLKEM768,
+        "a completed hybrid must be reported as X25519MLKEM768, got {group:?}"
     );
     Ok(())
 }
@@ -919,6 +919,49 @@ fn observed_active_delegates_hybrid_component() {
     );
 }
 
+/// A completed hybrid is recorded by its hybrid name on every path; only the
+/// classical component alone is recorded as `X25519` (plan §R9.5).
+#[test]
+fn observed_hybrid_records_the_group_that_completed() -> Result<(), Box<dyn Error>> {
+    let recorder = RecordingObserver::new();
+    let observer_dyn: Arc<dyn KxObserver> = recorder.clone();
+    let hybrid = rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+    let classical = rustls::crypto::aws_lc_rs::kx_group::X25519;
+    let observed = ObservedKxGroup::new(hybrid, "telegram", observer_dyn);
+
+    // The server side of the hybrid, then the client side with its answer.
+    let whole = observed.start()?;
+    let answer = observed.start_and_complete(whole.pub_key())?;
+    let _whole_secret = whole.complete(&answer.pub_key)?;
+
+    let versioned = observed.start()?;
+    let versioned_answer = hybrid.start_and_complete(versioned.pub_key())?;
+    let _versioned_secret =
+        versioned.complete_for_tls_version(&versioned_answer.pub_key, &TLS13)?;
+
+    // The server chose the classical component of the hybrid alone.
+    let component = observed.start()?;
+    let peer = classical.start()?;
+    let _component_secret = component.complete_hybrid_component(peer.pub_key())?;
+
+    let groups: Vec<NamedGroup> = recorder
+        .records()
+        .iter()
+        .map(|(_endpoint, group)| *group)
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+        ],
+        "the recorded groups"
+    );
+    Ok(())
+}
+
 /// The observed active key exchange delegates `ffdhe_group`: an active
 /// exchange of a group named FFDHE2048 must report `Some(FFDHE2048)`.
 #[test]
@@ -1354,8 +1397,8 @@ fn require_client_with_hybrid_server_completes() -> Result<(), Box<dyn Error>> {
         }
     };
     assert!(
-        *group == NamedGroup::X25519,
-        "the hybrid must report its classical component X25519, got {group:?}"
+        *group == NamedGroup::X25519MLKEM768,
+        "a completed hybrid must be reported as X25519MLKEM768, got {group:?}"
     );
     Ok(())
 }

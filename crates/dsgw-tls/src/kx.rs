@@ -6,7 +6,8 @@
 //! (including the provided ones) to the wrapped value, and report each
 //! completed key exchange to the [`KxObserver`]. Completion only happens for
 //! the group the server selected, so this records the negotiated group even
-//! inside reqwest (Metis M12).
+//! inside reqwest (Metis M12). A completed hybrid is reported by its hybrid
+//! name; only `complete_hybrid_component` reports the classical component.
 //!
 //! The method lists are the rustls 0.23.49 `crypto/mod.rs` facts measured in
 //! todo 6 (`docs/research/tls-age-spike.md`):
@@ -34,7 +35,7 @@ use rustls::{
     NamedGroup, ProtocolVersion, SupportedProtocolVersion,
     crypto::{
         ActiveKeyExchange, CompletedKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup,
-        aws_lc_rs::{default_provider, kx_group},
+        aws_lc_rs::default_provider,
     },
     ffdhe_groups::FfdheGroup,
 };
@@ -62,10 +63,6 @@ pub struct ObservedKxGroup {
     endpoint: &'static str,
     /// The observer.
     observer: Arc<dyn KxObserver>,
-    /// The classical component of an ML-KEM hybrid, or `None` for a
-    /// classical group (plan §R9.5: the hybrid component must be recorded,
-    /// never the hybrid name).
-    classical_component: Option<&'static dyn SupportedKxGroup>,
 }
 
 impl Debug for ObservedKxGroup {
@@ -87,12 +84,10 @@ impl ObservedKxGroup {
         endpoint: &'static str,
         observer: Arc<dyn KxObserver>,
     ) -> Self {
-        let classical_component = classical_component(inner.name());
         Self {
             inner,
             endpoint,
             observer,
-            classical_component,
         }
     }
 
@@ -118,7 +113,6 @@ impl SupportedKxGroup for ObservedKxGroup {
                 inner: kx,
                 endpoint: self.endpoint,
                 observer: Arc::clone(&self.observer),
-                classical_component: self.classical_component,
             });
             observed
         })
@@ -130,12 +124,7 @@ impl SupportedKxGroup for ObservedKxGroup {
         peer_pub_key: &[u8],
     ) -> Result<CompletedKeyExchange, rustls::Error> {
         let completed = self.inner.start_and_complete(peer_pub_key)?;
-        // A hybrid group completes in two steps; the negotiated group is the
-        // classical component (plan §R9.5).
-        let group = self
-            .classical_component
-            .map_or(completed.group, SupportedKxGroup::name);
-        self.observer.completed(self.endpoint, group);
+        self.observer.completed(self.endpoint, completed.group);
         Ok(completed)
     }
 
@@ -168,10 +157,6 @@ struct ObservedActiveKeyExchange {
     endpoint: &'static str,
     /// The observer.
     observer: Arc<dyn KxObserver>,
-    /// The classical component of an ML-KEM hybrid, or `None` for a
-    /// classical group (plan §R9.5: the hybrid component must be recorded,
-    /// never the hybrid name).
-    classical_component: Option<&'static dyn SupportedKxGroup>,
 }
 
 impl Debug for ObservedActiveKeyExchange {
@@ -191,7 +176,7 @@ impl Debug for ObservedActiveKeyExchange {
 impl ActiveKeyExchange for ObservedActiveKeyExchange {
     #[inline]
     fn complete(self: Box<Self>, peer_pub_key: &[u8]) -> Result<SharedSecret, rustls::Error> {
-        let group = self.reported_group();
+        let group = self.inner.group();
         let secret = self.inner.complete(peer_pub_key)?;
         self.observer.completed(self.endpoint, group);
         Ok(secret)
@@ -203,7 +188,7 @@ impl ActiveKeyExchange for ObservedActiveKeyExchange {
         peer_pub_key: &[u8],
         tls_version: &SupportedProtocolVersion,
     ) -> Result<SharedSecret, rustls::Error> {
-        let group = self.reported_group();
+        let group = self.inner.group();
         let secret = self
             .inner
             .complete_for_tls_version(peer_pub_key, tls_version)?;
@@ -221,8 +206,9 @@ impl ActiveKeyExchange for ObservedActiveKeyExchange {
         self: Box<Self>,
         peer_pub_key: &[u8],
     ) -> Result<SharedSecret, rustls::Error> {
-        // The classical component completed; report the component group
-        // (plan §R9.5), never the hybrid name.
+        // The server chose the classical component alone: report the
+        // component group (plan §R9.5), never the hybrid name, so a classical
+        // fallback is never reported as post-quantum.
         let group = self
             .hybrid_component()
             .map_or_else(|| self.group(), |(component, _)| component);
@@ -244,18 +230,6 @@ impl ActiveKeyExchange for ObservedActiveKeyExchange {
     #[inline]
     fn group(&self) -> NamedGroup {
         self.inner.group()
-    }
-}
-
-impl ObservedActiveKeyExchange {
-    /// The group to report to the observer for a completion.
-    ///
-    /// A hybrid reports its classical component (plan §R9.5: "must record
-    /// the **component** group ... never the hybrid name"); a classical
-    /// group reports its own name.
-    fn reported_group(&self) -> NamedGroup {
-        self.classical_component
-            .map_or_else(|| self.inner.group(), SupportedKxGroup::name)
     }
 }
 
@@ -336,31 +310,6 @@ fn to_refs(slices: &[&'static [ObservedKxGroup]]) -> Vec<&'static dyn SupportedK
         .flat_map(|slice| slice.iter())
         .map(|wrapper| -> &'static dyn SupportedKxGroup { wrapper })
         .collect()
-}
-
-/// The classical component of an ML-KEM hybrid group, or `None` for a
-/// classical group (plan §R9.5).
-fn classical_component(group: NamedGroup) -> Option<&'static dyn SupportedKxGroup> {
-    match group {
-        NamedGroup::X25519MLKEM768 => Some(kx_group::X25519),
-        NamedGroup::secp256r1MLKEM768 => Some(kx_group::SECP256R1),
-        NamedGroup::secp384r1MLKEM1024 => Some(kx_group::SECP384R1),
-        NamedGroup::secp256r1
-        | NamedGroup::secp384r1
-        | NamedGroup::secp521r1
-        | NamedGroup::X25519
-        | NamedGroup::X448
-        | NamedGroup::FFDHE2048
-        | NamedGroup::FFDHE3072
-        | NamedGroup::FFDHE4096
-        | NamedGroup::FFDHE6144
-        | NamedGroup::FFDHE8192
-        | NamedGroup::MLKEM512
-        | NamedGroup::MLKEM768
-        | NamedGroup::MLKEM1024
-        | NamedGroup::Unknown(_)
-        | _ => None,
-    }
 }
 
 /// The cache key for [`observed_groups`].
