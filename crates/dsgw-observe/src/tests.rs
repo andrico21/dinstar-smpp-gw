@@ -360,6 +360,61 @@ fn golden_rfc5424_line_is_exact_bytes() {
     );
 }
 
+/// Pins the logfmt values: one with a space is quoted and its quotes are
+/// escaped, one without a space stays bare.
+#[test]
+fn values_with_a_space_are_quoted_and_escaped() {
+    let fields: EventFields<'static> = EventFields {
+        target: "dsgw_core::inbound",
+        pid: GOLDEN_PID,
+        fields: &[
+            EventField {
+                key: "bare",
+                value: "personal",
+            },
+            EventField {
+                key: "spaced",
+                value: "Personal SIM",
+            },
+            EventField {
+                key: "both",
+                value: "say \"hi\" now",
+            },
+            EventField {
+                key: "last",
+                value: "7",
+            },
+        ],
+    };
+    let line: Vec<u8> = format_rfc5424(
+        &fields,
+        golden_timestamp(),
+        Severity::Info,
+        Facility::Daemon,
+        GOLDEN_HOSTNAME,
+        "stored",
+    );
+    let text = String::from_utf8_lossy(&line);
+    assert!(
+        text.ends_with(
+            r#"stored bare=personal spaced="Personal SIM" both="say \"hi\" now" last=7"#
+        ),
+        "syslog line tail mismatch: {text}"
+    );
+}
+
+/// Pins the capacity of the default channel: 4096 frames fit, the next one
+/// is refused.
+#[test]
+fn the_default_channel_holds_4096_frames() {
+    let sender: SyslogSender = SyslogSender::new();
+    let _rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
+    for index in 0_usize..4096_usize {
+        assert!(sender.try_send(Vec::new()), "frame {index} must fit");
+    }
+    assert!(!sender.try_send(Vec::new()), "frame 4097 must be refused");
+}
+
 /// The `MSGID` maps `::` to `.` and cuts at 32 chars.
 #[test]
 fn msgid_maps_and_truncates() {
