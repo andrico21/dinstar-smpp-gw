@@ -1,4 +1,4 @@
 # bind_transceiver_resp: bind_transceiver_resp: system_id + sc_interface_version TLV
 # S5 section 4.1.1.6 (SMPP v5.0, docs/refs/SMPP_v5.txt)
 # Computed by hand from the S5 field tables (todo 11).
-000000228000000900000000000000074d432d44494e535441520002100000000134
+000000208000000900000000000000074d432d44494e53544152000210000134

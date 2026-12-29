@@ -566,19 +566,17 @@ pub fn decode_tlvs(reader: &mut Reader<'_>) -> Result<Vec<Tlv>, DecodeError> {
     while !reader.is_empty() {
         let offset: usize = reader.remaining().len();
         let tag = TlvTag::from_raw(reader.u16()?);
-        let raw_length = reader.u32()?;
-        let length: usize = match usize::try_from(raw_length) {
-            Ok(length) => length,
-            Err(_) => {
-                return Err(DecodeError::InvalidTlvLength {
-                    length: raw_length,
-                    offset,
-                    have: reader.remaining().len(),
-                    detail: "length exceeds usize",
-                });
-            }
-        };
-        let value = reader.bytes(length)?;
+        let length = reader.u16()?;
+        let have = reader.remaining().len();
+        if usize::from(length) > have {
+            return Err(DecodeError::InvalidTlvLength {
+                length: u32::from(length),
+                offset,
+                have,
+                detail: "length exceeds the remaining body",
+            });
+        }
+        let value = reader.bytes(usize::from(length))?;
         tlvs.push(Tlv { tag, value });
     }
     Ok(tlvs)
@@ -589,10 +587,10 @@ pub fn decode_tlvs(reader: &mut Reader<'_>) -> Result<Vec<Tlv>, DecodeError> {
 /// # Errors
 ///
 /// Returns [`EncodeError::FieldTooLong`] when the value cannot be represented
-/// as a `u32` TLV length.
+/// as a 2-octet TLV length (S5 section 4.8.1).
 #[inline]
 pub fn encode_tlv(writer: &mut Writer<'_>, tlv: &Tlv) -> Result<(), EncodeError> {
-    let length: u32 = match u32::try_from(tlv.value.len()) {
+    let length: u16 = match u16::try_from(tlv.value.len()) {
         Ok(length) => length,
         Err(_) => {
             return Err(EncodeError::TlvValueTooLarge(
@@ -601,7 +599,7 @@ pub fn encode_tlv(writer: &mut Writer<'_>, tlv: &Tlv) -> Result<(), EncodeError>
         }
     };
     writer.u16(tlv.tag.raw());
-    writer.u32(length);
+    writer.u16(length);
     writer.raw(&tlv.value);
     Ok(())
 }

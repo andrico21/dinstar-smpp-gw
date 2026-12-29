@@ -49,7 +49,7 @@ pub enum DecodeError {
         offset: usize,
         /// Octets remaining when the TLV header was read.
         have: usize,
-        /// The conversion failure detail, when the length did not fit a `usize`.
+        /// The failure detail.
         detail: &'static str,
     },
     /// A typed TLV value is shorter than its declared width.
@@ -93,8 +93,8 @@ pub enum EncodeError {
         /// Field maximum, NUL included for C-Octet strings.
         max: usize,
     },
-    /// A TLV value exceeds the `u32` length the wire format allows.
-    #[error("TLV value of {0} octets exceeds the u32 length ceiling")]
+    /// A TLV value exceeds the 2-octet length field of the wire format.
+    #[error("TLV value of {0} octets exceeds the 2-octet length field")]
     TlvValueTooLarge(u32),
     /// A frame exceeds the buffer it is encoded into.
     #[error("frame of {need} octets does not fit the buffer")]

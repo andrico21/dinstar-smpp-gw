@@ -27,7 +27,7 @@ use crate::{
     primitives::{Reader, Writer},
     sequence::SequenceNumber,
     status::{CommandStatus, KnownStatus},
-    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, tlv_to_bytes},
+    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlv, tlv_to_bytes},
 };
 
 /// Builds a PDU frame from its parts, computing `command_length`.
@@ -175,22 +175,24 @@ fn fixed_octets_round_trip() {
 /// Pins the TLV stream decode, including the overrun case (§R4.4).
 #[test]
 fn tlv_decode_and_overrun() {
-    // One valid TLV (sc_interface_version 0x34, 7 octets) followed by a
-    // TLV header (0x0424) whose 4-octet length field overruns the
-    // remaining body (3 octets left).
-    let body: [u8; 12] = [
-        0x02, 0x10, 0x00, 0x00, 0x00, 0x01, 0x34, 0x04, 0x24, 0x00, 0x00, 0x00,
-    ];
+    // One valid TLV (sc_interface_version 0x34, 5 octets) followed by a
+    // TLV (0x0424) that declares 2 octets and has only 1.
+    let body: [u8; 10] = [0x02, 0x10, 0x00, 0x01, 0x34, 0x04, 0x24, 0x00, 0x02, 0x41];
     let mut reader = Reader::new(&body);
     let tlvs = decode_tlvs(&mut reader);
     assert_eq!(
         tlvs,
-        Err(DecodeError::ShortHeader { need: 4, have: 3 }),
+        Err(DecodeError::InvalidTlvLength {
+            length: 2_u32,
+            offset: 5_usize,
+            have: 1_usize,
+            detail: "length exceeds the remaining body",
+        }),
         "a TLV length field exceeding the body must error"
     );
 
     // The same stream truncated to the first complete TLV decodes cleanly.
-    let mut reader_trunc = Reader::new(&body[..7]);
+    let mut reader_trunc = Reader::new(&body[..5]);
     let tlvs_trunc = decode_tlvs(&mut reader_trunc);
     assert_eq!(
         tlvs_trunc,
@@ -367,6 +369,52 @@ fn tlvs_not_allowed_is_rejected() {
     );
 }
 
+/// Pins the wire form of a TLV: tag 2 octets, length 2 octets, value.
+///
+/// The octets are written by hand from the field tables of the standard (SMPP
+/// v3.4 section 3.2.4.1, S5 section 4.8), not by the encoder.
+#[test]
+fn tlv_tag_and_length_have_two_octets_each() {
+    let wire: [u8; 9] = [0x00, 0x05, 0x00, 0x01, 0x04, 0x14, 0x01, 0x00, 0x00];
+    let tlvs = vec![
+        Tlv {
+            tag: TlvTag::Known(KnownTag::DestAddrSubunit),
+            value: bytes::Bytes::from_static(&[0x04_u8]),
+        },
+        Tlv {
+            tag: TlvTag::from_raw(0x1401_u16),
+            value: bytes::Bytes::new(),
+        },
+    ];
+    let mut reader = Reader::new(&wire);
+    assert_eq!(decode_tlvs(&mut reader), Ok(tlvs.clone()));
+    let encoded: Vec<u8> = tlvs.iter().flat_map(tlv_to_bytes).collect();
+    assert_eq!(encoded, wire);
+}
+
+/// Pins the largest TLV value: 65535 octets fit the length field, one more is
+/// an error and is never cut.
+#[test]
+fn tlv_value_is_limited_by_its_length_field() {
+    let tlv = |length: usize| Tlv {
+        tag: TlvTag::Known(KnownTag::MessagePayload),
+        value: bytes::Bytes::from(vec![0x41_u8; length]),
+    };
+    let mut out = BytesMut::new();
+    let mut writer = Writer::new(&mut out);
+    assert_eq!(encode_tlv(&mut writer, &tlv(0xFFFF_usize)), Ok(()));
+    assert_eq!(out.len(), 0x1_0003_usize);
+    assert_eq!(out.get(..4), Some(&[0x04_u8, 0x24, 0xFF, 0xFF][..]));
+
+    let mut rest = BytesMut::new();
+    let mut rest_writer = Writer::new(&mut rest);
+    assert_eq!(
+        encode_tlv(&mut rest_writer, &tlv(0x1_0000_usize)),
+        Err(EncodeError::TlvValueTooLarge(0x1_0000_u32))
+    );
+    assert!(rest.is_empty(), "nothing is written");
+}
+
 /// Pins the TLV encode/decode identity for unknown tags (§R4.4).
 #[test]
 fn tlv_round_trip_preserves_unknown_tags() {
@@ -460,8 +508,8 @@ fn golden_bind_transceiver_resp_without_tlvs() -> Result<(), Box<dyn Error>> {
 fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
     let decoded = decode_pdu(
         &[
-            0x00, 0x00, 0x00, 0x1C, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x01, 0x34,
+            0x00, 0x00, 0x00, 0x1A, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x02, 0x10, 0x00, 0x01, 0x34,
         ],
         66_560,
     )?;
@@ -552,7 +600,7 @@ fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
 fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
     let command = Command {
         header: Header {
-            command_length: 28_u32,
+            command_length: 26_u32,
             command_id: CommandId::Known(KnownCommand::BindTransceiver),
             command_status: CommandStatus::Known(KnownStatus::EsmeRok),
             sequence_number: 1_u32,
@@ -578,8 +626,8 @@ fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
     assert!(result_allowed.is_ok(), "tlvs_allowed permits the stream");
     assert_eq!(
         out_allowed.len(),
-        28_usize,
-        "the frame carries the header plus the 7-octet TLV"
+        26_usize,
+        "the frame carries the header, the system id and the 5-octet TLV"
     );
     let decoded = decode_pdu(&out_allowed, 66_560)?;
     let Pdu::BindTransceiverResp(response) = decoded.pdu else {
@@ -745,9 +793,9 @@ fn arb_tlvs() -> impl Strategy<Value = Vec<Tlv>> {
     })
 }
 
-/// The wire length of one TLV: the 6-octet header plus the value.
+/// The wire length of one TLV: the 4-octet header plus the value.
 fn tlv_len(tlv: &Tlv) -> u32 {
-    u32::try_from(6_usize.saturating_add(tlv.value.len())).unwrap_or(u32::MAX)
+    u32::try_from(4_usize.saturating_add(tlv.value.len())).unwrap_or(u32::MAX)
 }
 
 /// The wire length of the `submit_sm`/`deliver_sm` shared mandatory fields
@@ -2337,7 +2385,7 @@ fn payload_conflict_on_decode() {
     writer.u8(1_u8);
     writer.raw(b"x");
     writer.u16(0x0424_u16);
-    writer.u32(14_u32);
+    writer.u16(14_u16);
     writer.raw(b"long user data");
     let mut conflict_frame = BytesMut::new();
     let mut frame_writer = Writer::new(&mut conflict_frame);
