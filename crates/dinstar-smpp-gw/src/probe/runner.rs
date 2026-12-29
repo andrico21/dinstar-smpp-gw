@@ -827,7 +827,7 @@ mod tests {
         all_final, bind_phase, build_submits, request_command, send_phase, unbind_phase,
     };
     use crate::probe::{
-        MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
+        MAX_SEND_TESTS, MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
         config::{TestDestination, send_test_for},
         link::{Link, Recorder},
         record::redacted_address,
@@ -1743,6 +1743,52 @@ history = []
         assert!(
             config.wait(Some("600")).is_err(),
             "a unitless value must be refused"
+        );
+        Ok(())
+    }
+
+    /// Pins the send-test budget boundary of [`ProbeConfig::check`]: exactly
+    /// `MAX_SEND_TESTS` configured tests pass the check, one more is refused
+    /// with its exact count in the message.
+    ///
+    /// # Panics
+    ///
+    /// When the boundary is not the budget.
+    #[test]
+    fn check_refuses_one_send_test_more_than_the_budget() -> Result<(), Box<dyn Error>> {
+        let valid = valid_config()?;
+        let dir = TempDir::new()?;
+        let path = dir.path().join("probe.toml");
+        let dest = "[[test_destinations]]\nline = \"personal\"\nnumber = \"+10000000000\"\n";
+        let names = [
+            "ucs2-short",
+            "gsm7-short",
+            "ucs2-long-udh8",
+            "ucs2-long-payload",
+        ];
+        let list = |count: usize| -> String {
+            let joined = names
+                .iter()
+                .cycle()
+                .take(count)
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<String>>()
+                .join(", ");
+            format!("send_tests = [{joined}]\n{dest}")
+        };
+        fs::write(&path, list(MAX_SEND_TESTS))?;
+        let at_budget = ProbeConfig::load(&path)?;
+        at_budget.check(&valid)?;
+        let over_budget = MAX_SEND_TESTS.saturating_add(1_usize);
+        fs::write(&path, list(over_budget))?;
+        let over_config = ProbeConfig::load(&path)?;
+        let error = over_config
+            .check(&valid)
+            .err()
+            .ok_or("one test more than the budget must be refused")?;
+        assert_eq!(
+            error.to_string(),
+            format!("send_tests has {over_budget} entries, at most {MAX_SEND_TESTS} are allowed")
         );
         Ok(())
     }
