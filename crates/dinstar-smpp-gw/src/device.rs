@@ -116,16 +116,17 @@ fn session_config(
 /// over `gateway.host`/`gateway.port`.
 ///
 /// `tls` is `Some` only when `gateway.tls` carries `enabled = true`, built
-/// by the single [`client_config`] with the metrics as the [`KxObserver`].
+/// by the single [`client_config`] with `observer`.
 ///
 /// # Errors
 ///
 /// [`TlsError`] when the TLS client config cannot be built.
 #[inline]
-fn connector(config: &ValidConfig, metrics: &Arc<Metrics>) -> Result<Arc<dyn Connector>, TlsError> {
+pub(crate) fn connector(
+    config: &ValidConfig,
+    observer: Arc<dyn KxObserver>,
+) -> Result<Arc<dyn Connector>, TlsError> {
     let gateway = &config.gateway;
-    let shared: Arc<Metrics> = Arc::clone(metrics);
-    let observer: Arc<dyn KxObserver> = shared;
     let tls = if gateway.tls.as_ref().is_some_and(|tls| tls.enabled) {
         Some(client_config(&TlsPolicy::new(), SMPP_ENDPOINT, observer)?)
     } else {
@@ -153,7 +154,8 @@ pub fn start_device(
         return Err(DeviceError::NoLine);
     };
     let session_config = session_config(config, password, Arc::clone(metrics));
-    let connector = connector(config, metrics)?;
+    let observer: Arc<Metrics> = Arc::clone(metrics);
+    let connector = connector(config, observer)?;
     let handle = Session::spawn(session_config, &connector, cancel);
     let transport = Arc::new(SmppTransport::new(
         handle.clone(),

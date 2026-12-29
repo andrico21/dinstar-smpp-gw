@@ -148,9 +148,9 @@ fn group_name(group: NamedGroup) -> String {
         .map_or_else(|| format!("{group:?}"), str::to_owned)
 }
 
-/// A no-op [`KxObserver`] for the Telegram probe.
+/// A no-op [`KxObserver`] for the probes.
 #[derive(Debug)]
-struct NoopKxObserver;
+pub(crate) struct NoopKxObserver;
 
 impl KxObserver for NoopKxObserver {
     fn completed(&self, _endpoint: &str, _group: NamedGroup) {}

@@ -44,7 +44,7 @@ pub(crate) use report::{
     TlsProbeReport, TlvRecord,
 };
 pub(crate) use runner::{SendTest, run_smpp_probe};
-pub(crate) use telegram::{TlsProbeError, probe as run_tls_probe};
+pub(crate) use telegram::{NoopKxObserver, TlsProbeError, probe as run_tls_probe};
 
 /// The exit code of a probe that could not finish or lost its report (§R10.4).
 const EXIT_FAILED: u8 = 1_u8;

@@ -50,6 +50,7 @@ use core::{error::Error, iter};
 use std::{
     ffi::OsString,
     fs,
+    io::Read as _,
     net::{SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -549,6 +550,60 @@ fn probe_smpp_reports_a_refused_bind() -> Result<(), Box<dyn Error>> {
     );
     let mode = fs::metadata(&report)?.permissions().mode() & 0o777_u32;
     assert_eq!(mode, 0o600_u32, "only the owner reads the report");
+    Ok(())
+}
+
+/// With `gateway.tls` the first octets are a TLS handshake, not the bind with
+/// the password.
+#[test]
+fn probe_smpp_uses_tls_when_configured() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let config = probe_config_file(&dir, "127.0.0.1", listener.local_addr()?.port());
+    let text = fs::read_to_string(&config)?;
+    let secure = text.replace(
+        "[gateway.tls]\nenabled = false",
+        "[gateway.tls]\nenabled = true",
+    );
+    assert_ne!(secure, text, "the example config has the TLS switch");
+    fs::write(&config, secure)?;
+    let probe_path = probe_toml(&dir, "probe.toml", "");
+    let report = dir.path().join("report.json");
+    let accept = thread::spawn(move || -> std::io::Result<u8> {
+        let (mut stream, _peer) = listener.accept()?;
+        let mut first = [0_u8; 1];
+        stream.read_exact(&mut first)?;
+        Ok(first[0])
+    });
+    let env = TestEnv::new(BARE_HOST);
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
+            "probe",
+            "smpp",
+            "--config",
+            &config.display().to_string(),
+            "--probe-config",
+            &probe_path.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &env,
+    );
+    let stderr = String::from_utf8_lossy(&env.stderr_bytes()).into_owned();
+    assert_eq!(
+        code,
+        ExitCode::from(1_u8),
+        "the handshake was cut off: {stderr}"
+    );
+    let first = accept
+        .join()
+        .map_err(|_panic| "the accept thread failed")??;
+    assert_eq!(first, 0x16_u8, "a TLS handshake record comes first");
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert!(json["error"].is_string(), "the report names the reason");
     Ok(())
 }
 

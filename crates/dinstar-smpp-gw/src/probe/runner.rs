@@ -9,16 +9,13 @@
 //! marker or a probe-sent test text.
 
 use alloc::sync::Arc;
-use core::{
-    net::{AddrParseError, IpAddr, SocketAddr},
-    time::Duration,
-};
+use core::time::Duration;
 use std::{io::Error as IoError, time::Instant};
 
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
 use dsgw_core::ValidConfig;
-use dsgw_smpp::SmppFrameCodec;
+use dsgw_smpp::{BoxedStream, SmppFrameCodec};
 use dsgw_smpp_codec::{
     AlertNotification, BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm,
     DeliverSmResponse, Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm,
@@ -29,16 +26,19 @@ use dsgw_sms::{
     plan_segments,
 };
 use dsgw_store::{KeyRing, Store};
+use dsgw_tls::TlsError;
 use futures_util::{SinkExt as _, StreamExt as _};
 use secrecy::ExposeSecret as _;
-use tokio::{net::TcpStream, time::timeout};
+use tokio::time::timeout;
 use tokio_util::codec::Framed;
 
 use crate::{
     config_load::LoadedConfig,
+    device::connector,
     probe::{
-        BindAttempt, InboundFields, InboundRecord, ProbeConfig, SendRecord, SmppReport, TlvRecord,
-        VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag, is_probe_marker,
+        BindAttempt, InboundFields, InboundRecord, NoopKxObserver, ProbeConfig, SendRecord,
+        SmppReport, TlvRecord, VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag,
+        is_probe_marker,
     },
 };
 
@@ -60,9 +60,9 @@ const SEND_NO_RESPONSE: u32 = 0xFFFF_FFFF_u32;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum ProbeError {
-    /// The gateway address could not be resolved.
-    #[error("gateway address: {0}")]
-    Address(#[source] AddrParseError),
+    /// The TLS setting of the gateway cannot be used.
+    #[error("gateway tls: {0}")]
+    Tls(#[from] TlsError),
 
     /// The instance lock is held by another process.
     #[error("instance lock: {0}")]
@@ -122,7 +122,7 @@ async fn run_steps(
     report: &mut SmppReport,
 ) -> Result<(), ProbeError> {
     let valid = loaded.valid();
-    let address = gateway_address(valid)?;
+    let connector = connector(valid, Arc::new(NoopKxObserver))?;
     let password = loaded.secrets().smpp_password.expose_secret();
 
     // The instance lock (§R14): the probe takes the lock so a concurrent
@@ -130,8 +130,7 @@ async fn run_steps(
     let keyring = Arc::new(KeyRing::load(&valid.crypto.storage_keys_file)?);
     let _store = Store::open(&valid.instance.data_dir, keyring)?;
 
-    let stream = TcpStream::connect(address).await?;
-    stream.set_nodelay(true)?;
+    let stream = connector.connect().await?;
     let mut framed = Framed::new(stream, SmppFrameCodec::new(valid.gateway.max_pdu_len));
 
     let mut redactor = Redactor::new()?;
@@ -161,20 +160,6 @@ async fn run_steps(
 
     // Step 6: unbind.
     unbind_phase(&mut framed).await
-}
-
-/// Resolves the gateway address from the config.
-///
-/// # Errors
-///
-/// [`ProbeError::Address`] when the configured host is not an IP address.
-fn gateway_address(valid: &ValidConfig) -> Result<SocketAddr, ProbeError> {
-    let host = valid
-        .gateway
-        .host
-        .parse::<IpAddr>()
-        .map_err(ProbeError::Address)?;
-    Ok((host, valid.gateway.port).into())
 }
 
 /// The redactor: a per-report random salt and the SHA-256-8 hash (§R14).
@@ -260,7 +245,7 @@ struct BindResult {
 ///
 /// [`ProbeError`] when the transport, codec or bind fails.
 async fn bind_phase(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     valid: &ValidConfig,
     password: &str,
     report: &mut SmppReport,
@@ -404,7 +389,7 @@ fn bind_attempt_fields(resp: &BindResponse) -> (Option<u8>, String, bool) {
 ///
 /// [`ProbeError`] when the transport or codec fails.
 async fn enquire_link_phase(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     report: &mut SmppReport,
 ) -> Result<(), ProbeError> {
     for sequence in 1_u32..=3_u32 {
@@ -432,7 +417,7 @@ async fn enquire_link_phase(
 ///
 /// [`ProbeError`] when the transport or codec fails.
 async fn inbound_phase(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     valid: &ValidConfig,
     wait: Duration,
     report: &mut SmppReport,
@@ -638,7 +623,7 @@ fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
 ///
 /// Never at the moment: a send without an answer is recorded, not an error.
 async fn send_phase(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     valid: &ValidConfig,
     probe_config: &ProbeConfig,
     report: &mut SmppReport,
@@ -796,7 +781,7 @@ fn build_submit(
 /// # Errors
 ///
 /// Never: a closed connection is tolerated.
-async fn unbind_phase(framed: &mut Framed<TcpStream, SmppFrameCodec>) -> Result<(), ProbeError> {
+async fn unbind_phase(framed: &mut Framed<BoxedStream, SmppFrameCodec>) -> Result<(), ProbeError> {
     let command = Command::new(
         Header::new(
             0_u32,
@@ -828,7 +813,7 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30_u64);
 ///
 /// [`ProbeError`] when the transport, codec or response timeout fails.
 async fn send_and_await(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     command: &Command,
 ) -> Result<Command, ProbeError> {
     framed.send(command.clone()).await?;
@@ -881,7 +866,7 @@ async fn send_and_await(
 ///
 /// [`ProbeError`] when the transport fails.
 async fn answer_inbound(
-    framed: &mut Framed<TcpStream, SmppFrameCodec>,
+    framed: &mut Framed<BoxedStream, SmppFrameCodec>,
     command: &Command,
 ) -> Result<(), ProbeError> {
     let response_id = CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000);
