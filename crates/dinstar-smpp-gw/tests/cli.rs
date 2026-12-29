@@ -42,7 +42,9 @@ use std::{
     time::Instant,
 };
 
-use dinstar_smpp_gw::{Env, Harden, HardenDrop, HardenError, HardenLandlock, TestEnv, cli_main};
+use dinstar_smpp_gw::{
+    Env, Harden, HardenDrop, HardenError, HardenLandlock, RealHarden, TestEnv, cli_main,
+};
 use dsgw_harden::{LandlockMode, LandlockPlan};
 use tempfile::TempDir;
 
@@ -529,6 +531,70 @@ fn root_fixture_exit_4() -> Result<(), Box<dyn Error>> {
         stderr.contains("refusing to run: running as root"),
         "stderr must name root: {stderr}"
     );
+    Ok(())
+}
+
+/// The program refuses GID 0 with exit 4 before it drops anything, and runs
+/// with `allow_gid_zero = true`.
+#[test]
+fn gid_zero_exits_4_unless_allowed() -> Result<(), Box<dyn Error>> {
+    let gid_zero = BARE_HOST.replace("Gid:\t1000\t1000\t1000\t1000", "Gid:\t0\t0\t0\t0");
+    assert_ne!(gid_zero, BARE_HOST, "the fixture has GID 0");
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let config_arg = config.display().to_string();
+    let args = ["check-config", "--config", config_arg.as_str()];
+
+    let (refused, _out, err, calls, _rules) = run_cli_capture_env(&gid_zero, &args);
+    assert_eq!(refused, ExitCode::from(4_u8), "GID 0 must exit 4");
+    assert_eq!(
+        String::from_utf8_lossy(&err),
+        "refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)\n",
+        "stderr"
+    );
+    assert_eq!(
+        calls,
+        ["refuse_privileged_identity", "check_gid"],
+        "nothing runs after the refusal"
+    );
+
+    let text = fs::read_to_string(&config)?;
+    let allowed = text.replace("allow_gid_zero = false", "allow_gid_zero = true");
+    assert_ne!(allowed, text, "the example config has the key");
+    fs::write(&config, allowed)?;
+    let (accepted, _accepted_out, _accepted_err) = run_cli_capture(&gid_zero, &args);
+    assert_eq!(accepted, ExitCode::SUCCESS, "the allowance accepts GID 0");
+    Ok(())
+}
+
+/// The real hardening delegate, not only the fake of the other tests,
+/// refuses a 0 in each GID field and in each UID field.
+#[test]
+fn the_real_delegate_refuses_a_zero_in_every_id_field() -> Result<(), Box<dyn Error>> {
+    let harden = RealHarden::new();
+    harden.refuse_privileged_identity(BARE_HOST)?;
+    harden.check_gid(BARE_HOST, false)?;
+    for ids in [
+        "0\t1000\t1000\t1000",
+        "1000\t0\t1000\t1000",
+        "1000\t1000\t0\t1000",
+        "1000\t1000\t1000\t0",
+    ] {
+        let gid = BARE_HOST.replace("Gid:\t1000\t1000\t1000\t1000", &format!("Gid:\t{ids}"));
+        assert!(
+            matches!(harden.check_gid(&gid, false), Err(HardenError::GidZero)),
+            "gid {ids}"
+        );
+        harden.check_gid(&gid, true)?;
+        let uid = BARE_HOST.replace("Uid:\t1000\t1000\t1000\t1000", &format!("Uid:\t{ids}"));
+        assert!(
+            matches!(
+                harden.refuse_privileged_identity(&uid),
+                Err(HardenError::Root)
+            ),
+            "uid {ids}"
+        );
+    }
     Ok(())
 }
 
