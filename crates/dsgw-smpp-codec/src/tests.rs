@@ -21,8 +21,8 @@ use crate::{
         DeliverSm, DeliverSmResponse, DestAddress, DestFlag, EncodeOptions, MessageFields,
         MessageResponse, Outbind, Pdu, QueryBroadcastSm, QueryBroadcastSmResponse, QuerySm,
         QuerySmResponse, ReplaceSm, ReplaceSmResponse, SubmitMulti, SubmitMultiResponse, SubmitSm,
-        SubmitSmSpecific, UnsuccessSme, decode_pdu, encode_pdu, encode_tlvs_checked,
-        esm_class_udhi, esm_message_type,
+        SubmitSmSpecific, UnsuccessSme, decode_pdu, encode_pdu, encode_pdu_with_length,
+        encode_tlvs_checked, esm_class_udhi, esm_message_type,
     },
     primitives::{Reader, Writer},
     sequence::SequenceNumber,
@@ -1005,6 +1005,7 @@ fn a_refusal_decodes_to_the_exact_typed_body() -> Result<(), Box<dyn Error>> {
 fn an_acceptance_without_its_body_is_an_error() {
     for (command_id, field, max) in [
         (0x8000_0004_u32, "message_id", 65_usize),
+        (0x8000_0005_u32, "message_id", 65_usize),
         (0x8000_0009_u32, "system_id", 16_usize),
     ] {
         assert_eq!(
@@ -1012,6 +1013,80 @@ fn an_acceptance_without_its_body_is_an_error() {
             Err(DecodeError::COctetOverflow { field, max })
         );
     }
+}
+
+/// Pins the exact octets that confirm an inbound SMS (S5 section 4.3.1.2):
+/// the unused `message_id` is one NUL. A refusal has no body.
+#[test]
+fn deliver_sm_resp_has_the_unused_message_id() -> Result<(), Box<dyn Error>> {
+    for (status, wire) in [
+        (
+            KnownStatus::EsmeRok,
+            b"\x00\x00\x00\x11\x80\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x13\x00".as_slice(),
+        ),
+        (
+            KnownStatus::EsmeRxTAppn,
+            b"\x00\x00\x00\x10\x80\x00\x00\x05\x00\x00\x00\x64\x00\x00\x00\x13".as_slice(),
+        ),
+    ] {
+        let header = Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(status),
+            0x13_u32,
+        );
+        let answer = Command::new(
+            header,
+            Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+        );
+        let mut out = BytesMut::new();
+        encode_pdu_with_length(&answer, &mut out, EncodeOptions::tlvs())?;
+        assert_eq!(out.as_ref(), wire);
+        assert_eq!(decode_pdu(&out, 66_560)?.pdu, answer.pdu);
+    }
+    Ok(())
+}
+
+/// Pins that `pdu_body_len` declares the `message_id` NUL only for
+/// `ESME_ROK`: a refusal `deliver_sm_resp` with empty TLVs has a 0-octet
+/// body, so `encode_pdu` accepts the 16-octet header (S5 section 3.2.1.3).
+#[test]
+fn a_refusal_deliver_sm_resp_declares_no_message_id() -> Result<(), Box<dyn Error>> {
+    let pdu = Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new()));
+    let refusal = CommandStatus::Known(KnownStatus::EsmeRxTAppn);
+    assert_eq!(pdu_body_len(&pdu, refusal), 0_u32);
+    assert_eq!(
+        pdu_body_len(&pdu, CommandStatus::Known(KnownStatus::EsmeRok)),
+        1_u32
+    );
+    let command = Command {
+        header: Header::new(
+            16_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            refusal,
+            0x13_u32,
+        ),
+        pdu,
+    };
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    assert_eq!(out.len(), 16);
+    Ok(())
+}
+
+/// Pins that the unused `message_id` value is ignored (S5 section
+/// 4.3.1.2): a peer that sends a non-empty `message_id` decodes to the
+/// same typed body as the NULL one.
+#[test]
+fn a_nonempty_message_id_is_ignored() -> Result<(), Box<dyn Error>> {
+    let nul = decode_pdu(&frame(0x8000_0005_u32, 0_u32, 7_u32, b"\x00"), 66_560)?;
+    let with_value = decode_pdu(&frame(0x8000_0005_u32, 0_u32, 7_u32, b"A\x00"), 66_560)?;
+    assert_eq!(nul.pdu, with_value.pdu);
+    assert_eq!(
+        with_value.pdu,
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new()))
+    );
+    Ok(())
 }
 
 /// Pins that the TLVs of a refusal without other fields are read.
@@ -1369,7 +1444,7 @@ fn shared_message_body_len(fields: &MessageFields, specific_len: u32, tlvs_len: 
 }
 
 /// The wire length of the session-management PDU bodies (todo 8).
-fn session_body_len(pdu: &Pdu) -> u32 {
+fn session_body_len(pdu: &Pdu, command_status: CommandStatus) -> u32 {
     match pdu {
         Pdu::BindTransmitter(request)
         | Pdu::BindReceiver(request)
@@ -1438,7 +1513,7 @@ fn session_body_len(pdu: &Pdu) -> u32 {
         | Pdu::Unbind
         | Pdu::UnbindResp
         | Pdu::EnquireLink
-        | Pdu::EnquireLinkResp => pdu_body_len(pdu),
+        | Pdu::EnquireLinkResp => pdu_body_len(pdu, command_status),
         Pdu::Unknown {
             command_id: _,
             body,
@@ -1508,7 +1583,7 @@ fn submit_multi_resp_body_len(response: &SubmitMultiResponse) -> u32 {
 }
 
 /// The wire length of the message PDU bodies (todo 9).
-fn pdu_body_len(pdu: &Pdu) -> u32 {
+fn pdu_body_len(pdu: &Pdu, command_status: CommandStatus) -> u32 {
     match pdu {
         Pdu::SubmitSm(submit) => {
             let specific_len: u32 = u32::try_from(
@@ -1549,7 +1624,16 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
                 deliver.tlvs.iter().map(tlv_len).sum(),
             )
         }
-        Pdu::DeliverSmResp(response) => response.tlvs.iter().map(tlv_len).sum(),
+        // The unused `message_id` is one NUL, written only for ESME_ROK
+        // (S5 section 4.3.1.2); a refusal has no body (S5 section 3.2.1.3).
+        Pdu::DeliverSmResp(response) => {
+            let tlvs_len: u32 = response.tlvs.iter().map(tlv_len).sum();
+            if command_status.raw() == KnownStatus::EsmeRok.raw() {
+                tlvs_len.saturating_add(1_u32)
+            } else {
+                tlvs_len
+            }
+        }
         Pdu::DataSm(data_sm) => data_sm
             .tlvs
             .iter()
@@ -1589,7 +1673,7 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
         | Pdu::BindReceiverResp(_)
         | Pdu::BindTransceiverResp(_)
         | Pdu::Outbind(_)
-        | Pdu::AlertNotification(_) => session_body_len(pdu),
+        | Pdu::AlertNotification(_) => session_body_len(pdu, command_status),
         Pdu::QuerySm(_) => query_sm_body_len(pdu),
         Pdu::QuerySmResp(_) => query_sm_resp_body_len(pdu),
         Pdu::CancelSm(_) => cancel_sm_body_len(pdu),
@@ -2174,7 +2258,7 @@ fn broadcast_mandatory_tlvs() -> Vec<Tlv> {
 
 /// Builds a `Command` with a valid `command_length` for a PDU.
 fn session_command(command_id: u32, pdu: Pdu) -> Command {
-    let body_len: u32 = pdu_body_len(&pdu);
+    let body_len: u32 = pdu_body_len(&pdu, CommandStatus::Known(KnownStatus::EsmeRok));
     Command {
         header: Header {
             command_length: 16_u32.saturating_add(body_len),
@@ -2461,7 +2545,7 @@ proptest! {
             tlvs,
         };
         let command = session_command(0x0000_0005_u32, Pdu::DeliverSm(deliver.clone()));
-        let body_len: u32 = pdu_body_len(&command.pdu);
+        let body_len: u32 = pdu_body_len(&command.pdu, command.header.command_status);
         let mut out = BytesMut::new();
         let encoded = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
         let header_len: u32 = command.header.command_length;

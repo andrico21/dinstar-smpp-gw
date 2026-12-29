@@ -604,10 +604,12 @@ fn golden_deliver_sm() -> Result<(), Box<dyn Error>> {
 #[test]
 fn golden_deliver_sm_resp() -> Result<(), Box<dyn Error>> {
     let frame = fixture("deliver_sm_resp");
+    let expected: &[u8] = b"\x00\x00\x00\x11\x80\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x13\x00";
+    assert_eq!(frame.as_ref(), expected, "the unused message_id is one NUL");
     let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
     match decoded.pdu {
         Pdu::DeliverSmResp(ref response) => {
-            assert!(response.tlvs.is_empty(), "deliver_sm_resp: empty body");
+            assert!(response.tlvs.is_empty(), "deliver_sm_resp: no TLVs");
         }
         other => panic!("expected DeliverSmResp, got {other:?}"),
     }

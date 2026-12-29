@@ -1112,8 +1112,9 @@ impl DeliverSmResponse {
         Self { tlvs }
     }
 
-    /// Decodes the `deliver_sm_resp` body after the 16-octet header: no
-    /// `message_id` field exists (S5 section 4.3.1.2).
+    /// Decodes the `deliver_sm_resp` body after the 16-octet header. Its
+    /// `message_id` is unused and set to NULL, one octet on the wire (S5
+    /// section 4.3.1.2): it must be there, its value is ignored.
     ///
     /// `command_status` is the header status: a non-`ESME_ROK` status
     /// permits any body (S5 section 3.2.1.3), so the body is read as TLVs
@@ -1121,7 +1122,7 @@ impl DeliverSmResponse {
     ///
     /// # Errors
     ///
-    /// Propagates the TLV stream decode errors.
+    /// Propagates the C-Octet string and TLV stream decode errors.
     #[inline]
     pub fn decode(
         reader: &mut Reader<'_>,
@@ -1132,18 +1133,33 @@ impl DeliverSmResponse {
                 tlvs: decode_refused_body(reader),
             });
         }
+        let _unused = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         Ok(Self {
             tlvs: decode_tlvs(reader)?,
         })
     }
 
-    /// Encodes the `deliver_sm_resp` body, then the optional TLV stream.
+    /// Encodes the `deliver_sm_resp` body under the `command_status` gate,
+    /// then the optional TLV stream.
+    ///
+    /// The unused `message_id` is one NUL (S5 section 4.3.1.2); a refusal
+    /// (`command_status != 0`) has none, like every other refusal (S5
+    /// section 3.2.1.3), mirroring [`decode`](Self::decode); the frame
+    /// stays decodable because the decoder applies the same gate.
     ///
     /// # Errors
     ///
     /// Propagates the TLV encoder errors.
     #[inline]
-    pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
+    pub fn encode_with_status(
+        &self,
+        writer: &mut Writer<'_>,
+        tlvs_allowed: bool,
+        command_status: CommandStatus,
+    ) -> Result<(), EncodeError> {
+        if command_status.raw() == KnownStatus::EsmeRok.raw() {
+            writer.u8(0_u8);
+        }
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
 }

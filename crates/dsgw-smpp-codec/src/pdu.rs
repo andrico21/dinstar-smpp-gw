@@ -636,7 +636,11 @@ pub fn encode_pdu(
         }
         Pdu::DeliverSm(deliver) => deliver.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::DeliverSmResp(response) => {
-            response.encode(&mut writer, options.tlvs_allowed)?;
+            response.encode_with_status(
+                &mut writer,
+                options.tlvs_allowed,
+                command.header.command_status,
+            )?;
         }
         Pdu::DataSm(data_sm) => data_sm.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::QuerySm(query) => query.encode(&mut writer)?,
