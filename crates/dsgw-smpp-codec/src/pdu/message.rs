@@ -16,7 +16,7 @@ use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{Tlv, decode_tlvs, encode_tlvs},
+    tlv::{Tlv, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `service_type` field maximum, including the NUL (S5 section 4.7.25).
@@ -451,7 +451,7 @@ impl SubmitMultiResponse {
                 message_id: Bytes::new(),
                 no_unsuccess: 0_u8,
                 unsuccess: Vec::new(),
-                tlvs: decode_tlvs(reader)?,
+                tlvs: decode_refused_body(reader),
             });
         }
         let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
@@ -1058,11 +1058,10 @@ impl MessageResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }
@@ -1116,11 +1115,23 @@ impl DeliverSmResponse {
     /// Decodes the `deliver_sm_resp` body after the 16-octet header: no
     /// `message_id` field exists (S5 section 4.3.1.2).
     ///
+    /// `command_status` is the header status: a non-`ESME_ROK` status
+    /// permits any body (S5 section 3.2.1.3), so the body is read as TLVs
+    /// only when it consists of TLVs.
+    ///
     /// # Errors
     ///
     /// Propagates the TLV stream decode errors.
     #[inline]
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub fn decode(
+        reader: &mut Reader<'_>,
+        command_status: CommandStatus,
+    ) -> Result<Self, DecodeError> {
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self {
+                tlvs: decode_refused_body(reader),
+            });
+        }
         Ok(Self {
             tlvs: decode_tlvs(reader)?,
         })

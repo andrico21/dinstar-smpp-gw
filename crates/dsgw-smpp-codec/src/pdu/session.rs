@@ -15,7 +15,7 @@ use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{Tlv, decode_tlvs, encode_tlvs},
+    tlv::{Tlv, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `system_id` field maximum, including the NUL (S5 section 4.7.30).
@@ -167,11 +167,10 @@ impl BindResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let system_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(SYSTEM_ID_MAX, "system_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let system_id = reader.c_octet_string(SYSTEM_ID_MAX, "system_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { system_id, tlvs })
     }

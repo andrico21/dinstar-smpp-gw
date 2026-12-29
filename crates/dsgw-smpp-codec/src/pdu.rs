@@ -492,9 +492,12 @@ fn decode_body(
         CommandId::Known(KnownCommand::DeliverSm) if !is_response => {
             Ok({ Pdu::DeliverSm(DeliverSm::decode(body_reader)?) })
         }
-        CommandId::Known(KnownCommand::DeliverSm) if is_response => {
-            Ok({ Pdu::DeliverSmResp(DeliverSmResponse::decode(body_reader)?) })
-        }
+        CommandId::Known(KnownCommand::DeliverSm) if is_response => Ok({
+            Pdu::DeliverSmResp(DeliverSmResponse::decode(
+                body_reader,
+                header.command_status,
+            )?)
+        }),
         CommandId::Known(KnownCommand::DataSm) if !is_response => {
             Ok({ Pdu::DataSm(DataSm::decode(body_reader)?) })
         }

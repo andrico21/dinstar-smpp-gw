@@ -22,7 +22,7 @@ use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlvs},
+    tlv::{KnownTag, Tlv, TlvTag, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `service_type` field maximum, including the NUL (S5 section 4.7.25).
@@ -229,11 +229,10 @@ impl BroadcastSmResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }
@@ -516,6 +515,7 @@ impl QuerySmResponse {
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
         if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            let _tlvs = decode_refused_body(reader);
             return Ok(Self {
                 message_id: Bytes::new(),
                 final_date: Bytes::new(),
@@ -851,11 +851,10 @@ impl QueryBroadcastSmResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }

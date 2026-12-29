@@ -843,6 +843,139 @@ fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins that a refusal is read whatever its body holds (S5 section 3.2.1.3):
+/// no body, a single NUL, a whole body, or octets that make no sense.
+///
+/// An error here would close the connection and hide the status.
+#[test]
+fn a_refusal_is_read_with_every_body() -> Result<(), Box<dyn Error>> {
+    let bodies: [&[u8]; 4] = [b"", b"\x00", b"mc\x00\x02\x10\x00\x01\x34", b"\xFF"];
+    for command_id in [
+        0x8000_0001_u32,
+        0x8000_0002_u32,
+        0x8000_0003_u32,
+        0x8000_0004_u32,
+        0x8000_0005_u32,
+        0x8000_0009_u32,
+        0x8000_0021_u32,
+        0x8000_0103_u32,
+        0x8000_0111_u32,
+        0x8000_0112_u32,
+    ] {
+        for body in bodies {
+            let decoded = decode_pdu(&frame(command_id, 0x58_u32, 7_u32, body), 66_560)?;
+            assert_eq!(decoded.pdu.command_id_raw(), command_id);
+            assert_eq!(
+                decoded.header.command_status,
+                CommandStatus::Known(KnownStatus::EsmeRthrottled)
+            );
+            assert_eq!(decoded.header.sequence_number, 7_u32);
+        }
+    }
+    Ok(())
+}
+
+/// Pins that a refusal decodes to the exact typed body, never to
+/// `Pdu::Unknown`: every refusal body field is empty and the TLVs are read
+/// as TLVs (S5 section 3.2.1.3).
+#[test]
+fn a_refusal_decodes_to_the_exact_typed_body() -> Result<(), Box<dyn Error>> {
+    let bodies: [&[u8]; 4] = [b"", b"\x00", b"mc\x00\x02\x10\x00\x01\x34", b"\xFF"];
+    for body in bodies {
+        let transmitter = decode_pdu(&frame(0x8000_0002_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            transmitter.pdu,
+            Pdu::BindTransmitterResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let receiver = decode_pdu(&frame(0x8000_0001_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            receiver.pdu,
+            Pdu::BindReceiverResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let query = decode_pdu(&frame(0x8000_0003_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            query.pdu,
+            Pdu::QuerySmResp(QuerySmResponse::new(
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                0_u8,
+                0_u8,
+            ))
+        );
+        let submit = decode_pdu(&frame(0x8000_0004_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            submit.pdu,
+            Pdu::SubmitSmResp(MessageResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let deliver = decode_pdu(&frame(0x8000_0005_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            deliver.pdu,
+            Pdu::DeliverSmResp(DeliverSmResponse::new(vec![]))
+        );
+        let transceiver = decode_pdu(&frame(0x8000_0009_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            transceiver.pdu,
+            Pdu::BindTransceiverResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let broadcast = decode_pdu(&frame(0x8000_0111_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            broadcast.pdu,
+            Pdu::BroadcastSmResp(BroadcastSmResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let query_broadcast = decode_pdu(&frame(0x8000_0112_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            query_broadcast.pdu,
+            Pdu::QueryBroadcastSmResp(QueryBroadcastSmResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let submit_multi = decode_pdu(&frame(0x8000_0021_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            submit_multi.pdu,
+            Pdu::SubmitMultiResp(SubmitMultiResponse::new(
+                bytes::Bytes::new(),
+                0_u8,
+                Vec::new(),
+                vec![],
+            ))
+        );
+        let data_sm = decode_pdu(&frame(0x8000_0103_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            data_sm.pdu,
+            Pdu::DataSmResp(MessageResponse::new(bytes::Bytes::new(), vec![]))
+        );
+    }
+    Ok(())
+}
+
+/// Pins that an accepted request still needs its whole body.
+#[test]
+fn an_acceptance_without_its_body_is_an_error() {
+    for (command_id, field, max) in [
+        (0x8000_0004_u32, "message_id", 65_usize),
+        (0x8000_0009_u32, "system_id", 16_usize),
+    ] {
+        assert_eq!(
+            decode_pdu(&frame(command_id, 0_u32, 7_u32, b""), 66_560),
+            Err(DecodeError::COctetOverflow { field, max })
+        );
+    }
+}
+
+/// Pins that the TLVs of a refusal without other fields are read.
+#[test]
+fn the_tlvs_of_a_refusal_are_read() -> Result<(), Box<dyn Error>> {
+    let body = b"\x04\x28\x00\x01\x63";
+    let decoded = decode_pdu(&frame(0x8000_0004_u32, 0x58_u32, 7_u32, body), 66_560)?;
+    let expected = MessageResponse::new(
+        bytes::Bytes::new(),
+        vec![Tlv::new(
+            TlvTag::from_raw(0x0428_u16),
+            bytes::Bytes::from_static(b"\x63"),
+        )],
+    );
+    assert_eq!(decoded.pdu, Pdu::SubmitSmResp(expected));
+    Ok(())
+}
+
 /// Pins the 9-octet password boundary: 9 characters fit, 10 characters are
 /// `EncodeError::FieldTooLong { field: "password", max: 8 }` (§R4.6).
 #[test]

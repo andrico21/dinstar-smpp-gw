@@ -582,6 +582,18 @@ pub fn decode_tlvs(reader: &mut Reader<'_>) -> Result<Vec<Tlv>, DecodeError> {
     Ok(tlvs)
 }
 
+/// Reads what a refused request (`command_status != 0`) is answered with.
+///
+/// Usually there is no body, but some peers always send one, for example a
+/// single NUL for the empty `message_id`. The receiver ignores such a body
+/// (S5 section 3.2.1.3): it must never hide the status. Only a body that
+/// consists of TLVs is read.
+#[must_use]
+#[inline]
+pub(crate) fn decode_refused_body(reader: &mut Reader<'_>) -> Vec<Tlv> {
+    decode_tlvs(reader).unwrap_or_default()
+}
+
 /// Appends one TLV (tag, length, value) to `writer`.
 ///
 /// # Errors
