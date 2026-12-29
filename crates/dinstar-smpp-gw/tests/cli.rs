@@ -935,3 +935,40 @@ fn a_usage_error_exits_64() {
     );
     assert!(help_err.is_empty(), "nothing on stderr");
 }
+
+/// A `data_dir` that the program creates is open to its owner only (§R10.1).
+#[test]
+fn a_new_data_dir_has_mode_700() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let data_dir = dir.path().join("data");
+    let text = fs::read_to_string(&config)?
+        .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
+    fs::write(&config, text)?;
+    let (code, _out, _err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "import",
+            "--config",
+            &config.display().to_string(),
+            "--input",
+            &dir.path().join("none.age").display().to_string(),
+            "--identity-file",
+            &dir.path().join("none.key").display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::from(3_u8), "the identity file is missing");
+    // Control: `fs::create_dir_all` (the pre-change call) creates with
+    // 0o777 & ~umask. If the umask masks those bits away (e.g. 0o077), the
+    // assertion below could hold without the fix, so fail loudly here.
+    let control = dir.path().join("control");
+    fs::create_dir_all(&control)?;
+    let control_mode = fs::metadata(&control)?.permissions().mode() & 0o777_u32;
+    assert_ne!(
+        control_mode, 0o700_u32,
+        "umask {control_mode:o} masks the control directory; the mode check below would pass vacuously"
+    );
+    let mode = fs::metadata(&data_dir)?.permissions().mode() & 0o777_u32;
+    assert_eq!(mode, 0o700_u32, "only the owner opens the data folder");
+    Ok(())
+}

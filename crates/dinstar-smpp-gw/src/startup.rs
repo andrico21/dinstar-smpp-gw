@@ -21,8 +21,9 @@
 
 use std::{
     ffi::OsString,
-    fs,
-    io::Write as _,
+    fs::{self, DirBuilder},
+    io::{self, Write as _},
+    os::unix::fs::DirBuilderExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -241,7 +242,7 @@ fn run_subcommand(
     if needs_data_dir {
         let data_dir = &loaded.valid().instance.data_dir;
         if !data_dir.exists()
-            && let Err(source) = fs::create_dir_all(data_dir)
+            && let Err(source) = create_data_dir(data_dir)
         {
             let _write = env.stderr().write_all(
                 format!("cannot create data_dir {}: {source}\n", data_dir.display()).as_bytes(),
@@ -324,6 +325,18 @@ fn run_subcommand(
         env,
         harden_subcommand,
     )
+}
+
+/// Creates `path` and its missing parents with mode 0o700 (§R10.1 step 3).
+///
+/// # Errors
+///
+/// The underlying failure.
+fn create_data_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700_u32)
+        .create(path)
 }
 
 /// Steps 8-10 of the startup order (§R10.1): logging, the tokio runtime and
