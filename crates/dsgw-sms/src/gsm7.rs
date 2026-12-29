@@ -301,6 +301,44 @@ mod tests {
         }
     }
 
+    /// Pins the default alphabet against the table of TS 23.038 section
+    /// 6.2.1 (V19.0.0), copied row by row in the layout of the standard: the
+    /// row is the high half of the septet, the column the low half.
+    ///
+    /// # Panics
+    ///
+    /// Fails if any of the 128 characters differs.
+    #[test]
+    fn basic_table_equals_the_standard() {
+        let rows: [&str; 16] = [
+            "@\u{00A3}$\u{00A5}\u{00E8}\u{00E9}\u{00F9}\u{00EC}",
+            "\u{00F2}\u{00C7}\n\u{00D8}\u{00F8}\r\u{00C5}\u{00E5}",
+            "\u{0394}_\u{03A6}\u{0393}\u{039B}\u{03A9}\u{03A0}\u{03A8}",
+            "\u{03A3}\u{0398}\u{039E}\u{001B}\u{00C6}\u{00E6}\u{00DF}\u{00C9}",
+            " !\"#\u{00A4}%&'",
+            "()*+,-./",
+            "01234567",
+            "89:;<=>?",
+            "\u{00A1}ABCDEFG",
+            "HIJKLMNO",
+            "PQRSTUVW",
+            "XYZ\u{00C4}\u{00D6}\u{00D1}\u{00DC}\u{00A7}",
+            "\u{00BF}abcdefg",
+            "hijklmno",
+            "pqrstuvw",
+            "xyz\u{00E4}\u{00F6}\u{00F1}\u{00FC}\u{00E0}",
+        ];
+        let mut compared: usize = 0;
+        for (row, cells) in rows.iter().enumerate() {
+            for (column, expected) in cells.chars().enumerate() {
+                let code = (row << 3_u32) | column;
+                assert_eq!(BASIC_TABLE.get(code), Some(&expected), "code {code:#04x}");
+                compared = compared.saturating_add(1);
+            }
+        }
+        assert_eq!(compared, 128, "every code is compared");
+    }
+
     /// Pins the 10 extension codes round-tripping through
     /// `encode_unpacked`/`decode_unpacked`.
     ///
