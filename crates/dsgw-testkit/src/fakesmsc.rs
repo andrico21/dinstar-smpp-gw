@@ -26,6 +26,9 @@ use crate::{
     script::ScriptStep,
 };
 
+/// The steps of one connection script, in order.
+pub type Script = Vec<ScriptStep>;
+
 /// The default `max_pdu_len` of the fake SMSC (S5 section 5.2.11).
 pub const DEFAULT_MAX_PDU_LEN: u32 = 66_560;
 
@@ -125,6 +128,28 @@ enum ConnectionOutcome {
     Completed,
     /// A script step failed: the connection ends with the error.
     Failed(FakeSmscError),
+}
+
+/// The outcome of one connection script: the script ran to completion, or a
+/// step failed with its error.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum ScriptOutcome {
+    /// Every step ran and the connection closed as scripted.
+    Completed,
+    /// A step failed with this error.
+    Failed(FakeSmscError),
+}
+
+impl PartialEq for ScriptOutcome {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Completed, Self::Completed) => true,
+            (Self::Failed(left), Self::Failed(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
+    }
 }
 
 /// The scriptable fake SMSC.
@@ -357,6 +382,36 @@ impl FakeSmsc {
             .await
             .map_err(|_err| FakeSmscError::NoValue("server task vanished".to_owned()))?;
         self.done().await
+    }
+
+    /// Runs the server task to completion and returns its outcome as a
+    /// [`ScriptOutcome`].
+    ///
+    /// The difference to [`FakeSmsc::serve`]: the outcome is a value the
+    /// caller asserts on, not a `Result` the caller unwraps. A script that
+    /// ran to completion is [`ScriptOutcome::Completed`]; a failed step is
+    /// [`ScriptOutcome::Failed`] with its error. A vanished server task is
+    /// [`ScriptOutcome::Failed`] with [`FakeSmscError::NoValue`].
+    #[inline]
+    pub async fn serve_outcome(&self) -> ScriptOutcome {
+        let receiver_opt = lock(&self.served).take();
+        let Some(receiver) = receiver_opt else {
+            return ScriptOutcome::Failed(FakeSmscError::NoValue(
+                "server task vanished".to_owned(),
+            ));
+        };
+        match receiver.await {
+            Ok(()) => {}
+            Err(_err) => {
+                return ScriptOutcome::Failed(FakeSmscError::NoValue(
+                    "server task vanished".to_owned(),
+                ));
+            }
+        }
+        match self.done().await {
+            Ok(()) => ScriptOutcome::Completed,
+            Err(error) => ScriptOutcome::Failed(error),
+        }
     }
 }
 

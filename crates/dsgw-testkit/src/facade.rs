@@ -4,7 +4,7 @@
 pub use crate::{
     error::{FakeBotApiError, FakeSmscError},
     fakebotapi::{FakeBotApi, RecordedRequest, ScriptedResponse},
-    fakesmsc::{DEFAULT_MAX_PDU_LEN, FakeSmsc, ReceivedPdu},
+    fakesmsc::{DEFAULT_MAX_PDU_LEN, FakeSmsc, ReceivedPdu, Script, ScriptOutcome},
     fixtures::{
         FIXTURE_MAX_PDU_LEN, alert_notification, concat_udh_bit, decode_fixture,
         encode_tlvs_fixture, fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2,

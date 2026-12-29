@@ -38,14 +38,13 @@
     reason = "the listener is re-bound from std to tokio in the serve thread"
 )]
 #![expect(
-    clippy::type_complexity,
-    reason = "the probe run returns the full capture tuple"
-)]
-#![expect(
     clippy::too_long_first_doc_paragraph,
     reason = "test helper docs carry the full rationale up front"
 )]
 
+extern crate alloc;
+
+use alloc::sync::Arc;
 use core::{error::Error, iter};
 use std::{
     ffi::OsString,
@@ -55,6 +54,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
 };
 
@@ -64,7 +64,7 @@ use dsgw_smpp_codec::{
     Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus, MessageFields,
     Pdu,
 };
-use dsgw_testkit::{FakeSmsc, ScriptStep, sc_interface_version_tlv};
+use dsgw_testkit::{FakeSmsc, Script, ScriptOutcome, ScriptStep, sc_interface_version_tlv};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -198,7 +198,7 @@ fn deliver_cmd(sequence: u32, dest: &[u8], text: &str) -> Command {
 /// The full probe script: bind 0x50 rejected, bind 0x34 accepted, three
 /// `enquire_link`s, two inbound delivers (one to the line MSISDN with the
 /// `probe-port-0` marker, one elsewhere with plain text), unbind, drop.
-fn full_script() -> Vec<ScriptStep> {
+fn full_script() -> Script {
     vec![
         ScriptStep::ExpectBind {
             version: 0x50_u8,
@@ -234,39 +234,71 @@ fn bind_loopback() -> Result<(TcpListener, SocketAddr), Box<dyn Error>> {
     Ok((listener, addr))
 }
 
-/// Serves `script` over the accepted connection on a dedicated thread with
-/// its own runtime; the handle joins when the script ends.
-fn serve_fake(listener: TcpListener, script: Vec<ScriptStep>) -> thread::JoinHandle<()> {
+/// Serves one script per accepted connection, in order, on a dedicated thread with
+/// its own runtime; the handle joins when the last script ends.
+///
+/// The outcome of every script is sent back over `outcomes`: a test asserts
+/// that its script ran to completion instead of the outcome being dropped.
+fn serve_fake(
+    listener: TcpListener,
+    scripts: Vec<Script>,
+    outcomes: Arc<Mutex<Vec<ScriptOutcome>>>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let runtime = Runtime::new().unwrap_or_else(|error| panic!("runtime: {error}"));
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener)
                 .unwrap_or_else(|error| panic!("from_std: {error}"));
-            let (stream, _peer) = listener
-                .accept()
-                .await
-                .unwrap_or_else(|error| panic!("accept: {error}"));
-            let fake = FakeSmsc::spawn(stream, script);
-            let _outcome = fake.serve().await;
+            for script in scripts {
+                let (stream, _peer) = listener
+                    .accept()
+                    .await
+                    .unwrap_or_else(|error| panic!("accept: {error}"));
+                let fake = FakeSmsc::spawn(stream, script);
+                let outcome = fake.serve_outcome().await;
+                let mut outcomes = lock(&outcomes);
+                outcomes.push(outcome);
+            }
         });
     })
 }
 
+/// The result of one probe run: the temp dir (kept alive so the report
+/// survives), the exit code, the recorded stdout/stderr, the report path and
+/// the outcome of every served script.
+type ProbeRun = (
+    TempDir,
+    ExitCode,
+    Vec<u8>,
+    Vec<u8>,
+    PathBuf,
+    Vec<ScriptOutcome>,
+);
+
 /// Runs `cli_main` for `probe smpp` against a [`FakeSmsc`] on TCP loopback.
 ///
-/// Returns the temp dir (kept alive so the report survives), the exit code,
-/// the recorded stdout/stderr and the report path.
+/// Returns [`ProbeRun`].
 fn run_probe_cli(
-    script: Vec<ScriptStep>,
+    script: Script,
     probe_config: &str,
     wait_inbound: &str,
-) -> Result<(TempDir, ExitCode, Vec<u8>, Vec<u8>, PathBuf), Box<dyn Error>> {
+) -> Result<ProbeRun, Box<dyn Error>> {
+    run_probe_scripts(vec![script], probe_config, wait_inbound)
+}
+
+/// [`run_probe_cli`] with one script per connection.
+fn run_probe_scripts(
+    scripts: Vec<Script>,
+    probe_config: &str,
+    wait_inbound: &str,
+) -> Result<ProbeRun, Box<dyn Error>> {
     let dir = TempDir::new()?;
     let (listener, addr) = bind_loopback()?;
     let config = probe_config_file(&dir, "127.0.0.1", addr.port());
     let probe_config_path = probe_toml(&dir, "probe.toml", probe_config);
     let report = dir.path().join("report.json");
-    let accept = serve_fake(listener, script);
+    let outcomes: Arc<Mutex<Vec<ScriptOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let accept = serve_fake(listener, scripts, Arc::clone(&outcomes));
 
     let env = TestEnv::new(BARE_HOST);
     let config_arg = config.display().to_string();
@@ -294,13 +326,19 @@ fn run_probe_cli(
     let out = env.stdout_bytes();
     let err = env.stderr_bytes();
     let _join = accept.join();
-    Ok((dir, code, out, err, report))
+    let outcomes = lock(&outcomes).clone();
+    Ok((dir, code, out, err, report, outcomes))
+}
+
+/// Locks a mutex, recovering from a poisoned lock (a test never panics).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Tests (a), (b), (c), (e) and the redaction rule in one full probe run.
 #[test]
 fn probe_smpp_full_run() -> Result<(), Box<dyn Error>> {
-    let (_dir, code, out, _err, report) = run_probe_cli(full_script(), "", "1s")?;
+    let (_dir, code, out, _err, report, _outcomes) = run_probe_cli(full_script(), "", "1s")?;
     assert_eq!(code, ExitCode::SUCCESS, "the probe must succeed");
 
     let report_text = fs::read_to_string(&report)?;
@@ -523,7 +561,7 @@ fn probe_smpp_reports_a_refused_bind() -> Result<(), Box<dyn Error>> {
         refuse(0x34_u8),
         ScriptStep::DropConnection,
     ];
-    let (_dir, code, out, err, report) = run_probe_cli(script, "", "1s")?;
+    let (_dir, code, out, err, report, _outcomes) = run_probe_cli(script, "", "1s")?;
     assert_eq!(code, ExitCode::from(1_u8), "a refused bind exits 1");
     let reason = "bind failed: every attempt was rejected";
     assert_eq!(String::from_utf8_lossy(&err), format!("{reason}\n"));
@@ -550,6 +588,106 @@ fn probe_smpp_reports_a_refused_bind() -> Result<(), Box<dyn Error>> {
     );
     let mode = fs::metadata(&report)?.permissions().mode() & 0o777_u32;
     assert_eq!(mode, 0o600_u32, "only the owner reads the report");
+    Ok(())
+}
+
+/// The script of a gateway that accepts the bind `version` and three
+/// `enquire_link`s, with `inject` sent right after the bind.
+fn bound_script(version: u8, inject: Option<Command>) -> Script {
+    let mut script = vec![ScriptStep::ExpectBind {
+        version,
+        respond_status: KnownStatus::EsmeRok,
+        system_id: Bytes::from_static(b"mc"),
+        tlvs: Vec::new(),
+    }];
+    if let Some(command) = inject {
+        script.push(ScriptStep::InjectDeliver(command));
+        script.push(ScriptStep::ExpectEnquireLink);
+        script.push(ScriptStep::ExpectDeliverResp {
+            status: KnownStatus::EsmeRok,
+        });
+    } else {
+        script.push(ScriptStep::ExpectEnquireLink);
+    }
+    script.extend([
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectEnquireLink,
+        ScriptStep::ExpectUnbind,
+        ScriptStep::DropConnection,
+    ]);
+    script
+}
+
+/// The sequence number of the injected `deliver_sm` and of the probe's
+/// `deliver_sm_resp` answering it: the probe numbers the bind as its first
+/// PDU, so the injected deliver carries 1 and the answer echoes 1.
+const DELIVER_SEQUENCE: u32 = 1_u32;
+
+/// An SMS that arrives while the probe waits for another answer is recorded
+/// and answered. It has the sequence of the running `enquire_link`.
+#[test]
+fn probe_smpp_records_an_sms_between_request_and_answer() -> Result<(), Box<dyn Error>> {
+    let sms = deliver_cmd(DELIVER_SEQUENCE, FIXTURE_NUMBER.as_bytes(), "probe-port-0");
+    let script = bound_script(0x50_u8, Some(sms));
+    let (_dir, code, _out, err, report, outcomes) = run_probe_cli(script, "", "1s")?;
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(
+        String::from_utf8_lossy(&err),
+        "waiting 1 s for inbound SMS\nSend an SMS with text `probe-port-0` to the SIM in port 0 now.\n",
+        "the owner is asked for one SMS per line"
+    );
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    assert_eq!(json["error"], serde_json::Value::Null);
+    assert_eq!(json["wait_error"], serde_json::Value::Null);
+    let texts: Vec<_> = json["inbound"]
+        .as_array()
+        .ok_or("inbound is no array")?
+        .iter()
+        .map(|record| record["fields"]["short_message"].as_str())
+        .collect();
+    assert_eq!(texts, vec![Some("probe-port-0")]);
+    // The script ran to completion: the `deliver_sm_resp` the probe sent
+    // carries the sequence of the injected deliver (the fake's
+    // `ExpectDeliverResp` step only advances on it).
+    assert_eq!(outcomes, vec![ScriptOutcome::Completed]);
+    Ok(())
+}
+
+/// A gateway that closes the connection after a refused bind is asked again
+/// on a new connection.
+#[test]
+fn probe_smpp_binds_again_after_a_closed_connection() -> Result<(), Box<dyn Error>> {
+    let refused = vec![
+        ScriptStep::ExpectBind {
+            version: 0x50_u8,
+            respond_status: KnownStatus::EsmeRbindFail,
+            system_id: Bytes::new(),
+            tlvs: Vec::new(),
+        },
+        ScriptStep::DropConnection,
+    ];
+    let scripts = vec![refused, bound_script(0x34_u8, None)];
+    let (_dir, code, _out, _err, report, outcomes) = run_probe_scripts(scripts, "", "1s")?;
+    assert_eq!(code, ExitCode::SUCCESS);
+    let json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&report)?)?;
+    let attempts: Vec<_> = json["bind"]
+        .as_array()
+        .ok_or("bind is no array")?
+        .iter()
+        .map(|attempt| {
+            (
+                attempt["interface_version_sent"].as_u64(),
+                attempt["status"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        vec![(Some(0x50), Some(0x0D)), (Some(0x34), Some(0))]
+    );
+    // Both scripts ran to completion: the refused bind closed its
+    // connection and the second connection reached `ExpectUnbind`.
+    assert_eq!(outcomes, vec![ScriptOutcome::Completed; 2]);
     Ok(())
 }
 
@@ -644,7 +782,7 @@ fn probe_smpp_close_before_submit_resp() -> Result<(), Box<dyn Error>> {
         // sentinel and the probe exits 0.
         ScriptStep::DropConnection,
     ];
-    let (_dir, code, _out, _err, report) = run_probe_cli(
+    let (_dir, code, _out, _err, report, _outcomes) = run_probe_cli(
         script,
         "send_tests = [\"ucs2-short\"]\n\n[[test_destinations]]\nline = \"personal\"\nnumber = \"+79990000001\"\n",
         "1s",
