@@ -419,9 +419,255 @@ impl LoadError {
     reason = "test code is not rendered API documentation"
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+#[expect(
+    clippy::too_long_first_doc_paragraph,
+    reason = "test helper docs carry the full rationale up front"
+)]
 mod tests {
     use core::error::Error;
-    use std::io;
+    use std::{
+        fs, io,
+        os::unix::fs::PermissionsExt as _,
+        path::{Path, PathBuf},
+    };
+
+    use tempfile::TempDir;
+
+    use super::{LoadedConfig, collect_warnings, is_world_readable, load_config, load_valid};
+    use crate::{StartupWarning, secrets::Secrets};
+
+    /// Pins that `is_world_readable` looks at mode bit `0o004` only: a
+    /// world-readable file is true, a private file is false and a missing
+    /// file is false.
+    #[test]
+    fn world_readable_reads_only_bit_004() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let readable = dir.path().join("readable");
+        fs::write(&readable, b"x")?;
+        fs::set_permissions(&readable, fs::Permissions::from_mode(0o644))?;
+        assert!(is_world_readable(&readable));
+        let private = dir.path().join("private");
+        fs::write(&private, b"x")?;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600))?;
+        assert!(!is_world_readable(&private));
+        let missing = dir.path().join("missing");
+        assert!(!is_world_readable(&missing));
+        Ok(())
+    }
+
+    /// Writes one secret file with `content` and `mode`, returns its path.
+    fn secret_file(
+        dir: &Path,
+        name: &str,
+        content: &str,
+        mode: u32,
+    ) -> Result<PathBuf, Box<dyn Error>> {
+        let path = dir.join(name);
+        fs::write(&path, content)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        Ok(path)
+    }
+
+    /// Writes the three secret files with mode 0o600 and returns their paths.
+    fn secret_files(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), Box<dyn Error>> {
+        let password = secret_file(dir, "smpp_password", "pw\n", 0o600_u32)?;
+        let token = secret_file(dir, "bot_token", "token\n", 0o600_u32)?;
+        let keys = secret_file(dir, "storage_keys", "keys\n", 0o600_u32)?;
+        Ok((password, token, keys))
+    }
+
+    /// Renders the example config with the secret paths substituted,
+    /// `export_recipients` replaced by `recipients` and `proxy_url_file`
+    /// uncommented and pointed at `proxy`.
+    fn config_document(
+        dir: &Path,
+        password: &Path,
+        token: &Path,
+        keys: &Path,
+        proxy: &Path,
+        recipients: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        let example = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/config.example.toml"
+        );
+        let text = fs::read_to_string(example)?;
+        let document = text
+            .replace(
+                "/run/secrets/dsgw_smpp_password",
+                &password.display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_telegram_bot_token",
+                &token.display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_storage_keys",
+                &keys.display().to_string(),
+            )
+            .replace(
+                "/var/lib/dinstar-smpp-gw",
+                &dir.join("data").display().to_string(),
+            )
+            .replace(
+                "# proxy_url_file = \"/run/secrets/dsgw_telegram_proxy\"",
+                &format!("proxy_url_file = \"{}\"", proxy.display()),
+            )
+            .replace("age1pq...", recipients);
+        Ok(document)
+    }
+
+    /// Pins that `collect_warnings` warns `NoPqRecipient` exactly when no
+    /// recipient starts with `age1pq`, and warns for every world-readable
+    /// secret file: all four `*_file` paths, in check order, and only once
+    /// the files became world-readable.
+    ///
+    /// The `!` on the recipient check and the mode-bit test both flip a
+    /// warning here.
+    ///
+    /// The check sees the final mode, not the mode at load time.
+    ///
+    /// The four files are written with mode 0o600 and the config is loaded
+    /// while they are private.
+    ///
+    /// The warning order is the order `collect_warnings` checks the files:
+    /// storage keys, password, bot token, proxy.
+    ///
+    /// The proxy file is only checked when the key is set: the example
+    /// config comments it out, so the test document uncomments it.
+    ///
+    /// The world-writable check is separate: it is a violation, not a
+    /// warning, so a 0o644 file never trips it.
+    ///
+    /// The `readable_document` is written and loaded through `load_valid`,
+    /// so the paths in the config and the paths in the warnings are the
+    /// same values the code sees.
+    ///
+    /// The first `assert_eq!` on the private files pins the empty-warning
+    /// case: a broken `is_world_readable` that returns true for every file
+    /// warns here too.
+    ///
+    /// The second `assert_eq!` on the non-pq recipient pins `NoPqRecipient`
+    /// alone: a broken `!` on the recipient check adds it to the empty case.
+    ///
+    /// The third `assert_eq!` on the four readable files pins the exact
+    /// warning list: dropping one file from `secret_files` or the proxy
+    /// branch loses one entry, and a wrong order reorders them.
+    #[test]
+    fn collect_warnings_lists_the_exact_warnings() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let (password, token, keys) = secret_files(dir.path())?;
+        let proxy = secret_file(
+            dir.path(),
+            "proxy_url",
+            "socks5h://127.0.0.1:1080\n",
+            0o600_u32,
+        )?;
+        let path = dir.path().join("config.toml");
+        let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
+        fs::write(&path, &document)?;
+        let mut valid = load_config(&path)?.valid().clone();
+        assert!(
+            collect_warnings(&valid).is_empty(),
+            "a pq recipient and private secret files warn nothing"
+        );
+
+        valid.crypto.export_recipients = vec!["age1...".to_owned()];
+        assert_eq!(
+            collect_warnings(&valid),
+            vec![StartupWarning::NoPqRecipient],
+            "a non-pq recipient warns NoPqRecipient"
+        );
+
+        let readable_keys = secret_file(dir.path(), "readable_keys", "keys\n", 0o600_u32)?;
+        let readable_password = secret_file(dir.path(), "readable_password", "pw\n", 0o600_u32)?;
+        let readable_token = secret_file(dir.path(), "readable_token", "token\n", 0o600_u32)?;
+        let readable_proxy = secret_file(
+            dir.path(),
+            "readable_proxy",
+            "socks5h://127.0.0.1:1080\n",
+            0o600_u32,
+        )?;
+        let readable_document = config_document(
+            dir.path(),
+            &readable_password,
+            &readable_token,
+            &readable_keys,
+            &readable_proxy,
+            "age1pq...",
+        )?;
+        fs::write(&path, &readable_document)?;
+        let readable_valid = load_valid(&path)?;
+        assert!(
+            collect_warnings(&readable_valid).is_empty(),
+            "the secret files are private while the config is loaded"
+        );
+        for file in [
+            &readable_keys,
+            &readable_password,
+            &readable_token,
+            &readable_proxy,
+        ] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644_u32))?;
+        }
+        assert_eq!(
+            collect_warnings(&readable_valid),
+            vec![
+                StartupWarning::WorldReadableSecret {
+                    path: readable_keys.display().to_string(),
+                },
+                StartupWarning::WorldReadableSecret {
+                    path: readable_password.display().to_string(),
+                },
+                StartupWarning::WorldReadableSecret {
+                    path: readable_token.display().to_string(),
+                },
+                StartupWarning::WorldReadableSecret {
+                    path: readable_proxy.display().to_string(),
+                },
+            ],
+            "every world-readable secret file warns with its exact path, in check order"
+        );
+        Ok(())
+    }
+
+    /// Pins that `LoadedConfig::warnings` returns the warnings `collect_warnings`
+    /// produced: a `Vec::leak(Vec::new())` in the accessor empties this list.
+    #[test]
+    fn warnings_accessor_returns_the_collected_warnings() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let (password, token, keys) = secret_files(dir.path())?;
+        let proxy = secret_file(
+            dir.path(),
+            "proxy_url",
+            "socks5h://127.0.0.1:1080\n",
+            0o600_u32,
+        )?;
+        let path = dir.path().join("config.toml");
+        let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
+        fs::write(&path, &document)?;
+        let loaded = load_config(&path)?;
+        let mut non_pq_valid = loaded.valid().clone();
+        non_pq_valid.crypto.export_recipients = vec!["age1...".to_owned()];
+        let warnings = collect_warnings(&non_pq_valid);
+        let rebuilt = LoadedConfig {
+            valid: loaded.valid().clone(),
+            telegram: loaded.telegram().clone(),
+            secrets: Secrets::load(
+                &loaded.valid().gateway.password_file,
+                &loaded.valid().telegram.bot_token_file,
+                &loaded.valid().crypto.storage_keys_file,
+                loaded.valid().telegram.proxy_url_file.as_deref(),
+            )?,
+            warnings,
+        };
+        assert_eq!(
+            rebuilt.warnings(),
+            &[StartupWarning::NoPqRecipient],
+            "the accessor must return the collected warnings"
+        );
+        Ok(())
+    }
 
     use config::ConfigError;
 
