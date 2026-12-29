@@ -222,14 +222,18 @@ fn command_id_raw_returns_the_exact_wire_id() {
     }
 }
 
-/// Pins the exact wire `command_id` of the four message-family response
-/// variants whose `| 0x8000_0000` bit was mutated: `SubmitMultiResp`,
-/// `DeliverSmResp`, `DataSmResp` and `QuerySmResp`.
+/// Pins the exact wire `command_id` of the eight response variants whose
+/// `| 0x8000_0000` bit was mutated.
 ///
-/// Replacing `|` with `&` clears bit 31, so every assertion below fails
-/// with that change.
+/// The variants are `SubmitMultiResp`, `DeliverSmResp`, `DataSmResp`,
+/// `QuerySmResp`, `CancelSmResp`, `ReplaceSmResp`, `BroadcastSmResp` and
+/// `QueryBroadcastSmResp`. Replacing `|` with `&` clears bit 31, so
+/// every assertion below fails with that change. Replacing `|` with `^`
+/// is invisible for all eight: every base command id has bit 31 clear
+/// (pinned by `mutated_response_base_ids_have_bit_31_clear`), so
+/// `^ 0x8000_0000` equals `| 0x8000_0000` for them.
 #[test]
-fn command_id_raw_response_bit_31_is_set_for_message_responses() {
+fn command_id_raw_response_bit_31_is_set_for_every_mutated_response() {
     let cases = [
         (
             sample_response_pdu_for(KnownCommand::SubmitMulti),
@@ -247,12 +251,51 @@ fn command_id_raw_response_bit_31_is_set_for_message_responses() {
             sample_response_pdu_for(KnownCommand::QuerySm),
             0x8000_0003_u32,
         ),
+        (Pdu::CancelSmResp(CancelSmResponse), 0x8000_0008_u32),
+        (Pdu::ReplaceSmResp(ReplaceSmResponse), 0x8000_0007_u32),
+        (
+            sample_response_pdu_for(KnownCommand::BroadcastSm),
+            0x8000_0111_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x8000_0112_u32,
+        ),
     ];
     for (pdu, expected) in cases {
         assert_eq!(
             pdu.command_id_raw(),
             expected,
             "command_id_raw of {pdu:?} must be 0x{expected:08X}"
+        );
+    }
+}
+
+/// Pins that the base command ids of the eight mutated response
+/// variants all have bit 31 clear.
+///
+/// With bit 31 clear, `base ^ 0x8000_0000` equals `base | 0x8000_0000`,
+/// so a `|` -> `^` mutation is invisible to
+/// `command_id_raw_response_bit_31_is_set_for_every_mutated_response`.
+#[test]
+fn mutated_response_base_ids_have_bit_31_clear() {
+    let cases = [
+        (KnownCommand::SubmitMulti, 0x0000_0021_u32),
+        (KnownCommand::DeliverSm, 0x0000_0005_u32),
+        (KnownCommand::DataSm, 0x0000_0103_u32),
+        (KnownCommand::QuerySm, 0x0000_0003_u32),
+        (KnownCommand::CancelSm, 0x0000_0008_u32),
+        (KnownCommand::ReplaceSm, 0x0000_0007_u32),
+        (KnownCommand::BroadcastSm, 0x0000_0111_u32),
+        (KnownCommand::QueryBroadcastSm, 0x0000_0112_u32),
+    ];
+    for (command, expected) in cases {
+        let base = command.raw();
+        assert_eq!(base, expected, "{command:?} raw id");
+        assert_eq!(
+            base & 0x8000_0000,
+            0,
+            "{command:?} raw id must have bit 31 clear"
         );
     }
 }
