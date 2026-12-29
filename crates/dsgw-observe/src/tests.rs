@@ -81,7 +81,7 @@ use crate::{
     Command, DEFAULT_MAX_MESSAGE_LEN, Direction, EventField, EventFields, Facility, FinalState,
     LogFormat, LoggingConfig, MaskedNumber, Metrics, PiiMode, Severity, SmsKind, StoreOp,
     SubmitResult, SyslogConfig, SyslogSender, SyslogTransport, TelegramMethod, TelegramResult,
-    build_logging, command_from_raw, format_rfc5424, msgid_from_target, next_backoff,
+    build_logging, command_from_raw, format_rfc5424, hides_target, msgid_from_target, next_backoff,
     octet_counting_frame, run_syslog_sender, truncate_udp,
 };
 
@@ -889,6 +889,24 @@ fn filter_decides_for_stdout_and_syslog() -> Result<(), Box<dyn Error>> {
         "syslog missed quiet2: {reloaded_syslog_text:?}"
     );
     Ok(())
+}
+
+/// Pins the exact answer of `hides_target`: an INFO event of a target is
+/// hidden exactly when the filter excludes it.
+///
+/// Hidden when the target is hidden, the level is above INFO, the target is
+/// `off`, or the filter is invalid; visible otherwise.
+#[test]
+fn hides_target_matches_the_filter() {
+    assert!(!hides_target("info", "dsgw_core"));
+    assert!(!hides_target("info", "dsgw_core::inbound"));
+    assert!(hides_target("warn", "dsgw_core"));
+    assert!(hides_target(
+        "info,dsgw_core::audit=off",
+        "dsgw_core::audit"
+    ));
+    assert!(!hides_target("info,dsgw_core::audit=off", "dsgw_core"));
+    assert!(hides_target("[", "dsgw_core"));
 }
 
 /// Pins that a syslog line carries every field of the event, in the order of
