@@ -222,6 +222,41 @@ fn command_id_raw_returns_the_exact_wire_id() {
     }
 }
 
+/// Pins the exact wire `command_id` of the four message-family response
+/// variants whose `| 0x8000_0000` bit was mutated: `SubmitMultiResp`,
+/// `DeliverSmResp`, `DataSmResp` and `QuerySmResp`.
+///
+/// Replacing `|` with `&` clears bit 31, so every assertion below fails
+/// with that change.
+#[test]
+fn command_id_raw_response_bit_31_is_set_for_message_responses() {
+    let cases = [
+        (
+            sample_response_pdu_for(KnownCommand::SubmitMulti),
+            0x8000_0021_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::DeliverSm),
+            0x8000_0005_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::DataSm),
+            0x8000_0103_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QuerySm),
+            0x8000_0003_u32,
+        ),
+    ];
+    for (pdu, expected) in cases {
+        assert_eq!(
+            pdu.command_id_raw(),
+            expected,
+            "command_id_raw of {pdu:?} must be 0x{expected:08X}"
+        );
+    }
+}
+
 /// Builds a PDU frame from its parts, computing `command_length`.
 fn frame(command_id: u32, command_status: u32, sequence_number: u32, body: &[u8]) -> BytesMut {
     let mut out = BytesMut::new();
