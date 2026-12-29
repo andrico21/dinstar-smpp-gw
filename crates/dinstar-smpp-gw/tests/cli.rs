@@ -915,3 +915,23 @@ fn check_config_names_an_unwritable_report() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+/// A usage error exits 64 with its message on stderr; `--help` exits 0 with
+/// the help on stdout (§R10.4).
+#[test]
+fn a_usage_error_exits_64() {
+    let (code, out, err) = run_cli_capture(BARE_HOST, &["nonsense"]);
+    assert_eq!(code, ExitCode::from(64_u8), "a usage error exits 64");
+    assert!(out.is_empty(), "nothing on stdout");
+    assert!(
+        String::from_utf8_lossy(&err).contains("nonsense"),
+        "stderr must name the argument"
+    );
+    let (help_code, help_out, help_err) = run_cli_capture(BARE_HOST, &["--help"]);
+    assert_eq!(help_code, ExitCode::SUCCESS, "--help exits 0");
+    assert!(
+        String::from_utf8_lossy(&help_out).contains("check-config"),
+        "stdout must show the help"
+    );
+    assert!(help_err.is_empty(), "nothing on stderr");
+}

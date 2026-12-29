@@ -6,7 +6,7 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Error as ClapError, Parser, Subcommand};
 
 /// The dinstar-smpp-gw command line (§R13).
 #[derive(Debug, Parser)]
@@ -133,12 +133,12 @@ pub(crate) enum ProbeKind {
     },
 }
 
-/// Parses `args` into a [`Cli`], exiting 64 on a usage error.
+/// Parses `args` into a [`Cli`].
 ///
-/// # Panics
+/// # Errors
 ///
-/// Never; clap's `try_parse` returns `Err` on a usage error and the caller
-/// writes the message to stderr and returns [`ExitCode::from(64)`](std::process::ExitCode).
-pub(crate) fn parse_args(args: impl Iterator<Item = OsString>) -> Cli {
-    Cli::parse_from(args)
+/// A usage error, and also the text of `--help` and `--version`: the caller
+/// prints it and picks the exit code (§R10.4).
+pub(crate) fn parse_args(args: impl Iterator<Item = OsString>) -> Result<Cli, ClapError> {
+    Cli::try_parse_from(args)
 }

@@ -27,6 +27,7 @@ use std::{
     process::ExitCode,
 };
 
+use clap::Error as ClapError;
 use dsgw_core::ValidConfig;
 use dsgw_harden::{
     LandlockMode as HardenLandlockMode, LandlockPlan, Subcommand as HardenSubcommand,
@@ -49,7 +50,6 @@ use crate::{
 const EXIT_PRIVILEGE: u8 = 4_u8;
 
 /// The exit code for a CLI usage error (§R10.4).
-#[expect(dead_code, reason = "used by later todos (33+)")]
 const EXIT_USAGE: u8 = 64_u8;
 
 /// The files that name lookup reads (§R10.2).
@@ -67,7 +67,10 @@ where
     A: Iterator<Item = OsString>,
 {
     // Step 1: parse argv with clap (no file I/O).
-    let cli = parse_args(args);
+    let cli = match parse_args(args) {
+        Ok(cli) => cli,
+        Err(error) => return report_usage(&error, env),
+    };
 
     // Step 2: refuse a privileged identity, before any operator-named path.
     let status = match env.read_status() {
@@ -164,6 +167,21 @@ where
             env,
             HardenSubcommand::Import,
         ),
+    };
+    env.flush();
+    code
+}
+
+/// Prints a clap result that is no command: a usage error goes to stderr
+/// with exit 64, `--help` and `--version` go to stdout with exit 0 (§R10.4).
+fn report_usage(error: &ClapError, env: &dyn Env) -> ExitCode {
+    let text = error.render().to_string();
+    let code = if error.use_stderr() {
+        let _w1 = env.stderr().write_all(text.as_bytes());
+        ExitCode::from(EXIT_USAGE)
+    } else {
+        let _w2 = env.stdout().write_all(text.as_bytes());
+        ExitCode::SUCCESS
     };
     env.flush();
     code
