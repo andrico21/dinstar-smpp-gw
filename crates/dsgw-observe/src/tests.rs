@@ -57,6 +57,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use dsgw_smpp_codec::KnownCommand;
 use dsgw_tls::{KxObserver, Roots, TlsPolicy, client_config};
 use jiff::Timestamp;
 use rcgen::{
@@ -81,8 +82,9 @@ use crate::{
     Command, DEFAULT_MAX_MESSAGE_LEN, Direction, EventField, EventFields, Facility, FinalState,
     LogFormat, LoggingConfig, MaskedNumber, Metrics, PiiMode, Severity, SmsKind, StoreOp,
     SubmitResult, SyslogConfig, SyslogSender, SyslogTransport, TelegramMethod, TelegramResult,
-    build_logging, command_from_raw, format_rfc5424, hides_target, msgid_from_target, next_backoff,
-    octet_counting_frame, run_syslog_sender, syslog::is_char_boundary, truncate_udp,
+    build_logging, command_from_known, command_from_raw, format_rfc5424, hides_target,
+    msgid_from_target, next_backoff, octet_counting_frame, run_syslog_sender,
+    syslog::is_char_boundary, truncate_udp,
 };
 
 /// The fixed timestamp of the golden test: 2026-12-16T10:00:00.000000Z.
@@ -776,6 +778,72 @@ fn command_label_mapping() {
         command_from_raw(0x0000_9999_u32),
         Command::Other,
         "unknown command mapping"
+    );
+}
+
+/// Pins every `KnownCommand` -> `Command` mapping of `command_from_known`:
+/// deleting any match arm must fall through to `Command::Other` and fail.
+#[test]
+fn command_from_known_maps_every_variant() {
+    assert_eq!(
+        command_from_known(KnownCommand::GenericNack),
+        Command::GenericNack
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::BindReceiver),
+        Command::BindReceiver
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::BindTransmitter),
+        Command::BindTransmitter
+    );
+    assert_eq!(command_from_known(KnownCommand::QuerySm), Command::QuerySm);
+    assert_eq!(
+        command_from_known(KnownCommand::SubmitSm),
+        Command::SubmitSm
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::DeliverSm),
+        Command::DeliverSm
+    );
+    assert_eq!(command_from_known(KnownCommand::Unbind), Command::Unbind);
+    assert_eq!(
+        command_from_known(KnownCommand::ReplaceSm),
+        Command::ReplaceSm
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::CancelSm),
+        Command::CancelSm
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::BindTransceiver),
+        Command::BindTransceiver
+    );
+    assert_eq!(command_from_known(KnownCommand::Outbind), Command::Outbind);
+    assert_eq!(
+        command_from_known(KnownCommand::EnquireLink),
+        Command::EnquireLink
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::SubmitMulti),
+        Command::SubmitMulti
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::AlertNotification),
+        Command::AlertNotification
+    );
+    assert_eq!(command_from_known(KnownCommand::DataSm), Command::DataSm);
+    assert_eq!(
+        command_from_known(KnownCommand::BroadcastSm),
+        Command::BroadcastSm
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::QueryBroadcastSm),
+        Command::QueryBroadcastSm
+    );
+    assert_eq!(
+        command_from_known(KnownCommand::CancelBroadcastSm),
+        Command::CancelBroadcastSm
     );
 }
 
