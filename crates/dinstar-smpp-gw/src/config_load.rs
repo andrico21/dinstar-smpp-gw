@@ -419,10 +419,6 @@ impl LoadError {
     reason = "test code is not rendered API documentation"
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-#[expect(
-    clippy::too_long_first_doc_paragraph,
-    reason = "test helper docs carry the full rationale up front"
-)]
 mod tests {
     use core::error::Error;
     use std::{
@@ -517,42 +513,11 @@ mod tests {
         Ok(document)
     }
 
-    /// Pins that `collect_warnings` warns `NoPqRecipient` exactly when no
-    /// recipient starts with `age1pq`, and warns for every world-readable
-    /// secret file: all four `*_file` paths, in check order, and only once
-    /// the files became world-readable.
+    /// Pins the exact warnings, in check order (storage keys, password, bot
+    /// token, proxy): none for private files and a post-quantum recipient.
     ///
-    /// The `!` on the recipient check and the mode-bit test both flip a
-    /// warning here.
-    ///
-    /// The check sees the final mode, not the mode at load time.
-    ///
-    /// The four files are written with mode 0o600 and the config is loaded
-    /// while they are private.
-    ///
-    /// The warning order is the order `collect_warnings` checks the files:
-    /// storage keys, password, bot token, proxy.
-    ///
-    /// The proxy file is only checked when the key is set: the example
-    /// config comments it out, so the test document uncomments it.
-    ///
-    /// The world-writable check is separate: it is a violation, not a
-    /// warning, so a 0o644 file never trips it.
-    ///
-    /// The `readable_document` is written and loaded through `load_valid`,
-    /// so the paths in the config and the paths in the warnings are the
-    /// same values the code sees.
-    ///
-    /// The first `assert_eq!` on the private files pins the empty-warning
-    /// case: a broken `is_world_readable` that returns true for every file
-    /// warns here too.
-    ///
-    /// The second `assert_eq!` on the non-pq recipient pins `NoPqRecipient`
-    /// alone: a broken `!` on the recipient check adds it to the empty case.
-    ///
-    /// The third `assert_eq!` on the four readable files pins the exact
-    /// warning list: dropping one file from `secret_files` or the proxy
-    /// branch loses one entry, and a wrong order reorders them.
+    /// The files get mode 0o644 only after the config was loaded, because
+    /// the check looks at the mode of that moment.
     #[test]
     fn collect_warnings_lists_the_exact_warnings() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new()?;
