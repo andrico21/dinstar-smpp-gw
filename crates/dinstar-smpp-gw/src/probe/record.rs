@@ -425,12 +425,12 @@ mod tests {
 
     use bytes::Bytes;
     use dsgw_smpp_codec::{
-        Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus,
-        MessageFields, Pdu, Tlv,
+        AlertNotification, Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand,
+        KnownStatus, MessageFields, Pdu, Tlv, TlvTag,
     };
     use dsgw_sms::encode_unpacked;
 
-    use super::{is_receipt, record_inbound};
+    use super::{hex_encode, is_receipt, record_inbound};
     use crate::probe::{
         SmppReport,
         link::Recorder,
@@ -588,6 +588,222 @@ mod tests {
             format!("<{} bytes>", body.len()),
             "an unknown text is redacted"
         );
+        Ok(())
+    }
+
+    /// The report after one inbound `pdu` with sequence 7.
+    fn recorded(pdu: Pdu) -> Result<SmppReport, Box<dyn Error>> {
+        let header = Header::new(
+            0_u32,
+            CommandId::from_raw(pdu.command_id_raw()),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            7_u32,
+        );
+        let mut report = SmppReport::default();
+        record_inbound(&Command::new(header, pdu), &line_recorder()?, &mut report);
+        Ok(report)
+    }
+
+    /// A recorder for the line `+79990000001`.
+    fn line_recorder() -> Result<Recorder, Box<dyn Error>> {
+        Ok(Recorder {
+            redactor: Redactor::new()?,
+            msisdns: vec!["+79990000001".to_owned()],
+        })
+    }
+
+    /// A `deliver_sm` from `+4912` to `+79990000001`.
+    fn deliver_pdu(esm_class: u8, short_message: &[u8], tlvs: Vec<Tlv>) -> Pdu {
+        deliver_to(b"+79990000001", esm_class, short_message, tlvs)
+    }
+
+    /// A `deliver_sm` from `+4912` to `destination_addr`.
+    fn deliver_to(
+        destination_addr: &[u8],
+        esm_class: u8,
+        short_message: &[u8],
+        tlvs: Vec<Tlv>,
+    ) -> Pdu {
+        let fields = MessageFields::new(
+            Bytes::new(),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"+4912"),
+            1_u8,
+            1_u8,
+            Bytes::copy_from_slice(destination_addr),
+            esm_class,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            0_u8,
+            0_u8,
+            0_u8,
+            0_u8,
+            u8::try_from(short_message.len()).unwrap_or(u8::MAX),
+            Bytes::copy_from_slice(short_message),
+        );
+        Pdu::DeliverSm(DeliverSm::new(fields, tlvs))
+    }
+
+    /// A TLV with a raw tag.
+    fn tlv(tag: u16, value: &'static [u8]) -> Tlv {
+        Tlv::new(TlvTag::from_raw(tag), Bytes::from_static(value))
+    }
+
+    /// Pins the whole redacted frame: numbers and text are `00`, the user data
+    /// header, the lengths and a harmless TLV stay.
+    ///
+    /// # Panics
+    ///
+    /// When an octet changes.
+    #[test]
+    fn the_hex_hides_numbers_and_text_only() -> Result<(), Box<dyn Error>> {
+        let sms = deliver_pdu(
+            0x40_u8,
+            b"\x05\x00\x03\x2A\x02\x01hi",
+            vec![tlv(0x0381_u16, b"\x01+4912"), tlv(0x0204_u16, b"\x00\x09")],
+        );
+        let report = recorded(sms)?;
+        let record = report.inbound.first().ok_or("no record")?;
+        let expected = [
+            "0000004a000000050000000000000007", // header: 74 octets, deliver_sm
+            "00",                               // service_type
+            "0101000000000000",                 // source: TON 1, NPI 1, 5 octets, NUL
+            "010100000000000000000000000000",   // destination: 12 octets, NUL
+            "4000000000",                       // esm_class ... validity_period
+            "0000000008",                       // registered_delivery ... sm_length
+            "0500032a02010000",                 // the user data header, then the text
+            "03810006000000000000",             // callback_num
+            "020400020009",                     // user_message_reference
+        ];
+        assert_eq!(record.pdu_hex_redacted, expected.concat());
+        Ok(())
+    }
+
+    /// Pins what a TLV shows: a harmless one its value, an address-like one
+    /// a hash that is the same for the same value.
+    ///
+    /// # Panics
+    ///
+    /// When a value is shown, or equal values cannot be told.
+    #[test]
+    fn an_address_like_tlv_shows_only_its_hash() -> Result<(), Box<dyn Error>> {
+        let report = recorded(deliver_pdu(
+            0_u8,
+            b"",
+            vec![
+                tlv(0x1401_u16, b"79990000001"),
+                tlv(0x1402_u16, b"79990000001"),
+                tlv(0x1403_u16, b"79990000002"),
+                tlv(0x0204_u16, b"\x00\x09"),
+            ],
+        ))?;
+        let record = report.inbound.first().ok_or("no record")?;
+        let [one, same, other, harmless] = record.tlvs.as_slice() else {
+            return Err("four TLVs expected".into());
+        };
+        assert_eq!(one.value_hex, None);
+        assert!(one.value_redacted.is_some(), "the hash is shown");
+        assert_eq!(one.value_redacted, same.value_redacted);
+        assert_ne!(one.value_redacted, other.value_redacted);
+        assert_eq!(harmless.value_hex.as_deref(), Some("0009"));
+        assert_eq!(harmless.value_redacted, None);
+        Ok(())
+    }
+
+    /// Pins the record of a receipt: the id and the state are read from the
+    /// text, the text itself is not shown.
+    ///
+    /// # Panics
+    ///
+    /// When the receipt is lost or shows its text.
+    #[test]
+    fn a_receipt_is_recorded_without_its_text() -> Result<(), Box<dyn Error>> {
+        let text = b"id:ab-1 sub:001 dlvrd:001 submit date:2612290101 done date:2612290102 stat:DELIVRD err:000 text:secret";
+        let report = recorded(deliver_pdu(0x04_u8, text, Vec::new()))?;
+        let [receipt] = report.receipts.as_slice() else {
+            return Err("one receipt expected".into());
+        };
+        assert_eq!(receipt.receipted_message_id.as_deref(), Some("ab-1"));
+        assert_eq!(receipt.state, "Delivered");
+        assert_eq!(receipt.message_state, None);
+        assert_eq!(receipt.text, format!("<{} bytes>", text.len()));
+
+        let plain = recorded(deliver_pdu(0_u8, text, Vec::new()))?;
+        assert!(plain.receipts.is_empty(), "a normal SMS is no receipt");
+        Ok(())
+    }
+
+    /// Pins that the text of a `message_payload` is recorded like a
+    /// `short_message`: a marker is kept, any other text is not.
+    ///
+    /// # Panics
+    ///
+    /// When a text is shown or the marker is lost.
+    #[test]
+    fn a_message_payload_is_recorded_redacted() -> Result<(), Box<dyn Error>> {
+        for (text, shown, kept) in [
+            (b"probe-port-3".as_slice(), "probe-port-3", true),
+            (b"secret".as_slice(), "<6 bytes>", false),
+        ] {
+            let payload = Tlv::new(TlvTag::from_raw(0x0424_u16), Bytes::from_static(text));
+            let report = recorded(deliver_pdu(0_u8, b"", vec![payload]))?;
+            let record = report.inbound.first().ok_or("no record")?;
+            let fields = record.fields.as_ref().ok_or("no fields")?;
+            assert_eq!(fields.message_payload.as_deref(), Some(shown));
+            let text_hex = hex_encode(text);
+            if kept {
+                assert!(
+                    record.pdu_hex_redacted.contains(&text_hex),
+                    "a kept marker stays in the hex"
+                );
+            } else {
+                assert!(
+                    !record.pdu_hex_redacted.contains(&text_hex),
+                    "the hex shows no text"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Pins that a line is found with and without the leading `+`, that a
+    /// number of no line is `false`, and that an `alert_notification` and an
+    /// `enquire_link` name none.
+    ///
+    /// # Panics
+    ///
+    /// When a line is missed or invented.
+    #[test]
+    fn the_line_is_found_with_and_without_plus() -> Result<(), Box<dyn Error>> {
+        let with_plus = recorded(deliver_pdu(0_u8, b"", Vec::new()))?;
+        let first = with_plus.inbound.first().ok_or("no record")?;
+        assert_eq!(first.dest_addr_matches_line_msisdn, Some(true));
+
+        let without_plus = recorded(deliver_to(b"79990000001", 0_u8, b"", Vec::new()))?;
+        let second = without_plus.inbound.first().ok_or("no record")?;
+        assert_eq!(second.dest_addr_matches_line_msisdn, Some(true));
+
+        let other_line = recorded(deliver_to(b"+79990000002", 0_u8, b"", Vec::new()))?;
+        let third = other_line.inbound.first().ok_or("no record")?;
+        assert_eq!(third.dest_addr_matches_line_msisdn, Some(false));
+
+        let alert = AlertNotification::new(
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"79990000001"),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"x"),
+            Vec::new(),
+        );
+        for pdu in [Pdu::AlertNotification(alert), Pdu::EnquireLink] {
+            let report = recorded(pdu)?;
+            let record = report.inbound.first().ok_or("no record")?;
+            assert_eq!(record.dest_addr_matches_line_msisdn, None);
+        }
         Ok(())
     }
 }
