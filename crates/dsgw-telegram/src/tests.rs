@@ -62,10 +62,11 @@ use tokio::{
 };
 
 use crate::{
-    AnswerCallbackQuery, ApiError, BanChatMember, BotClient, ChatMember, Clock, CountingObserver,
-    CreateForumTopic, EditMessageReplyMarkup, GetChat, GetChatMember, GetChatMemberCount,
-    InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType, SendMessage,
-    SetMessageReaction, SystemClock, TelegramError, UnbanChatMember, limiter::RateLimiter,
+    AnswerCallbackQuery, ApiError, BanChatMember, BotClient, BotCommand, ChatMember, Clock,
+    CountingObserver, CreateForumTopic, EditMessageReplyMarkup, GetChat, GetChatMember,
+    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType,
+    SendMessage, SetMessageReaction, SetMyCommands, SystemClock, TelegramError, UnbanChatMember,
+    limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1174,6 +1175,84 @@ async fn every_method_maps_to_its_own_metric_label() -> Result<(), Box<dyn Error
         "createForumTopic",
         "getChat",
         "getChatMember",
+    ] {
+        assert!(
+            text.lines().any(|line| line
+                == format!(r#"dsgw_telegram_requests_total{{method="{method}",result="ok"}} 1"#)),
+            "the {method} method label is recorded exactly once: {text}"
+        );
+    }
+    assert!(
+        !text.contains(r#"method="other""#),
+        "no method falls back to the other label: {text}"
+    );
+
+    fake.shutdown();
+    fake.done().await?;
+    Ok(())
+}
+
+/// The four membership and command methods (`getChatMemberCount`,
+/// `banChatMember`, `unbanChatMember`, `setMyCommands`) each count as
+/// their own `dsgw_telegram_requests_total{method=...}` label, never as
+/// `other`: a deleted `telegram_method` match arm would fold the method
+/// into the `other` label.
+///
+/// # Errors
+///
+/// Propagates the I/O and JSON errors.
+#[tokio::test]
+async fn the_membership_and_command_methods_map_to_their_own_metric_label()
+-> Result<(), Box<dyn Error>> {
+    let fake = FakeBotApi::spawn().await?;
+    fake.set_chat(
+        -100_i64,
+        json!({
+            "id": -100_i64,
+            "type": "supergroup",
+            "title": "Ops",
+            "is_forum": true,
+        }),
+    );
+    fake.set_member_count(-100_i64, 3_i64);
+    let metrics = Arc::new(Metrics::new("0.1.0"));
+    let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+
+    let count = timeout(
+        TEST_TIMEOUT,
+        client.get_chat_member_count(&GetChatMemberCount::new(-100_i64)),
+    )
+    .await??;
+    assert_eq!(count, 3_u32, "the fake answers the member count");
+    let banned = timeout(
+        TEST_TIMEOUT,
+        client.ban_chat_member(&BanChatMember::new(-100_i64, 42_i64)),
+    )
+    .await??;
+    assert!(banned, "the fake answers the ban");
+    let unbanned = timeout(
+        TEST_TIMEOUT,
+        client.unban_chat_member(&UnbanChatMember::new(-100_i64, 42_i64, true)),
+    )
+    .await??;
+    assert!(unbanned, "the fake answers the unban");
+    let commands_set = timeout(
+        TEST_TIMEOUT,
+        client.set_my_commands(&SetMyCommands::new(
+            vec![BotCommand::new("start".to_owned(), "start".to_owned())],
+            None,
+        )),
+    )
+    .await??;
+    assert!(commands_set, "the fake answers the command registration");
+
+    let text = metrics.encode_text()?;
+    for method in [
+        "getChatMemberCount",
+        "banChatMember",
+        "unbanChatMember",
+        "setMyCommands",
     ] {
         assert!(
             text.lines().any(|line| line
