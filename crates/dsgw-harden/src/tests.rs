@@ -45,7 +45,7 @@ use crate::{
     landlock_plan::{LandlockError, LandlockMode, LandlockPlan, Subcommand, apply_landlock},
     privileges::{
         CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, check_gid, held,
-        parse_status, refuse_root, verify,
+        parse_status, refuse_gid_zero, refuse_root, verify,
     },
 };
 
@@ -443,11 +443,40 @@ fn the_clear_order_is_ambient_bounding_inheritable_effective_permitted()
 /// Pins the `check_gid` decision table: GID 0 refused unless allowed.
 #[test]
 fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
-    // The live process is what `check_gid` reads; on the CI runner and in the
-    // container smoke the GID is whatever the launcher set. The decision
-    // table is pinned through the parsed fixture instead.
-    let container = parsed(CONTAINER_DROPPED)?;
-    assert!(container.gids.contains(&0_u32), "the fixture has GID 0");
+    // `check_gid` reads the live process, whose GID is whatever the launcher
+    // set. The decision table is pinned through `refuse_gid_zero`, with a 0
+    // in each of the four fields alone.
+    let bare = parsed(BARE_HOST)?;
+    assert!(refuse_gid_zero(&bare, false).is_ok(), "GID 1000 is fine");
+    for gids in [
+        [0, 1000, 1000, 1000],
+        [1000, 0, 1000, 1000],
+        [1000, 1000, 0, 1000],
+        [1000, 1000, 1000, 0],
+    ] {
+        let status = Status { gids, ..bare };
+        let [
+            expected_real,
+            expected_effective,
+            expected_saved,
+            expected_filesystem,
+        ] = gids;
+        assert!(
+            matches!(
+                refuse_gid_zero(&status, false),
+                Err(PrivilegeError::RunningAsGidZero { real, effective, saved, filesystem })
+                    if real == expected_real
+                        && effective == expected_effective
+                        && saved == expected_saved
+                        && filesystem == expected_filesystem
+            ),
+            "{gids:?} must be refused with its four fields"
+        );
+        assert!(
+            refuse_gid_zero(&status, true).is_ok(),
+            "the allowance accepts {gids:?}"
+        );
+    }
     assert!(check_gid(true).is_ok(), "the allowance accepts GID 0");
     Ok(())
 }

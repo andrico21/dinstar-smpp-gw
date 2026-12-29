@@ -241,17 +241,7 @@ pub fn refuse_privileged_identity() -> Result<(), PrivilegeError> {
 /// when the kernel's own report cannot be obtained.
 #[inline]
 pub fn check_gid(allow_gid_zero: bool) -> Result<(), PrivilegeError> {
-    let status = parse_status(&read_status()?)?;
-    if allow_gid_zero || !status.gids.contains(&0_u32) {
-        return Ok(());
-    }
-    let [real, effective, saved, filesystem] = status.gids;
-    Err(PrivilegeError::RunningAsGidZero {
-        real,
-        effective,
-        saved,
-        filesystem,
-    })
+    refuse_gid_zero(&parse_status(&read_status()?)?, allow_gid_zero)
 }
 
 /// Drops every capability set, then sets `no_new_privs`, clears `dumpable`,
@@ -455,6 +445,23 @@ pub(crate) fn refuse_root(status: &Status) -> Result<(), PrivilegeError> {
     if status.uids.contains(&0_u32) {
         let [real, effective, saved, filesystem] = status.uids;
         return Err(PrivilegeError::RunningAsRoot {
+            real,
+            effective,
+            saved,
+            filesystem,
+        });
+    }
+    Ok(())
+}
+
+/// Refuses a process whose GID set contains 0, unless `allow_gid_zero`.
+///
+/// # Errors
+/// [`PrivilegeError::RunningAsGidZero`] naming every GID field.
+pub(crate) fn refuse_gid_zero(status: &Status, allow_gid_zero: bool) -> Result<(), PrivilegeError> {
+    if !allow_gid_zero && status.gids.contains(&0_u32) {
+        let [real, effective, saved, filesystem] = status.gids;
+        return Err(PrivilegeError::RunningAsGidZero {
             real,
             effective,
             saved,
