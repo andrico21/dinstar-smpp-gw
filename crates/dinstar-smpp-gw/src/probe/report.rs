@@ -63,14 +63,15 @@ pub(crate) struct BindAttempt {
 pub(crate) struct InboundRecord {
     /// The command name.
     pub command: String,
-    /// The mandatory fields, structurally.
-    pub fields: InboundFields,
+    /// The mandatory fields, structurally; none for a PDU without them.
+    pub fields: Option<InboundFields>,
     /// The TLVs: tag, len, value hex (only for tags that are neither
     /// `message_payload` nor address-like).
     pub tlvs: Vec<TlvRecord>,
     /// The PDU with every redacted byte range replaced by `00`.
     pub pdu_hex_redacted: String,
-    /// Whether `destination_addr` equals the line MSISDN.
+    /// Whether `destination_addr` is the number of a line; none for a PDU
+    /// without a message.
     pub dest_addr_matches_line_msisdn: Option<bool>,
 }
 
@@ -123,6 +124,8 @@ pub(crate) struct TlvRecord {
     /// The value hex, when the tag is neither `message_payload` nor
     /// address-like.
     pub value_hex: Option<String>,
+    /// The length and the salted hash of an address-like value.
+    pub value_redacted: Option<String>,
 }
 
 /// One send-test submission (§R14).
@@ -149,7 +152,7 @@ pub(crate) struct SendRecord {
 pub(crate) struct ReceiptRecord {
     /// The line id.
     pub line: String,
-    /// The `receipted_message_id` TLV, when present.
+    /// The `receipted_message_id` TLV, else the `id:` of the receipt text.
     pub receipted_message_id: Option<String>,
     /// The `message_state` TLV, when present.
     pub message_state: Option<u8>,

@@ -16,6 +16,7 @@
 //! payload bytes with their length, unless the decoded text is a probe
 //! marker or a probe-sent test text.
 
+use core::fmt::Write as _;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Error as IoError, Write as _},
@@ -35,6 +36,7 @@ use crate::{
 
 mod config;
 mod link;
+mod record;
 mod report;
 mod runner;
 mod telegram;
@@ -303,6 +305,15 @@ const fn is_address_like(tag: u16) -> bool {
 /// Whether a TLV tag carries the `message_payload` value.
 const fn is_payload_tag(tag: u16) -> bool {
     tag == 0x0424_u16
+}
+
+/// Hex-encodes `bytes`.
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2_usize));
+    for byte in bytes {
+        let _unused = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// The probe marker pattern: `^probe-port-\d{1,2}$`.

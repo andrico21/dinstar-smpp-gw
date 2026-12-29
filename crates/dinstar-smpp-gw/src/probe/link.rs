@@ -16,7 +16,8 @@ use tokio_util::codec::Framed;
 
 use crate::probe::{
     SmppReport,
-    runner::{ProbeError, Redactor, record_inbound},
+    record::record_inbound,
+    runner::{ProbeError, Redactor},
 };
 
 /// How long the probe waits for the answer to one request (§R14).
@@ -128,7 +129,7 @@ impl Link {
         recorder: &Recorder,
         report: &mut SmppReport,
     ) -> Result<(), ProbeError> {
-        record_inbound(frame, &recorder.msisdns, report, &recorder.redactor);
+        record_inbound(frame, recorder, report);
         let Some((status, pdu)) = answer_to(&frame.pdu) else {
             return Ok(());
         };

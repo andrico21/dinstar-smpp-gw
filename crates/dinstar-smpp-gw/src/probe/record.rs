@@ -1,0 +1,593 @@
+//! The record of one inbound PDU in the probe report (§R14, Metis M18).
+//!
+//! Numbers and message texts never reach the report: addresses become a
+//! salted hash, texts become their length, and in the PDU hex both are `00`.
+
+use bytes::{Bytes, BytesMut};
+use dsgw_smpp_codec::{
+    AlertNotification, Command, EncodeOptions, MessageFields, Pdu, Tlv, encode_pdu_with_length,
+    esm_class_udhi,
+};
+use dsgw_sms::{
+    MessageState, Receipt, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
+    parse_receipt_text,
+};
+
+use crate::probe::{
+    InboundFields, InboundRecord, SmppReport, TlvRecord, hex_encode, is_address_like,
+    is_payload_tag, link::Recorder, report::ReceiptRecord, runner::Redactor,
+};
+
+/// The two octets that mark a redacted range while the PDU is encoded.
+const FILL: [u8; 2] = [0x41_u8, 0x42_u8];
+
+/// Records one inbound PDU, and the receipt it carries (§R14).
+pub(crate) fn record_inbound(frame: &Command, recorder: &Recorder, report: &mut SmppReport) {
+    let redactor = &recorder.redactor;
+    let (command, fields, tlvs) = match &frame.pdu {
+        Pdu::DeliverSm(sm) => (
+            "deliver_sm".to_owned(),
+            Some(message_fields(&sm.fields, &sm.tlvs, redactor)),
+            sm.tlvs.as_slice(),
+        ),
+        Pdu::DataSm(sm) => (
+            "data_sm".to_owned(),
+            Some(message_fields(&sm.fields, &sm.tlvs, redactor)),
+            sm.tlvs.as_slice(),
+        ),
+        Pdu::AlertNotification(alert) => (
+            "alert_notification".to_owned(),
+            Some(alert_fields(alert, redactor)),
+            alert.tlvs.as_slice(),
+        ),
+        Pdu::EnquireLink => ("enquire_link".to_owned(), None, [].as_slice()),
+        Pdu::GenericNack => ("generic_nack".to_owned(), None, [].as_slice()),
+        Pdu::BindTransmitter(_)
+        | Pdu::BindReceiver(_)
+        | Pdu::BindTransceiver(_)
+        | Pdu::BindTransmitterResp(_)
+        | Pdu::BindReceiverResp(_)
+        | Pdu::BindTransceiverResp(_)
+        | Pdu::Outbind(_)
+        | Pdu::Unbind
+        | Pdu::UnbindResp
+        | Pdu::EnquireLinkResp
+        | Pdu::SubmitSm(_)
+        | Pdu::SubmitSmResp(_)
+        | Pdu::SubmitMulti(_)
+        | Pdu::SubmitMultiResp(_)
+        | Pdu::DeliverSmResp(_)
+        | Pdu::DataSmResp(_)
+        | Pdu::QuerySm(_)
+        | Pdu::QuerySmResp(_)
+        | Pdu::CancelSm(_)
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSm(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::BroadcastSm(_)
+        | Pdu::BroadcastSmResp(_)
+        | Pdu::QueryBroadcastSm(_)
+        | Pdu::QueryBroadcastSmResp(_)
+        | Pdu::CancelBroadcastSm(_)
+        | Pdu::CancelBroadcastSmResp(_)
+        | Pdu::Unknown {
+            command_id: _,
+            body: _,
+        }
+        | _ => (
+            format!("{:#010x}", frame.pdu.command_id_raw()),
+            None,
+            [].as_slice(),
+        ),
+    };
+    if let Some(receipt) = message_of(&frame.pdu)
+        .filter(|(message, _tlvs)| is_receipt(message.esm_class))
+        .map(|(message, receipt_tlvs)| receipt_record(message, receipt_tlvs, report, redactor))
+    {
+        report.receipts.push(receipt);
+    }
+    report.inbound.push(InboundRecord {
+        command,
+        fields,
+        tlvs: tlvs.iter().map(|tlv| tlv_record(tlv, redactor)).collect(),
+        pdu_hex_redacted: redacted_hex(frame, redactor),
+        dest_addr_matches_line_msisdn: message_of(&frame.pdu)
+            .map(|(message, _tlvs)| names_a_line(&message.destination_addr, &recorder.msisdns)),
+    });
+}
+
+/// Whether `esm_class` marks a delivery receipt or an intermediate
+/// notification (S5 section 4.7.12).
+pub(crate) const fn is_receipt(esm_class: u8) -> bool {
+    matches!(esm_class & 0x3C_u8, 0x04_u8 | 0x20_u8)
+}
+
+/// The fields and TLVs of a PDU that carries a message.
+const fn message_of(pdu: &Pdu) -> Option<(&MessageFields, &[Tlv])> {
+    match pdu {
+        Pdu::DeliverSm(sm) => Some((&sm.fields, sm.tlvs.as_slice())),
+        Pdu::DataSm(sm) => Some((&sm.fields, sm.tlvs.as_slice())),
+        Pdu::GenericNack
+        | Pdu::BindTransmitter(_)
+        | Pdu::BindReceiver(_)
+        | Pdu::BindTransceiver(_)
+        | Pdu::BindTransmitterResp(_)
+        | Pdu::BindReceiverResp(_)
+        | Pdu::BindTransceiverResp(_)
+        | Pdu::Outbind(_)
+        | Pdu::Unbind
+        | Pdu::UnbindResp
+        | Pdu::EnquireLink
+        | Pdu::EnquireLinkResp
+        | Pdu::AlertNotification(_)
+        | Pdu::SubmitSm(_)
+        | Pdu::SubmitSmResp(_)
+        | Pdu::SubmitMulti(_)
+        | Pdu::SubmitMultiResp(_)
+        | Pdu::DeliverSmResp(_)
+        | Pdu::DataSmResp(_)
+        | Pdu::QuerySm(_)
+        | Pdu::QuerySmResp(_)
+        | Pdu::CancelSm(_)
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSm(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::BroadcastSm(_)
+        | Pdu::BroadcastSmResp(_)
+        | Pdu::QueryBroadcastSm(_)
+        | Pdu::QueryBroadcastSmResp(_)
+        | Pdu::CancelBroadcastSm(_)
+        | Pdu::CancelBroadcastSmResp(_)
+        | Pdu::Unknown {
+            command_id: _,
+            body: _,
+        }
+        | _ => None,
+    }
+}
+
+/// Whether `address` is the number of a configured line, with or without `+`.
+fn names_a_line(address: &[u8], msisdns: &[String]) -> bool {
+    let digits = without_plus(address);
+    msisdns
+        .iter()
+        .any(|msisdn| without_plus(msisdn.as_bytes()) == digits)
+}
+
+/// The address without its leading `+`.
+fn without_plus(address: &[u8]) -> &[u8] {
+    address.strip_prefix(b"+").unwrap_or(address)
+}
+
+/// The redacted form of an address: length, TON/NPI and the salted hash of
+/// its digits, so that `+7...` and `7...` show the same hash.
+pub(crate) fn redacted_address(redactor: &Redactor, address: &[u8], ton: u8, npi: u8) -> String {
+    let hash = redactor.hash(without_plus(address));
+    format!("<{}, {ton}/{npi}, {hash}>", address.len())
+}
+
+/// The recorded fields of a `deliver_sm` or `data_sm`.
+fn message_fields(message: &MessageFields, tlvs: &[Tlv], redactor: &Redactor) -> InboundFields {
+    InboundFields {
+        service_type: String::from_utf8_lossy(&message.service_type).into_owned(),
+        source_addr_ton: message.source_addr_ton,
+        source_addr_npi: message.source_addr_npi,
+        source_addr: redacted_address(
+            redactor,
+            &message.source_addr,
+            message.source_addr_ton,
+            message.source_addr_npi,
+        ),
+        dest_addr_ton: message.dest_addr_ton,
+        dest_addr_npi: message.dest_addr_npi,
+        destination_addr: redacted_address(
+            redactor,
+            &message.destination_addr,
+            message.dest_addr_ton,
+            message.dest_addr_npi,
+        ),
+        esm_class: message.esm_class,
+        protocol_id: message.protocol_id,
+        priority_flag: message.priority_flag,
+        registered_delivery: message.registered_delivery,
+        data_coding: message.data_coding,
+        sm_length: message.sm_length,
+        short_message: redacted_text(message, &message.short_message, redactor),
+        message_payload: tlvs
+            .iter()
+            .find_map(Tlv::message_payload)
+            .map(|payload| redacted_text(message, payload, redactor)),
+    }
+}
+
+/// The recorded fields of an `alert_notification`: `source_addr` is the phone,
+/// `esme_addr` the requester.
+fn alert_fields(alert: &AlertNotification, redactor: &Redactor) -> InboundFields {
+    InboundFields {
+        source_addr_ton: alert.source_addr_ton,
+        source_addr_npi: alert.source_addr_npi,
+        source_addr: redacted_address(
+            redactor,
+            &alert.source_addr,
+            alert.source_addr_ton,
+            alert.source_addr_npi,
+        ),
+        dest_addr_ton: alert.esme_addr_ton,
+        dest_addr_npi: alert.esme_addr_npi,
+        destination_addr: redacted_address(
+            redactor,
+            &alert.esme_addr,
+            alert.esme_addr_ton,
+            alert.esme_addr_npi,
+        ),
+        ..InboundFields::default()
+    }
+}
+
+/// The record of one TLV: an address-like value becomes its salted hash, a
+/// `message_payload` only its length.
+fn tlv_record(tlv: &Tlv, redactor: &Redactor) -> TlvRecord {
+    let tag = tlv.tag_raw();
+    let address_like = is_address_like(tag);
+    TlvRecord {
+        tag,
+        len: tlv.value.len(),
+        value_hex: (!address_like && !is_payload_tag(tag)).then(|| hex_encode(&tlv.value)),
+        value_redacted: address_like
+            .then(|| format!("<{}, {}>", tlv.value.len(), redactor.hash(&tlv.value))),
+    }
+}
+
+/// The record of the receipt in `message` (§R14 step 5).
+///
+/// The line is the one whose send test got the same message id.
+fn receipt_record(
+    message: &MessageFields,
+    tlvs: &[Tlv],
+    report: &SmppReport,
+    redactor: &Redactor,
+) -> ReceiptRecord {
+    let body = tlvs
+        .iter()
+        .find_map(Tlv::message_payload)
+        .unwrap_or(&message.short_message);
+    let text = decode_user_data(message.data_coding, body);
+    let parsed = parse_receipt_text(&text);
+    let message_state = tlvs.iter().find_map(|tlv| tlv.message_state().ok());
+    let state = message_state.map_or(parsed.state, |raw| {
+        Receipt::state_from_message_state(MessageState::from_raw(raw))
+    });
+    let id = tlvs
+        .iter()
+        .find_map(|tlv| tlv.receipted_message_id().ok().map(str::to_owned))
+        .or(parsed.id);
+    let line = report
+        .sends
+        .iter()
+        .find(|send| id.as_deref() == Some(send.message_id.as_str()))
+        .map_or_else(String::new, |send| send.line.clone());
+    ReceiptRecord {
+        line,
+        receipted_message_id: id,
+        message_state,
+        state: format!("{state:?}"),
+        text: redacted_text(message, body, redactor),
+    }
+}
+
+/// The text of `octets` when the report may show it, else its length.
+fn redacted_text(message: &MessageFields, octets: &[u8], redactor: &Redactor) -> String {
+    kept_text(message, octets, redactor).unwrap_or_else(|| format!("<{} bytes>", octets.len()))
+}
+
+/// The decoded text of `octets`, when it is a probe marker or a text the
+/// probe has sent.
+fn kept_text(message: &MessageFields, octets: &[u8], redactor: &Redactor) -> Option<String> {
+    let text = decode_user_data(message.data_coding, octets);
+    redactor.is_kept(&text).then_some(text)
+}
+
+/// Decodes the user data of a message to text (§R4.10).
+fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
+    match data_coding {
+        1_u8 => decode_ia5(user_data),
+        3_u8 => decode_latin1(user_data),
+        0_u8 | 4_u8..=7_u8 => decode_unpacked(user_data),
+        8_u8..=15_u8 => decode_utf16be(user_data).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// The hex of the whole PDU with every number and message text as `00`.
+///
+/// The PDU is encoded twice, each time with another octet in all redacted
+/// places: where the two differ, the report shows `00`. The real octets are
+/// never encoded.
+fn redacted_hex(frame: &Command, redactor: &Redactor) -> String {
+    let [first, second] = FILL.map(|fill| encoded(&filled(frame, redactor, fill)));
+    let octets: Vec<u8> = first
+        .iter()
+        .zip(&second)
+        .map(|(one, other)| if one == other { *one } else { 0_u8 })
+        .collect();
+    hex_encode(&octets)
+}
+
+/// The wire form of `command`, empty when it cannot be encoded.
+fn encoded(command: &Command) -> Vec<u8> {
+    let mut out = BytesMut::new();
+    encode_pdu_with_length(command, &mut out, EncodeOptions::tlvs())
+        .map_or_else(|_error| Vec::new(), |()| out.to_vec())
+}
+
+/// `frame` with `fill` in place of every octet that must not be shown.
+fn filled(frame: &Command, redactor: &Redactor, fill: u8) -> Command {
+    let mut command = frame.clone();
+    let command_id = command.pdu.command_id_raw();
+    match &mut command.pdu {
+        Pdu::DeliverSm(sm) => fill_message(&mut sm.fields, &mut sm.tlvs, redactor, fill),
+        Pdu::DataSm(sm) => fill_message(&mut sm.fields, &mut sm.tlvs, redactor, fill),
+        Pdu::AlertNotification(alert) => {
+            alert.source_addr = same_length(&alert.source_addr, 0_usize, fill);
+            alert.esme_addr = same_length(&alert.esme_addr, 0_usize, fill);
+            fill_tlvs(&mut alert.tlvs, false, fill);
+        }
+        Pdu::Unknown {
+            command_id: _,
+            body,
+        } => *body = same_length(body, 0_usize, fill),
+        Pdu::EnquireLink | Pdu::Unbind | Pdu::GenericNack => {}
+        Pdu::BindTransmitter(_)
+        | Pdu::BindReceiver(_)
+        | Pdu::BindTransceiver(_)
+        | Pdu::BindTransmitterResp(_)
+        | Pdu::BindReceiverResp(_)
+        | Pdu::BindTransceiverResp(_)
+        | Pdu::Outbind(_)
+        | Pdu::UnbindResp
+        | Pdu::EnquireLinkResp
+        | Pdu::SubmitSm(_)
+        | Pdu::SubmitSmResp(_)
+        | Pdu::SubmitMulti(_)
+        | Pdu::SubmitMultiResp(_)
+        | Pdu::DeliverSmResp(_)
+        | Pdu::DataSmResp(_)
+        | Pdu::QuerySm(_)
+        | Pdu::QuerySmResp(_)
+        | Pdu::CancelSm(_)
+        | Pdu::CancelSmResp(_)
+        | Pdu::ReplaceSm(_)
+        | Pdu::ReplaceSmResp(_)
+        | Pdu::BroadcastSm(_)
+        | Pdu::BroadcastSmResp(_)
+        | Pdu::QueryBroadcastSm(_)
+        | Pdu::QueryBroadcastSmResp(_)
+        | Pdu::CancelBroadcastSm(_)
+        | Pdu::CancelBroadcastSmResp(_)
+        | _ => {
+            command.pdu = Pdu::Unknown {
+                command_id,
+                body: Bytes::new(),
+            };
+        }
+    }
+    command
+}
+
+/// Fills the addresses and texts of a message. A user data header stays: it
+/// holds only the part numbers.
+fn fill_message(message: &mut MessageFields, tlvs: &mut [Tlv], redactor: &Redactor, fill: u8) {
+    let keep_payload = tlvs
+        .iter()
+        .find_map(Tlv::message_payload)
+        .is_some_and(|payload| kept_text(message, payload, redactor).is_some());
+    fill_tlvs(tlvs, keep_payload, fill);
+    message.source_addr = same_length(&message.source_addr, 0_usize, fill);
+    message.destination_addr = same_length(&message.destination_addr, 0_usize, fill);
+    if kept_text(message, &message.short_message, redactor).is_none() {
+        let header = match message.short_message.first() {
+            Some(length) if esm_class_udhi(message.esm_class) => {
+                usize::from(*length).saturating_add(1_usize)
+            }
+            Some(_) | None => 0_usize,
+        };
+        message.short_message = same_length(&message.short_message, header, fill);
+    }
+}
+
+/// Fills the values of the address-like TLVs and of the message text.
+fn fill_tlvs(tlvs: &mut [Tlv], keep_payload: bool, fill: u8) {
+    for tlv in tlvs {
+        let tag = tlv.tag_raw();
+        if is_address_like(tag) || (is_payload_tag(tag) && !keep_payload) {
+            tlv.value = same_length(&tlv.value, 0_usize, fill);
+        }
+    }
+}
+
+/// `octets` with `fill` from position `keep` on.
+fn same_length(octets: &[u8], keep: usize, fill: u8) -> Bytes {
+    octets
+        .iter()
+        .enumerate()
+        .map(|(index, octet)| if index < keep { *octet } else { fill })
+        .collect()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+mod tests {
+    use core::error::Error;
+
+    use bytes::Bytes;
+    use dsgw_smpp_codec::{
+        Command, CommandId, CommandStatus, DeliverSm, Header, KnownCommand, KnownStatus,
+        MessageFields, Pdu, Tlv,
+    };
+    use dsgw_sms::encode_unpacked;
+
+    use super::{is_receipt, record_inbound};
+    use crate::probe::{
+        SmppReport,
+        link::Recorder,
+        runner::{ProbeError, Redactor},
+    };
+
+    /// The `ProbeError` of a failed redactor as a boxed error.
+    fn probe_error(error: ProbeError) -> Box<dyn Error> {
+        Box::new(error)
+    }
+
+    /// A `deliver_sm` command carrying `fields` and `tlvs`.
+    fn deliver(fields: MessageFields, tlvs: Vec<Tlv>) -> Command {
+        let header = Header::new(
+            0_u32,
+            CommandId::from_raw(KnownCommand::DeliverSm.raw()),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        );
+        Command::new(header, Pdu::DeliverSm(DeliverSm::new(fields, tlvs)))
+    }
+
+    /// A `deliver_sm` command with `esm_class` and the receipt body in
+    /// `short_message`.
+    fn deliver_with(esm_class: u8, short_message: Bytes, tlvs: Vec<Tlv>) -> Command {
+        let fields = MessageFields::new(
+            Bytes::new(),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"12345"),
+            1_u8,
+            1_u8,
+            Bytes::from_static(b"54321"),
+            esm_class,
+            0_u8,
+            0_u8,
+            Bytes::new(),
+            Bytes::new(),
+            0_u8,
+            0_u8,
+            0_u8,
+            0_u8,
+            u8::try_from(short_message.len()).unwrap_or_default(),
+            short_message,
+        );
+        deliver(fields, tlvs)
+    }
+
+    /// A recorder with a fresh redactor and no lines.
+    fn recorder() -> Result<Recorder, Box<dyn Error>> {
+        Ok(Recorder {
+            redactor: Redactor::new().map_err(probe_error)?,
+            msisdns: Vec::new(),
+        })
+    }
+
+    /// Pins that `is_receipt` reads the message-type bits (the 0x3C mask).
+    ///
+    /// The receipt message types 0x04 (MC delivery receipt) and 0x20
+    /// (intermediate notification) are receipts; the UDHI bit 0x40 and the
+    /// mobile-originated type 0x00 are not.
+    ///
+    /// # Panics
+    ///
+    /// When a message type is misclassified.
+    #[test]
+    fn is_receipt_reads_the_message_type_bits() {
+        assert!(is_receipt(0x04_u8), "MC delivery receipt");
+        assert!(is_receipt(0x20_u8), "intermediate notification");
+        assert!(
+            is_receipt(0x60_u8),
+            "intermediate notification with the UDHI bit"
+        );
+        assert!(is_receipt(0x44_u8), "MC delivery receipt with the UDHI bit");
+        assert!(!is_receipt(0x00_u8), "mobile-originated");
+        assert!(!is_receipt(0x02_u8), "response path only");
+        assert!(!is_receipt(0x08_u8), "SME delivery acknowledgement");
+        assert!(!is_receipt(0x10_u8), "manual acknowledgement");
+        assert!(!is_receipt(0x40_u8), "UDHI bit only");
+        assert!(!is_receipt(0xC0_u8), "message mode bits only");
+    }
+
+    /// Pins that `record_inbound` pushes a `ReceiptRecord` only for a receipt
+    /// message type: `esm_class` 0x04 is a receipt, `esm_class` 0x40 (UDHI)
+    /// is not.
+    ///
+    /// # Panics
+    ///
+    /// When the classification changes.
+    #[test]
+    fn record_inbound_classifies_receipts_by_the_message_type() -> Result<(), Box<dyn Error>> {
+        let udhi = deliver_with(0x40_u8, Bytes::from_static(b"hello"), Vec::new());
+        let mut udhi_report = SmppReport::default();
+        record_inbound(&udhi, &recorder()?, &mut udhi_report);
+        assert!(
+            udhi_report.receipts.is_empty(),
+            "esm_class 0x40 is no receipt"
+        );
+
+        let receipt = deliver_with(0x04_u8, Bytes::from_static(b"hello"), Vec::new());
+        let mut receipt_report = SmppReport::default();
+        record_inbound(&receipt, &recorder()?, &mut receipt_report);
+        assert_eq!(
+            receipt_report.receipts.len(),
+            1,
+            "esm_class 0x04 is a receipt"
+        );
+        Ok(())
+    }
+
+    /// Pins that a receipt body is decoded with `data_coding` before it is
+    /// parsed: a `data_coding` 0 receipt yields its message id and state.
+    ///
+    /// # Panics
+    ///
+    /// When the body is no longer decoded.
+    #[test]
+    fn receipt_record_decodes_the_body_with_data_coding() -> Result<(), Box<dyn Error>> {
+        let text = "id:abc123 sub:001 dlvrd:001 submit date:2512290000 done date:2512290000 stat:DELIVRD err:000";
+        let body = encode_unpacked(text);
+        let frame = deliver_with(0x04_u8, Bytes::from(body), Vec::new());
+        let mut report = SmppReport::default();
+        record_inbound(&frame, &recorder()?, &mut report);
+        let receipt = report.receipts.first().ok_or("no receipt")?;
+        assert_eq!(receipt.receipted_message_id.as_deref(), Some("abc123"));
+        assert_eq!(receipt.state, "Delivered");
+        Ok(())
+    }
+
+    /// Pins that the receipt text is kept when the probe sent it and redacted
+    /// (its length) otherwise.
+    ///
+    /// # Panics
+    ///
+    /// When the redaction of the receipt text changes.
+    #[test]
+    fn receipt_record_keeps_a_probe_sent_text() -> Result<(), Box<dyn Error>> {
+        let text = "id:abc123 sub:001 dlvrd:001 submit date:2512290000 done date:2512290000 stat:DELIVRD err:000";
+        let body = encode_unpacked(text);
+        let frame = deliver_with(0x04_u8, Bytes::from(body.clone()), Vec::new());
+
+        let mut kept_recorder = recorder()?;
+        kept_recorder.redactor.register_test_text(text);
+        let mut kept_report = SmppReport::default();
+        record_inbound(&frame, &kept_recorder, &mut kept_report);
+        let kept = kept_report.receipts.first().ok_or("no receipt")?;
+        assert_eq!(kept.text, text, "a probe-sent text is kept");
+
+        let redacted_recorder = recorder()?;
+        let mut redacted_report = SmppReport::default();
+        record_inbound(&frame, &redacted_recorder, &mut redacted_report);
+        let redacted = redacted_report.receipts.first().ok_or("no receipt")?;
+        assert_eq!(
+            redacted.text,
+            format!("<{} bytes>", body.len()),
+            "an unknown text is redacted"
+        );
+        Ok(())
+    }
+}

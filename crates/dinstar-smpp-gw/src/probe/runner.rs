@@ -20,14 +20,11 @@ use bytes::Bytes;
 use dsgw_core::ValidConfig;
 use dsgw_smpp::Connector;
 use dsgw_smpp_codec::{
-    AlertNotification, BindRequest, BindResponse, Command, CommandId, CommandStatus, DeliverSm,
-    Header, KnownCommand, KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific,
-    Tlv, TlvTag, esm_class_udhi,
+    BindRequest, BindResponse, Command, CommandId, CommandStatus, Header, KnownCommand,
+    KnownStatus, KnownTag, MessageFields, Pdu, SubmitSm, SubmitSmSpecific, Tlv, TlvTag,
+    esm_class_udhi,
 };
-use dsgw_sms::{
-    ConcatMode, ConcatRef, Encoding, decode_ia5, decode_latin1, decode_unpacked, decode_utf16be,
-    plan_segments,
-};
+use dsgw_sms::{ConcatMode, ConcatRef, Encoding, plan_segments};
 use dsgw_store::{KeyRing, Store};
 use dsgw_tls::TlsError;
 use secrecy::ExposeSecret as _;
@@ -37,10 +34,10 @@ use crate::{
     device::connector,
     env::Env,
     probe::{
-        BindAttempt, InboundFields, InboundRecord, NoopKxObserver, ProbeConfig, SendRecord,
-        SmppReport, TlvRecord, VENDOR_TLV_MAX, VENDOR_TLV_MIN, is_address_like, is_payload_tag,
-        is_probe_marker,
+        BindAttempt, NoopKxObserver, ProbeConfig, SendRecord, SmppReport, VENDOR_TLV_MAX,
+        VENDOR_TLV_MIN, is_address_like, is_payload_tag, is_probe_marker,
         link::{Link, Recorder},
+        record::{is_receipt, redacted_address},
     },
 };
 
@@ -207,7 +204,7 @@ impl Redactor {
     /// # Errors
     ///
     /// [`ProbeError::Random`] when the system RNG fails.
-    fn new() -> Result<Self, ProbeError> {
+    pub(crate) fn new() -> Result<Self, ProbeError> {
         let mut salt = [0_u8; 16];
         getrandom::fill(&mut salt).map_err(ProbeError::Random)?;
         Ok(Self {
@@ -218,7 +215,7 @@ impl Redactor {
     }
 
     /// Registers a probe-sent test text (kept in the report).
-    fn register_test_text(&mut self, text: &str) {
+    pub(crate) fn register_test_text(&mut self, text: &str) {
         self.test_texts.push(text.to_owned());
     }
 
@@ -227,18 +224,19 @@ impl Redactor {
         self.markers.push(marker.to_owned());
     }
 
-    /// Whether `text` is a probe marker or an expected inbound marker.
-    fn is_marker(&self, text: &str) -> bool {
-        is_probe_marker(text) || self.markers.iter().any(|known| known == text)
-    }
-
-    /// Whether `text` is a probe-sent test text.
-    fn is_test_text(&self, text: &str) -> bool {
-        self.test_texts.iter().any(|known| known == text)
+    /// Whether the report may show `text`: a probe marker, an expected inbound
+    /// marker or a text the probe has sent.
+    pub(crate) fn is_kept(&self, text: &str) -> bool {
+        is_probe_marker(text)
+            || self
+                .markers
+                .iter()
+                .chain(&self.test_texts)
+                .any(|known| known == text)
     }
 
     /// The salted SHA-256-8 hash of `bytes` (hex).
-    fn hash(&self, bytes: &[u8]) -> String {
+    pub(crate) fn hash(&self, bytes: &[u8]) -> String {
         let mut material = Vec::with_capacity(self.salt.len().saturating_add(bytes.len()));
         material.extend_from_slice(&self.salt);
         material.extend_from_slice(bytes);
@@ -250,12 +248,6 @@ impl Redactor {
         }
         out.truncate(REDACTION_HASH_HEX_LEN);
         out
-    }
-
-    /// The redacted address form: `"<len, ton/npi if any, sha256-8 salted>"`.
-    fn address(&self, bytes: &[u8], ton: u8, npi: u8) -> String {
-        let hash = self.hash(bytes);
-        format!("<{}, {ton}/{npi}, {hash}>", bytes.len())
     }
 }
 
@@ -466,173 +458,6 @@ async fn enquire_link_phase(
     Ok(())
 }
 
-/// Records one inbound PDU (§R14).
-pub(crate) fn record_inbound(
-    command: &Command,
-    msisdns: &[String],
-    report: &mut SmppReport,
-    redactor: &Redactor,
-) {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Pdu is non_exhaustive with 30+ variants; only deliver_sm and alert_notification carry inbound fields"
-    )]
-    let (fields, tlvs, pdu_hex_redacted) = match &command.pdu {
-        Pdu::DeliverSm(deliver) => inbound_deliver_fields(deliver, redactor),
-        Pdu::AlertNotification(alert) => inbound_alert_fields(alert, redactor),
-        _ => (InboundFields::default(), Vec::new(), String::new()),
-    };
-    let destination = command_destination(command);
-    let dest_addr_matches = msisdns
-        .iter()
-        .any(|msisdn| destination.eq_ignore_ascii_case(msisdn.trim_start_matches('+').as_bytes()));
-    let record = InboundRecord {
-        command: command_name(command),
-        fields,
-        tlvs,
-        pdu_hex_redacted,
-        dest_addr_matches_line_msisdn: Some(dest_addr_matches),
-    };
-    report.inbound.push(record);
-}
-
-/// The destination address bytes of a command.
-fn command_destination(command: &Command) -> Vec<u8> {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Pdu is non_exhaustive with 30+ variants; only deliver_sm and alert_notification carry a destination"
-    )]
-    match &command.pdu {
-        Pdu::DeliverSm(deliver) => deliver.fields.destination_addr.to_vec(),
-        Pdu::AlertNotification(alert) => alert.source_addr.to_vec(),
-        _ => Vec::new(),
-    }
-}
-
-/// The command name of a PDU.
-fn command_name(command: &Command) -> String {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Pdu is non_exhaustive with 30+ variants; the fallback names the raw command id"
-    )]
-    match &command.pdu {
-        Pdu::DeliverSm(_) => "deliver_sm".to_owned(),
-        Pdu::AlertNotification(_) => "alert_notification".to_owned(),
-        Pdu::EnquireLink => "enquire_link".to_owned(),
-        Pdu::GenericNack => "generic_nack".to_owned(),
-        _ => format!("{:?}", command.header.command_id),
-    }
-}
-
-/// The inbound fields of a `deliver_sm` (§R14).
-fn inbound_deliver_fields(
-    deliver: &DeliverSm,
-    redactor: &Redactor,
-) -> (InboundFields, Vec<TlvRecord>, String) {
-    let fields = deliver.fields.clone();
-    let source_addr = redactor.address(
-        &fields.source_addr,
-        fields.source_addr_ton,
-        fields.source_addr_npi,
-    );
-    let destination_addr = redactor.address(
-        &fields.destination_addr,
-        fields.dest_addr_ton,
-        fields.dest_addr_npi,
-    );
-    let short_message = redact_user_data(&fields.short_message, fields.data_coding, redactor);
-    let (tlvs, pdu_hex_redacted) = record_tlvs(&deliver.tlvs);
-    let inbound = InboundFields {
-        service_type: String::from_utf8_lossy(&fields.service_type).into_owned(),
-        source_addr_ton: fields.source_addr_ton,
-        source_addr_npi: fields.source_addr_npi,
-        source_addr,
-        dest_addr_ton: fields.dest_addr_ton,
-        dest_addr_npi: fields.dest_addr_npi,
-        destination_addr,
-        esm_class: fields.esm_class,
-        protocol_id: fields.protocol_id,
-        priority_flag: fields.priority_flag,
-        registered_delivery: fields.registered_delivery,
-        data_coding: fields.data_coding,
-        sm_length: fields.sm_length,
-        short_message,
-        message_payload: None,
-    };
-    (inbound, tlvs, pdu_hex_redacted)
-}
-
-/// The inbound fields of an `alert_notification` (§R14).
-fn inbound_alert_fields(
-    alert: &AlertNotification,
-    redactor: &Redactor,
-) -> (InboundFields, Vec<TlvRecord>, String) {
-    let source_addr = redactor.address(
-        &alert.source_addr,
-        alert.source_addr_ton,
-        alert.source_addr_npi,
-    );
-    let esme_addr = redactor.address(&alert.esme_addr, alert.esme_addr_ton, alert.esme_addr_npi);
-    let (tlvs, pdu_hex_redacted) = record_tlvs(&alert.tlvs);
-    let inbound = InboundFields {
-        service_type: String::new(),
-        source_addr_ton: alert.source_addr_ton,
-        source_addr_npi: alert.source_addr_npi,
-        source_addr,
-        dest_addr_ton: alert.esme_addr_ton,
-        dest_addr_npi: alert.esme_addr_npi,
-        destination_addr: esme_addr,
-        esm_class: 0_u8,
-        protocol_id: 0_u8,
-        priority_flag: 0_u8,
-        registered_delivery: 0_u8,
-        data_coding: 0_u8,
-        sm_length: 0_u8,
-        short_message: String::new(),
-        message_payload: None,
-    };
-    (inbound, tlvs, pdu_hex_redacted)
-}
-
-/// Records the TLVs of a PDU (§R14).
-fn record_tlvs(tlvs: &[Tlv]) -> (Vec<TlvRecord>, String) {
-    let mut records = Vec::new();
-    for tlv in tlvs {
-        let tag = tlv.tag_raw();
-        let value_hex = if is_payload_tag(tag) || is_address_like(tag) {
-            None
-        } else {
-            Some(hex_encode(&tlv.value))
-        };
-        records.push(TlvRecord {
-            tag,
-            len: tlv.value.len(),
-            value_hex,
-        });
-    }
-    (records, String::new())
-}
-
-/// Redacts the user data of a message (§R14).
-fn redact_user_data(user_data: &Bytes, data_coding: u8, redactor: &Redactor) -> String {
-    let text = decode_user_data(data_coding, user_data);
-    if redactor.is_marker(&text) || redactor.is_test_text(&text) {
-        return text;
-    }
-    format!("<{} bytes>", user_data.len())
-}
-
-/// Decodes the user data of a `deliver_sm`/`submit_sm` to text (§R4.10).
-fn decode_user_data(data_coding: u8, user_data: &[u8]) -> String {
-    match data_coding {
-        1_u8 => decode_ia5(user_data),
-        3_u8 => decode_latin1(user_data),
-        0_u8 | 4_u8..=7_u8 => decode_unpacked(user_data),
-        8_u8..=15_u8 => decode_utf16be(user_data).unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
 /// The send phase (§R14 step 5).
 ///
 /// A send without an answer is recorded, it does not end the probe.
@@ -675,7 +500,12 @@ async fn send_phase(
                     report.sends.push(SendRecord {
                         line: line.id.to_string(),
                         test: test.name,
-                        destination: recorder.redactor.address(number.as_bytes(), 1_u8, 1_u8),
+                        destination: redacted_address(
+                            &recorder.redactor,
+                            number.as_bytes(),
+                            valid.gateway.dest_ton,
+                            valid.gateway.dest_npi,
+                        ),
                         status: NO_RESPONSE,
                         message_id: String::new(),
                         elapsed_ms: millis,
@@ -699,7 +529,12 @@ async fn send_phase(
             report.sends.push(SendRecord {
                 line: line.id.to_string(),
                 test: test.name,
-                destination: recorder.redactor.address(number.as_bytes(), 1_u8, 1_u8),
+                destination: redacted_address(
+                    &recorder.redactor,
+                    number.as_bytes(),
+                    valid.gateway.dest_ton,
+                    valid.gateway.dest_npi,
+                ),
                 status,
                 message_id,
                 elapsed_ms: millis,
@@ -808,11 +643,13 @@ fn compute_observations(report: &mut SmppReport) {
     report.observations.dc0_seen = report
         .inbound
         .iter()
-        .any(|record| record.fields.data_coding == 0_u8);
+        .filter_map(|record| record.fields.as_ref())
+        .any(|fields| fields.data_coding == 0_u8 && !is_receipt(fields.esm_class));
     report.observations.udh_seen = report
         .inbound
         .iter()
-        .any(|record| esm_class_udhi(record.fields.esm_class));
+        .filter_map(|record| record.fields.as_ref())
+        .any(|fields| esm_class_udhi(fields.esm_class));
     report.observations.sar_seen = report.inbound.iter().any(|record| {
         record
             .tlvs
@@ -829,15 +666,6 @@ fn compute_observations(report: &mut SmppReport) {
             .as_deref()
             .is_some_and(|id| report.sends.iter().any(|send| send.message_id == id))
     });
-}
-
-/// Hex-encodes `bytes`.
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2_usize));
-    for &byte in bytes {
-        let _unused = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// The send test (§R14).
