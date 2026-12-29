@@ -43,9 +43,8 @@ owner_ruling_date = "2026-12-16"
 ruling = "gate tools pinned: cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-vet 0.10.5"
 
 # OR-4: the sanctioned core §9 expect forms (§R3.6) need no per-occurrence
-# entry: the test-module pair, the lib.rs dead_code_pub_in_binary cfg_attr
-# (removed by todo 46), missing_copy_implementations on secret material, and
-# pub_use on re-export modules.
+# entry: the test-module pair, missing_copy_implementations on secret
+# material, and pub_use on re-export modules.
 [[entry]]
 id = "OR-4"
 kind = "expect"
@@ -56,7 +55,6 @@ owner_ruling_date = "2026-12-16"
 ruling = """sanctioned expect forms:
 - #[expect(clippy::missing_errors_doc, clippy::missing_panics_doc, reason = "test code is not rendered API documentation")] (optionally with clippy::too_long_first_doc_paragraph)
 - #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-- #![cfg_attr(test, expect(dead_code_pub_in_binary, reason = "public API: unused inside the unit-test harness"))]
 - #[expect(missing_copy_implementations, reason = "secret material must not be implicitly copied")]
 - #![expect(clippy::pub_use, reason = "public facade")]"""
 
@@ -355,3 +353,16 @@ lint_or_item = "clippy::panic"
 reason = "a test fails by panicking"
 owner_ruling_date = "2026-12-17"
 ruling = "clippy::panic on test modules approved 2026-12-17 (todo 22)"
+
+# OR-33: RUSTSEC-2026-0374 (basic-toml is unmaintained) reaches us only
+# through age -> i18n-embed-fl, a build-time macro; no fixed version exists.
+# Mirrored into deny.toml [advisories] ignore. Remove both when age drops the
+# dependency.
+[[entry]]
+id = "OR-33"
+kind = "advisory-ignore"
+location = "deny.toml"
+lint_or_item = "RUSTSEC-2026-0374"
+reason = "basic-toml is unmaintained, build-time only, via age 0.13"
+owner_ruling_date = "2026-12-27"
+ruling = "advisory ignored for the encrypted backup, approved 2026-12-27 (todo 34)"
