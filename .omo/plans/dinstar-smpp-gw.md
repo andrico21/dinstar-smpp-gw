@@ -2046,7 +2046,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 6 - container, seccomp, deployment, CI, documentation
 
-- [ ] 37. Production Containerfile (static musl, distroless, digest-pinned, auditable)
+- [x] 37. Production Containerfile (static musl, distroless, digest-pinned, auditable)
   What to do / Must NOT do:
   - Finalise `deploy/Containerfile` from `deploy/Containerfile.draft` (todo 5) per §R16.1:
     - an `ARG TARGETARCH` mapping to `x86_64|aarch64-unknown-linux-musl`;
