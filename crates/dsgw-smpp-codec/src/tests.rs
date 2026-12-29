@@ -1272,6 +1272,230 @@ fn c_octet_field_boundary_is_max_minus_one() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the `short_message` boundary of `MessageFields::encode`: 254 and 255
+/// octets encode and round-trip, 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn submit_sm_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+        if let Pdu::SubmitSm(submit) = &mut pdu {
+            submit.fields.short_message = short_message;
+            submit.fields.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0004_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+    if let Pdu::SubmitSm(submit) = &mut pdu {
+        submit.fields.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        submit.fields.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0004_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Pins the `short_message` boundary of `SubmitMulti::encode`: 254 and 255
+/// octets encode and round-trip, 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn submit_multi_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::SubmitMulti);
+        if let Pdu::SubmitMulti(submit_multi) = &mut pdu {
+            submit_multi.short_message = short_message;
+            submit_multi.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0021_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitMulti);
+    if let Pdu::SubmitMulti(submit_multi) = &mut pdu {
+        submit_multi.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        submit_multi.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0021_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Builds a `MessageFields` with a fixed `source_addr` and all other fields
+/// empty or zero, for the exact-bytes test.
+fn message_fields_with_source_addr(source_addr: bytes::Bytes) -> MessageFields {
+    MessageFields::new(
+        bytes::Bytes::new(),
+        1_u8,
+        1_u8,
+        source_addr,
+        1_u8,
+        1_u8,
+        bytes::Bytes::new(),
+        0_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    )
+}
+
+/// Pins the exact wire bytes of `MessageFields::encode` for a 20-octet
+/// `source_addr` and the C-Octet boundary at `max == 0` (§R4.6).
+#[test]
+fn c_octet_exact_bytes_and_max_zero() -> Result<(), Box<dyn Error>> {
+    let specific = SubmitSmSpecific::new(
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        0_u8,
+        0_u8,
+    );
+
+    // 20 octets with max 21: fits with its NUL.
+    let addr: bytes::Bytes = bytes::Bytes::from_static(b"0123456789abcdefghij");
+    let fields = message_fields_with_source_addr(addr);
+    let mut out = BytesMut::new();
+    let mut writer = Writer::new(&mut out);
+    fields.encode(&mut writer, 21_usize, &specific)?;
+    assert_eq!(
+        out.freeze(),
+        expected_fields_wire_bytes_20_octet_source_addr(),
+        "the exact wire bytes of the 20-octet source_addr"
+    );
+
+    // 21 octets with max 21: no room for the NUL.
+    let addr_over: bytes::Bytes = bytes::Bytes::from_static(b"0123456789abcdefghijk");
+    let fields_over = message_fields_with_source_addr(addr_over);
+    let mut out_over = BytesMut::new();
+    let mut writer_over = Writer::new(&mut out_over);
+    assert_eq!(
+        fields_over.encode(&mut writer_over, 21_usize, &specific),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 21_usize,
+        }),
+        "a 21-octet source_addr leaves no room for the NUL"
+    );
+
+    // 21 octets with max 0: `max.saturating_sub(1)` is 0, so any value is too long.
+    let mut out_zero = BytesMut::new();
+    let mut writer_zero = Writer::new(&mut out_zero);
+    assert_eq!(
+        fields_over.encode(&mut writer_zero, 0_usize, &specific),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 0_usize,
+        }),
+        "max 0 leaves no room for the NUL"
+    );
+
+    // Empty value with max 0: the lone NUL is written.
+    let fields_empty = message_fields_with_source_addr(bytes::Bytes::new());
+    let mut out_empty = BytesMut::new();
+    let mut writer_empty = Writer::new(&mut out_empty);
+    fields_empty.encode(&mut writer_empty, 0_usize, &specific)?;
+    assert_eq!(
+        out_empty.freeze(),
+        expected_fields_wire_bytes_empty_source_addr(),
+        "the exact wire bytes of the empty source_addr with max 0"
+    );
+    Ok(())
+}
+
+/// The expected wire bytes of a `MessageFields` with a 20-octet
+/// `source_addr` and all other fields empty or zero.
+fn expected_fields_wire_bytes_20_octet_source_addr() -> bytes::Bytes {
+    bytes::Bytes::from_static(&[
+        0x00, 0x01, 0x01, b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b',
+        b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ])
+}
+
+/// The expected wire bytes of a `MessageFields` with an empty `source_addr`
+/// and all other fields empty or zero.
+fn expected_fields_wire_bytes_empty_source_addr() -> bytes::Bytes {
+    bytes::Bytes::from_static(&[
+        0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00,
+    ])
+}
+
+/// Pins that `encode_tlvs_gated` rejects a non-empty TLV stream when TLVs
+/// are not allowed and writes it when they are (§R4.1).
+#[test]
+fn submit_sm_tlvs_are_gated_by_tlvs_allowed() -> Result<(), Box<dyn Error>> {
+    let tlvs = vec![Tlv {
+        tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+        value: bytes::Bytes::from_static(b"4"),
+    }];
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+    if let Pdu::SubmitSm(submit) = &mut pdu {
+        submit.tlvs = tlvs.clone();
+    }
+    let command = session_command(0x0000_0004_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::no_tlvs()),
+        Err(EncodeError::TlvNotAllowed),
+        "a non-empty TLV stream with tlvs_allowed == false must be rejected"
+    );
+
+    let mut out_allowed = BytesMut::new();
+    encode_pdu(&command, &mut out_allowed, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out_allowed, 66_560)?;
+    let Pdu::SubmitSm(submit) = decoded.pdu else {
+        return Err("the gated frame must decode to a submit_sm".into());
+    };
+    assert_eq!(submit.tlvs, tlvs, "the allowed TLV stream must round-trip");
+    Ok(())
+}
+
 /// The session-management PDU cases of todo 8: `(command_id, body)`.
 fn session_pdu_cases() -> Vec<(u32, Pdu)> {
     vec![
