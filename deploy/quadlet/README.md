@@ -23,20 +23,28 @@ The two unit files here are Quadlet files: Podman 5 turns them into systemd user
 
    Edit `config.toml`. It holds no secrets. The daemon runs as another user inside the container, so the file has to be readable for everyone; the directory `~/.config` keeps other users of the host out. Keep `listen = "0.0.0.0:9464"`: the port is published on `127.0.0.1` of the host only.
 
-3. The secrets. Write each one into a file that only you can read, create the Podman secret from it and delete the file:
+3. The secrets. Each one goes into a file that only you can read, and from there into a Podman secret. `read` keeps the password and the token out of the history of your shell:
 
    ```sh
    umask 077
    printf '1 %s\n' "$(head -c 32 /dev/urandom | base64)" > storage_keys
-   printf '%s\n' 'CHANGEME' > smpp_password
-   printf '%s\n' '123456:ABC-DEF...' > telegram_bot_token
+   read -rsp 'SMPP password: ' value
+   printf '%s\n' "$value" > smpp_password
+   read -rsp 'Token of the bot: ' value
+   printf '%s\n' "$value" > telegram_bot_token
+   unset value
    podman secret create dsgw_storage_keys storage_keys
    podman secret create dsgw_smpp_password smpp_password
    podman secret create dsgw_telegram_bot_token telegram_bot_token
-   rm storage_keys smpp_password telegram_bot_token
    ```
 
-   Keep a copy of `storage_keys` in a safe place before you delete it: without it the stored data cannot be read. The SMPP password has at most 8 ASCII characters.
+   The SMPP password has at most 8 ASCII characters.
+
+   **Now copy `storage_keys` to a safe place, apart from the backups.** Without it the stored data cannot be read. Only then delete the files:
+
+   ```sh
+   rm storage_keys smpp_password telegram_bot_token
+   ```
 
 ## Install and start
 
