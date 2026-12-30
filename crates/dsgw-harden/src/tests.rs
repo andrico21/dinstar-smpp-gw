@@ -33,8 +33,10 @@ use core::error::Error;
 use std::{
     fs,
     fs::OpenOptions,
-    io::{ErrorKind, Write as _},
+    io::{self, ErrorKind, Write as _},
     path::Path,
+    sync::mpsc,
+    thread,
 };
 
 use crate::{
@@ -876,6 +878,57 @@ fn apply_landlock_denies_reads_outside_the_plan() -> Result<(), Box<dyn Error>> 
             read_error.kind(),
             ErrorKind::PermissionDenied,
             "reading outside the plan must be denied: {read_error}"
+        );
+    }
+    Ok(())
+}
+
+/// A read-only rule on a folder also covers a file that replaced another one
+/// after the start; a rule on the file alone does not.
+#[test]
+fn a_folder_rule_covers_a_replaced_file() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("folder");
+    let single = temp.path().join("single");
+    for place in [&folder, &single] {
+        fs::create_dir_all(place)?;
+        fs::write(place.join("config.toml"), "old")?;
+        fs::write(place.join("new.toml"), "new")?;
+    }
+    let plan = LandlockPlan {
+        read_only: vec![folder.clone(), single.join("config.toml")],
+        read_write: Vec::new(),
+        no_filesystem: false,
+    };
+    // The files are replaced from outside: the sandbox counts only for the
+    // thread that calls `apply_landlock` and for its children.
+    let (start, wait) = mpsc::channel::<()>();
+    let (report, done) = mpsc::channel::<io::Result<()>>();
+    let outside = [folder.clone(), single.clone()];
+    let replacer = thread::spawn(move || {
+        if wait.recv().is_ok() {
+            let result = outside.iter().try_for_each(|place| {
+                fs::rename(place.join("new.toml"), place.join("config.toml"))
+            });
+            let _sent = report.send(result);
+        }
+    });
+    let outcome = apply_landlock(&plan, LandlockMode::BestEffort)?;
+    start.send(())?;
+    done.recv()??;
+    assert!(replacer.join().is_ok(), "the other thread ends");
+    assert_eq!(
+        fs::read_to_string(folder.join("config.toml"))?,
+        "new",
+        "the new file in the folder"
+    );
+    if outcome.enforced {
+        assert_eq!(
+            fs::read_to_string(single.join("config.toml"))
+                .err()
+                .map(|error| error.kind()),
+            Some(ErrorKind::PermissionDenied),
+            "the new file without a rule for its folder"
         );
     }
     Ok(())

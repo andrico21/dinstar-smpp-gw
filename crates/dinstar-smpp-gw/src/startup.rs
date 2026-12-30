@@ -22,7 +22,7 @@ use std::{
     fs::{self, DirBuilder},
     io::{self, Write as _},
     os::unix::fs::DirBuilderExt as _,
-    path::{Path, PathBuf},
+    path::{Path, PathBuf, absolute},
     process::ExitCode,
 };
 
@@ -421,6 +421,9 @@ fn build_landlock_plan(
     identity_file: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
+    if harden_subcommand == HardenSubcommand::Run {
+        read_only.extend(config_folder(config_path));
+    }
     read_only.extend(config_files(loaded.valid()));
     read_only.extend(RESOLVER_FILES.iter().map(PathBuf::from));
     if let Some(probe) = probe_config {
@@ -436,6 +439,16 @@ fn build_landlock_plan(
         input.map(PathBuf::from),
         identity_file.map(PathBuf::from),
     )
+}
+
+/// The folder of the config file, or `None` when it has none.
+///
+/// A reload then also reads a file that replaced the one of the start. `None` for `/`: that rule would open the
+/// whole disk, and a missing folder has no rule to place. The config file has a rule of its own in any case.
+fn config_folder(config_path: &Path) -> Option<PathBuf> {
+    let file = absolute(config_path).ok()?;
+    let folder = fs::canonicalize(file.parent()?).ok()?;
+    folder.parent().is_some().then_some(folder)
 }
 
 /// Every file the config names that the process must read (§R10.2): the
@@ -489,9 +502,156 @@ fn enforce_landlock(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use core::error::Error;
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+    };
 
-    use super::read_hostname;
+    use dsgw_harden::Subcommand as HardenSubcommand;
+    use tempfile::TempDir;
+
+    use super::{build_landlock_plan, config_folder, read_hostname};
+    use crate::config_load::{LoadedConfig, load_config};
+
+    /// The folder of the config file of the plan tests: the temp dir itself,
+    /// so the folder rule of the test is a folder that exists and is not `/`.
+    ///
+    /// # Errors
+    ///
+    /// When the temp dir cannot be created or canonicalized.
+    fn config_folder_dir() -> Result<PathBuf, Box<dyn Error>> {
+        let temp = TempDir::new()?;
+        Ok(fs::canonicalize(temp.path())?)
+    }
+
+    /// The loaded config of the plan tests: the example config with the
+    /// secret files of `folder` substituted and `data_dir` set to `folder`.
+    ///
+    /// # Errors
+    ///
+    /// When the example config cannot be read, a secret file cannot be
+    /// written or the config cannot be loaded.
+    fn loaded_config(folder: &Path) -> Result<LoadedConfig, Box<dyn Error>> {
+        let example = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/config.example.toml"
+        );
+        let text = fs::read_to_string(example)?;
+        let secrets = folder.join("secrets");
+        fs::create_dir_all(&secrets)?;
+        for (name, content) in [
+            ("smpp_password", "pw\n"),
+            ("bot_token", "token\n"),
+            ("storage_keys", "keys\n"),
+        ] {
+            let path = secrets.join(name);
+            fs::write(&path, content)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600_u32))?;
+            }
+        }
+        let document = text
+            .replace(
+                "/run/secrets/dsgw_smpp_password",
+                &secrets.join("smpp_password").display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_telegram_bot_token",
+                &secrets.join("bot_token").display().to_string(),
+            )
+            .replace(
+                "/run/secrets/dsgw_storage_keys",
+                &secrets.join("storage_keys").display().to_string(),
+            )
+            .replace("/var/lib/dinstar-smpp-gw", &folder.display().to_string());
+        let config_path = folder.join("config.toml");
+        fs::write(&config_path, &document)?;
+        Ok(load_config(&config_path, None)?)
+    }
+
+    /// Pins the folder that a reload may read: the one of the config file,
+    /// also for a relative path, and never `/` or a folder that is missing.
+    ///
+    /// # Panics
+    ///
+    /// When another folder is returned.
+    #[test]
+    fn the_config_folder_is_never_the_root() {
+        assert_eq!(
+            config_folder(Path::new("/etc/hostname")).as_deref(),
+            Some(Path::new("/etc")),
+            "the folder of the file"
+        );
+        assert_eq!(config_folder(Path::new("/config.toml")), None, "the root");
+        assert_eq!(
+            config_folder(Path::new("/etc/../config.toml")),
+            None,
+            "the root by a detour"
+        );
+        assert_eq!(
+            config_folder(Path::new("/missing/config.toml")),
+            None,
+            "a missing folder"
+        );
+        assert_eq!(
+            config_folder(Path::new("Cargo.toml")),
+            fs::canonicalize(".").ok(),
+            "a relative path"
+        );
+    }
+
+    /// Pins that `build_landlock_plan` gives `run` a read-only rule on the
+    /// folder of the config file and gives every other subcommand none.
+    ///
+    /// The folder rule is what lets a reload read a file that replaced the
+    /// one of the start; the other subcommands never reload.
+    ///
+    /// # Errors
+    ///
+    /// When the temp dir cannot be created, a secret file cannot be written,
+    /// the config cannot be loaded, or a plan holds another set of
+    /// read-only paths.
+    #[test]
+    fn the_plan_gives_run_the_config_folder_and_others_none() -> Result<(), Box<dyn Error>> {
+        let folder = config_folder_dir()?;
+        let config_path = folder.join("config.toml");
+        let loaded = loaded_config(&folder)?;
+        let run = build_landlock_plan(
+            HardenSubcommand::Run,
+            &config_path,
+            &loaded,
+            None,
+            None,
+            None,
+            None,
+        );
+        if !run.read_only.contains(&folder) {
+            return Err(Box::new(io::Error::other(format!(
+                "run reads the folder of the config file, got {:?}",
+                run.read_only
+            ))));
+        }
+        for subcommand in [
+            HardenSubcommand::Probe,
+            HardenSubcommand::Export,
+            HardenSubcommand::Import,
+            HardenSubcommand::CheckConfig,
+            HardenSubcommand::Healthcheck,
+        ] {
+            let plan =
+                build_landlock_plan(subcommand, &config_path, &loaded, None, None, None, None);
+            if plan.read_only.contains(&folder) {
+                return Err(Box::new(io::Error::other(format!(
+                    "{subcommand:?} keeps its rules and reads no folder, got {:?}",
+                    plan.read_only
+                ))));
+            }
+        }
+        Ok(())
+    }
 
     /// Pins that [`read_hostname`] returns the trimmed content of
     /// `/etc/hostname` and nothing else: `None` when the file is missing or
