@@ -41,16 +41,8 @@
     reason = "per-table locals reuse short names inside one transaction"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "prose mentions of table names stay unbackticked"
-)]
-#![expect(
     clippy::significant_drop_tightening,
     reason = "table guards are dropped at the end of the transaction block"
-)]
-#![expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "closures keep the poison-recovery shape uniform"
 )]
 #![expect(
     clippy::too_many_lines,

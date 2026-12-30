@@ -36,9 +36,9 @@ pub enum OutboundState {
     Pending,
     /// At least one segment written; responses pending.
     Submitting,
-    /// Every segment got ESME_ROK.
+    /// Every segment got `ESME_ROK`.
     Submitted,
-    /// An intermediate receipt (Accepted/EnRoute/ReportUnknown).
+    /// An intermediate receipt (`Accepted`/`EnRoute`/`ReportUnknown`).
     Accepted,
     /// An intermediate receipt.
     EnRoute,

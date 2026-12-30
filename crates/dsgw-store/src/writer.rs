@@ -88,7 +88,10 @@ impl StoreWriter {
 
     /// Executes one command in a write transaction.
     fn execute(&self, command: Command) -> Result<CommandResult, StoreError> {
-        let db = self.db.lock().unwrap_or_else(|err| err.into_inner());
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let txn = db.begin_write()?;
         let result = self.execute_in_txn(&txn, command)?;
         txn.commit()?;
@@ -272,7 +275,7 @@ impl StoreWriter {
     }
 
     /// Inserts one outbound row plus its blind index and its conversation
-    /// (§R6.4): the pair (chat, tg_message) dedups; the conversation
+    /// (§R6.4): the pair (chat, `tg_message`) dedups; the conversation
     /// `(line, remote)` is created with owner `record.user`, and a foreign
     /// owner refuses the whole command.
     fn ingest_new_outbound(
@@ -505,7 +508,7 @@ impl StoreWriter {
         msgid_blind(&self.keyring, message_id)
     }
 
-    /// Records a receipt into pending_dlr (§R4.12, §R8.6): the key is the
+    /// Records a receipt into `pending_dlr` (§R4.12, §R8.6): the key is the
     /// blind index of the lowercased correlation id, so every message id
     /// gets its own row. A stored final receipt (Delivered, Failed) is
     /// never replaced; an intermediate one is.
@@ -837,8 +840,8 @@ impl StoreWriter {
         Ok(CommandResult::PendingReceipts(rows))
     }
 
-    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row submitted
-    /// before `before` as NoReport (§R7.1).
+    /// Marks every `Submitted`/`Accepted`/`EnRoute`/`ReportUnknown` row submitted
+    /// before `before` as `NoReport` (§R7.1).
     fn expire_no_report(
         &self,
         txn: &WriteTransaction,
@@ -1102,7 +1105,7 @@ impl StoreWriter {
                         let first_report = self
                             .reported_parts
                             .lock()
-                            .unwrap_or_else(|error| error.into_inner())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(key.value().to_vec());
                         if first_report {
                             tracing::error!(%err, "store: reassembly skipped an unreadable part");
@@ -1720,7 +1723,7 @@ impl StoreWriter {
         let rules = self
             .history_rules
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let matched = rules.iter().any(|rule| rule.matches(line, remote));
         drop(rules);
         if !matched {

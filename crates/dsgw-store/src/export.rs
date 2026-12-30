@@ -162,7 +162,7 @@ pub(crate) fn restore_rows(
     keyring: &Arc<KeyRing>,
     input: &mut dyn BufRead,
 ) -> Result<RestoreReport, StoreError> {
-    let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let txn = guard.begin_write()?;
     ensure_empty(&txn)?;
     let mut report = RestoreReport::default();
@@ -600,7 +600,7 @@ pub(crate) fn dump_rows(
     keyring: &Arc<KeyRing>,
     out: &mut dyn Write,
 ) -> Result<DumpReport, StoreError> {
-    let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let txn = guard.begin_read()?;
     let mut report = DumpReport::default();
     dump_meta(&txn, keyring, out, &mut report)?;

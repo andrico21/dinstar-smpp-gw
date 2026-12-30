@@ -125,8 +125,8 @@ pub enum Command {
     /// List every pending receipt row, sorted by `received_at` (§R4.12),
     /// read-only.
     ListPendingReceipts,
-    /// Marks every Submitted/Accepted/EnRoute/ReportUnknown row submitted
-    /// before `before` as NoReport (§R7.1).
+    /// Marks every `Submitted`/`Accepted`/`EnRoute`/`ReportUnknown` row submitted
+    /// before `before` as `NoReport` (§R7.1).
     ExpireNoReport {
         /// The wait cutoff.
         before: jiff::Timestamp,
@@ -566,7 +566,7 @@ pub enum DeliverOutcome {
     ReassemblyPending,
     /// A reassembly completed.
     ReassemblyComplete(Uuid),
-    /// A receipt was stored in pending_dlr.
+    /// A receipt was stored in `pending_dlr`.
     ReceiptStored,
     /// An SME ack (no store).
     Acknowledged,
@@ -817,7 +817,10 @@ impl Store {
 
     /// Initializes the tables and checks the schema (§R8.6).
     fn init_tables(&self) -> Result<(), StoreError> {
-        let db = self.db.lock().unwrap_or_else(|err| err.into_inner());
+        let db = self
+            .db
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let txn = db.begin_write()?;
         {
             let mut meta = txn.open_table(META_TABLE)?;
@@ -950,7 +953,7 @@ impl StoreHandle {
         let mut guard = self
             .history_rules
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = rules;
     }
 
@@ -972,7 +975,7 @@ impl StoreHandle {
         let keyring = Arc::clone(&self.keyring);
         let reported = Arc::clone(&self.reported_unreadable);
         tokio::task::spawn_blocking(move || {
-            let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+            let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let txn = guard.begin_read()?;
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let ids: Vec<Uuid> = open
@@ -992,7 +995,7 @@ impl StoreHandle {
                 {
                     Ok(record) => record,
                     Err(err) => {
-                        let mut reported = reported.lock().unwrap_or_else(|err| err.into_inner());
+                        let mut reported = reported.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if reported.insert(id) {
                             tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
                         }
@@ -1024,7 +1027,7 @@ impl StoreHandle {
     pub async fn inbound_backlog(&self) -> Result<u64, StoreError> {
         let db = Arc::clone(&self.db);
         tokio::task::spawn_blocking(move || {
-            let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+            let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let txn = guard.begin_read()?;
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let count = open.len()?;
@@ -1077,7 +1080,7 @@ where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
     tokio::task::spawn_blocking(move || {
-        let guard = db.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let txn = guard.begin_read()?;
         let table = txn.open_table(table)?;
         let mut rows = Vec::new();
