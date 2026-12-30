@@ -1,0 +1,53 @@
+name: lint-policy
+
+# ci.yml skips changes that touch only Markdown. RUST_GUIDELINES.md is the
+# exception: it pins the guideline commit that the lint tables are checked
+# against. A paths filter works for a whole workflow only, hence this file.
+on:
+  pull_request:
+    paths: ["RUST_GUIDELINES.md"]
+  push:
+    branches: [main]
+    paths: ["RUST_GUIDELINES.md"]
+
+concurrency:
+  group: lint-policy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The guidelines live in a private repository. RUST_GUIDELINES_TOKEN is a
+      # fine-grained token of the owner that can only read that repository.
+      - name: Read the pinned guideline commit
+        id: guidelines
+        run: |
+          sha="$(grep -m1 -oE '[0-9a-f]{40}' RUST_GUIDELINES.md)"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: andrico21/rust-guidelines
+          ref: ${{ steps.guidelines.outputs.sha }}
+          path: guidelines
+          token: ${{ secrets.RUST_GUIDELINES_TOKEN }}
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt,rust-docs
+          rustup default stable
+          rustc --version
+      - name: Check the lint policy
+        env:
+          RUST_GUIDELINES_DIR: ${{ github.workspace }}/guidelines
+        run: python3 scripts/check-lint-policy.py

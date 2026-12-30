@@ -5,8 +5,18 @@
 # re-runs are fast. Cargo tools install with `cargo install --locked`;
 # actionlint and gitleaks are downloaded from GitHub releases into
 # ~/.local/bin with a sha256 check against the release checksums file.
+#
+#   scripts/install-tools.sh                  all tools
+#   scripts/install-tools.sh --release-only   actionlint and gitleaks only
 
 set -euo pipefail
+
+RELEASE_ONLY=0
+case "${1:-}" in
+    "") ;;
+    --release-only) RELEASE_ONLY=1 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+esac
 
 LOCAL_BIN="${HOME}/.local/bin"
 mkdir -p "${LOCAL_BIN}"
@@ -61,6 +71,7 @@ installed_crate_version() {
 }
 
 for entry in "${CARGO_TOOLS[@]}"; do
+    if [ "${RELEASE_ONLY}" = 1 ]; then break; fi
     read -r kind bin crate version <<<"${entry}"
     current="$(installed_crate_version "${crate}" "${version}")"
     if [ -z "${current}" ] && [ "${kind}" = "sub" ]; then

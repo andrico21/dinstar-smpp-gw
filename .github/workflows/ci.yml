@@ -1,0 +1,86 @@
+name: ci
+
+on:
+  pull_request:
+    paths-ignore: ["docs/research/**", "**/*.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["docs/research/**", "**/*.md"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # gitleaks reads the whole history.
+          fetch-depth: 0
+      # The guidelines live in a private repository. RUST_GUIDELINES_TOKEN is a
+      # fine-grained token of the owner that can only read that repository.
+      - name: Read the pinned guideline commit
+        id: guidelines
+        run: |
+          sha="$(grep -m1 -oE '[0-9a-f]{40}' RUST_GUIDELINES.md)"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: andrico21/rust-guidelines
+          ref: ${{ steps.guidelines.outputs.sha }}
+          path: guidelines
+          token: ${{ secrets.RUST_GUIDELINES_TOKEN }}
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt,rust-docs
+          rustup default stable
+          rustc --version
+      - name: Install the dated nightly
+        run: |
+          source scripts/toolchains.env
+          rustup toolchain install "${FMT_NIGHTLY}" --profile minimal -c rustfmt
+          rustup toolchain install "${FUZZ_NIGHTLY}" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0,cargo-vet@0.10.5,cargo-nextest@0.9.154,cargo-machete@0.10.1,typos@1.53.0,taplo@0.10.0,zizmor@1.33.1
+      - name: Install actionlint, gitleaks and cargo-fuzz
+        run: |
+          scripts/install-tools.sh --release-only
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          command -v cargo-fuzz || cargo install --locked cargo-fuzz@0.13.2
+      - name: The project gate
+        env:
+          RUST_GUIDELINES_DIR: ${{ github.workspace }}/guidelines
+        run: scripts/ci-local.sh --ci
+
+  workflows:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: .github/workflows
+          advanced-security: false
+          version: "1.33.1"
+      - name: actionlint
+        run: |
+          scripts/install-tools.sh --release-only
+          "${HOME}/.local/bin/actionlint"
