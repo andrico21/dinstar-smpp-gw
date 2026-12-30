@@ -2070,7 +2070,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | build(container): static distroless image with pinned digests
   Recommended task executor category: unspecified-low.
 
-- [ ] 38. Seccomp allowlist profile and container smoke test (T3)
+- [x] 38. Seccomp allowlist profile and container smoke test (T3)
   What to do / Must NOT do:
   - Add the bin `dsgw-fakes` to `dsgw-testkit`. It runs FakeSmsc (TCP), FakeBotApi (HTTP) and a syslog listener (TCP and TLS with a self-signed CA written to a temp dir) on host loopback, executes the scenario `smoke`, and exits 0 only if every assertion holds. The scenario steps:
     - inbound SMS -> sendMessage seen;
