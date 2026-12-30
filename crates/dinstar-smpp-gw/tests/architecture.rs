@@ -19,7 +19,7 @@ mod tests {
     type BoxError = Box<dyn Error>;
 
     /// Every first-party crate of the workspace.
-    const ALL_CRATES: [&str; 11] = [
+    const ALL_CRATES: [&str; 12] = [
         "dinstar-smpp-gw",
         "dsgw-core",
         "dsgw-harden",
@@ -31,12 +31,13 @@ mod tests {
         "dsgw-telegram",
         "dsgw-testkit",
         "dsgw-tls",
+        "xtask",
     ];
 
     /// The plan table (plan §R1): a crate and the first-party crates it may
     /// depend on through a `path` edge in `[dependencies]` or
     /// `[build-dependencies]`.
-    const PLAN: [(&str, &[&str]); 11] = [
+    const PLAN: [(&str, &[&str]); 12] = [
         ("dsgw-smpp-codec", &[]),
         ("dsgw-sms", &[]),
         ("dsgw-tls", &[]),
@@ -62,6 +63,7 @@ mod tests {
             ],
         ),
         ("dsgw-testkit", &["dsgw-smpp-codec"]),
+        ("xtask", &[]),
         (
             "dinstar-smpp-gw",
             &[

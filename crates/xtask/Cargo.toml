@@ -1,0 +1,21 @@
+[package]
+name = "xtask"
+description = "Checks of this repository for developers and CI, started with cargo xtask"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+keywords.workspace = true
+categories.workspace = true
+authors.workspace = true
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
