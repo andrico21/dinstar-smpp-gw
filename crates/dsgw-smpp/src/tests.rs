@@ -19,35 +19,20 @@
 )]
 #![expect(
     clippy::indexing_slicing,
-    clippy::clone_on_ref_ptr,
     reason = "test code indexes fixed tables by position"
 )]
 #![expect(
-    clippy::single_match_else,
-    clippy::significant_drop_tightening,
-    reason = "test helpers keep the async shape for uniformity"
-)]
-#![expect(
-    clippy::unwrap_used,
     clippy::rest_pattern_accessible_field,
-    reason = "test code iterates over collected vectors"
+    reason = "test code builds structs with rest patterns"
 )]
 #![expect(
-    clippy::single_call_fn,
     clippy::too_long_first_doc_paragraph,
-    reason = "test helpers keep the named shape"
+    reason = "test helpers document their scenario in full"
 )]
 #![expect(
-    clippy::question_mark_used,
-    clippy::pattern_type_mismatch,
     clippy::shadow_reuse,
     clippy::shadow_unrelated,
-    reason = "test code spells abs explicitly"
-)]
-#![expect(
-    clippy::unnecessary_lazy_evaluations,
-    clippy::unused_trait_names,
-    reason = "test code uses strings as bytes"
+    reason = "test code rebinds names for clarity"
 )]
 
 use core::{
@@ -71,7 +56,7 @@ use dsgw_smpp_codec::{
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex},
     sync::{Mutex, OwnedMutexGuard, mpsc},
     time::{Instant, timeout},
 };
@@ -509,11 +494,12 @@ impl SharedDuplexStreamRef {
             self.lock_fut = Some(fut);
             return Poll::Pending;
         }
-        match self.client.clone().try_lock_owned() {
-            Ok(guard) => Poll::Ready(guard),
-            Err(_) => {
+        if let Ok(guard) = Arc::clone(&self.client).try_lock_owned() {
+            Poll::Ready(guard)
+        } else {
+            {
                 let mut fut: Pin<Box<dyn Future<Output = OwnedMutexGuard<DuplexStream>> + Send>> =
-                    Box::pin(self.client.clone().lock_owned());
+                    Box::pin(Arc::clone(&self.client).lock_owned());
                 let polled = fut.as_mut().poll(cx);
                 if let Poll::Ready(guard) = polled {
                     Poll::Ready(guard)
@@ -810,9 +796,7 @@ fn spawn_session_bound(
 ///
 /// Propagates the `watch` receive errors.
 async fn bind_and_wait(handle: &SessionHandle) -> Result<(), Box<dyn Error>> {
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     Ok(())
 }
@@ -863,9 +847,12 @@ async fn write_frame(
     stream: &Arc<Mutex<DuplexStream>>,
     frame: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let mut client = stream.lock().await;
-    client.write_all(frame).await?;
-    client.flush().await?;
+    {
+        let mut client = stream.lock().await;
+        client.write_all(frame).await?;
+        client.flush().await?;
+        drop(client);
+    }
     Ok(())
 }
 
@@ -880,37 +867,42 @@ async fn write_frame(
 )]
 async fn read_one_frame(stream: &Arc<Mutex<DuplexStream>>) -> Result<Bytes, Box<dyn Error>> {
     let mut buffer = BytesMut::new();
-    let mut client = stream.lock().await;
-    // The read is bounded: the writer task's frames land within the test's
-    // real-time budget, and a frame that never arrives must fail the test
-    // instead of hanging it (the test harness has no wall-clock guard).
-    let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
-    if read == 0 {
-        return Err("the stream closed before the frame arrived".into());
-    }
-    while buffer.len() < 16 {
+    let frame = {
+        let mut client = stream.lock().await;
+        // The read is bounded: the writer task's frames land within the test's
+        // real-time budget, and a frame that never arrives must fail the test
+        // instead of hanging it (the test harness has no wall-clock guard).
         let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
         if read == 0 {
-            break;
+            return Err("the stream closed before the frame arrived".into());
         }
-    }
-    let declared = u32::from_be_bytes(
-        buffer
-            .get(..4)
-            .ok_or("the frame carries its header")?
-            .try_into()?,
-    );
-    let declared_usize: usize = usize::try_from(declared)?;
-    while buffer.len() < declared_usize {
-        let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
-        if read == 0 {
-            break;
+        while buffer.len() < 16 {
+            let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+            if read == 0 {
+                break;
+            }
         }
-    }
-    let frame = buffer
-        .get(..declared_usize)
-        .ok_or("the frame carries its declared length")?;
-    Ok(Bytes::copy_from_slice(frame))
+        let declared = u32::from_be_bytes(
+            buffer
+                .get(..4)
+                .ok_or("the frame carries its header")?
+                .try_into()?,
+        );
+        let declared_usize: usize = usize::try_from(declared)?;
+        while buffer.len() < declared_usize {
+            let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+            if read == 0 {
+                break;
+            }
+        }
+        let frame = buffer
+            .get(..declared_usize)
+            .ok_or("the frame carries its declared length")?
+            .to_vec();
+        drop(client);
+        frame
+    };
+    Ok(Bytes::from(frame))
 }
 
 /// A hand-driven SMSC server: the test plays the gateway itself over the
@@ -1059,9 +1051,7 @@ async fn wait_bound_event_assert(
     version: u8,
     tlvs_allowed: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let event = timeout(TEST_TIMEOUT, async {
         loop {
             let Some(event) = events.recv().await else {
@@ -1260,9 +1250,7 @@ async fn device_bind_without_the_version_tlv_means_no_tlvs() -> Result<(), Box<d
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let event = timeout(TEST_TIMEOUT, async {
         loop {
             let Some(event) = events.recv().await else {
@@ -1465,9 +1453,7 @@ async fn bind_timeout_reconnects() -> Result<(), Box<dyn Error>> {
     config.timers.bind_timeout = Duration::from_secs(2);
     config.timers.reconnect_min = Duration::from_millis(500);
     let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The first server half stays alive and never serves the bind: the
     // session's `bind_timeout` (2 s) drops the connection.
     let mut server1 = HandServer { stream: server1 };
@@ -1553,9 +1539,7 @@ async fn failed_connects_are_retried_with_growing_backoff() -> Result<(), Box<dy
         CancellationToken::new(),
     );
     let spawned = Instant::now();
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server = HandServer { stream: server };
     let _bind = server.accept_bind().await?;
     let mut disconnected = 0_usize;
@@ -1612,9 +1596,7 @@ async fn connect_timeout_is_retried() -> Result<(), Box<dyn Error>> {
         CancellationToken::new(),
     );
     let spawned = Instant::now();
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server = HandServer { stream: server };
     let _bind = server.accept_bind().await?;
     let (bound_at, _bound) = wait_bound_at(&mut events).await?;
@@ -1659,9 +1641,7 @@ async fn reconnect_after_drop_survives_a_refused_connect() -> Result<(), Box<dyn
         Arc::new(MaxJitter),
         CancellationToken::new(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server1 = HandServer { stream: server1 };
     let _first_bind = server1.accept_bind().await?;
     let (first_at, _first) = wait_bound_at(&mut events).await?;
@@ -1729,9 +1709,7 @@ async fn close_before_bind_resp_falls_back() -> Result<(), Box<dyn Error>> {
     let connector: Arc<dyn Connector> = counting;
     let cancel = CancellationToken::new();
     let handle = Session::spawn_with_jitter(fast_config(), &connector, Arc::new(MaxJitter), cancel);
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The first server reads the bind and is dropped: the connection
     // closes before the bind response.
     let mut server1 = HandServer { stream: server1 };
@@ -1800,9 +1778,7 @@ async fn cancel_during_bind_stops() -> Result<(), Box<dyn Error>> {
         Arc::new(MaxJitter),
         cancel.clone(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The server reads the bind and does not answer: the session waits for
     // the bind response.
     let mut server = HandServer { stream: server };
@@ -1818,7 +1794,7 @@ async fn cancel_during_bind_stops() -> Result<(), Box<dyn Error>> {
     cancel.cancel();
     let event = timeout(TEST_TIMEOUT, events.recv())
         .await?
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        .ok_or(crate::error::SessionError::Stopped)?;
     let SessionEvent::Disconnected { reason } = event else {
         panic!("the event is Disconnected: {event:?}");
     };
@@ -1850,12 +1826,7 @@ async fn cancel_during_bind_stops() -> Result<(), Box<dyn Error>> {
 async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> {
     let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
     let _bind = server.accept_bind().await?;
-    wait_bound_event(
-        &mut handle
-            .events()
-            .ok_or_else(|| crate::error::SessionError::Stopped)?,
-    )
-    .await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
     let first_handle = handle.clone();
     let second_handle = handle.clone();
     let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
@@ -1899,12 +1870,9 @@ async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> 
             )),
         )
         .await?;
-    let first_result = timeout(TEST_TIMEOUT, first).await?.unwrap();
-    let second_result = timeout(TEST_TIMEOUT, second).await?.unwrap();
-    let mut ids = [
-        first_result.unwrap().message_id,
-        second_result.unwrap().message_id,
-    ];
+    let first_result = timeout(TEST_TIMEOUT, first).await??;
+    let second_result = timeout(TEST_TIMEOUT, second).await??;
+    let mut ids = [first_result?.message_id, second_result?.message_id];
     ids.sort();
     assert_eq!(
         ids,
@@ -1924,12 +1892,7 @@ async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
     config.window = 2_u32;
     let (handle, mut server, _cancel) = spawn_hand_session(config);
     let _bind = server.accept_bind().await?;
-    wait_bound_event(
-        &mut handle
-            .events()
-            .ok_or_else(|| crate::error::SessionError::Stopped)?,
-    )
-    .await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
     let first_handle = handle.clone();
     let second_handle = handle.clone();
     let third_handle = handle.clone();
@@ -1990,13 +1953,13 @@ async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
             )),
         )
         .await?;
-    let first_result = timeout(TEST_TIMEOUT, first).await?.unwrap();
-    let second_result = timeout(TEST_TIMEOUT, second).await?.unwrap();
-    let third_result = timeout(TEST_TIMEOUT, third).await?.unwrap();
+    let first_result = timeout(TEST_TIMEOUT, first).await??;
+    let second_result = timeout(TEST_TIMEOUT, second).await??;
+    let third_result = timeout(TEST_TIMEOUT, third).await??;
     let mut ids = [
-        first_result.unwrap().message_id,
-        second_result.unwrap().message_id,
-        third_result.unwrap().message_id,
+        first_result?.message_id,
+        second_result?.message_id,
+        third_result?.message_id,
     ];
     ids.sort();
     assert_eq!(
@@ -2014,12 +1977,7 @@ async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
 async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
     let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
     let _bind = server.accept_bind().await?;
-    wait_bound_event(
-        &mut handle
-            .events()
-            .ok_or_else(|| crate::error::SessionError::Stopped)?,
-    )
-    .await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
     let first_handle = handle.clone();
     let _first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
     // The server reads the first submit BEFORE the test goes on: a spawned
@@ -2075,9 +2033,9 @@ async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
             )),
         )
         .await?;
-    let third_result = timeout(TEST_TIMEOUT, third).await?.unwrap();
+    let third_result = timeout(TEST_TIMEOUT, third).await??;
     assert_eq!(
-        third_result.unwrap().message_id,
+        third_result?.message_id,
         b"msg-3".to_vec(),
         "the third submit succeeds with message_id msg-3"
     );
@@ -2344,9 +2302,7 @@ async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
     );
     // The events receiver is taken ONCE: `events()` gives `None` the second
     // time, so `bind_and_wait` is not called.
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
     assert!(
@@ -2356,7 +2312,7 @@ async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
     let first_at = Instant::now();
     let event = timeout(TEST_TIMEOUT, events.recv())
         .await?
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+        .ok_or(crate::error::SessionError::Stopped)?;
     let SessionEvent::Deliver { ack, .. } = event else {
         panic!("the event is a Deliver: {event:?}");
     };
@@ -2410,15 +2366,13 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The session emits `Bound` before the injected `deliver_sm` arrives:
     // skip the `Bound` events until the `Deliver` event.
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Deliver { .. }) {
             break event;
         }
@@ -2469,15 +2423,13 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The session emits `Bound` before the injected `deliver_sm` arrives:
     // skip the `Bound` events until the `Deliver` event.
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Deliver { .. }) {
             break event;
         }
@@ -2579,9 +2531,7 @@ async fn cancel_during_the_nack_write_stops_without_reconnecting() -> Result<(),
         Arc::new(MaxJitter),
         cancel.clone(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server = HandServer { stream: server };
     // The session binds; the test drains the bind so the session proceeds
     // to the bind response wait.
@@ -2690,15 +2640,13 @@ async fn malformed_deliver_is_an_event_and_keeps_the_connection() -> Result<(), 
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     let mut delivered = Vec::new();
     while delivered.len() < 2 {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         let SessionEvent::Deliver { command, ack } = event else {
             panic!("only deliveries may follow the bind: {event:?}");
         };
@@ -3037,9 +2985,7 @@ async fn scenario_12_invalid_command_length() -> Result<(), Box<dyn Error>> {
     );
     // The session binds through the script, then the MC writes a frame
     // whose `command_length` lies (0x00100011, S5 section 5.2.11).
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     write_frame(&stream, &lying_frame()).await?;
     // The script ends with the lying frame: the fake records it and
@@ -3082,7 +3028,7 @@ async fn scenario_12_invalid_command_length() -> Result<(), Box<dyn Error>> {
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(
             event,
             SessionEvent::Disconnected {
@@ -3111,7 +3057,7 @@ async fn probe_watch_visibility() -> Result<(), Box<dyn Error>> {
         tlvs_allowed: false,
         version: 0x50,
     })
-    .unwrap();
+    .map_err(|error| format!("the watch send fails: {error}"))?;
     let current = *rx.borrow();
     assert!(matches!(current, SessionState::Bound { .. }));
     Ok(())
@@ -3230,14 +3176,12 @@ async fn bound_event_counts_connections() -> Result<(), Box<dyn Error>> {
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut connections = Vec::new();
     while connections.len() < 2 {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if let SessionEvent::Bound { connection, .. } = event {
             connections.push(connection);
         }
@@ -3284,9 +3228,7 @@ async fn one_connection_carries_everything() -> Result<(), Box<dyn Error>> {
         Arc::new(MaxJitter),
         cancel.clone(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The session emits `Bound` before the injected `deliver_sm` arrives:
     // skip the `Bound` events until the `Deliver` event.
     let event = timeout(TEST_TIMEOUT, async {
@@ -3412,15 +3354,13 @@ async fn submit_during_backoff_is_refused_at_once() -> Result<(), Box<dyn Error>
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The first `Disconnected` event: the session is now in the reconnect
     // backoff.
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Disconnected { .. }) {
             break event;
         }
@@ -3475,9 +3415,7 @@ async fn answer_of_an_old_connection_is_dropped() -> Result<(), Box<dyn Error>> 
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // Wait until the second `Bound` event has arrived (the first
     // connection bound, injected the deliver, dropped; the session
     // reconnected and bound again).
@@ -3485,7 +3423,7 @@ async fn answer_of_an_old_connection_is_dropped() -> Result<(), Box<dyn Error>> 
     while bound < 2 {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Bound { .. }) {
             bound = bound.saturating_add(1);
         }
@@ -3575,9 +3513,7 @@ async fn missing_enquire_link_resp_reconnects() -> Result<(), Box<dyn Error>> {
     config.timers.enquire_link_interval = Duration::from_secs(30);
     config.timers.response_timeout = Duration::from_secs(60);
     let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The first server accepts the bind and reads the enquire_link: the
     // connection is alive and the peer is silent.
     let mut server1 = HandServer { stream: server1 };
@@ -3675,9 +3611,7 @@ async fn traffic_delays_enquire_link() -> Result<(), Box<dyn Error>> {
     config.timers.enquire_link_interval = Duration::from_secs(30);
     config.timers.response_timeout = Duration::from_secs(60);
     let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server = HandServer { stream: server };
     let bind = server.accept_bind().await?;
     let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
@@ -3776,9 +3710,7 @@ async fn answered_enquire_link_keeps_the_connection() -> Result<(), Box<dyn Erro
     config.timers.enquire_link_interval = Duration::from_secs(30);
     config.timers.response_timeout = Duration::from_secs(60);
     let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let mut server = HandServer { stream: server };
     let bind = server.accept_bind().await?;
     let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
