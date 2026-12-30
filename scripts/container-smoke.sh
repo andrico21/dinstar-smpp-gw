@@ -15,8 +15,6 @@ cd "${ROOT}"
 
 ID="dsgw-smoke-$$"
 SECCOMP="${SMOKE_SECCOMP:-${ROOT}/deploy/seccomp.json}"
-# The example config the script rewrites; a test may point it elsewhere.
-EXAMPLE="${SMOKE_EXAMPLE:-${ROOT}/deploy/config.example.toml}"
 IMAGE="${SMOKE_IMAGE:-}"
 WORK="$(mktemp -d)"
 FAKES_PID=""
@@ -75,7 +73,7 @@ container() {
     shift
     podman run --network host --read-only --cap-drop=all \
         --security-opt no-new-privileges --security-opt "seccomp=${SECCOMP}" \
-        --volume "${VOLUME}:/var/lib/dinstar-smpp-gw:Z,U" \
+        --volume "${VOLUME}:/var/lib/dinstar-smpp-gw:Z" \
         --volume "${CTL}/config.toml:/etc/dinstar-smpp-gw/config.toml:ro,Z" \
         --secret "${ID}-smpp_password,target=/run/secrets/dsgw_smpp_password,uid=65532,gid=65532,mode=0400" \
         --secret "${ID}-telegram_bot_token,target=/run/secrets/dsgw_telegram_bot_token,uid=65532,gid=65532,mode=0400" \
@@ -95,33 +93,20 @@ check_export() {
 
 # write_config <tcp|tls>: the example config, pointed at the fakes.
 write_config() {
-    # host and port are rewritten only inside [gateway]: every other
-    # section may carry a host or a port of its own.
-    awk -v smpp_port="$(port smpp)" '
-        /^\[/ { gateway = ($0 == "[gateway]"); print; next }
-        gateway && /^host = / { print "host = \"127.0.0.1\""; next }
-        gateway && /^port = / { print "port = " smpp_port; next }
-        { print }
-    ' "${EXAMPLE}" |
-        sed -e "s|^api_base_url = .*|api_base_url = \"http://127.0.0.1:$(port bot_api)\"|" \
+    sed -e 's|^host = .*|host = "127.0.0.1"|' \
+        -e "s|^port = 2775|port = $(port smpp)|" \
+        -e "s|^api_base_url = .*|api_base_url = \"http://127.0.0.1:$(port bot_api)\"|" \
         -e 's|^landlock = .*|landlock = "required"|' \
         -e 's|^poll_timeout = .*|poll_timeout = "5s"|' \
         -e "s|age1pq\.\.\.|${RECIPIENT}|" \
         -e '/^\[logging\.syslog\]/,/^\[logging\.syslog\.tls\]/{s|^enabled = .*|enabled = true|;s|^transport = .*|transport = "'"$1"'"|;s|^address = .*|address = "localhost:'"$(port syslog)"'"|}' \
         -e 's|^server_name = .*|server_name = "localhost"|' \
         -e 's|^roots = .*|roots = "file"|' \
-        -e 's|^#\?[[:space:]]*ca_file = .*|ca_file = "/etc/dinstar-smpp-gw/syslog.crt"|' \
-        -e "s|^#\?[[:space:]]*listen = .*|listen = \"127.0.0.1:${HEALTH_PORT}\"|" \
-        >"${CTL}/config.toml"
+        -e 's|^# ca_file = .*|ca_file = "/etc/dinstar-smpp-gw/syslog.crt"|' \
+        -e "s|^listen = .*|listen = \"127.0.0.1:${HEALTH_PORT}\"|" \
+        deploy/config.example.toml >"${CTL}/config.toml"
     if [ "$1" = "tcp" ]; then
-        # The tls section goes up to the next section header, wherever that
-        # is: a range to [health] would run to EOF when [health] precedes it.
-        awk '
-            /^\[logging\.syslog\.tls\]/ { skip = 1; next }
-            skip && /^\[/ { skip = 0 }
-            !skip
-        ' "${CTL}/config.toml" >"${CTL}/config.toml.new"
-        mv "${CTL}/config.toml.new" "${CTL}/config.toml"
+        sed -i '/^\[logging\.syslog\.tls\]/,/^\[health\]/{/^\[health\]/!d}' "${CTL}/config.toml"
     fi
     chmod 0644 "${CTL}/config.toml"
 }
@@ -186,12 +171,6 @@ scenario() {
     fi
     echo "smoke: $1 passed"
 }
-
-# SMOKE_LIB=1: define the functions only, for scripts/container-smoke-test.sh.
-if [ "${SMOKE_LIB:-0}" = 1 ]; then
-    # shellcheck disable=SC2317  # the sourced case returns here
-    return 0 2>/dev/null || exit 0
-fi
 
 if [ -z "${IMAGE}" ]; then
     IMAGE="localhost/${ID}:test"
