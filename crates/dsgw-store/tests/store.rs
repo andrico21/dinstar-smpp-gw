@@ -1708,63 +1708,71 @@ fn keyring_log_hash_is_stable_and_key_dependent() {
     );
 }
 
-/// Pins that the reader paths release the database lock as soon as the
-/// transaction begins: a second writer opens a write transaction while the
-/// first reader still holds its snapshot.
+/// Pins that reads and writes do not disturb each other: every read during
+/// eight writes succeeds and sees whole rows only.
 #[tokio::test]
-async fn reader_releases_the_lock_while_the_transaction_runs() -> Result<(), Box<dyn Error>> {
+async fn reads_and_writes_run_side_by_side() -> Result<(), Box<dyn Error>> {
     let (_data, store) = open_store(&TempDir::new()?)?;
     let handle = store.handle();
     let base = Timestamp::from_second(1_700_000_000_i64)?;
-    let id = store_row(&handle, base, b"LOCKTEST").await?;
-    let db = Arc::clone(handle.db());
+    let first = store_row(&handle, base, b"row 0").await?;
+    let mut reads = Vec::new();
+    for number in 1_usize..=8_usize {
+        let reader = handle.clone();
+        reads.push((
+            number,
+            tokio::spawn(async move { reader.inbound_rows().await }),
+        ));
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            store_row(&handle, base, format!("row {number}").as_bytes()),
+        )
+        .await
+        .map_err(|_error| "the writer never got the lock while the reader ran")?;
+        let _id = written?;
+    }
+    for (number, read) in reads {
+        // The reader was spawned before write `number`: every row committed
+        // before the spawn is in its snapshot, so it holds at least `number`
+        // rows and at most the nine rows of the store.
+        let rows = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .map_err(|_error| "the reader never finished")?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?
+            .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        assert!(
+            (number..=9_usize).contains(&rows.len()),
+            "the rows of one moment: {}",
+            rows.len()
+        );
+        assert!(
+            rows.iter().any(|row| row.id == first),
+            "the first row is always there"
+        );
+    }
+    assert_eq!(handle.inbound_rows().await?.len(), 9_usize, "every row");
 
-    // The reader: `inbound_rows` locks `db`, begins the read transaction and
-    // must drop the lock before it iterates the table.
-    let rows = tokio::spawn(async move { handle.inbound_rows().await });
-
-    // The writer: it needs the same lock to begin its write transaction. If
-    // the reader still held the lock across its snapshot, this would block
-    // until the reader finished.
-    let written = tokio::spawn(async move {
+    // A damaged row: the bytes of another row are not a sealed envelope, so
+    // a read that sees it must fail instead of returning a half row.
+    {
+        let db = Arc::clone(handle.db());
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-            let db = db.lock().unwrap_or_else(PoisonError::into_inner);
-            let txn = db.begin_write()?;
-            drop(db);
+            let txn = db
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .begin_write()?;
             {
-                let mut table = txn.open_table(INBOUND_TABLE)?;
-                drop(table.insert(id, b"writer".as_slice())?);
+                let mut inbound = txn.open_table(INBOUND_TABLE)?;
+                drop(inbound.insert(first, b"writer".as_slice())?);
             }
             txn.commit()?;
             Ok(())
         })
-        .await
-    });
-
-    let written = tokio::time::timeout(Duration::from_secs(10), written)
-        .await
-        .map_err(|_error| "the writer never got the lock while the reader ran")?
-        .map_err(|error| -> Box<dyn Error> { error.into() })?
-        .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        .await??;
+    }
     assert!(
-        written.is_ok(),
-        "the writer must commit while the reader runs: {written:?}"
-    );
-
-    let rows = tokio::time::timeout(Duration::from_secs(10), rows)
-        .await
-        .map_err(|_error| "the reader never finished")?
-        .map_err(|error| -> Box<dyn Error> { error.into() })?
-        .map_err(|error| -> Box<dyn Error> { error.into() })?;
-    assert_eq!(
-        rows.len(),
-        1_usize,
-        "the reader must see exactly the one stored row: {rows:?}"
-    );
-    assert_eq!(
-        rows.first().map(|row| row.id),
-        Some(id),
-        "the reader must return the stored row"
+        handle.inbound_rows().await.is_err(),
+        "a damaged row must fail the read, never return a half row"
     );
     Ok(())
 }
