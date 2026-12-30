@@ -88,12 +88,23 @@ fn observe_config(
 
 /// Logs the startup warnings, the Landlock outcome and a filter that hides the
 /// audit events (§R11.6).
+///
+/// Rules that the kernel does not enforce are a
+/// warning; Landlock that is switched off is the owner's choice.
 fn log_start(facts: &StartFacts, warnings: &[StartupWarning], filter: &str) {
     for warning in warnings {
         warn!(warning = %warning, "startup warning");
     }
     if let Some(landlock) = facts.landlock() {
-        info!(abi = landlock.abi, enforced = landlock.enforced, "landlock");
+        if landlock.enforced {
+            info!(abi = landlock.abi, enforced = true, "landlock");
+        } else {
+            warn!(
+                abi = landlock.abi,
+                enforced = false,
+                "the kernel does not enforce all file rules (landlock)"
+            );
+        }
     } else {
         info!(mode = "off", "landlock");
     }
@@ -224,16 +235,59 @@ mod tests {
     )]
     #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 
+    use alloc::sync::Arc;
     use core::error::Error;
-    use std::{fs, io, path::PathBuf};
+    use std::{
+        fs::{self, File},
+        io,
+        path::PathBuf,
+    };
 
     use dsgw_core::{LogFormat, PiiMode, ValidConfig};
     use dsgw_observe::{LogFormat as ObserveLogFormat, PiiMode as ObservePiiMode};
     use dsgw_store::StoreError;
     use tempfile::TempDir;
+    use tracing::{Dispatch, dispatcher::with_default};
 
-    use super::{StartError, observe_config};
-    use crate::{config_load::load_valid, run::RunError};
+    use super::{StartError, StartFacts, log_start, observe_config};
+    use crate::{config_load::load_valid, env::HardenLandlock, run::RunError};
+
+    /// The log lines of [`log_start`] for a Landlock outcome.
+    fn start_log(landlock: Option<HardenLandlock>) -> io::Result<String> {
+        let dir = TempDir::new()?;
+        let path = dir.path().join("log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(File::create(&path)?))
+            .finish();
+        with_default(&Dispatch::new(subscriber), || {
+            log_start(&StartFacts::new(landlock, None), &[], "info");
+        });
+        fs::read_to_string(&path)
+    }
+
+    /// Pins that file rules the kernel does not enforce are a warning, and
+    /// that enforced or switched-off ones are not.
+    #[test]
+    fn incomplete_landlock_is_a_warning() -> io::Result<()> {
+        let outcome = |enforced| {
+            Some(HardenLandlock {
+                abi: 1_u32,
+                enforced,
+            })
+        };
+        let incomplete = start_log(outcome(false))?;
+        assert!(
+            incomplete.contains("WARN") && incomplete.contains("does not enforce all file rules"),
+            "a warning: {incomplete}"
+        );
+        for landlock in [outcome(true), None] {
+            let quiet = start_log(landlock)?;
+            assert!(quiet.contains("INFO"), "one line: {quiet}");
+            assert!(!quiet.contains("WARN"), "no warning: {quiet}");
+        }
+        Ok(())
+    }
 
     /// Writes one secret file with mode 0o600 inside `dir`, returns its path.
     fn secret_path(dir: &TempDir, name: &str) -> Result<PathBuf, Box<dyn Error>> {
