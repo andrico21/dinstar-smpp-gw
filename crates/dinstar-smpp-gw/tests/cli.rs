@@ -18,14 +18,9 @@
     clippy::tests_outside_test_module,
     reason = "the integration test file is the test module"
 )]
-#![expect(
-    unsafe_code,
-    reason = "std::env::set_var/remove_var are unsafe in edition 2024"
-)]
 
 use core::{error::Error, iter, time::Duration};
 use std::{
-    env,
     ffi::{OsStr, OsString},
     fs,
     io::{self, Read as _, Write as _},
@@ -636,30 +631,76 @@ fn env_overlay_window() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
     let config = example_config(&dir);
     let out_report = dir.path().join("report.txt");
-    // SAFETY: edition 2024 marks set_var/remove_var unsafe; the test process
-    // is single-threaded per nextest, so no concurrent env access.
-    unsafe {
-        env::set_var("DSGW__GATEWAY__WINDOW", "2");
-    }
-    let (code, out, _err) = run_cli_capture(
-        BARE_HOST,
-        &[
+    let mut env = TestEnv::new(BARE_HOST);
+    let _none = env
+        .variables
+        .insert("DSGW__GATEWAY__WINDOW".to_owned(), "2".to_owned());
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
             "check-config",
             "--config",
             &config.display().to_string(),
             "--out",
             &out_report.display().to_string(),
-        ],
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &env,
     );
-    // SAFETY: same single-threaded rationale as the set_var above.
-    unsafe {
-        env::remove_var("DSGW__GATEWAY__WINDOW");
-    }
+    let out = env.stdout_bytes();
     assert_eq!(code, ExitCode::SUCCESS, "overlay check-config must succeed");
     let stdout = String::from_utf8_lossy(&out);
     assert!(
         stdout.contains("gateway.window = 2"),
         "stdout must show window = 2: {stdout}"
+    );
+    Ok(())
+}
+
+/// An empty `TestEnv::variables` map means the process environment: the
+/// `None` branch of [`Env::variables`], the one [`RealEnv`] uses.
+#[test]
+fn env_overlay_reads_the_process_environment_when_no_variables_are_set()
+-> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let out_report = dir.path().join("report.txt");
+    let env = TestEnv::new(BARE_HOST);
+    assert!(
+        env.variables.is_empty(),
+        "the fixture must start with no variables"
+    );
+    // The process environment reaches the overlay through the `None` branch,
+    // the same way `RealEnv` does in production.
+    assert_eq!(
+        env.variables(),
+        None,
+        "an empty variable map must mean the process environment"
+    );
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &out_report.display().to_string(),
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &env,
+    );
+    let out = env.stdout_bytes();
+    assert_eq!(
+        code,
+        ExitCode::SUCCESS,
+        "process-environment check-config must succeed"
+    );
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(
+        stdout.contains("gateway.window = 1"),
+        "stdout must show the TOML window = 1: {stdout}"
     );
     Ok(())
 }

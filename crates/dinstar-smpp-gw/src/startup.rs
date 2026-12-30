@@ -215,7 +215,7 @@ fn run_subcommand(
     harden_subcommand: HardenSubcommand,
 ) -> ExitCode {
     // Step 3: read the config file and the secret files, validate.
-    let loaded = match load_config(config_path) {
+    let loaded = match load_config(config_path, env.variables()) {
         Ok(loaded) => loaded,
         Err(LoadError::Violations {
             violations,
@@ -366,7 +366,7 @@ fn run_check_config_subcommand(
     env: &dyn Env,
 ) -> ExitCode {
     // Step 3: read the config file and the secret files, validate.
-    let loaded = match load_config(config_path) {
+    let loaded = match load_config(config_path, env.variables()) {
         Ok(loaded) => loaded,
         Err(LoadError::Violations {
             violations,

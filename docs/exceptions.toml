@@ -771,15 +771,3 @@ owner_ruling_date = "2026-12-30"
 ruling = "test code: approved 2026-12-30, only in the places below"
 [entry.places]
 "crates/dsgw-smpp-codec/tests/golden.rs" = 1
-
-# OR-60: unsafe_code in test code, 1x.
-[[entry]]
-id = "OR-60"
-kind = "expect"
-location = "crates/**"
-lint_or_item = "unsafe_code"
-reason = "edition 2024 makes setting environment variables unsafe; nextest runs every test in its own process"
-owner_ruling_date = "2026-12-30"
-ruling = "test code: approved 2026-12-30, only in the places below"
-[entry.places]
-"crates/dinstar-smpp-gw/tests/cli.rs" = 1

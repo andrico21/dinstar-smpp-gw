@@ -366,7 +366,7 @@ mod tests {
         let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
         let _open = Store::open(&data_dir, Arc::clone(&keyring))?;
         let config = config_in(&dir, &data_dir)?;
-        let loaded = load_config(&config)?;
+        let loaded = load_config(&config, None)?;
         // The backup is opened by `run_import` itself: a damaged file would
         // exit 1 when it were read before `ensure_unused`.
         let damaged = dir.path().join("damaged.age");
@@ -402,7 +402,7 @@ mod tests {
         let keep = data_dir.join("keep");
         fs::write(&keep, b"keep")?;
         let config = config_in(&dir, &data_dir)?;
-        let loaded = load_config(&config)?;
+        let loaded = load_config(&config, None)?;
         let (out, identity_path) = export_for(&dir)?;
         let env = TestEnv::new("");
         let code = run_import(&loaded, &out, &identity_path, &env);
@@ -425,7 +425,7 @@ mod tests {
         let dir = TempDir::new()?;
         let data_dir = dir.path().join("data");
         let config = config_in(&dir, &data_dir)?;
-        let loaded = load_config(&config)?;
+        let loaded = load_config(&config, None)?;
         let (out, identity_path) = export_for(&dir)?;
         let env = TestEnv::new("");
         let code = run_import(&loaded, &out, &identity_path, &env);

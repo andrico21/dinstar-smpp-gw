@@ -16,6 +16,7 @@
 //! secret files are read so the world-readable check sees the final mode.
 
 use std::{
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -42,8 +43,11 @@ pub(crate) const EXIT_SECRET: u8 = 3_u8;
 ///
 /// [`LoadError`] when the config file cannot be read, the env overlay
 /// cannot be applied, a secret file cannot be read, or validation fails.
-pub(crate) fn load_config(path: &Path) -> Result<LoadedConfig, LoadError> {
-    let valid = load_valid(path)?;
+pub(crate) fn load_config(
+    path: &Path,
+    variables: Option<HashMap<String, String>>,
+) -> Result<LoadedConfig, LoadError> {
+    let valid = load_valid_with(path, variables)?;
 
     let secrets = Secrets::load(
         &valid.gateway.password_file,
@@ -129,6 +133,19 @@ fn safe_problem(error: &ConfigError) -> String {
 /// [`LoadError`] when the config file cannot be read, the env overlay
 /// cannot be applied, or validation fails.
 pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
+    load_valid_with(path, None)
+}
+
+/// [`load_valid`] with the `variables` of the overlay instead of those of the
+/// process, when there are any.
+///
+/// # Errors
+///
+/// The errors of [`load_valid`].
+fn load_valid_with(
+    path: &Path,
+    variables: Option<HashMap<String, String>>,
+) -> Result<ValidConfig, LoadError> {
     let raw = fs::read_to_string(path).map_err(|source| LoadError::ConfigRead {
         path: path.to_path_buf(),
         source,
@@ -144,7 +161,9 @@ pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
     })?;
 
     let toml_file = File::from_str(&raw, FileFormat::Toml);
-    let env_overlay = Environment::with_prefix("DSGW").separator("__");
+    let env_overlay = Environment::with_prefix("DSGW")
+        .separator("__")
+        .source(variables);
 
     let config_crate = ConfigCrate::builder()
         .add_source(toml_file)
@@ -527,7 +546,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
         fs::write(&path, &document)?;
-        let mut valid = load_config(&path)?.valid().clone();
+        let mut valid = load_config(&path, None)?.valid().clone();
         assert!(
             collect_warnings(&valid).is_empty(),
             "a pq recipient and private secret files warn nothing"
@@ -607,7 +626,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
         fs::write(&path, &document)?;
-        let loaded = load_config(&path)?;
+        let loaded = load_config(&path, None)?;
         let mut non_pq_valid = loaded.valid().clone();
         non_pq_valid.crypto.export_recipients = vec!["age1...".to_owned()];
         let warnings = collect_warnings(&non_pq_valid);

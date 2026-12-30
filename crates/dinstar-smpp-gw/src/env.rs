@@ -8,6 +8,7 @@
 //! floor first").
 
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -236,6 +237,13 @@ pub trait Env: Send + Sync {
     /// The hardening delegate.
     fn harden(&self) -> &dyn Harden;
 
+    /// The variables that the `DSGW__` overlay reads. `None`, the default,
+    /// means the environment of the process.
+    #[inline]
+    fn variables(&self) -> Option<HashMap<String, String>> {
+        None
+    }
+
     /// Flushes buffered output to the real stdout/stderr.
     ///
     /// The default is a no-op; [`RealEnv`] overrides it to write its buffers
@@ -429,6 +437,8 @@ pub struct TestEnv {
     pub err: Mutex<Vec<u8>>,
     /// The recording hardening fake.
     pub harden: FakeHarden,
+    /// The variables that the `DSGW__` overlay reads.
+    pub variables: HashMap<String, String>,
 }
 
 impl TestEnv {
@@ -441,6 +451,7 @@ impl TestEnv {
             out: Mutex::new(Vec::new()),
             err: Mutex::new(Vec::new()),
             harden: FakeHarden::new(),
+            variables: HashMap::new(),
         }
     }
 
@@ -484,6 +495,15 @@ impl Env for TestEnv {
     #[inline]
     fn harden(&self) -> &dyn Harden {
         &self.harden
+    }
+
+    #[inline]
+    fn variables(&self) -> Option<HashMap<String, String>> {
+        if self.variables.is_empty() {
+            None
+        } else {
+            Some(self.variables.clone())
+        }
     }
 }
 
