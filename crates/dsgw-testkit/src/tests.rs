@@ -6,10 +6,6 @@
 )]
 #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
-    clippy::unnecessary_wraps,
-    reason = "the test harness returns Result for `?`"
-)]
-#![expect(
     clippy::missing_panics_doc,
     reason = "test code is not rendered API documentation"
 )]
@@ -1168,13 +1164,12 @@ fn fixtures_alert_notification_decodes() -> Result<(), Box<dyn Error>> {
 
 /// The fixture header length equals the codec header length.
 #[test]
-fn fixtures_header_len() -> Result<(), Box<dyn Error>> {
+fn fixtures_header_len() {
     assert_eq!(
         fixture_header_len(),
         HEADER_LEN,
         "the fixture header length is the codec header length"
     );
-    Ok(())
 }
 
 /// The bind and submit request builders encode to decodable frames.

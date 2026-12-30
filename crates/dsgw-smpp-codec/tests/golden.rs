@@ -22,20 +22,12 @@
     reason = "a golden test fails by panicking with the fixture name"
 )]
 #![expect(
-    clippy::arithmetic_side_effects,
-    reason = "the fixture hex decoder walks two chars at a time"
-)]
-#![expect(
     clippy::ref_patterns,
     reason = "the golden tests borrow Pdu fields with ref patterns"
 )]
 #![expect(
     clippy::missing_panics_doc,
     reason = "test code is not rendered API documentation"
-)]
-#![expect(
-    clippy::string_add,
-    reason = "the fixture path is built by concatenation"
 )]
 
 use core::error::Error;
@@ -52,7 +44,10 @@ const MAX_PDU_LEN: u32 = 66_560;
 
 /// Reads one fixture file: skips `#` comment lines, decodes the hex body.
 fn fixture(name: &str) -> BytesMut {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_owned() + name + ".hex";
+    let path = format!(
+        "{dir}/{name}.hex",
+        dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")
+    );
     let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {name}: {error}"));
     let mut hex = String::new();
     for line in text.lines() {
@@ -63,10 +58,10 @@ fn fixture(name: &str) -> BytesMut {
     let mut out = BytesMut::new();
     let mut index = 0_usize;
     while index < hex.len() {
-        let byte = u8::from_str_radix(hex.get(index..index + 2).unwrap_or("00"), 16)
+        let byte = u8::from_str_radix(hex.get(index..index.saturating_add(2)).unwrap_or("00"), 16)
             .unwrap_or_else(|error| panic!("fixture {name}: {error}"));
         out.put_u8(byte);
-        index += 2;
+        index = index.saturating_add(2_usize);
     }
     out
 }

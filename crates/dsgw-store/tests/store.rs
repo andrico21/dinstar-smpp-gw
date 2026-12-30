@@ -11,18 +11,6 @@
 )]
 #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
-    clippy::arithmetic_side_effects,
-    reason = "the fixture hex decoder walks two chars at a time"
-)]
-#![expect(
-    clippy::string_add,
-    reason = "the fixture path is built by concatenation"
-)]
-#![expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "closures keep the assertion shape uniform"
-)]
-#![expect(
     clippy::panic,
     reason = "a test fails by panicking with the fixture name"
 )]
@@ -46,22 +34,10 @@
     clippy::tests_outside_test_module,
     reason = "the integration test file is the test module"
 )]
-#![expect(
-    clippy::field_reassign_with_default,
-    reason = "the sweep policy starts from the default and overrides one class"
-)]
-#![expect(
-    clippy::let_and_return,
-    reason = "the helper reads clearer with the spawn_blocking result bound"
-)]
-#![expect(
-    clippy::significant_drop_tightening,
-    reason = "table guards are dropped at the end of the read block"
-)]
 
 use alloc::sync::Arc;
 use core::{error::Error, future::poll_fn, pin::Pin, task::Poll, time::Duration};
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::PoisonError};
 
 extern crate alloc;
 
@@ -159,13 +135,13 @@ fn fixture_delivery(received_at: Timestamp) -> Result<DeliverRequest, Box<dyn Er
 
 /// Reads one fixture file: skips `#` comment lines, decodes the hex body.
 fn fixture_frame(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../dsgw-smpp-codec/tests/fixtures/"
-    )
-    .to_owned()
-        + name
-        + ".hex";
+    let path = format!(
+        "{dir}/{name}.hex",
+        dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dsgw-smpp-codec/tests/fixtures"
+        )
+    );
     let text = fs::read_to_string(&path)?;
     let mut hex = String::new();
     for line in text.lines() {
@@ -176,9 +152,9 @@ fn fixture_frame(name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut out = Vec::new();
     let mut index = 0_usize;
     while index < hex.len() {
-        let byte = u8::from_str_radix(hex.get(index..index + 2).unwrap_or("00"), 16)?;
+        let byte = u8::from_str_radix(hex.get(index..index.saturating_add(2)).unwrap_or("00"), 16)?;
         out.push(byte);
-        index += 2_usize;
+        index = index.saturating_add(2_usize);
     }
     Ok(out)
 }
@@ -247,26 +223,22 @@ async fn read_receipt(
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
     let key = key.to_vec();
-    let record = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+    tokio::task::spawn_blocking(move || -> Result<Option<ReceiptRecord>, StoreError> {
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let table = txn.open_table(PENDING_DLR_TABLE)?;
         let Some(guard) = table.get(key.as_slice())? else {
+            drop(db);
             return Ok(None);
         };
         let plaintext: Vec<u8> =
             open_envelope_for_test(&keyring, "pending_dlr", &key, guard.value())?;
-        let decoded: Result<Option<ReceiptRecord>, StoreError> =
-            Ok(Some(postcard::from_bytes(&plaintext)?));
-        decoded
+        drop(db);
+        Ok(Some(postcard::from_bytes(&plaintext)?))
     })
     .await
-    .map_err(|error| StoreError::Writer(error.to_string()))?;
-    match record {
-        Ok(Some(record)) => Ok(Some(record)),
-        Ok(None) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    .map_err(|error| StoreError::Writer(error.to_string()))?
+    .map_err(|error| -> Box<dyn Error> { error.into() })
 }
 
 /// (h) Pending receipts are keyed by the lowercased message id: "A-1" and
@@ -730,7 +702,7 @@ async fn counter_row_names_its_scope() -> Result<(), Box<dyn Error>> {
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
     let counter = tokio::task::spawn_blocking(move || {
-        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = guard.begin_read()?;
         let counters = txn.open_table(RATE_COUNTERS_TABLE)?;
         let mut key = scope.name.as_bytes().to_vec();
@@ -744,6 +716,7 @@ async fn counter_row_names_its_scope() -> Result<(), Box<dyn Error>> {
             })?;
         let plaintext =
             open_envelope_for_test(&keyring, "rate_counters", blind.as_slice(), value.value())?;
+        drop(guard);
         Ok::<_, StoreError>(postcard::from_bytes::<RateCounter>(&plaintext)?)
     })
     .await
@@ -1068,12 +1041,14 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
         CommandResult::RecordHistoryIfOptedIn
     ));
     let now = old + jiff::SignedDuration::from_secs(30_i64.saturating_mul(86_400_i64));
-    let mut policy = SweepPolicy::default();
-    policy.history = vec![HistoryPolicy {
-        line: String::new(),
-        numbers: Vec::new(),
-        keep_days: 1_u32,
-    }];
+    let policy = SweepPolicy {
+        history: vec![HistoryPolicy {
+            line: String::new(),
+            numbers: Vec::new(),
+            keep_days: 1_u32,
+        }],
+        ..Default::default()
+    };
     let result = handle.send(StoreCommand::Sweep { now, policy }).await?;
     let CommandResult::Sweep(report) = result else {
         panic!("expected a sweep report, got {result:?}");
@@ -1150,7 +1125,7 @@ async fn write_meta(
 ) -> Result<(), Box<dyn Error>> {
     let db = Arc::clone(handle.db());
     tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
-        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = guard.begin_write()?;
         {
             let mut meta = txn.open_table(META_TABLE)?;
@@ -1541,7 +1516,7 @@ async fn read_inbound_row(handle: &StoreHandle, id: Uuid) -> Result<InboundRecor
     let row = tokio::task::spawn_blocking(move || {
         let txn = db
             .lock()
-            .unwrap_or_else(|err| err.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_read()
             .unwrap_or_else(|err| panic!("read txn: {err}"));
         let table = txn
@@ -1802,7 +1777,7 @@ async fn due_inbound_skips_unreadable_rows() -> Result<(), Box<dyn Error>> {
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .begin_write()?;
             {
                 let mut inbound = txn.open_table(INBOUND_TABLE)?;
@@ -2005,7 +1980,7 @@ async fn unreadable_part_does_not_block_the_others() -> Result<(), Box<dyn Error
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .begin_write()?;
             {
                 let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
@@ -2488,20 +2463,21 @@ async fn read_outbound(
 ) -> Result<Option<OutboundRecord>, StoreError> {
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
-    let record = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+    tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let table = txn.open_table(OUTBOUND_TABLE)?;
         let Some(guard) = table.get(id)? else {
+            drop(db);
             return Ok(None);
         };
         let plaintext: Vec<u8> =
             open_envelope_for_test(&keyring, "outbound", id.as_bytes(), guard.value())?;
+        drop(db);
         Ok(Some(postcard::from_bytes(&plaintext)?))
     })
     .await
-    .map_err(|error| StoreError::Writer(error.to_string()))?;
-    record
+    .map_err(|error| StoreError::Writer(error.to_string()))?
 }
 
 /// Reads every sealed `history` row through the handle's database.
@@ -2509,7 +2485,7 @@ async fn read_history(handle: &StoreHandle) -> Result<Vec<HistoryRecord>, Box<dy
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
     let records = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let table = txn.open_table(HISTORY_TABLE)?;
         let mut records = Vec::new();
@@ -2519,6 +2495,7 @@ async fn read_history(handle: &StoreHandle) -> Result<Vec<HistoryRecord>, Box<dy
                 open_envelope_for_test(&keyring, "history", key.value().as_bytes(), value.value())?;
             records.push(postcard::from_bytes::<HistoryRecord>(&plaintext)?);
         }
+        drop(db);
         Ok::<_, StoreError>(records)
     })
     .await
@@ -2531,7 +2508,7 @@ async fn read_tg_outbox(handle: &StoreHandle) -> Result<Vec<TgOutboxRecord>, Box
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
     let records = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let table = txn.open_table(TG_OUTBOX_TABLE)?;
         let mut records = Vec::new();
@@ -2545,6 +2522,7 @@ async fn read_tg_outbox(handle: &StoreHandle) -> Result<Vec<TgOutboxRecord>, Box
             )?;
             records.push(postcard::from_bytes::<TgOutboxRecord>(&plaintext)?);
         }
+        drop(db);
         Ok::<_, StoreError>(records)
     })
     .await
@@ -2648,8 +2626,8 @@ async fn transition_saves_state_and_reply_together() -> Result<(), Box<dyn Error
 async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError> {
     let db = Arc::clone(handle.db());
     let name = name.to_owned();
-    let count = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+    tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let count = match name.as_str() {
             "outbound" => txn.open_table(OUTBOUND_TABLE)?.len()?,
@@ -2661,11 +2639,11 @@ async fn count_rows(handle: &StoreHandle, name: &str) -> Result<u64, StoreError>
             "tg_outbox" => txn.open_table(TG_OUTBOX_TABLE)?.len()?,
             other => panic!("unknown table {other}"),
         };
+        drop(db);
         Ok(count)
     })
     .await
-    .map_err(|error| StoreError::Writer(error.to_string()))?;
-    count
+    .map_err(|error| StoreError::Writer(error.to_string()))?
 }
 
 /// Pins that a receipt of one segment is not the message.
@@ -3558,7 +3536,7 @@ async fn read_map_row(
     let db = Arc::clone(handle.db());
     let keyring = Arc::clone(handle.keyring());
     let entry = tokio::task::spawn_blocking(move || {
-        let guard = db.lock().unwrap_or_else(|error| error.into_inner());
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = guard.begin_read()?;
         let map_table = txn.open_table(table)?;
         let blind = keyring.blind(domain, &key);
@@ -3569,6 +3547,7 @@ async fn read_map_row(
             })?;
         let plaintext =
             open_envelope_for_test(&keyring, table_name, blind.as_slice(), value.value())?;
+        drop(guard);
         Ok::<_, StoreError>(postcard::from_bytes::<TgMapEntry>(&plaintext)?)
     })
     .await
@@ -3850,22 +3829,23 @@ async fn outbox_round_trip() -> Result<(), Box<dyn Error>> {
 async fn read_meta_i64(handle: &StoreHandle, key: &str) -> Result<Option<i64>, StoreError> {
     let db = Arc::clone(handle.db());
     let key = key.to_owned();
-    let value = tokio::task::spawn_blocking(move || {
-        let db = db.lock().unwrap_or_else(|error| error.into_inner());
+    tokio::task::spawn_blocking(move || {
+        let db = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_read()?;
         let table = txn.open_table(META_TABLE)?;
         let Some(guard) = table.get(key.as_str())? else {
+            drop(db);
             return Ok(None);
         };
         let bytes: Vec<u8> = guard.value().to_vec();
         let array: [u8; 8] = bytes
             .try_into()
             .map_err(|error: Vec<u8>| std::io::Error::other(format!("meta value: {error:?}")))?;
+        drop(db);
         Ok(Some(i64::from_le_bytes(array)))
     })
     .await
-    .map_err(|error| StoreError::Writer(error.to_string()))?;
-    value
+    .map_err(|error| StoreError::Writer(error.to_string()))?
 }
 
 /// Pins that an `Unknown` row keeps its text until `unknown_body_ttl_secs`
@@ -4544,7 +4524,7 @@ async fn corrupt_outbound_by_tg(handle: &StoreHandle) -> Result<(), Box<dyn Erro
     tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
         let txn = db
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_write()?;
         {
             let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
@@ -4609,7 +4589,7 @@ async fn metadata_is_deleted_after_its_time() -> Result<(), Box<dyn Error>> {
     let gone = tokio::task::spawn_blocking(move || {
         let txn = db
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_read()?;
         let table = txn.open_table(INBOUND_TABLE)?;
         Ok::<_, StoreError>(table.get(id)?.is_none())
@@ -5077,7 +5057,7 @@ async fn history_keys(handle: &StoreHandle) -> Result<Vec<Uuid>, Box<dyn Error>>
     let keys = tokio::task::spawn_blocking(move || -> Result<Vec<Uuid>, redb::Error> {
         let txn = db
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_read()?;
         let table = txn.open_table(HISTORY_TABLE)?;
         let mut keys = Vec::new();
@@ -5098,7 +5078,7 @@ async fn corrupt_history(handle: &StoreHandle, id: Uuid) -> Result<(), Box<dyn E
     tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
         let txn = db
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .begin_write()?;
         {
             let mut history = txn.open_table(HISTORY_TABLE)?;
@@ -5887,7 +5867,7 @@ async fn lookup_tg_message_checks_the_stored_pair() -> Result<(), Box<dyn Error>
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .begin_write()?;
             {
                 let mut table = txn.open_table(TG_MSG_MAP_TABLE)?;
@@ -6028,7 +6008,7 @@ async fn overwrite_tg_topic_row(
         tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let txn = db
                 .lock()
-                .unwrap_or_else(|error| error.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .begin_write()?;
             {
                 let mut table = txn.open_table(TG_TOPIC_MAP_TABLE)?;

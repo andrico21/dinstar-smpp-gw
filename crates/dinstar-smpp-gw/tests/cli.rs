@@ -19,10 +19,6 @@
     reason = "the integration test file is the test module"
 )]
 #![expect(
-    clippy::unnecessary_wraps,
-    reason = "test fns keep the Result shape for uniformity"
-)]
-#![expect(
     unsafe_code,
     reason = "std::env::set_var/remove_var are unsafe in edition 2024"
 )]
@@ -443,7 +439,7 @@ fn password_too_long_exit_2() -> Result<(), Box<dyn Error>> {
 
 /// `version` prints a semver on the first line.
 #[test]
-fn version_prints_semver() -> Result<(), Box<dyn Error>> {
+fn version_prints_semver() {
     let (code, out, _err) = run_cli_capture(BARE_HOST, &["version"]);
     assert_eq!(code, ExitCode::SUCCESS, "version must succeed");
     let stdout = String::from_utf8_lossy(&out);
@@ -457,7 +453,6 @@ fn version_prints_semver() -> Result<(), Box<dyn Error>> {
             "semver part must be digits: {part}"
         );
     }
-    Ok(())
 }
 
 /// `version` prints exactly three lines: the version, the git sha and the
@@ -540,7 +535,7 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
 
 /// The ROOT status fixture exits 4 with the root-refusal message.
 #[test]
-fn root_fixture_exit_4() -> Result<(), Box<dyn Error>> {
+fn root_fixture_exit_4() {
     let (code, _out, err) = run_cli_capture(ROOT, &["version"]);
     assert_eq!(code, ExitCode::from(4_u8), "root fixture must exit 4");
     let stderr = String::from_utf8_lossy(&err);
@@ -548,7 +543,6 @@ fn root_fixture_exit_4() -> Result<(), Box<dyn Error>> {
         stderr.contains("refusing to run: running as root"),
         "stderr must name root: {stderr}"
     );
-    Ok(())
 }
 
 /// The program refuses GID 0 with exit 4 before it drops anything, and runs
