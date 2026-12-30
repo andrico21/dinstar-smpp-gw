@@ -117,7 +117,9 @@ unknown_body_ttl = "7d"
 conversation_ttl = "30d"
 quarantine_ttl = "7d"
 
-[[retention.history]]
-line = "personal"
-numbers = []
-keep_days = 90
+# The texts of delivered SMS are deleted. This keeps them, encrypted, for the
+# named numbers of a line; an empty list means every number.
+# [[retention.history]]
+# line = "personal"
+# numbers = ["+79990000002"]
+# keep_days = 90

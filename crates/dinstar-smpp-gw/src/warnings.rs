@@ -27,7 +27,7 @@ impl Display for StartupWarning {
             Self::WorldReadableSecret { path } => {
                 write!(f, "secret file {path} is world-readable")
             }
-            Self::NoPqRecipient => f.write_str("no age1pq export recipient (warning)"),
+            Self::NoPqRecipient => f.write_str("no age1pq export recipient"),
         }
     }
 }

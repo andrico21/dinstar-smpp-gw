@@ -834,7 +834,8 @@ pub struct RetentionConfig {
     pub conversation_ttl: DurationStr,
     /// The quarantine TTL.
     pub quarantine_ttl: DurationStr,
-    /// The opt-in history policies.
+    /// The opt-in history policies; without an entry no text is kept.
+    #[serde(default)]
     pub history: Vec<RetentionHistoryConfig>,
 }
 
@@ -1334,7 +1335,7 @@ pub enum ConfigViolation {
     #[error("crypto export_recipients is empty")]
     ExportRecipientsEmpty,
     /// No `age1pq` recipient exists (warning only).
-    #[error("no age1pq export recipient (warning)")]
+    #[error("no age1pq export recipient")]
     NoPqRecipient,
     /// The `data_dir` is empty.
     #[error("instance data_dir is empty")]

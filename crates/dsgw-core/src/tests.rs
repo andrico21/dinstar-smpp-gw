@@ -1281,6 +1281,100 @@ fn only_line_multiple() {
     );
 }
 
+/// Pins that the history of texts is opt-in: the example keeps none, and
+/// the key may be missing.
+#[test]
+fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    assert!(
+        parse_config(&example).retention.history.is_empty(),
+        "the example keeps no texts"
+    );
+    let with_rule = format!(
+        "{example}\n[[retention.history]]\nline = \"personal\"\nnumbers = []\nkeep_days = 90\n"
+    );
+    let history = parse_config(&with_rule).retention.history;
+    assert_eq!(history.len(), 1, "an entry turns it on");
+    let entry = &history[0];
+    assert_eq!(
+        entry.line.as_str(),
+        "personal",
+        "the line reaches the policy"
+    );
+    assert_eq!(
+        entry.numbers,
+        Vec::<String>::new(),
+        "an empty list stays empty"
+    );
+    assert_eq!(entry.keep_days, 90, "keep_days reaches the policy");
+    Ok(())
+}
+
+/// Pins that the commented `[[retention.history]]` block of the example
+/// deserializes and validates when an operator uncomments it, and carries
+/// the exact values the comment advertises (a `+` number, a known line, a
+/// `keep_days` inside 1..=3650).
+#[test]
+fn example_history_block_is_valid_when_uncommented() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let commented = "# [[retention.history]]\n# line = \"personal\"\n# numbers = [\"+79990000002\"]\n# keep_days = 90";
+    let uncommented =
+        "[[retention.history]]\nline = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90";
+    let document = example.replace(commented, uncommented);
+    assert_ne!(
+        document, example,
+        "the example must carry the commented history block"
+    );
+
+    let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
+    let password = secret_file(temp.path(), "smpp_password", "pw\n");
+    let bot_token = secret_file(temp.path(), "bot_token", "token\n");
+    let storage_keys = secret_file(
+        temp.path(),
+        "storage_keys",
+        "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n",
+    );
+    let substituted = document
+        .replace(
+            "/run/secrets/dsgw_smpp_password",
+            &password.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_telegram_bot_token",
+            &bot_token.display().to_string(),
+        )
+        .replace(
+            "/run/secrets/dsgw_storage_keys",
+            &storage_keys.display().to_string(),
+        )
+        .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
+
+    let mut config = parse_config(&substituted);
+    config.raw = substituted;
+    let history = &config.retention.history;
+    assert_eq!(history.len(), 1, "the uncommented block turns history on");
+    let entry = &history[0];
+    assert_eq!(
+        entry.line.as_str(),
+        "personal",
+        "the line reaches the policy"
+    );
+    assert_eq!(
+        entry.numbers,
+        vec!["+79990000002".to_owned()],
+        "the named number reaches the policy"
+    );
+    assert_eq!(entry.keep_days, 90, "keep_days reaches the policy");
+    assert!(
+        validate(&config).is_ok(),
+        "the uncommented example must validate: {:?}",
+        validate(&config)
+    );
+    Ok(())
+}
+
 /// A retention history `keep_days` outside 1..=3650.
 #[test]
 fn keep_days_out_of_range() {
