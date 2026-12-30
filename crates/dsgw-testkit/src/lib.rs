@@ -50,6 +50,7 @@ mod fakebotapi;
 mod fakesmsc;
 mod fixtures;
 mod script;
+mod smoke;
 mod smscserver;
 mod syslogserver;
 

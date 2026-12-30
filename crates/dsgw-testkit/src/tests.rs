@@ -17,7 +17,7 @@
 
 use alloc::sync::Arc;
 use core::{error::Error, time::Duration};
-use std::{io, sync::Mutex};
+use std::{fs, io, sync::Mutex};
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
@@ -35,9 +35,10 @@ use tokio::{
 };
 
 use crate::{
-    FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, SmscServer, SubmitAnswer,
-    SyslogServer, alert_notification, concat_udh_bit, decode_fixture, fixture_header_len,
-    mo_concatenated, mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd, sc_interface_version_tlv,
+    FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, SmokeError, SmokeSyslog,
+    SmscServer, SubmitAnswer, SyslogServer, alert_notification, concat_udh_bit, decode_fixture,
+    fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd,
+    run_smoke, sc_interface_version_tlv,
     script::bind_response_command,
     syslogserver::{Seen, lock, note_accept_error},
 };
@@ -1989,5 +1990,25 @@ async fn syslog_server_accept_errors_are_counted_and_recovered() -> Result<(), B
     assert!(arrived, "the frame arrives after the errors");
     assert_eq!(server.accept_errors(), 0, "the loop counts no error itself");
     server.stop().await;
+    Ok(())
+}
+
+/// Pins the start of the smoke scenario: `ports.json` holds the three ports,
+/// and without a daemon the scenario fails at the first bind.
+#[tokio::test]
+async fn smoke_without_a_daemon_fails_at_the_first_bind() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let result = run_smoke(dir.path(), SmokeSyslog::Tcp, Duration::from_millis(50)).await;
+    assert!(
+        matches!(result, Err(SmokeError::Step("the first bind"))),
+        "got {result:?}"
+    );
+    let ports: Value = serde_json::from_str(&fs::read_to_string(dir.path().join("ports.json"))?)?;
+    for name in ["smpp", "bot_api", "syslog"] {
+        assert!(
+            ports.get(name).and_then(Value::as_u64) > Some(0),
+            "the port of {name}: {ports}"
+        );
+    }
     Ok(())
 }

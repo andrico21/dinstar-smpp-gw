@@ -71,6 +71,27 @@ pub enum SyslogServerError {
     Tls(#[from] rustls::Error),
 }
 
+/// Why [`run_smoke`](crate::run_smoke) failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SmokeError {
+    /// This step of the scenario did not happen in time.
+    #[error("smoke: missing: {0}")]
+    Step(&'static str),
+    /// A file of the scenario could not be written.
+    #[error("smoke files: {0}")]
+    Io(#[from] io::Error),
+    /// The fake SMSC did not start.
+    #[error(transparent)]
+    Smsc(#[from] FakeSmscError),
+    /// The fake Bot API did not start.
+    #[error(transparent)]
+    BotApi(#[from] FakeBotApiError),
+    /// The syslog collector did not start.
+    #[error(transparent)]
+    Syslog(#[from] SyslogServerError),
+}
+
 /// A human-readable shape of a received PDU, for error messages.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PduShape {
