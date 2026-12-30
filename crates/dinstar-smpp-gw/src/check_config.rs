@@ -9,9 +9,9 @@
 
 use core::fmt::Write as _;
 use std::{
-    fs::{OpenOptions, Permissions},
+    fs::OpenOptions,
     io::{self, Write as _},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::OpenOptionsExt as _,
     path::Path,
     process::ExitCode,
 };
@@ -129,7 +129,8 @@ fn print_screen(
 }
 
 /// Writes the report readable by its owner only: it names phone numbers and
-/// chat ids.
+/// chat ids. An existing file is never overwritten: a wrong `--out` must not
+/// cost the config.
 ///
 /// # Errors
 ///
@@ -137,11 +138,9 @@ fn print_screen(
 fn write_report(path: &Path, text: &str) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600_u32)
         .open(path)?;
-    file.set_permissions(Permissions::from_mode(0o600_u32))?;
     file.write_all(text.as_bytes())
 }
 

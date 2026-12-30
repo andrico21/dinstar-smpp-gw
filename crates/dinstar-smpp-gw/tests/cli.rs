@@ -176,6 +176,20 @@ struct SealedEnv {
     seal_fails: bool,
 }
 
+impl SealedEnv {
+    /// Runs `cli_main` with `config_text` and this environment, returns the
+    /// exit code and the recorded stderr bytes.
+    fn run(&self, config_text: &str) -> (ExitCode, Vec<u8>) {
+        let code = cli_main(
+            ["dinstar-smpp-gw", "check-config", "--config", config_text]
+                .into_iter()
+                .map(OsString::from),
+            self,
+        );
+        (code, self.inner.stderr_bytes())
+    }
+}
+
 impl Env for SealedEnv {
     fn read_status(&self) -> io::Result<String> {
         self.inner.read_status()
@@ -357,14 +371,8 @@ fn check_config_seal_failure_names_the_config_file() -> Result<(), Box<dyn Error
     };
     // The config is removed before the Landlock step, so the step's own
     // removal of it fails.
-    let code = cli_main(
-        ["dinstar-smpp-gw", "check-config", "--config", &config_text]
-            .into_iter()
-            .map(OsString::from),
-        &env,
-    );
+    let (code, err) = env.run(&config_text);
     assert!(!config.exists(), "the config must be gone after the run");
-    let err = env.inner.stderr_bytes();
     let stderr = String::from_utf8_lossy(&err);
     assert_eq!(
         code,
@@ -1255,8 +1263,7 @@ fn healthcheck_reads_status_line_across_two_writes() -> Result<(), Box<dyn Error
 }
 
 /// An invalid config with `--out`: every violation is in the report, which
-/// only its owner can read even when the file already exists with a wider
-/// mode, and the screen keeps its 24 lines.
+/// only its owner can read, and the screen keeps its 24 lines.
 #[test]
 fn check_config_reports_an_invalid_config() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
@@ -1276,8 +1283,6 @@ fn check_config_reports_an_invalid_config() -> Result<(), Box<dyn Error>> {
     }
     fs::write(&config, text)?;
     let report = dir.path().join("report.txt");
-    fs::write(&report, "an old report\n")?;
-    fs::set_permissions(&report, fs::Permissions::from_mode(0o644_u32))?;
     let (code, out, _err) = run_cli_capture(
         BARE_HOST,
         &[
@@ -1344,6 +1349,30 @@ fn check_config_invalid_config_with_unwritable_report_exits_1() -> Result<(), Bo
     assert!(
         !String::from_utf8_lossy(&out).contains("full report"),
         "no hint to a file that does not exist"
+    );
+    Ok(())
+}
+
+/// `--out` never overwrites a file, not even the config itself.
+#[test]
+fn check_config_never_overwrites_a_file() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let before = fs::read_to_string(&config)?;
+    let path = config.display().to_string();
+    let (code, out, err) = run_cli_capture(
+        BARE_HOST,
+        &["check-config", "--config", &path, "--out", &path],
+    );
+    assert_eq!(code, ExitCode::from(1_u8), "no report exits 1");
+    assert_eq!(fs::read_to_string(&config)?, before, "the config is intact");
+    assert!(
+        String::from_utf8_lossy(&err).contains("is not written: File exists"),
+        "stderr names the reason"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out).contains("full report"),
+        "no hint to a report"
     );
     Ok(())
 }
