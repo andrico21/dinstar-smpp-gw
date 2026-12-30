@@ -748,16 +748,13 @@ fn dump_meta(
     let meta = txn.open_table(META_TABLE)?;
     let schema_version = meta
         .get(META_SCHEMA)?
-        .map(|guard| u16::from_le_bytes(guard.value().try_into().unwrap_or_default()))
-        .unwrap_or_default();
+        .map_or_default(|guard| u16::from_le_bytes(guard.value().try_into().unwrap_or_default()));
     let udh8_ref = meta
         .get(META_UDH8_REF)?
-        .map(|guard| u8::from_le_bytes(guard.value().try_into().unwrap_or_default()))
-        .unwrap_or_default();
+        .map_or_default(|guard| u8::from_le_bytes(guard.value().try_into().unwrap_or_default()));
     let udh16_ref = meta
         .get(META_UDH16_REF)?
-        .map(|guard| u16::from_le_bytes(guard.value().try_into().unwrap_or_default()))
-        .unwrap_or_default();
+        .map_or_default(|guard| u16::from_le_bytes(guard.value().try_into().unwrap_or_default()));
     let key_mark = keyring.blind(DUMP_DOMAIN, b"").to_vec();
     write_row(
         out,

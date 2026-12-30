@@ -29,10 +29,6 @@
     reason = "persisted records are closed sets: a new field changes the postcard layout"
 )]
 #![expect(
-    clippy::unused_self,
-    reason = "writer commands keep &self for a uniform actor surface"
-)]
-#![expect(
     clippy::exhaustive_enums,
     reason = "persisted enums are closed sets: a new variant changes the postcard layout"
 )]
@@ -43,14 +39,6 @@
 #![expect(
     clippy::shadow_unrelated,
     reason = "per-table locals reuse short names inside one transaction"
-)]
-#![expect(
-    clippy::map_unwrap_or,
-    reason = "map-unwrap-or reads clearer than map_or for guard extraction"
-)]
-#![expect(
-    clippy::let_underscore_untyped,
-    reason = "typed discards on non-Result calls are the established style"
 )]
 #![expect(
     clippy::doc_markdown,
@@ -75,10 +63,6 @@
 #![expect(
     clippy::needless_pass_by_value,
     reason = "owned command payloads move into the transaction"
-)]
-#![expect(
-    clippy::needless_borrow,
-    reason = "explicit borrows document the slice conversion"
 )]
 #![expect(
     clippy::map_err_ignore,

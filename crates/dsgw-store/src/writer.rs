@@ -180,7 +180,7 @@ impl StoreWriter {
                 msg_id,
                 conversation,
             } => self.map_tg_message(txn, chat, msg_id, &conversation),
-            Command::TgOffset => self.tg_offset(txn),
+            Command::TgOffset => Self::tg_offset(txn),
             Command::LookupTgMessage { chat, msg_id } => self.lookup_tg_message(txn, chat, msg_id),
             Command::LookupTgTopic { chat, topic_id } => self.lookup_tg_topic(txn, chat, topic_id),
             Command::GetOutbound { id } => self.get_outbound(txn, id),
@@ -197,12 +197,12 @@ impl StoreWriter {
                 topic_id,
                 conversation,
             } => self.map_tg_topic(txn, chat, topic_id, &conversation),
-            Command::AckTgOutbox { id } => self.ack_tg_outbox(txn, id),
+            Command::AckTgOutbox { id } => Self::ack_tg_outbox(txn, id),
             Command::CheckAndIncrement { scopes, limits } => {
                 self.check_and_increment(txn, &scopes, &limits)
             }
-            Command::NextUdh8Ref => self.next_udh8_ref(txn),
-            Command::NextUdh16Ref => self.next_udh16_ref(txn),
+            Command::NextUdh8Ref => Self::next_udh8_ref(txn),
+            Command::NextUdh16Ref => Self::next_udh16_ref(txn),
             Command::RecordHistoryIfOptedIn { record, policy } => {
                 self.record_history_if_opted_in(txn, record, &policy)
             }
@@ -283,7 +283,7 @@ impl StoreWriter {
         let outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
         let blind = self.keyring.blind(
             DOMAIN_OUTBOUND_BY_TG,
-            &tg_key_bytes(request.chat, request.tg_message).as_slice(),
+            tg_key_bytes(request.chat, request.tg_message).as_slice(),
         );
         if outbound_by_tg.get(blind.as_slice())?.is_some() {
             return Ok(IngestOutcome::Duplicate);
@@ -467,7 +467,7 @@ impl StoreWriter {
             )?;
             finish_outbound(&mut record, jiff::Timestamp::now());
         }
-        let _ = segment;
+        let _: u16 = segment;
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
         Ok(CommandResult::SegmentResult)
@@ -1488,14 +1488,14 @@ impl StoreWriter {
     }
 
     /// Acknowledges a Telegram outbox row (§R8.6).
-    fn ack_tg_outbox(&self, txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
+    fn ack_tg_outbox(txn: &WriteTransaction, id: Uuid) -> Result<CommandResult, StoreError> {
         let mut tg_outbox = txn.open_table(TG_OUTBOX_TABLE)?;
         drop(tg_outbox.remove(id)?);
         Ok(CommandResult::AckTgOutbox)
     }
 
     /// Reads the stored Telegram offset, read-only.
-    fn tg_offset(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+    fn tg_offset(txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let meta = txn.open_table(META_TABLE)?;
         let offset = meta.get(META_TG_OFFSET)?.map(|guard| {
             i64::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
@@ -1686,7 +1686,7 @@ impl StoreWriter {
     }
 
     /// Takes the next 8-bit UDH reference (§R8.6).
-    fn next_udh8_ref(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+    fn next_udh8_ref(txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let mut meta = txn.open_table(META_TABLE)?;
         let current = read_udh8(&meta)?;
         let next = current.wrapping_add(1_u8);
@@ -1695,7 +1695,7 @@ impl StoreWriter {
     }
 
     /// Takes the next 16-bit UDH reference (§R8.6).
-    fn next_udh16_ref(&self, txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
+    fn next_udh16_ref(txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let mut meta = txn.open_table(META_TABLE)?;
         let current = read_udh16(&meta)?;
         let next = current.wrapping_add(1_u16);
@@ -1859,27 +1859,24 @@ impl StoreWriter {
     }
 
     /// The outbound ids that are still in the outbound table.
-    fn live_outbound_ids(&self, txn: &WriteTransaction) -> Result<HashSet<Uuid>, StoreError> {
+    fn live_outbound_ids(txn: &WriteTransaction) -> Result<HashSet<Uuid>, StoreError> {
         let outbound = txn.open_table(OUTBOUND_TABLE)?;
         let mut ids = HashSet::new();
         for entry in outbound.range(..).map_err(StoreError::from)? {
             let (key, _value) = entry.map_err(StoreError::from)?;
-            let _ = ids.insert(uuid_from_slice(key.value().as_ref()));
+            let _new: bool = ids.insert(uuid_from_slice(key.value().as_ref()));
         }
         Ok(ids)
     }
 
     /// The conversation blind keys that are still in the conversations
     /// table.
-    fn live_conversation_keys(
-        &self,
-        txn: &WriteTransaction,
-    ) -> Result<HashSet<Vec<u8>>, StoreError> {
+    fn live_conversation_keys(txn: &WriteTransaction) -> Result<HashSet<Vec<u8>>, StoreError> {
         let conversations = txn.open_table(CONVERSATIONS_TABLE)?;
         let mut keys = HashSet::new();
         for entry in conversations.range(..).map_err(StoreError::from)? {
             let (key, _value) = entry.map_err(StoreError::from)?;
-            let _ = keys.insert(key.value().to_vec());
+            let _new: bool = keys.insert(key.value().to_vec());
         }
         Ok(keys)
     }
@@ -2063,8 +2060,8 @@ impl StoreWriter {
 
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
         let mut inbound_open = txn.open_table(INBOUND_OPEN_TABLE)?;
-        let live_outbound = self.live_outbound_ids(txn)?;
-        let live_conversations = self.live_conversation_keys(txn)?;
+        let live_outbound = Self::live_outbound_ids(txn)?;
+        let live_conversations = Self::live_conversation_keys(txn)?;
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
         let mut conversations = txn.open_table(CONVERSATIONS_TABLE)?;
 
@@ -2229,19 +2226,17 @@ where
 /// Reads the 8-bit UDH reference from meta (plaintext).
 fn read_udh8(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u8, StoreError> {
     let guard = meta.get(META_UDH8_REF)?;
-    Ok(guard
-        .map(|guard| u8::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!())))
-        .unwrap_or_default())
+    Ok(guard.map_or_default(|guard| {
+        u8::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+    }))
 }
 
 /// Reads the 16-bit UDH reference from meta (plaintext).
 fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
     let guard = meta.get(META_UDH16_REF)?;
-    Ok(guard
-        .map(|guard| {
-            u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
-        })
-        .unwrap_or_default())
+    Ok(guard.map_or_default(|guard| {
+        u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+    }))
 }
 
 /// Builds the canonical bytes of a `(chat, message)` pair.
