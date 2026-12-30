@@ -2281,6 +2281,7 @@ async fn smoke_line_needs_both_parts() -> Result<(), Box<dyn Error>> {
 
     let both = smoke_fakes().await?;
     send_plain(both.syslog(), &counted("gamma-one gamma-two")).await?;
+    wait_frames(both.syslog(), 1).await?;
     assert!(
         both.line("the step", "gamma-one", "gamma-two")
             .await
@@ -2558,7 +2559,11 @@ async fn smoke_unbind_needs_a_recorded_unbind() -> Result<(), Box<dyn Error>> {
     let unbind_frame = frame_of(&unbind)?;
     client.write_all(&unbind_frame).await?;
     let arrived = timeout(TEST_TIMEOUT, async {
-        while with_unbind.smsc().received().is_empty() {
+        while !with_unbind.smsc().received().iter().any(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::Unbind)
+            })
+        }) {
             yield_now().await;
         }
     })
