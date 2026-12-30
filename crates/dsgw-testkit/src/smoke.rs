@@ -34,8 +34,13 @@ const OWNER: i64 = 111_111_111;
 /// The correspondent, a number of the fixture range.
 const PEER: &str = "79991234512";
 
-/// The number of the line.
-const LINE: &str = "79990000001";
+/// The port of the only line in `deploy/config.example.toml`: the real gateway
+/// names the SIM of an inbound SMS and of a receipt this way (decision 0001).
+const PORT: &str = "0";
+
+/// What the daemon must send for [`PEER`]: the `routing_prefix` of that line
+/// and the number, so the rule of the gateway picks the right SIM.
+const ROUTED_PEER: &str = "0000079991234512";
 
 /// The text of the inbound SMS.
 const TEXT_IN: &str = "Smoke inbound sentence";
@@ -270,7 +275,7 @@ impl Fakes {
             server
                 .submits()
                 .iter()
-                .any(|submit| submit.fields.destination_addr.ends_with(PEER.as_bytes()))
+                .any(|submit| submit.fields.destination_addr == ROUTED_PEER.as_bytes())
         })
         .await?;
         self.reaction("the reaction for accepted", "\u{1f44d}")
@@ -400,7 +405,7 @@ fn signal(dir: &Path, name: &str, content: &str) -> Result<(), SmokeError> {
     Ok(())
 }
 
-/// A `deliver_sm` from the correspondent to the line, default alphabet for a
+/// A `deliver_sm` from the correspondent to the port, default alphabet for a
 /// receipt and UCS-2 for a text.
 ///
 /// # Errors
@@ -420,9 +425,9 @@ fn deliver_sm(esm_class: u8, text: &str) -> Result<Command, SmokeError> {
         1_u8,
         1_u8,
         Bytes::from_static(PEER.as_bytes()),
+        2_u8,
         1_u8,
-        1_u8,
-        Bytes::from_static(LINE.as_bytes()),
+        Bytes::from_static(PORT.as_bytes()),
         esm_class,
         0_u8,
         0_u8,

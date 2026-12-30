@@ -2469,11 +2469,11 @@ const SMOKE_ESME_ROK: u32 = 0x0000_0000_u32;
 
 /// The command length of the inbound `deliver_sm` header: the frame length
 /// the scenario declares.
-const SMOKE_INBOUND_COMMAND_LENGTH: u32 = 99_u32;
+const SMOKE_INBOUND_COMMAND_LENGTH: u32 = 89_u32;
 
 /// The command length of the receipt `deliver_sm` header: the frame length
 /// the scenario declares.
-const SMOKE_RECEIPT_COMMAND_LENGTH: u32 = 152_u32;
+const SMOKE_RECEIPT_COMMAND_LENGTH: u32 = 142_u32;
 
 /// Pins that `Fakes::check_syslog` refuses a stream whose only broken frame
 /// was deleted: the broken check stays in the function.
@@ -2623,9 +2623,10 @@ async fn smoke_deliver_sm_inbound_fields() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(
         body.fields.destination_addr.as_ref(),
-        b"79990000001".as_slice(),
-        "the destination address"
+        b"0".as_slice(),
+        "the destination address is the port"
     );
+    assert_eq!(body.fields.dest_addr_ton, 2_u8, "the type of the port");
     assert!(body.tlvs.is_empty(), "the TLV list");
     assert_eq!(
         inbound.header.command_id.raw(),
@@ -2695,9 +2696,10 @@ async fn smoke_deliver_sm_receipt_fields() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(
         body.fields.destination_addr.as_ref(),
-        b"79990000001".as_slice(),
-        "the destination address"
+        b"0".as_slice(),
+        "the destination address is the port"
     );
+    assert_eq!(body.fields.dest_addr_ton, 2_u8, "the type of the port");
     assert!(body.tlvs.is_empty(), "the TLV list");
     assert_eq!(
         receipt.header.command_id.raw(),
