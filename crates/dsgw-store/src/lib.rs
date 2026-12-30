@@ -33,10 +33,6 @@
     reason = "persisted enums are closed sets: a new variant changes the postcard layout"
 )]
 #![expect(
-    clippy::shadow_reuse,
-    reason = "re-reads of a table row reuse the previous binding name"
-)]
-#![expect(
     clippy::significant_drop_tightening,
     reason = "table guards are dropped at the end of the transaction block"
 )]

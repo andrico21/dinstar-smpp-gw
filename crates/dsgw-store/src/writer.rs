@@ -415,8 +415,8 @@ impl StoreWriter {
         let sealed = seal(self, "outbound", id.as_bytes(), &record)?;
         drop(outbound.insert(id, sealed.as_slice())?);
         drop(outbound);
-        if let Some(reply) = reply {
-            self.queue_status_reply(txn, &record, reply)?;
+        if let Some(status_reply) = reply {
+            self.queue_status_reply(txn, &record, status_reply)?;
         }
         Ok(CommandResult::Transition(TransitionOutcome::Transitioned))
     }
@@ -459,8 +459,8 @@ impl StoreWriter {
             return Ok(CommandResult::SegmentResult);
         };
         let mut record = existing;
-        if let Some(message_id) = message_id {
-            record.message_ids.push(message_id);
+        if let Some(new_message_id) = message_id {
+            record.message_ids.push(new_message_id);
         }
         if let Some(_status) = status {
             record.state = OutboundState::Rejected;
@@ -525,7 +525,7 @@ impl StoreWriter {
             return Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored));
         };
         let existing = read_blind_record::<ReceiptRecord>(self, &pending_dlr, "pending_dlr", &key)?;
-        if existing.is_some_and(|existing| existing.state.is_final()) {
+        if existing.is_some_and(|stored| stored.state.is_final()) {
             return Ok(CommandResult::Deliver(DeliverOutcome::ReceiptStored));
         }
         let sealed = seal(self, "pending_dlr", &key, receipt)?;
@@ -801,11 +801,11 @@ impl StoreWriter {
             entries.push((key.value().to_vec(), receipt));
         }
         for (key, receipt) in entries {
-            let Some(receipt) = receipt else {
+            let Some(pending_receipt) = receipt else {
                 drop(pending_dlr.remove(key.as_slice())?);
                 continue;
             };
-            if receipt.received_at.as_second() < cutoff {
+            if pending_receipt.received_at.as_second() < cutoff {
                 drop(pending_dlr.remove(key.as_slice())?);
                 deleted = deleted.saturating_add(1_u64);
             }
@@ -1618,16 +1618,16 @@ impl StoreWriter {
         let sealed = seal(self, "conversations", &blind, &record)?;
         drop(conversations.insert(blind.as_slice(), sealed.as_slice())?);
         drop(conversations);
-        if let Some(topic_id) = topic_id {
+        if let Some(mapped_topic_id) = topic_id {
             let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
             let map_blind = self.keyring.blind(
                 crate::keyring::DOMAIN_TGTOPIC,
-                &topic_key_bytes(chat, topic_id),
+                &topic_key_bytes(chat, mapped_topic_id),
             );
             let entry = TgMapEntry {
                 schema: SCHEMA_VERSION,
                 chat,
-                id: i64::from(topic_id),
+                id: i64::from(mapped_topic_id),
                 conversation: key,
             };
             let sealed_topic = seal(self, "tg_topic_map", &map_blind, &entry)?;
@@ -2232,16 +2232,26 @@ where
 /// Reads the 8-bit UDH reference from meta (plaintext).
 fn read_udh8(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u8, StoreError> {
     let guard = meta.get(META_UDH8_REF)?;
-    Ok(guard.map_or_default(|guard| {
-        u8::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+    Ok(guard.map_or_default(|udh8_guard| {
+        u8::from_le_bytes(
+            udh8_guard
+                .value()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        )
     }))
 }
 
 /// Reads the 16-bit UDH reference from meta (plaintext).
 fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
     let guard = meta.get(META_UDH16_REF)?;
-    Ok(guard.map_or_default(|guard| {
-        u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
+    Ok(guard.map_or_default(|udh16_guard| {
+        u16::from_le_bytes(
+            udh16_guard
+                .value()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        )
     }))
 }
 

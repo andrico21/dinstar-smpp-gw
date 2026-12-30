@@ -63,7 +63,7 @@ fn as_identity(identity: &(dyn age::Identity + Send + Sync)) -> &dyn age::Identi
 /// Maps an age decryption error onto a backup error.
 fn decrypt_error(err: DecryptError) -> BackupError {
     match err {
-        DecryptError::Io(err) => BackupError::Io(err),
+        DecryptError::Io(io_err) => BackupError::Io(io_err),
         DecryptError::NoMatchingKeys => BackupError::NoMatchingIdentity,
         DecryptError::DecryptionFailed
         | DecryptError::ExcessiveWork {

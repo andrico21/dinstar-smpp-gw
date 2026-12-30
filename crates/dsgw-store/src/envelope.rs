@@ -40,11 +40,11 @@ impl Envelope {
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce)
             .map_err(|err| StoreError::envelope(format!("getrandom: {err}")))?;
-        let nonce =
+        let nonce_bytes =
             chacha20poly1305::XNonce::try_from(&nonce[..]).unwrap_or_else(|_| unreachable!());
         let ciphertext = cipher
             .encrypt(
-                &nonce,
+                &nonce_bytes,
                 chacha20poly1305::aead::Payload {
                     msg: plaintext,
                     aad: aad(table, row_key).as_slice(),

@@ -161,10 +161,13 @@ impl KeyRing {
                 active_kid = Some(kid);
             }
         }
-        let Some(active_kid) = active_kid else {
+        let Some(first_kid) = active_kid else {
             return Err(StoreError::keys_file("no key lines".to_owned()));
         };
-        Ok(Self { active_kid, keys })
+        Ok(Self {
+            active_kid: first_kid,
+            keys,
+        })
     }
 
     /// The active (write) kid.

@@ -786,7 +786,7 @@ impl Store {
         } else {
             Database::create(&db_path)?
         };
-        let db = Arc::new(Mutex::new(db));
+        let shared_db = Arc::new(Mutex::new(db));
 
         let (writer_tx, writer_rx) = mpsc::unbounded_channel();
 
@@ -795,7 +795,7 @@ impl Store {
         // `init_tables` locks `db` then `tables`; with the writer already
         // running the two lock orders invert and deadlock (redb 5).
         let mut store = Self {
-            db,
+            db: shared_db,
             keyring,
             data_dir: data_dir.to_path_buf(),
             _lock: lock_file,
@@ -1089,9 +1089,9 @@ where
     tokio::task::spawn_blocking(move || {
         let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let txn = guard.begin_read()?;
-        let table = txn.open_table(table)?;
+        let opened_table = txn.open_table(table)?;
         let mut rows = Vec::new();
-        for entry in table.iter()? {
+        for entry in opened_table.iter()? {
             let (key, value) = entry?;
             let plaintext = open_bytes(&keyring, &name, key.value().as_ref(), value.value())?;
             rows.push(postcard::from_bytes::<T>(&plaintext)?);
