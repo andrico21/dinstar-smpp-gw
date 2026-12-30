@@ -602,6 +602,8 @@ pub enum InboundLineResolution {
     OnlyLine,
     /// `destination_addr` == `line.msisdn`.
     DestinationAddr,
+    /// `destination_addr` == `line.port`, in decimal digits.
+    Port,
     /// A vendor TLV (`gateway.inbound_line_tlv`).
     Tlv,
 }
@@ -1505,6 +1507,13 @@ pub enum ConfigViolation {
         /// The offending value.
         value: String,
     },
+    /// The `dest_plus` form has no room for the `routing_prefix` that chooses
+    /// the SIM.
+    #[error("line {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
+    DestPlusWithPrefix {
+        /// The line id.
+        line: String,
+    },
     /// The `destination_addr` prefix does not match `dest_ton`/`dest_npi`.
     #[error("gateway dest_plus {plus} with dest_ton {ton} is inconsistent")]
     DestPlusInconsistent {
@@ -1927,9 +1936,19 @@ fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 }
             }
         }
+        InboundLineResolution::Port => {}
         InboundLineResolution::Tlv => {
             if config.gateway.inbound_line_tlv.is_none() {
                 violations.push(ConfigViolation::MissingInboundLineTlv);
+            }
+        }
+    }
+    if config.gateway.dest_plus {
+        for line in &config.lines {
+            if !line.routing_prefix.as_str().is_empty() {
+                violations.push(ConfigViolation::DestPlusWithPrefix {
+                    line: line.id.to_string(),
+                });
             }
         }
     }

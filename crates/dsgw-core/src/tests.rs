@@ -1250,6 +1250,57 @@ fn missing_line_msisdn() {
     );
 }
 
+/// `dest_plus = true` would drop the `routing_prefix` of a line, and the SMS
+/// could leave from another SIM: each such line is named.
+#[test]
+fn dest_plus_refuses_a_routing_prefix() {
+    let expected = ConfigViolation::DestPlusWithPrefix {
+        line: LINE_ID.to_owned(),
+    };
+    let found = base_violations(|config| {
+        config.gateway.dest_plus = true;
+        config.lines[0].routing_prefix = "00000".parse().unwrap_or_else(|_| unreachable!());
+    });
+    assert_eq!(found, vec![expected], "the prefix would be ignored");
+    let without_prefix = base_violations(|config| config.gateway.dest_plus = true);
+    assert_eq!(without_prefix, Vec::new(), "one SIM needs no prefix");
+    let without_plus = base_violations(|config| {
+        config.lines[0].routing_prefix = "00000".parse().unwrap_or_else(|_| unreachable!());
+    });
+    assert_eq!(without_plus, Vec::new(), "the prefix is sent");
+}
+
+/// `inbound_line_resolution = "port"` needs neither a phone number nor a TLV,
+/// and two lines are allowed.
+#[test]
+fn port_resolution_is_parsed_and_valid() {
+    let base = Base::new();
+    let document = base.document.replace(
+        "inbound_line_resolution = \"only-line\"",
+        "inbound_line_resolution = \"port\"",
+    );
+    let mut config = parse_config(&document);
+    assert_eq!(
+        config.gateway.inbound_line_resolution,
+        InboundLineResolution::Port
+    );
+    let mut second = config.lines[0].clone();
+    second.id = "second"
+        .parse::<LineId>()
+        .unwrap_or_else(|_| unreachable!());
+    second.port = "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!());
+    config.lines[0].routing_prefix = "00000".parse().unwrap_or_else(|_| unreachable!());
+    second.routing_prefix = "00001".parse().unwrap_or_else(|_| unreachable!());
+    let mut destination = config.telegram.destinations[0].clone();
+    destination.line = second.id.clone();
+    destination.chat_id = -1_001_234_567_890;
+    destination.mode = ChatMode::Forum;
+    config.telegram.destinations.push(destination);
+    config.telegram.users[0].lines.push(second.id.clone());
+    config.lines.push(second);
+    assert_eq!(violations(&config), Vec::new());
+}
+
 /// `inbound_line_resolution = "only-line"` but more than one line.
 #[test]
 fn only_line_multiple() {
@@ -11008,6 +11059,56 @@ fn pipeline_resolve_line_methods() {
         Some(line_id()),
         "tlv resolves the line from the vendor TLV"
     );
+}
+
+/// `resolve_line` with `port` accepts exactly the decimal port of a line, as
+/// the gateway sends it; everything else is an unknown line, also when only
+/// one line is configured.
+#[test]
+fn resolve_line_by_port_is_exact() {
+    let mut config = base_valid();
+    config.gateway.inbound_line_resolution = InboundLineResolution::Port;
+    let mut second = config.lines[0].clone();
+    second.id = "second"
+        .parse::<LineId>()
+        .unwrap_or_else(|_| unreachable!());
+    second.port = "15".parse::<PortIndex>().unwrap_or_else(|_| unreachable!());
+    let resolve = |valid: &ValidConfig, destination: &[u8]| {
+        resolve_line(
+            valid,
+            deliver_command(
+                1_u32,
+                b"56982337484",
+                destination,
+                0_u8,
+                0_u8,
+                &gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")),
+        )
+    };
+    assert_eq!(resolve(&config, b""), None, "one line, no port");
+    assert_eq!(resolve(&config, b"15"), None, "one line, another port");
+    let second_id = second.id.clone();
+    config.lines.push(second);
+    assert_eq!(resolve(&config, b"0"), Some(line_id()));
+    assert_eq!(resolve(&config, b"15"), Some(second_id));
+    for unknown in [
+        b"".as_slice(),
+        b"1",
+        b"5",
+        b"00",
+        b"015",
+        b"+15",
+        b"15 ",
+        b"port-15",
+        b"79991234567",
+    ] {
+        assert_eq!(resolve(&config, unknown), None, "{unknown:?}");
+    }
 }
 
 /// `resolve_line` with `destination-addr` ignores only the leading plus
