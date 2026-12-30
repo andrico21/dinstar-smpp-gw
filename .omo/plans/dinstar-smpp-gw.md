@@ -2142,7 +2142,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | ci(github): pinned workflows for gate, scheduled checks and signed releases
   Recommended task executor category: unspecified-low.
 
-- [ ] 41. Documentation set
+- [x] 41. Documentation set
   What to do / Must NOT do:
   - Write:
     - `README.md`: what it is, the day-1 features, the security model summary, the PQ applicability summary, the privacy note (Telegram stores delivered texts; SMS content passes through the Telegram cloud), a quick start pointing to the runbook and Quadlet, and the licence;
