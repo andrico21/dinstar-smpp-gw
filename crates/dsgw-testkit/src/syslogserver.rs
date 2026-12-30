@@ -151,6 +151,13 @@ impl SyslogServer {
         lock(&self.seen).accept_errors
     }
 
+    /// The shared state of the collector, for tests that drive the counters.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn seen(&self) -> &Arc<Mutex<Seen>> {
+        &self.seen
+    }
+
     /// Stops the collector: the port and every connection are closed.
     #[inline]
     pub async fn stop(&mut self) {

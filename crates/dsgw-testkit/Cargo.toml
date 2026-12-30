@@ -33,3 +33,4 @@ tracing = { version = "0.1.45", default-features = false, features = ["std", "at
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { version = "3.27.0", default-features = false }
+tracing-subscriber = { workspace = true }

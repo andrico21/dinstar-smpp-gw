@@ -17,7 +17,10 @@
 
 use alloc::sync::Arc;
 use core::{error::Error, time::Duration};
-use std::{fs, io, sync::Mutex};
+use std::{
+    fs, io,
+    sync::{Mutex, PoisonError},
+};
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
@@ -33,6 +36,8 @@ use tokio::{
     task::yield_now,
     time::timeout,
 };
+use tracing::dispatcher::with_default;
+use tracing_subscriber::{fmt as tracing_fmt, fmt::MakeWriter};
 
 use crate::{
     FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, SmokeError, SmokeSyslog,
@@ -43,6 +48,44 @@ use crate::{
     smoke::Fakes,
     syslogserver::{Seen, lock, note_accept_error},
 };
+
+/// A `MakeWriter` that writes every event into one shared `Vec<u8>`.
+#[derive(Clone)]
+struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+
+impl SharedWriter {
+    /// A fresh shared writer with an empty buffer.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// The text written so far.
+    fn text(&self) -> String {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&guard).into_owned()
+    }
+}
+
+impl io::Write for SharedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.extend_from_slice(buf);
+        drop(guard);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'writer> MakeWriter<'writer> for SharedWriter {
+    type Writer = Self;
+
+    fn make_writer(&'writer self) -> Self::Writer {
+        self.clone()
+    }
+}
 
 /// The hang guard of every real-time test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1944,6 +1987,45 @@ async fn syslog_server_counts_broken_streams() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins that a stream whose first octet is not a digit is broken, and that
+/// a stream with more than five length digits is broken.
+///
+/// The second case catches the `||` -> `&&` mutation in `read_length`: with
+/// `&&` the condition `!is_ascii_digit || len >= MAX` becomes
+/// `!is_ascii_digit && len >= MAX`, so a six-digit run is never cut off;
+/// `"000002 ab"` would parse as length 2 and deliver a frame instead of
+/// being counted broken.
+#[tokio::test]
+async fn syslog_server_read_length_rejects_non_digit_and_long_run() -> Result<(), Box<dyn Error>> {
+    let server = SyslogServer::spawn_tcp().await?;
+    // A non-digit first octet: `!is_ascii_digit` is true, so both `||` and
+    // `&&` return `Broken`. This pins the first half of the condition.
+    send_plain(&server, b"x5 hello").await?;
+    let counted = timeout(TEST_TIMEOUT, async {
+        while server.broken_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(counted.is_ok(), "a non-digit first octet is broken");
+
+    // Six digits before the space: with `||` the sixth digit trips
+    // `len >= MAX_LENGTH_DIGITS` and the stream is broken; with `&&` the
+    // condition is false for every digit, so all six are pushed, `"000002"`
+    // parses as 2, and a two-octet frame would arrive.
+    send_plain(&server, b"000002 ab").await?;
+    let second_counted = timeout(TEST_TIMEOUT, async {
+        while server.broken_count() <= 1 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(second_counted.is_ok(), "a six-digit length run is broken");
+    assert_eq!(server.broken_count(), 2, "both streams are broken");
+    assert!(server.frames().is_empty(), "no frame came out of them");
+    Ok(())
+}
+
 /// Pins that the TLS collector takes no plain TCP, and that it refuses a
 /// text that is no certificate. The real TLS sender is tested by the
 /// container smoke.
@@ -1990,6 +2072,79 @@ async fn syslog_server_accept_errors_are_counted_and_recovered() -> Result<(), B
         .await;
     assert!(arrived, "the frame arrives after the errors");
     assert_eq!(server.accept_errors(), 0, "the loop counts no error itself");
+    server.stop().await;
+    Ok(())
+}
+
+/// Pins that `note_accept_error` logs the first error and stays silent on
+/// the second.
+///
+/// The `== 0` guard in `note_accept_error` is the only thing that keeps the
+/// worker loop from logging the same error on every tick. Replacing `==`
+/// with `!=` logs on every call after the first, so the second call would
+/// log a second event.
+#[tokio::test]
+async fn note_accept_error_logs_only_the_first_error() -> Result<(), Box<dyn Error>> {
+    let writer = SharedWriter::new();
+    let subscriber = tracing_fmt()
+        .with_writer(writer.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    with_default(&dispatch, || {
+        note_accept_error(&seen, &io::Error::other("EMFILE"));
+    });
+    let after_first = writer.text();
+    assert_eq!(
+        after_first.matches("syslog accept failed").count(),
+        1_usize,
+        "the first accept error logs once: {after_first}"
+    );
+    with_default(&dispatch, || {
+        note_accept_error(&seen, &io::Error::other("ECONNABORTED"));
+    });
+    let after_second = writer.text();
+    assert_eq!(
+        after_second.matches("syslog accept failed").count(),
+        1_usize,
+        "the second accept error does not log again: {after_second}"
+    );
+    assert_eq!(
+        lock(&seen).accept_error_count(),
+        2,
+        "both errors are still counted"
+    );
+    Ok(())
+}
+
+/// Pins that `accept_errors()` on a live server returns the exact count of
+/// accept errors the loop has recovered from, not a constant 0.
+///
+/// The mutation `accept_errors -> 0` would make this return 0 even after
+/// the loop has seen errors.
+#[tokio::test]
+async fn syslog_server_accept_errors_returns_the_real_count() -> Result<(), Box<dyn Error>> {
+    let mut server = SyslogServer::spawn_tcp().await?;
+    // Drive the counter through the shared `Seen` the accept loop uses.
+    note_accept_error(server.seen(), &io::Error::other("EMFILE"));
+    note_accept_error(server.seen(), &io::Error::other("ECONNABORTED"));
+    assert_eq!(
+        server.accept_errors(),
+        2,
+        "accept_errors returns the exact count, not 0"
+    );
+    // A frame still arrives: the loop did not end with the errors.
+    send_plain(&server, b"5 <31>a").await?;
+    let arrived = server
+        .wait_for(|frame| frame == b"<31>a", TEST_TIMEOUT)
+        .await;
+    assert!(arrived, "the frame arrives after the errors");
+    assert_eq!(
+        server.accept_errors(),
+        2,
+        "the count stays at 2 after a successful frame"
+    );
     server.stop().await;
     Ok(())
 }
