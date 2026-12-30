@@ -410,7 +410,7 @@ mod tests {
     }
 
     /// The last line of each deploy file, exactly as its step wrote it.
-    const DEPLOY_LAST_LINES: [(&str, &str); 4] = [
+    const DEPLOY_LAST_LINES: [(&str, &str); 7] = [
         (
             "deploy/Containerfile",
             r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
@@ -420,6 +420,18 @@ mod tests {
         (
             "deploy/seccomp.md",
             "A profile with `SCMP_ACT_LOG` is not used: a rootless user cannot read the audit log, and `strace` gives the same list.",
+        ),
+        (
+            "deploy/quadlet/README.md",
+            "It prints the units and ends with exit code 0. Never publish the health port beyond `127.0.0.1`, and never add `--privileged` or `Network=host`.",
+        ),
+        (
+            "deploy/quadlet/dinstar-smpp-gw-data.volume",
+            "VolumeName=dinstar-smpp-gw-data",
+        ),
+        (
+            "deploy/quadlet/dinstar-smpp-gw.container",
+            "WantedBy=default.target",
         ),
     ];
 
@@ -585,6 +597,67 @@ mod tests {
         assert!(
             doc.contains("12 of these 18"),
             "the document does not say 12 were observed"
+        );
+        Ok(())
+    }
+
+    /// The secret files the README secrets block writes, in the order the
+    /// block writes them.
+    const README_SECRET_FILES: [&str; 3] = ["storage_keys", "smpp_password", "telegram_bot_token"];
+
+    /// The secret names the README secrets block creates, in the order the
+    /// block creates them.
+    const README_SECRET_NAMES: [&str; 3] = [
+        "dsgw_storage_keys",
+        "dsgw_smpp_password",
+        "dsgw_telegram_bot_token",
+    ];
+
+    /// Pins that the README secrets block is self-contained.
+    ///
+    /// It writes every file it creates a secret from, creates each secret
+    /// from its file, and deletes every file it wrote, so running the block
+    /// verbatim in an empty directory leaves no file behind.
+    #[test]
+    fn readme_secrets_block_is_self_contained() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let doc = fs::read_to_string(root.join("deploy/quadlet/README.md"))?;
+        let mut writes: Vec<&str> = Vec::new();
+        let mut creates: Vec<(&str, &str)> = Vec::new();
+        let mut removes: Vec<&str> = Vec::new();
+        for line in doc.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("printf ") {
+                if let Some((_quote, target)) = rest.split_once(" > ") {
+                    writes.push(target.trim());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("podman secret create ") {
+                let (name, file) = rest.split_once(' ').ok_or_else(|| {
+                    format!("the block creates a secret without a file: {trimmed}")
+                })?;
+                creates.push((name, file.trim()));
+            } else if let Some(rest) = trimmed.strip_prefix("rm ") {
+                removes.extend(rest.split_whitespace());
+            } else {
+                // Any other line of the block is not a write, a create or a delete.
+            }
+        }
+        assert_eq!(
+            writes, README_SECRET_FILES,
+            "the block does not write the files it names"
+        );
+        let expected_creates: Vec<(&str, &str)> = README_SECRET_NAMES
+            .iter()
+            .copied()
+            .zip(README_SECRET_FILES)
+            .collect();
+        assert_eq!(
+            creates, expected_creates,
+            "the block does not create each secret from its file"
+        );
+        assert_eq!(
+            removes, README_SECRET_FILES,
+            "the block does not delete the files it wrote"
         );
         Ok(())
     }
