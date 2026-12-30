@@ -2286,3 +2286,308 @@ async fn smoke_receipt_delivers_the_receipt() -> Result<(), Box<dyn Error>> {
     );
     Ok(())
 }
+
+/// The `esm_class` of an inbound SMS of the smoke scenario: no receipt.
+const SMOKE_INBOUND_ESM_CLASS: u8 = 0_u8;
+
+/// The `esm_class` of a receipt of the smoke scenario.
+const SMOKE_RECEIPT_ESM_CLASS: u8 = 0x04_u8;
+
+/// The `data_coding` of a receipt of the smoke scenario: the default
+/// alphabet.
+const SMOKE_RECEIPT_DATA_CODING: u8 = 1_u8;
+
+/// The `data_coding` of an inbound SMS of the smoke scenario: UCS-2.
+const SMOKE_TEXT_DATA_CODING: u8 = 8_u8;
+
+/// The `sm_length` of the inbound text of the smoke scenario: the UCS-2
+/// octet count of the text.
+const SMOKE_INBOUND_SM_LENGTH: u8 = 44_u8;
+
+/// The `sm_length` of the receipt text of the smoke scenario.
+const SMOKE_RECEIPT_SM_LENGTH: u8 = 97_u8;
+
+/// The sequence number of the smoke scenario headers.
+const SMOKE_SEQUENCE_NUMBER: u32 = 1_u32;
+
+/// The command id of a `deliver_sm` header.
+const SMOKE_DELIVER_COMMAND_ID: u32 = 0x0000_0005_u32;
+
+/// The command status of a `deliver_sm` header: `ESME_ROK`.
+const SMOKE_ESME_ROK: u32 = 0x0000_0000_u32;
+
+/// The command length of the inbound `deliver_sm` header: the frame length
+/// the scenario declares.
+const SMOKE_INBOUND_COMMAND_LENGTH: u32 = 99_u32;
+
+/// The command length of the receipt `deliver_sm` header: the frame length
+/// the scenario declares.
+const SMOKE_RECEIPT_COMMAND_LENGTH: u32 = 152_u32;
+
+/// Pins that `Fakes::check_syslog` refuses a stream whose only broken frame
+/// was deleted: the broken check stays in the function.
+#[tokio::test]
+async fn smoke_check_syslog_notices_a_deleted_broken_check() -> Result<(), Box<dyn Error>> {
+    let broken = smoke_fakes().await?;
+    send_plain(broken.syslog(), b"9 short").await?;
+    let counted_broken = timeout(TEST_TIMEOUT, async {
+        while broken.syslog().broken_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(counted_broken.is_ok(), "the broken frame is counted");
+    assert_eq!(
+        broken.syslog().broken_count(),
+        1_usize,
+        "exactly one broken frame"
+    );
+    assert!(
+        matches!(
+            broken.check_syslog(),
+            Err(SmokeError::Step("a syslog stream without broken frames"))
+        ),
+        "the broken frame is refused"
+    );
+    Ok(())
+}
+
+/// Pins that `Fakes::check_syslog` refuses a stream with no info line: the
+/// info check stays in the function.
+#[tokio::test]
+async fn smoke_check_syslog_notices_a_deleted_info_check() -> Result<(), Box<dyn Error>> {
+    let debug_only = smoke_fakes().await?;
+    send_plain(
+        debug_only.syslog(),
+        &counted("<31>1 2 dinstar-smpp-gw dlmt: receipt applied"),
+    )
+    .await?;
+    wait_frames(debug_only.syslog(), 1).await?;
+    assert!(
+        matches!(
+            debug_only.check_syslog(),
+            Err(SmokeError::Step("an info line in the syslog"))
+        ),
+        "a stream without an info line is refused"
+    );
+    Ok(())
+}
+
+/// Pins that `Fakes::unbind` waits for a recorded `unbind` PDU: an empty
+/// record is not enough, a recorded `unbind` is.
+#[tokio::test]
+async fn smoke_unbind_needs_a_recorded_unbind() -> Result<(), Box<dyn Error>> {
+    let empty = smoke_fakes().await?;
+    assert!(
+        matches!(
+            empty.unbind().await,
+            Err(SmokeError::Step("the unbind of the stopped daemon"))
+        ),
+        "an empty record is not enough"
+    );
+
+    let with_unbind = smoke_fakes().await?;
+    let mut client = TcpStream::connect(with_unbind.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let unbind = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::Unbind),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            2_u32,
+        ),
+        Pdu::Unbind,
+    );
+    let unbind_frame = frame_of(&unbind)?;
+    client.write_all(&unbind_frame).await?;
+    let arrived = timeout(TEST_TIMEOUT, async {
+        while with_unbind.smsc().received().is_empty() {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(arrived.is_ok(), "the unbind is recorded");
+    assert!(
+        with_unbind.unbind().await.is_ok(),
+        "a recorded unbind is enough"
+    );
+    Ok(())
+}
+
+/// Pins the `deliver_sm` the smoke scenario builds for an inbound SMS.
+///
+/// `esm_class` 0, `data_coding` 8 (UCS-2), the exact UCS-2 text, the peer
+/// and the line addresses, the zeroed header fields and the empty TLV list.
+#[tokio::test]
+async fn smoke_deliver_sm_inbound_fields() -> Result<(), Box<dyn Error>> {
+    let fakes = smoke_fakes().await?;
+    let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(bound.is_ok(), "the bind is counted");
+    assert!(
+        matches!(
+            fakes.inbound("Smoke inbound sentence", "the step").await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "without a daemon the inbound waits for the reaction"
+    );
+    let inbound_frame = read_frame(&mut client).await?;
+    let inbound = decode_frame(&inbound_frame)?;
+    let Pdu::DeliverSm(body) = &inbound.pdu else {
+        panic!("the deliver_sm body");
+    };
+    assert_eq!(body.fields.esm_class, SMOKE_INBOUND_ESM_CLASS, "esm_class");
+    assert_eq!(
+        body.fields.data_coding, SMOKE_TEXT_DATA_CODING,
+        "data_coding"
+    );
+    assert_eq!(
+        body.fields.short_message.as_ref(),
+        "Smoke inbound sentence"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<u8>>()
+            .as_slice(),
+        "the UCS-2 text"
+    );
+    assert_eq!(body.fields.sm_length, SMOKE_INBOUND_SM_LENGTH, "sm_length");
+    assert_eq!(
+        body.fields.source_addr.as_ref(),
+        b"79991234512".as_slice(),
+        "the source address"
+    );
+    assert_eq!(
+        body.fields.destination_addr.as_ref(),
+        b"79990000001".as_slice(),
+        "the destination address"
+    );
+    assert!(body.tlvs.is_empty(), "the TLV list");
+    assert_eq!(
+        inbound.header.command_id.raw(),
+        SMOKE_DELIVER_COMMAND_ID,
+        "the command id"
+    );
+    assert_eq!(
+        inbound.header.command_status.raw(),
+        SMOKE_ESME_ROK,
+        "the command status"
+    );
+    assert_eq!(
+        inbound.header.sequence_number, SMOKE_SEQUENCE_NUMBER,
+        "the sequence number"
+    );
+    assert_eq!(
+        inbound.header.command_length, SMOKE_INBOUND_COMMAND_LENGTH,
+        "the command length"
+    );
+    Ok(())
+}
+
+/// Pins the `deliver_sm` the smoke scenario builds for a receipt:
+/// `esm_class` 0x04, `data_coding` 1 (the default alphabet), the exact
+/// receipt text and the zeroed header fields.
+#[tokio::test]
+async fn smoke_deliver_sm_receipt_fields() -> Result<(), Box<dyn Error>> {
+    let fakes = smoke_fakes().await?;
+    let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(bound.is_ok(), "the bind is counted");
+    assert!(
+        matches!(
+            fakes.receipt().await,
+            Err(SmokeError::Step("the reaction for delivered"))
+        ),
+        "without a daemon the receipt waits for the reaction"
+    );
+    let receipt_frame = read_frame(&mut client).await?;
+    let receipt = decode_frame(&receipt_frame)?;
+    let Pdu::DeliverSm(body) = &receipt.pdu else {
+        panic!("the deliver_sm body");
+    };
+    assert_eq!(body.fields.esm_class, SMOKE_RECEIPT_ESM_CLASS, "esm_class");
+    assert_eq!(
+        body.fields.data_coding, SMOKE_RECEIPT_DATA_CODING,
+        "data_coding"
+    );
+    assert_eq!(
+        body.fields.short_message.as_ref(),
+        SMOKE_RECEIPT.as_bytes(),
+        "the receipt text"
+    );
+    assert_eq!(body.fields.sm_length, SMOKE_RECEIPT_SM_LENGTH, "sm_length");
+    assert_eq!(
+        body.fields.source_addr.as_ref(),
+        b"79991234512".as_slice(),
+        "the source address"
+    );
+    assert_eq!(
+        body.fields.destination_addr.as_ref(),
+        b"79990000001".as_slice(),
+        "the destination address"
+    );
+    assert!(body.tlvs.is_empty(), "the TLV list");
+    assert_eq!(
+        receipt.header.command_id.raw(),
+        SMOKE_DELIVER_COMMAND_ID,
+        "the command id"
+    );
+    assert_eq!(
+        receipt.header.command_status.raw(),
+        SMOKE_ESME_ROK,
+        "the command status"
+    );
+    assert_eq!(
+        receipt.header.sequence_number, SMOKE_SEQUENCE_NUMBER,
+        "the sequence number"
+    );
+    assert_eq!(
+        receipt.header.command_length, SMOKE_RECEIPT_COMMAND_LENGTH,
+        "the command length"
+    );
+    Ok(())
+}
+
+/// Pins the `deliver_sm` the smoke scenario builds for a text longer than
+/// one SMS: the length check refuses it with the exact step.
+#[tokio::test]
+async fn smoke_deliver_sm_refuses_a_text_that_does_not_fit() -> Result<(), Box<dyn Error>> {
+    let fakes = smoke_fakes().await?;
+    let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(bound.is_ok(), "the bind is counted");
+    let too_long = "x".repeat(256_usize);
+    assert!(
+        matches!(
+            fakes.inbound(&too_long, "the step").await,
+            Err(SmokeError::Step("a text that fits"))
+        ),
+        "a text that does not fit is refused"
+    );
+    Ok(())
+}

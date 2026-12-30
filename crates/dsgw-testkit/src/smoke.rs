@@ -244,7 +244,7 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    async fn inbound(&self, text: &str, step: &'static str) -> Result<(), SmokeError> {
+    pub(crate) async fn inbound(&self, text: &str, step: &'static str) -> Result<(), SmokeError> {
         self.deliver(0_u8, text)?;
         self.api_shows(step, "sendMessage", "/text", text).await
     }
@@ -365,7 +365,7 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    async fn unbind(&self) -> Result<(), SmokeError> {
+    pub(crate) async fn unbind(&self) -> Result<(), SmokeError> {
         self.smsc_shows("the unbind of the stopped daemon", |server| {
             server.received().iter().any(|pdu| {
                 pdu.command
