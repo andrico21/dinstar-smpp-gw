@@ -6,8 +6,8 @@ use alloc::collections::BTreeMap;
 use core::fmt::{self, Debug, Formatter};
 use std::{fs, path::Path};
 
-use base64::Engine as _;
-use chacha20poly1305::{KeyInit as _, XChaCha20Poly1305};
+use base64::{Engine as _, engine::general_purpose};
+use chacha20poly1305::{Key, KeyInit as _, XChaCha20Poly1305};
 use digest::{
     Mac as _, Update,
     common::array::Array,
@@ -138,7 +138,7 @@ impl KeyRing {
                     "line {number}: kid {kid} outside 1..=255"
                 )));
             }
-            let decoded = base64::engine::general_purpose::STANDARD
+            let decoded = general_purpose::STANDARD
                 .decode(key_raw.trim())
                 .map_err(|err| {
                     StoreError::keys_file(format!("line {number}: bad base64: {err}"))
@@ -183,7 +183,7 @@ impl KeyRing {
             .keys
             .get(&kid)
             .unwrap_or_else(|| self.keys.values().next().unwrap_or_else(|| unreachable!()));
-        XChaCha20Poly1305::new(&chacha20poly1305::Key::from(*derived.aead.expose_secret()))
+        XChaCha20Poly1305::new(&Key::from(*derived.aead.expose_secret()))
     }
 
     /// The blind-index HMAC key of `kid`.

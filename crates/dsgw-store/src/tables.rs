@@ -5,7 +5,11 @@
 use redb::{TableDefinition, WriteTransaction};
 use uuid::Uuid;
 
-use crate::{error::StoreError, keyring::KeyRing};
+use crate::{
+    envelope::{Envelope, open_bytes},
+    error::StoreError,
+    keyring::KeyRing,
+};
 
 /// The redb file name (§R8.1).
 pub(crate) const DB_FILE: &str = "dsgw.redb";
@@ -117,7 +121,7 @@ pub(crate) fn open_all_tables(txn: &WriteTransaction) -> Result<(), StoreError> 
 ///
 /// [`StoreError::Envelope`] when the cipher fails.
 pub(crate) fn seal_key_check(keyring: &KeyRing) -> Result<Vec<u8>, StoreError> {
-    crate::envelope::Envelope::seal(
+    Envelope::seal(
         keyring,
         "meta",
         META_KEY_CHECK.as_bytes(),
@@ -133,7 +137,7 @@ pub(crate) fn seal_key_check(keyring: &KeyRing) -> Result<Vec<u8>, StoreError> {
 /// [`StoreError::KeyMismatch`] when the envelope does not open with the
 /// loaded keys; [`StoreError::Envelope`] on other failures.
 pub(crate) fn open_key_check(keyring: &KeyRing, bytes: &[u8]) -> Result<(), StoreError> {
-    let plaintext = crate::envelope::open_bytes(keyring, "meta", META_KEY_CHECK.as_bytes(), bytes)
+    let plaintext = open_bytes(keyring, "meta", META_KEY_CHECK.as_bytes(), bytes)
         .map_err(|_err| StoreError::KeyMismatch)?;
     if plaintext == KEY_CHECK_PLAINTEXT {
         Ok(())

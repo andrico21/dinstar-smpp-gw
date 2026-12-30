@@ -6,14 +6,14 @@ use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 use std::{
     io::{BufRead, Write},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
 };
 
 use redb::{
     Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _,
     WriteTransaction,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
@@ -31,9 +31,10 @@ use crate::{
     store::RateScope,
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
-        META_SCHEMA, META_TABLE, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE,
-        OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
-        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
+        META_KEY_CHECK, META_SCHEMA, META_TABLE, META_UDH8_REF, META_UDH16_REF,
+        OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
+        RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
+        TG_TOPIC_MAP_TABLE, seal_key_check,
     },
     writer::{
         conversation_key, msgid_blind, part_key_bytes, rate_key_bytes, tg_key_bytes,
@@ -162,7 +163,7 @@ pub(crate) fn restore_rows(
     keyring: &Arc<KeyRing>,
     input: &mut dyn BufRead,
 ) -> Result<RestoreReport, StoreError> {
-    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     let txn = guard.begin_write()?;
     ensure_empty(&txn)?;
     let mut report = RestoreReport::default();
@@ -492,8 +493,8 @@ fn restore_meta(
     drop(meta.insert(META_SCHEMA, SCHEMA_VERSION.to_le_bytes().as_slice())?);
     drop(meta.insert(META_UDH8_REF, meta_row.udh8_ref.to_le_bytes().as_slice())?);
     drop(meta.insert(META_UDH16_REF, meta_row.udh16_ref.to_le_bytes().as_slice())?);
-    let sealed = crate::tables::seal_key_check(keyring)?;
-    drop(meta.insert(crate::tables::META_KEY_CHECK, sealed.as_slice())?);
+    let sealed = seal_key_check(keyring)?;
+    drop(meta.insert(META_KEY_CHECK, sealed.as_slice())?);
     Ok(())
 }
 
@@ -601,7 +602,7 @@ pub(crate) fn dump_rows(
     keyring: &Arc<KeyRing>,
     out: &mut dyn Write,
 ) -> Result<DumpReport, StoreError> {
-    let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     let txn = guard.begin_read()?;
     let mut report = DumpReport::default();
     dump_meta(&txn, keyring, out, &mut report)?;
@@ -780,7 +781,7 @@ fn dump_uuid_table<T>(
     report: &mut DumpReport,
 ) -> Result<(), StoreError>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let redb_table = txn.open_table(table)?;
     for entry in redb_table.iter()? {
@@ -828,7 +829,7 @@ fn dump_bytes_table<T>(
     report: &mut DumpReport,
 ) -> Result<(), StoreError>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let redb_table = txn.open_table(table)?;
     for entry in redb_table.iter()? {

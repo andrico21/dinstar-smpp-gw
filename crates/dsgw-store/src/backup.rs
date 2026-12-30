@@ -2,6 +2,7 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{Debug, Formatter, Result as FmtResult};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter},
@@ -9,7 +10,10 @@ use std::{
     path::Path,
 };
 
-use age::{DecryptError, Decryptor, Encryptor, IdentityFile, pq::Recipient, stream::StreamReader};
+use age::{
+    DecryptError, Decryptor, Encryptor, Identity, IdentityFile, Recipient,
+    pq::Recipient as PqRecipient, stream::StreamReader,
+};
 
 use crate::{
     error::StoreError,
@@ -51,12 +55,12 @@ pub enum BackupError {
 }
 
 /// Borrows one parsed recipient as a dynamic age recipient.
-fn as_recipient(recipient: &Recipient) -> &dyn age::Recipient {
+fn as_recipient(recipient: &PqRecipient) -> &dyn Recipient {
     recipient
 }
 
 /// Borrows one parsed identity as a dynamic age identity.
-fn as_identity(identity: &(dyn age::Identity + Send + Sync)) -> &dyn age::Identity {
+fn as_identity(identity: &(dyn Identity + Send + Sync)) -> &dyn Identity {
     identity
 }
 
@@ -83,11 +87,11 @@ fn decrypt_error(err: DecryptError) -> BackupError {
 /// # Errors
 ///
 /// [`BackupError::Recipient`] with the 1-based index of the first bad one.
-fn parse_recipients(recipients: &[String]) -> Result<Vec<Recipient>, BackupError> {
+fn parse_recipients(recipients: &[String]) -> Result<Vec<PqRecipient>, BackupError> {
     let mut parsed = Vec::with_capacity(recipients.len());
     for (offset, text) in recipients.iter().enumerate() {
         let recipient = text
-            .parse::<Recipient>()
+            .parse::<PqRecipient>()
             .map_err(|_err| BackupError::Recipient {
                 index: offset.saturating_add(1),
             })?;
@@ -103,7 +107,7 @@ fn parse_recipients(recipients: &[String]) -> Result<Vec<Recipient>, BackupError
 /// The io and store errors propagate.
 fn write_backup(
     store: &Store,
-    recipients: &[Recipient],
+    recipients: &[PqRecipient],
     file: File,
 ) -> Result<DumpReport, BackupError> {
     let encryptor = Encryptor::with_recipients(recipients.iter().map(as_recipient))
@@ -171,8 +175,8 @@ pub struct BackupReader {
     stream: StreamReader<BufReader<File>>,
 }
 
-impl core::fmt::Debug for BackupReader {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl Debug for BackupReader {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("BackupReader").finish_non_exhaustive()
     }
 }

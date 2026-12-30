@@ -13,7 +13,10 @@ use dsgw_smpp_codec::{
 };
 use dsgw_sms::{ConcatRef, Ucs2Error, Udh, UdhError, decode_unpacked, decode_utf16be, parse};
 
-use crate::{error::StoreError, records::SCHEMA_VERSION};
+use crate::{
+    error::StoreError,
+    records::{ReceiptRecord, ReceiptState, SCHEMA_VERSION},
+};
 
 /// The largest PDU the store accepts when decoding a raw frame.
 pub const MAX_PDU_LEN: u32 = 66_560_u32;
@@ -120,7 +123,7 @@ pub fn ucs2_text(user_data: &[u8]) -> Result<String, StoreError> {
 pub fn decode_receipt(
     command: &Command,
     received_at: jiff::Timestamp,
-) -> Result<crate::records::ReceiptRecord, StoreError> {
+) -> Result<ReceiptRecord, StoreError> {
     let deliver = deliver_sm_of(command)?;
     if esm_message_type(deliver.fields.esm_class) != MESSAGE_TYPE_DELIVERY {
         return Err(StoreError::PduDecode(DecodeError::MissingTlv(
@@ -128,7 +131,7 @@ pub fn decode_receipt(
         )));
     }
     let state = receipt_state(&deliver.tlvs)?;
-    Ok(crate::records::ReceiptRecord {
+    Ok(ReceiptRecord {
         schema: SCHEMA_VERSION,
         state,
         message_id: deliver
@@ -220,7 +223,7 @@ fn deliver_sm_of(command: &Command) -> Result<DeliverSm, StoreError> {
 /// # Errors
 ///
 /// [`StoreError::Codec`] when no `message_state` TLV is present.
-fn receipt_state(tlvs: &[Tlv]) -> Result<crate::records::ReceiptState, StoreError> {
+fn receipt_state(tlvs: &[Tlv]) -> Result<ReceiptState, StoreError> {
     let state = tlvs
         .iter()
         .find_map(|tlv| tlv.message_state().ok())
@@ -228,9 +231,9 @@ fn receipt_state(tlvs: &[Tlv]) -> Result<crate::records::ReceiptState, StoreErro
             StoreError::PduDecode(DecodeError::MissingTlv(KnownTag::MessageState.raw()))
         })?;
     Ok(match state {
-        MESSAGE_STATE_DELIVERED => crate::records::ReceiptState::Delivered,
-        MESSAGE_STATE_FAILED => crate::records::ReceiptState::Failed,
-        _ => crate::records::ReceiptState::EnRoute,
+        MESSAGE_STATE_DELIVERED => ReceiptState::Delivered,
+        MESSAGE_STATE_FAILED => ReceiptState::Failed,
+        _ => ReceiptState::EnRoute,
     })
 }
 

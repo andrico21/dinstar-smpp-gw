@@ -8,27 +8,34 @@ use core::fmt::{self, Debug, Formatter};
 use std::{
     collections::HashSet,
     fs::{File, OpenOptions, TryLockError},
+    io::{BufRead, ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
+    thread,
 };
 
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
-use tokio::sync::{mpsc, oneshot};
+use serde::de::DeserializeOwned;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::spawn_blocking,
+};
 use uuid::Uuid;
 
 use crate::{
     envelope::open_bytes,
     error::StoreError,
-    export::{DumpReport, RestoreReport},
+    export::{DumpReport, RestoreReport, dump_rows, restore_rows},
     keyring::KeyRing,
     records::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
-        OutboundState, ReceiptRecord, SCHEMA_VERSION, StatusReply,
+        OutboundState, ReassemblyPart, ReceiptRecord, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
     },
     tables::{
         DB_FILE, HISTORY_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK,
-        META_SCHEMA, META_TABLE, open_key_check, seal_key_check,
+        META_SCHEMA, META_TABLE, open_all_tables, open_key_check, seal_key_check,
     },
+    writer::StoreWriter,
 };
 
 /// The open store: redb database, keys and the writer actor handle.
@@ -44,7 +51,7 @@ pub struct Store {
     /// The writer command sender.
     writer_tx: mpsc::UnboundedSender<WriterCommand>,
     /// The writer join handle.
-    writer_join: Option<std::thread::JoinHandle<()>>,
+    writer_join: Option<thread::JoinHandle<()>>,
     /// The history retention rules (§R8.7), shared with the writer.
     history_rules: Arc<Mutex<Vec<HistoryPolicy>>>,
 }
@@ -75,7 +82,7 @@ pub enum Command {
         /// The action to perform.
         action: IngestAction,
         /// Telegram replies to queue.
-        tg_replies: Vec<crate::records::TgOutboxRecord>,
+        tg_replies: Vec<TgOutboxRecord>,
     },
     /// Compare-and-set an outbound state transition.
     Transition {
@@ -248,7 +255,7 @@ pub enum Command {
     /// Queues one Telegram outbox row.
     QueueTgOutbox {
         /// The outbox row.
-        record: crate::records::TgOutboxRecord,
+        record: TgOutboxRecord,
     },
     /// Map a Telegram topic to a conversation.
     MapTgTopic {
@@ -361,7 +368,7 @@ pub struct ReassemblyGroup {
     /// The declared total.
     pub total: u16,
     /// The parts that arrived, in sequence order.
-    pub parts: Vec<crate::records::ReassemblyPart>,
+    pub parts: Vec<ReassemblyPart>,
     /// When the oldest part arrived.
     pub oldest: jiff::Timestamp,
 }
@@ -613,7 +620,7 @@ pub enum CommandResult {
     /// The recover-delivering count.
     RecoverDelivering(u32),
     /// The reassembly group parts, in sequence order (§R5.5).
-    ReassemblyGroup(Vec<crate::records::ReassemblyPart>),
+    ReassemblyGroup(Vec<ReassemblyPart>),
     /// The timed-out reassembly groups (§R5.5).
     ReassemblyGroups(Vec<ReassemblyGroup>),
     /// The record-message-ids result.
@@ -643,7 +650,7 @@ pub enum CommandResult {
     /// One outbound row by id.
     Outbound(Option<Box<OutboundRecord>>),
     /// Every Telegram outbox row, sorted by id.
-    TgOutbox(Vec<crate::records::TgOutboxRecord>),
+    TgOutbox(Vec<TgOutboxRecord>),
     /// The inbound body deletion ack (§R7.3).
     DeleteInboundBody,
     /// The due outbound rows, sorted by `(created_at, id)` (§R7.1).
@@ -742,7 +749,7 @@ pub fn instance_locked(data_dir: &Path) -> Result<bool, StoreError> {
         .open(data_dir.join(LOCK_FILE))
     {
         Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(StoreError::Io(err)),
     };
     match lock_file.try_lock() {
@@ -805,10 +812,9 @@ impl Store {
         };
         store.init_tables()?;
 
-        let writer =
-            crate::writer::StoreWriter::new(Arc::clone(&store.db), Arc::clone(&store.keyring))
-                .with_history_rules(Arc::clone(&store.history_rules));
-        let writer_join = std::thread::Builder::new()
+        let writer = StoreWriter::new(Arc::clone(&store.db), Arc::clone(&store.keyring))
+            .with_history_rules(Arc::clone(&store.history_rules));
+        let writer_join = thread::Builder::new()
             .name("dsgw-store-writer".to_owned())
             .spawn(move || writer.run(writer_rx))
             .map_err(|err| StoreError::writer(format!("spawn: {err}")))?;
@@ -824,14 +830,11 @@ impl Store {
 
     /// Initializes the tables and checks the schema (§R8.6).
     fn init_tables(&self) -> Result<(), StoreError> {
-        let db = self
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_write()?;
         {
             let mut meta = txn.open_table(META_TABLE)?;
-            crate::tables::open_all_tables(&txn)?;
+            open_all_tables(&txn)?;
             let existing_schema = meta.get(META_SCHEMA)?.map(|guard| {
                 u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
             });
@@ -896,8 +899,8 @@ impl Store {
     ///
     /// [`StoreError::Io`] on a write error; the redb and envelope errors
     /// propagate otherwise.
-    pub fn dump_rows(&self, out: &mut dyn std::io::Write) -> Result<DumpReport, StoreError> {
-        crate::export::dump_rows(&self.db, &self.keyring, out)
+    pub fn dump_rows(&self, out: &mut dyn Write) -> Result<DumpReport, StoreError> {
+        dump_rows(&self.db, &self.keyring, out)
     }
 
     /// Restores every row of a dump into the store (§R8.6): one write
@@ -910,11 +913,8 @@ impl Store {
     /// [`StoreError::Schema`] on a schema version mismatch;
     /// [`StoreError::Dump`] on a bad line; the redb, envelope and codec
     /// errors propagate otherwise.
-    pub fn restore_rows(
-        &self,
-        input: &mut dyn std::io::BufRead,
-    ) -> Result<RestoreReport, StoreError> {
-        crate::export::restore_rows(&self.db, &self.keyring, input)
+    pub fn restore_rows(&self, input: &mut dyn BufRead) -> Result<RestoreReport, StoreError> {
+        restore_rows(&self.db, &self.keyring, input)
     }
 }
 
@@ -960,7 +960,7 @@ impl StoreHandle {
         let mut guard = self
             .history_rules
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         *guard = rules;
     }
 
@@ -981,8 +981,8 @@ impl StoreHandle {
         let db = Arc::clone(&self.db);
         let keyring = Arc::clone(&self.keyring);
         let reported = Arc::clone(&self.reported_unreadable);
-        tokio::task::spawn_blocking(move || {
-            let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
             let txn = guard.begin_read()?;
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let ids: Vec<Uuid> = open
@@ -1002,7 +1002,7 @@ impl StoreHandle {
                 {
                     Ok(record) => record,
                     Err(err) => {
-                        let mut reported_guard = reported.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut reported_guard = reported.lock().unwrap_or_else(PoisonError::into_inner);
                         if reported_guard.insert(id) {
                             tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
                         }
@@ -1033,8 +1033,8 @@ impl StoreHandle {
     /// Propagates the store errors.
     pub async fn inbound_backlog(&self) -> Result<u64, StoreError> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || {
-            let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        spawn_blocking(move || {
+            let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
             let txn = guard.begin_read()?;
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let count = open.len()?;
@@ -1084,10 +1084,10 @@ async fn read_all_rows<T>(
     name: String,
 ) -> Result<Vec<T>, StoreError>
 where
-    T: serde::de::DeserializeOwned + Send + 'static,
+    T: DeserializeOwned + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        let guard = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    spawn_blocking(move || {
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = guard.begin_read()?;
         let opened_table = txn.open_table(table)?;
         let mut rows = Vec::new();

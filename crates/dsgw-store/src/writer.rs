@@ -4,9 +4,13 @@
 
 use alloc::{collections::BTreeMap, sync::Arc};
 use core::fmt::{self, Debug, Formatter};
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Mutex, PoisonError},
+};
 
 use redb::{Database, ReadableTable as _, ReadableTableMetadata as _, WriteTransaction};
+use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -14,13 +18,14 @@ use crate::{
     envelope::{Envelope, open_bytes},
     error::StoreError,
     keyring::{
-        BLIND_LEN, DOMAIN_CONV, DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_REASSEMBLY,
-        DOMAIN_SMPP_MSGID, KeyRing,
+        BLIND_LEN, DOMAIN_CONV, DOMAIN_DEDUP, DOMAIN_OUTBOUND_BY_TG, DOMAIN_RATE,
+        DOMAIN_REASSEMBLY, DOMAIN_SMPP_MSGID, DOMAIN_TGMSG, DOMAIN_TGTOPIC, KeyRing,
     },
     records::{
         ConversationRecord, DedupEntry, HistoryDirection, HistoryRecord, InboundRecord,
-        InboundState, MsgIdEntry, OutboundRecord, OutboundState, RateCounter, ReassemblyPart,
-        ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgMapEntry, TgOutboxRecord,
+        InboundState, MsgIdEntry, OutboundRecord, OutboundState, QuarantineRecord, RateCounter,
+        ReassemblyPart, ReceiptRecord, ReceiptState, SCHEMA_VERSION, StatusReply, TgMapEntry,
+        TgOutboxRecord,
     },
     store::{
         ApplyOutcome, Command, CommandResult, DeliverOutcome, DeliverRequest, HistoryPolicy,
@@ -88,10 +93,7 @@ impl StoreWriter {
 
     /// Executes one command in a write transaction.
     fn execute(&self, command: Command) -> Result<CommandResult, StoreError> {
-        let db = self
-            .db
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_write()?;
         let result = self.execute_in_txn(&txn, command)?;
         txn.commit()?;
@@ -542,7 +544,7 @@ impl StoreWriter {
     ) -> Result<CommandResult, StoreError> {
         let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
         let id = Uuid::now_v7();
-        let record = crate::records::QuarantineRecord {
+        let record = QuarantineRecord {
             schema: SCHEMA_VERSION,
             id,
             raw_pdu: raw_pdu.to_vec(),
@@ -1108,7 +1110,7 @@ impl StoreWriter {
                         let first_report = self
                             .reported_parts
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .unwrap_or_else(PoisonError::into_inner)
                             .insert(key.value().to_vec());
                         if first_report {
                             tracing::error!(%err, "store: reassembly skipped an unreadable part");
@@ -1457,7 +1459,7 @@ impl StoreWriter {
         let mut tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
         let blind = self
             .keyring
-            .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
+            .blind(DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
         let entry = TgMapEntry {
             schema: SCHEMA_VERSION,
             chat,
@@ -1478,10 +1480,9 @@ impl StoreWriter {
         conversation: &[u8],
     ) -> Result<CommandResult, StoreError> {
         let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-        let blind = self.keyring.blind(
-            crate::keyring::DOMAIN_TGTOPIC,
-            &topic_key_bytes(chat, topic_id),
-        );
+        let blind = self
+            .keyring
+            .blind(DOMAIN_TGTOPIC, &topic_key_bytes(chat, topic_id));
         let entry = TgMapEntry {
             schema: SCHEMA_VERSION,
             chat,
@@ -1519,7 +1520,7 @@ impl StoreWriter {
         let tg_msg_map = txn.open_table(TG_MSG_MAP_TABLE)?;
         let blind = self
             .keyring
-            .blind(crate::keyring::DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
+            .blind(DOMAIN_TGMSG, &tg_key_bytes(chat, msg_id));
         let Some(entry) = read_blind_record::<TgMapEntry>(self, &tg_msg_map, "tg_msg_map", &blind)?
         else {
             return Ok(CommandResult::Lookup(None));
@@ -1538,10 +1539,9 @@ impl StoreWriter {
         topic_id: i32,
     ) -> Result<CommandResult, StoreError> {
         let tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-        let blind = self.keyring.blind(
-            crate::keyring::DOMAIN_TGTOPIC,
-            &topic_key_bytes(chat, topic_id),
-        );
+        let blind = self
+            .keyring
+            .blind(DOMAIN_TGTOPIC, &topic_key_bytes(chat, topic_id));
         let Some(entry) =
             read_blind_record::<TgMapEntry>(self, &tg_topic_map, "tg_topic_map", &blind)?
         else {
@@ -1620,10 +1620,9 @@ impl StoreWriter {
         drop(conversations);
         if let Some(mapped_topic_id) = topic_id {
             let mut tg_topic_map = txn.open_table(TG_TOPIC_MAP_TABLE)?;
-            let map_blind = self.keyring.blind(
-                crate::keyring::DOMAIN_TGTOPIC,
-                &topic_key_bytes(chat, mapped_topic_id),
-            );
+            let map_blind = self
+                .keyring
+                .blind(DOMAIN_TGTOPIC, &topic_key_bytes(chat, mapped_topic_id));
             let entry = TgMapEntry {
                 schema: SCHEMA_VERSION,
                 chat,
@@ -1657,7 +1656,7 @@ impl StoreWriter {
         let mut new_values = Vec::with_capacity(scopes.len());
         for (index, scope) in scopes.iter().enumerate() {
             let key = rate_key_bytes(scope);
-            let blind = self.keyring.blind(crate::keyring::DOMAIN_RATE, &key);
+            let blind = self.keyring.blind(DOMAIN_RATE, &key);
             let current = read_blind_record::<RateCounter>(
                 self,
                 &rate_counters,
@@ -1675,7 +1674,7 @@ impl StoreWriter {
         }
         for (index, scope) in scopes.iter().enumerate() {
             let key = rate_key_bytes(scope);
-            let blind = self.keyring.blind(crate::keyring::DOMAIN_RATE, &key);
+            let blind = self.keyring.blind(DOMAIN_RATE, &key);
             let Some(&value) = new_values.get(index) else {
                 continue;
             };
@@ -1726,7 +1725,7 @@ impl StoreWriter {
         let rules = self
             .history_rules
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(PoisonError::into_inner);
         let matched = rules.iter().any(|rule| rule.matches(line, remote));
         drop(rules);
         if !matched {
@@ -1997,7 +1996,7 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let record: crate::records::QuarantineRecord =
+                let record: QuarantineRecord =
                     open_record(self, "quarantine", key.value().as_ref(), value.value()).ok()?;
                 (record.created_at.as_second() < quarantine_cutoff)
                     .then(|| uuid_from_slice(key.value().as_ref()))
@@ -2190,7 +2189,7 @@ fn open_record<T>(
     bytes: &[u8],
 ) -> Result<T, StoreError>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let plaintext: Vec<u8> = open_bytes(&writer.keyring, table, row_key, bytes)?;
     Ok(postcard::from_bytes(&plaintext)?)
@@ -2204,7 +2203,7 @@ fn read_record<T>(
     row_key: &[u8],
 ) -> Result<Option<T>, StoreError>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let key = Uuid::from_slice(row_key).map_err(StoreError::from)?;
     let Some(guard) = table.get(key)? else {
@@ -2221,7 +2220,7 @@ fn read_blind_record<T>(
     row_key: &[u8],
 ) -> Result<Option<T>, StoreError>
 where
-    T: serde::de::DeserializeOwned,
+    T: DeserializeOwned,
 {
     let Some(guard) = table.get(row_key)? else {
         return Ok(None);

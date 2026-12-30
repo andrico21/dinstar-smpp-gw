@@ -394,6 +394,26 @@ fn envelope_moved_to_another_key_fails() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the `other` arm of `user_data_text`: a data coding that is neither
+/// GSM 7-bit (0) nor UCS-2 (8) fails with the offending coding attached.
+#[test]
+fn user_data_text_other_coding_fails() -> Result<(), Box<dyn Error>> {
+    let error = dsgw_store::user_data_text(0x0F_u8, b"abc")
+        .err()
+        .ok_or("the other arm must fail")?;
+    assert!(
+        matches!(
+            error,
+            StoreError::PduDecode(dsgw_smpp_codec::DecodeError::COctetOverflow {
+                field: "data_coding",
+                max: 15_usize,
+            })
+        ),
+        "the error must name data_coding 15: {error:?}"
+    );
+    Ok(())
+}
+
 /// (b) A wrong keys file fails at open with `KeyMismatch`, not re-init.
 #[test]
 fn wrong_keys_file_fails_at_open() -> Result<(), Box<dyn Error>> {

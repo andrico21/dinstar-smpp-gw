@@ -5,12 +5,15 @@
 
 use core::fmt::{self, Debug, Formatter};
 
-use chacha20poly1305::aead::Aead as _;
+use chacha20poly1305::{
+    XNonce,
+    aead::{Aead as _, Payload},
+};
 use zeroize::Zeroize;
 
 use crate::{
     error::StoreError,
-    keyring::{ENVELOPE_VERSION, NONCE_LEN, aad},
+    keyring::{ENVELOPE_VERSION, KeyRing, NONCE_LEN, aad},
 };
 
 /// A sealed row value: envelope bytes plus the kid that sealed them.
@@ -30,7 +33,7 @@ impl Envelope {
     /// [`StoreError::Envelope`] when the cipher fails (nonce exhaustion is
     /// impossible: a fresh nonce per seal).
     pub fn seal(
-        keyring: &crate::keyring::KeyRing,
+        keyring: &KeyRing,
         table: &str,
         row_key: &[u8],
         plaintext: &[u8],
@@ -40,12 +43,11 @@ impl Envelope {
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce)
             .map_err(|err| StoreError::envelope(format!("getrandom: {err}")))?;
-        let nonce_bytes =
-            chacha20poly1305::XNonce::try_from(&nonce[..]).unwrap_or_else(|_| unreachable!());
+        let nonce_bytes = XNonce::try_from(&nonce[..]).unwrap_or_else(|_| unreachable!());
         let ciphertext = cipher
             .encrypt(
                 &nonce_bytes,
-                chacha20poly1305::aead::Payload {
+                Payload {
                     msg: plaintext,
                     aad: aad(table, row_key).as_slice(),
                 },
@@ -101,7 +103,7 @@ impl Drop for Envelope {
 ///
 /// See [`Envelope::seal`].
 pub fn open_bytes(
-    keyring: &crate::keyring::KeyRing,
+    keyring: &KeyRing,
     table: &str,
     row_key: &[u8],
     bytes: &[u8],
@@ -126,11 +128,11 @@ pub fn open_bytes(
         return Err(StoreError::envelope("envelope truncated"));
     };
     let cipher = keyring.cipher(kid);
-    let nonce = chacha20poly1305::XNonce::try_from(nonce_slice).unwrap_or_else(|_| unreachable!());
+    let nonce = XNonce::try_from(nonce_slice).unwrap_or_else(|_| unreachable!());
     cipher
         .decrypt(
             &nonce,
-            chacha20poly1305::aead::Payload {
+            Payload {
                 msg: ciphertext,
                 aad: aad(table, row_key).as_slice(),
             },

@@ -3,6 +3,7 @@
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
 use core::fmt;
+use std::io;
 
 /// Every failure mode of `dsgw-store`.
 #[derive(Debug, thiserror::Error)]
@@ -89,7 +90,7 @@ pub enum StoreError {
     NotEmpty,
     /// An I/O operation failed.
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     /// The writer actor thread died.
     #[error("store writer: {0}")]
     Writer(String),

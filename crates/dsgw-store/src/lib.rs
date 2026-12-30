@@ -13,10 +13,6 @@
     reason = "the store is I/O-bound; inlining public items adds nothing"
 )]
 #![expect(
-    clippy::absolute_paths,
-    reason = "qualified paths keep the crate-root module layout readable"
-)]
-#![expect(
     clippy::missing_errors_doc,
     reason = "private helpers propagate StoreError with ?; the section adds nothing"
 )]
