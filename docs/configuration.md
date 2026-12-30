@@ -14,7 +14,7 @@ Exit code 0 means valid, 2 invalid, 3 a problem with a secret file. With `--out 
 - **Environment.** `DSGW__<SECTION>__<KEY>` overrides a single value, for example `DSGW__GATEWAY__PORT=2776`.
 - **Reload.** SIGHUP reads the file again. Only keys marked "yes" change then. For the others the log says "restart required", and the old value stays. A new or removed user or line needs a restart too. A file with an error changes nothing.
 
-The column "Example" shows the value in `deploy/config.example.toml`. `scripts/check-doc-config.py` compares this page with that file.
+The column "Example" shows the value in `deploy/config.example.toml`. The test `every_setting_is_documented` compares this page with that file.
 
 ## `[instance]`
 
