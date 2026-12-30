@@ -8,11 +8,7 @@ use std::{fs, path::Path};
 
 use base64::{Engine as _, engine::general_purpose};
 use chacha20poly1305::{Key, KeyInit as _, XChaCha20Poly1305};
-use digest::{
-    Mac as _, Update,
-    common::array::Array,
-    typenum::{B0, B1, UInt, UTerm},
-};
+use digest::{Mac as _, Update};
 use hkdf::Hkdf;
 use hmac::Hmac;
 use secrecy::{ExposeSecret as _, SecretBox};
@@ -67,14 +63,13 @@ struct DerivedKey {
 impl DerivedKey {
     /// Derives the AEAD and blind-index keys for one kid via HKDF (§R8.4).
     fn derive(kid: u8, ikm: &[u8]) -> Result<Self, StoreError> {
-        let (prk, hkdf) = Hkdf::<Sha256>::extract(Some(DOMAIN), ikm);
+        let (_prk, hkdf) = Hkdf::<Sha256>::extract(Some(DOMAIN), ikm);
         let mut aead = [0_u8; 32];
         hkdf.expand(INFO_AEAD, &mut aead)
             .map_err(|err| StoreError::keys_file(format!("hkdf aead expand: {err}")))?;
         let mut blind = [0_u8; 32];
         hkdf.expand(INFO_BLIND, &mut blind)
             .map_err(|err| StoreError::keys_file(format!("hkdf blind expand: {err}")))?;
-        let _: Prk = prk;
         Ok(Self {
             kid,
             aead: SecretBox::new(Box::new(aead)),
@@ -82,9 +77,6 @@ impl DerivedKey {
         })
     }
 }
-
-/// The HKDF pseudorandom key type of HKDF-SHA256: a 32-byte array.
-type Prk = Array<u8, UInt<UInt<UInt<UInt<UInt<UInt<UTerm, B1>, B0>, B0>, B0>, B0>, B0>>;
 
 /// The loaded storage keys: the active write key plus read-only rotation
 /// keys (§R8.3). Never logged; zeroized on drop.
