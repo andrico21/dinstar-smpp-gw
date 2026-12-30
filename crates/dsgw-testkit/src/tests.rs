@@ -41,7 +41,7 @@ use crate::{
     fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd,
     run_smoke, sc_interface_version_tlv,
     script::bind_response_command,
-    smoke::Fakes,
+    smoke::{Fakes, run_after_want_debug},
     syslogserver::{Seen, lock, note_accept_error},
 };
 
@@ -2743,6 +2743,101 @@ async fn smoke_deliver_sm_refuses_a_text_that_does_not_fit() -> Result<(), Box<d
             Err(SmokeError::Step("a text that fits"))
         ),
         "a text that does not fit is refused"
+    );
+    Ok(())
+}
+
+/// Pins that `run_after_want_debug` waits for the syslog line of the reload
+/// and for the debug line that only appears when the new filter is applied.
+///
+/// The reload line alone is not enough: a file-only mount reloads the stale
+/// inode, logs the reload line and keeps `filter = "info"`, so the debug
+/// line never arrives and the step fails.
+#[tokio::test]
+async fn smoke_run_after_want_debug_needs_the_debug_line() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let fakes = smoke_fakes().await?;
+    // The daemon connection: the steps deliver a receipt over it.
+    let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(bound.is_ok(), "the bind is counted");
+
+    // The reload line and the receipt, but no debug line: the stale inode.
+    send_plain(
+        fakes.syslog(),
+        &counted("<30>1 2 dinstar-smpp-gw config reloaded"),
+    )
+    .await?;
+    send_plain(
+        fakes.syslog(),
+        &counted("<30>1 2 dinstar-smpp-gw dlr: receipt applied"),
+    )
+    .await?;
+    wait_frames(fakes.syslog(), 2).await?;
+    let result = run_after_want_debug(&fakes, dir.path()).await;
+    assert!(
+        matches!(
+            result,
+            Err(SmokeError::Step("a debug line after the reload"))
+        ),
+        "without the debug line the step fails, got {result:?}"
+    );
+
+    // The debug line arrives: the new file was read.
+    send_plain(
+        fakes.syslog(),
+        &counted("<31>1 2 dinstar-smpp-gw dlr: receipt applied without a final state"),
+    )
+    .await?;
+    wait_frames(fakes.syslog(), 3).await?;
+    // The daemon sends the unbind: the last step of the scenario.
+    let unbind_frame = frame_of(&Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::Unbind),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            2_u32,
+        ),
+        Pdu::Unbind,
+    ))?;
+    client.write_all(&unbind_frame).await?;
+    let unbind_arrived = timeout(TEST_TIMEOUT, async {
+        while !fakes.smsc().received().iter().any(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::Unbind)
+            })
+        }) {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(unbind_arrived.is_ok(), "the unbind is recorded");
+
+    // A second connection: the steps of the second run deliver over it.
+    let mut second = TcpStream::connect(fakes.smsc().addr()).await?;
+    second
+        .write_all(&frame_of(&bind_transmitter(2_u32))?)
+        .await?;
+    let _second_bind_resp = read_frame(&mut second).await?;
+    let second_bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() < 2 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(second_bound.is_ok(), "the second bind is counted");
+    let passed = run_after_want_debug(&fakes, dir.path()).await;
+    assert!(
+        passed.is_ok(),
+        "with the debug line the step passes, got {passed:?}"
     );
     Ok(())
 }

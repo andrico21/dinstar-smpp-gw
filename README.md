@@ -31,6 +31,10 @@ Telegram stores the messages the bot delivers, and every SMS passes through the 
 2. Write the configuration: [docs/configuration.md](docs/configuration.md), starting from `deploy/config.example.toml`.
 3. Run it with rootless Podman and systemd: [deploy/quadlet/README.md](deploy/quadlet/README.md).
 
+## Secrets
+
+The password of the gateway, the token of the bot and the storage keys belong in files, and the program reads them only from there. This is recommended over environment variables for three reasons: `podman inspect` shows a variable, every child process inherits it, and it ends up in error reports. A file can be limited to one user. The program refuses a secret file that everyone can read or write.
+
 ## Documents
 
 | Document | Content |

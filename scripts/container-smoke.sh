@@ -74,7 +74,7 @@ container() {
     podman run --network host --read-only --cap-drop=all \
         --security-opt no-new-privileges --security-opt "seccomp=${SECCOMP}" \
         --volume "${VOLUME}:/var/lib/dinstar-smpp-gw:Z" \
-        --volume "${CTL}/config.toml:/etc/dinstar-smpp-gw/config.toml:ro,Z" \
+        --volume "${CTL}/config:/etc/dinstar-smpp-gw:ro,Z" \
         --secret "${ID}-smpp_password,target=/run/secrets/dsgw_smpp_password,uid=65532,gid=65532,mode=0400" \
         --secret "${ID}-telegram_bot_token,target=/run/secrets/dsgw_telegram_bot_token,uid=65532,gid=65532,mode=0400" \
         --secret "${ID}-storage_keys,target=/run/secrets/dsgw_storage_keys,uid=65532,gid=65532,mode=0400" \
@@ -104,11 +104,11 @@ write_config() {
         -e 's|^roots = .*|roots = "file"|' \
         -e 's|^# ca_file = .*|ca_file = "/etc/dinstar-smpp-gw/syslog.crt"|' \
         -e "s|^listen = .*|listen = \"127.0.0.1:${HEALTH_PORT}\"|" \
-        deploy/config.example.toml >"${CTL}/config.toml"
+        deploy/config.example.toml >"${CTL}/config/config.toml"
     if [ "$1" = "tcp" ]; then
-        sed -i '/^\[logging\.syslog\.tls\]/,/^\[health\]/{/^\[health\]/!d}' "${CTL}/config.toml"
+        sed -i '/^\[logging\.syslog\.tls\]/,/^\[health\]/{/^\[health\]/!d}' "${CTL}/config/config.toml"
     fi
-    chmod 0644 "${CTL}/config.toml"
+    chmod 0644 "${CTL}/config/config.toml"
 }
 
 # scenario <tcp|tls>: the whole life of one daemon.
@@ -117,14 +117,13 @@ scenario() {
     # A volume of its own: the daemon shows the same SMS only once.
     VOLUME="${ID}-$1"
     mkdir "${CTL}"
-    local mounts=()
+    mkdir -m 0755 "${CTL}/config"
     if [ "$1" = "tls" ]; then
         openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
             -days 2 -subj /CN=smoke -addext basicConstraints=critical,CA:FALSE \
             -addext subjectAltName=DNS:localhost \
             -keyout "${CTL}/syslog.key" -out "${CTL}/syslog.crt" 2>/dev/null
-        chmod 0644 "${CTL}/syslog.crt"
-        mounts=(--volume "${CTL}/syslog.crt:/etc/dinstar-smpp-gw/syslog.crt:ro,Z")
+        install -m 0644 "${CTL}/syslog.crt" "${CTL}/config/syslog.crt"
     fi
     "${FAKES}" "${CTL}" >"${WORK}/fakes-$1.log" 2>&1 &
     FAKES_PID=$!
@@ -132,7 +131,7 @@ scenario() {
     write_config "$1"
     # The JSON form: a plain string would be run by /bin/sh, which the image
     # does not have.
-    container --detach --name "${ID}" --user 65532:65532 ${mounts[@]+"${mounts[@]}"} \
+    container --detach --name "${ID}" --user 65532:65532 \
         --health-cmd "[\"/usr/local/bin/dinstar-smpp-gw\",\"healthcheck\",\"--port\",\"${HEALTH_PORT}\"]" \
         --health-interval disable -- run >/dev/null
 
@@ -140,9 +139,10 @@ scenario() {
         podman logs "${ID}" >"${WORK}/daemon-$1.log" 2>&1 || true
         fail "$1: the scenario before SIGHUP"
     fi
-    # In place: the container sees this file, not a new one of the same name.
-    sed 's|^filter = "info"|filter = "debug"|' "${CTL}/config.toml" >"${CTL}/new.toml"
-    cat "${CTL}/new.toml" >"${CTL}/config.toml"
+    # A new file of the same name, as an editor leaves it.
+    sed 's|^filter = "info"|filter = "debug"|' "${CTL}/config/config.toml" >"${CTL}/config/new.toml"
+    chmod 0644 "${CTL}/config/new.toml"
+    mv "${CTL}/config/new.toml" "${CTL}/config/config.toml"
     podman kill --signal HUP "${ID}" >/dev/null
     if ! wait_file want-stop; then
         podman logs "${ID}" >"${WORK}/daemon-$1.log" 2>&1 || true
@@ -150,7 +150,7 @@ scenario() {
     fi
 
     podman healthcheck run "${ID}" || fail "$1: podman healthcheck run"
-    container --rm --user 65532:65532 ${mounts[@]+"${mounts[@]}"} -- healthcheck --port "${HEALTH_PORT}" \
+    container --rm --user 65532:65532 -- healthcheck --port "${HEALTH_PORT}" \
         >"${WORK}/healthcheck-$1.log" 2>&1 || fail "$1: the healthcheck subcommand"
     podman stop --time 40 "${ID}" >/dev/null
     podman logs "${ID}" >"${WORK}/daemon-$1.log" 2>&1 || fail "$1: podman logs"
@@ -160,9 +160,9 @@ scenario() {
     FAKES_PID=""
     podman rm "${ID}" >/dev/null || fail "$1: podman rm"
 
-    container --rm --user 65532:65532 ${mounts[@]+"${mounts[@]}"} -- check-config \
+    container --rm --user 65532:65532 -- check-config \
         >"${WORK}/check-config-$1.log" 2>&1 || fail "$1: check-config"
-    container --rm --user 65532:65532 ${mounts[@]+"${mounts[@]}"} -- export \
+    container --rm --user 65532:65532 -- export \
         --out "/var/lib/dinstar-smpp-gw/smoke-$1.age" \
         >"${WORK}/export-$1.log" 2>&1 || fail "$1: export"
     check_export "$1"

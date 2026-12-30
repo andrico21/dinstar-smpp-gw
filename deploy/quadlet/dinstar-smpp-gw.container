@@ -18,7 +18,8 @@ DropCapability=all
 NoNewPrivileges=true
 SeccompProfile=%h/.config/dinstar-smpp-gw/seccomp.json
 Volume=dinstar-smpp-gw-data.volume:/var/lib/dinstar-smpp-gw:Z
-Volume=%h/.config/dinstar-smpp-gw/config.toml:/etc/dinstar-smpp-gw/config.toml:ro,Z
+# The folder, not the file: a reload also finds a file that an editor replaced.
+Volume=%h/.config/dinstar-smpp-gw:/etc/dinstar-smpp-gw:ro,Z
 Secret=dsgw_telegram_bot_token,type=mount,target=/run/secrets/dsgw_telegram_bot_token,mode=0400,uid=65532,gid=65532
 Secret=dsgw_smpp_password,type=mount,target=/run/secrets/dsgw_smpp_password,mode=0400,uid=65532,gid=65532
 Secret=dsgw_storage_keys,type=mount,target=/run/secrets/dsgw_storage_keys,mode=0400,uid=65532,gid=65532

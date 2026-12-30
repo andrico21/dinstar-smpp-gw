@@ -40,7 +40,7 @@ dsgw() {
     --security-opt=no-new-privileges \
     --security-opt seccomp="$HOME/.config/dinstar-smpp-gw/seccomp.json" \
     -v "$volume:/var/lib/dinstar-smpp-gw:Z" \
-    -v "$HOME/.config/dinstar-smpp-gw/config.toml:/etc/dinstar-smpp-gw/config.toml:ro,Z" \
+    -v "$HOME/.config/dinstar-smpp-gw:/etc/dinstar-smpp-gw:ro,Z" \
     --secret dsgw_telegram_bot_token,target=/run/secrets/dsgw_telegram_bot_token,uid=65532,gid=65532,mode=0400 \
     --secret dsgw_smpp_password,target=/run/secrets/dsgw_smpp_password,uid=65532,gid=65532,mode=0400 \
     --secret "$key,target=/run/secrets/dsgw_storage_keys,uid=65532,gid=65532,mode=0400" \
@@ -114,7 +114,7 @@ Suggested alerts:
 - **The same SMS twice within 10 minutes is shown once.** The gateway may repeat an SMS whose confirmation was lost, and such a copy looks exactly like a second SMS with the same text from the same sender. `limits.dedup_ttl` sets the time.
 - **A Telegram message can appear twice** after a crash at the wrong moment. The program prefers that to a lost SMS.
 - **An outgoing SMS is never repeated by itself.** If the connection breaks before the gateway answers, you decide with the Retry button.
-- **A reload needs the same file.** An editor that replaces the file makes the daemon keep the old settings; then restart.
+- **A reload needs the folder.** Many editors replace a file when they save it. The container therefore mounts the folder of `config.toml`. With only the file mounted, or with the file directly in `/`, the daemon keeps the old settings; then restart.
 - **Telegram is needed at the start.** Without it the daemon ends, and systemd tries again every 10 seconds. SMS wait on the gateway in the meantime (unverified how many it keeps, and for how long).
 
 ## Settings of the GitHub repository

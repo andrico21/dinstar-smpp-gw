@@ -131,6 +131,16 @@ pub async fn run_smoke(
     fakes
         .inbound(TEXT_AGAIN, "the inbound SMS after the reconnect")
         .await?;
+    run_after_want_debug(&fakes, dir).await
+}
+
+/// The steps of [`run_smoke`] after the second inbound SMS, as one function,
+/// so a test can walk them again with its own fakes.
+///
+/// # Errors
+///
+/// Returns the first step that did not happen.
+pub(crate) async fn run_after_want_debug(fakes: &Fakes, dir: &Path) -> Result<(), SmokeError> {
     signal(dir, "want-debug", "")?;
     fakes.debug_line().await?;
     fakes.check_syslog()?;

@@ -18,10 +18,11 @@ The two unit files here are Quadlet files: Podman 5 turns them into systemd user
    mkdir -p ~/.config/dinstar-smpp-gw ~/.config/containers/systemd
    cp deploy/config.example.toml ~/.config/dinstar-smpp-gw/config.toml
    cp deploy/seccomp.json ~/.config/dinstar-smpp-gw/seccomp.json
+   chmod 0755 ~/.config/dinstar-smpp-gw
    chmod 0644 ~/.config/dinstar-smpp-gw/config.toml
    ```
 
-   Edit `config.toml`. It holds no secrets. The daemon runs as another user inside the container, so the file has to be readable for everyone; the directory `~/.config` keeps other users of the host out. Keep `listen = "0.0.0.0:9464"`: the port is published on `127.0.0.1` of the host only.
+   Edit `config.toml`. It holds no secrets. The daemon runs as another user inside the container, so the file has to be readable for everyone, and so has its folder, which the container mounts read-only. The seccomp profile lives there too and the container sees it at `/etc/dinstar-smpp-gw/seccomp.json`; the daemon reads only `config.toml`. The directory `~/.config` keeps other users of the host out. Keep `listen = "0.0.0.0:9464"`: the port is published on `127.0.0.1` of the host only.
 
 3. The secrets. Each one goes into a file that only you can read, and from there into a Podman secret. `read` keeps the password and the token out of the history of your shell:
 
@@ -68,7 +69,7 @@ loginctl enable-linger
 | Load a changed configuration | `systemctl --user reload dinstar-smpp-gw` |
 | Stop | `systemctl --user stop dinstar-smpp-gw` |
 
-An editor that replaces `config.toml` with a new file breaks the reload, because the container still sees the old one. Then restart instead of reloading: `systemctl --user restart dinstar-smpp-gw`.
+An editor that replaces `config.toml` with a new file is fine: the container mounts the folder, so the reload finds the new file. Only with a mount of the file alone does the reload keep the old settings; then restart: `systemctl --user restart dinstar-smpp-gw`.
 
 When Telegram cannot be reached at the start, the daemon ends and systemd starts it again every 10 seconds.
 
