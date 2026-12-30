@@ -54,7 +54,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 age = { version = "0.13.0", default-features = false }
-nix = { workspace = true }
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
 rcgen = { workspace = true }
 tempfile = { version = "3.27.0", default-features = false }

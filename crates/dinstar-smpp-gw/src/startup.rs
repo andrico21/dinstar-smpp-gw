@@ -503,27 +503,13 @@ fn enforce_landlock(
 #[cfg(test)]
 mod tests {
     use core::error::Error;
-    use std::{
-        fs, io,
-        path::{Path, PathBuf},
-    };
+    use std::{fs, io, path::Path};
 
     use dsgw_harden::Subcommand as HardenSubcommand;
     use tempfile::TempDir;
 
     use super::{build_landlock_plan, config_folder, read_hostname};
     use crate::config_load::{LoadedConfig, load_config};
-
-    /// The folder of the config file of the plan tests: the temp dir itself,
-    /// so the folder rule of the test is a folder that exists and is not `/`.
-    ///
-    /// # Errors
-    ///
-    /// When the temp dir cannot be created or canonicalized.
-    fn config_folder_dir() -> Result<PathBuf, Box<dyn Error>> {
-        let temp = TempDir::new()?;
-        Ok(fs::canonicalize(temp.path())?)
-    }
 
     /// The loaded config of the plan tests: the example config with the
     /// secret files of `folder` substituted and `data_dir` set to `folder`.
@@ -616,7 +602,8 @@ mod tests {
     /// read-only paths.
     #[test]
     fn the_plan_gives_run_the_config_folder_and_others_none() -> Result<(), Box<dyn Error>> {
-        let folder = config_folder_dir()?;
+        let temp = TempDir::new()?;
+        let folder = fs::canonicalize(temp.path())?;
         let config_path = folder.join("config.toml");
         let loaded = loaded_config(&folder)?;
         let run = build_landlock_plan(
