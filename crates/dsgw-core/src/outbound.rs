@@ -5,6 +5,8 @@
 
 use alloc::sync::Arc;
 use core::{fmt, time::Duration};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
@@ -24,6 +26,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::config::{
+    BindMode, DigitString, DurationStr, GatewayTransport, InboundLineResolution, InterfaceVersion,
+    PortIndex, TgUserId,
+};
 use crate::{
     audit::{SubmitOutcome, audit_submit_result},
     config::{Dc0Alphabet, GatewayConfig, LineId, LongMessageMode, ValidConfig},
@@ -1019,10 +1026,6 @@ fn test_line_id() -> LineId {
 #[must_use]
 #[inline]
 #[expect(
-    clippy::absolute_paths,
-    reason = "test helpers keep fully-qualified paths for readability"
-)]
-#[expect(
     clippy::unreachable,
     reason = "test helpers reach an always-failing fallback; the macro is the panic"
 )]
@@ -1030,15 +1033,15 @@ fn test_line(prefix: &str) -> Line {
     Line {
         id: test_line_id(),
         port: "0"
-            .parse::<crate::config::PortIndex>()
+            .parse::<PortIndex>()
             .unwrap_or_else(|_err| unreachable!()),
         label: "Personal SIM".to_owned(),
         msisdn: None,
         routing_prefix: prefix
-            .parse::<crate::config::DigitString>()
+            .parse::<DigitString>()
             .unwrap_or_else(|_err| unreachable!()),
         owner: "111111111"
-            .parse::<crate::config::TgUserId>()
+            .parse::<TgUserId>()
             .unwrap_or_else(|_err| unreachable!()),
         send_enabled: true,
         daily_send_cap: 200_u32,
@@ -1051,44 +1054,40 @@ fn test_line(prefix: &str) -> Line {
 #[must_use]
 #[inline]
 #[expect(
-    clippy::absolute_paths,
-    reason = "test helpers keep fully-qualified paths for readability"
-)]
-#[expect(
     clippy::unreachable,
     reason = "test helpers reach an always-failing fallback; the macro is the panic"
 )]
 fn test_gateway() -> GatewayConfig {
     GatewayConfig {
-        transport: crate::config::GatewayTransport::Smpp,
+        transport: GatewayTransport::Smpp,
         host: "192.0.2.10".to_owned(),
         port: 2775_u16,
         system_id: "dsgw".to_owned(),
-        password_file: std::path::PathBuf::new(),
+        password_file: PathBuf::new(),
         system_type: String::new(),
-        interface_version: crate::config::InterfaceVersion::Auto,
-        bind: crate::config::BindMode::Transceiver,
+        interface_version: InterfaceVersion::Auto,
+        bind: BindMode::Transceiver,
         window: 1_u32,
         bind_timeout: "15s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         response_timeout: "60s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         enquire_link_interval: "30s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         reconnect_min: "2s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         reconnect_max: "120s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         throttle_pause: "10s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         shutdown_grace: "10s"
-            .parse::<crate::config::DurationStr>()
+            .parse::<DurationStr>()
             .unwrap_or_else(|_err| unreachable!()),
         max_pdu_len: 66_560_u32,
         dest_ton: 0_u8,
@@ -1101,7 +1100,7 @@ fn test_gateway() -> GatewayConfig {
         outbound_gsm7: false,
         long_message: LongMessageMode::Udh8,
         registered_delivery: true,
-        inbound_line_resolution: crate::config::InboundLineResolution::OnlyLine,
+        inbound_line_resolution: InboundLineResolution::OnlyLine,
         inbound_line_tlv: None,
         tls: None,
     }

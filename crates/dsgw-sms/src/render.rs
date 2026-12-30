@@ -225,16 +225,8 @@ fn continuation_prefix(index: usize, total: usize) -> String {
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #[expect(
-    clippy::unnecessary_wraps,
-    reason = "test code returns Result for the ? operator pattern"
-)]
-#[expect(
     clippy::indexing_slicing,
     reason = "test code indexes into known-length chunk vectors"
-)]
-#[expect(
-    clippy::shadow_unrelated,
-    reason = "test code rebinds sanitized across independent assertions"
 )]
 mod tests {
 
@@ -252,8 +244,8 @@ mod tests {
     fn sanitize_line_endings_and_controls() {
         let sanitized = sanitize_for_telegram("a\r\nb\rc\u{0000}d\te\u{0001}f");
         assert_eq!(sanitized, "a\nb\ncd\tef", "line-ending mismatch");
-        let sanitized = sanitize_for_telegram("a\r\nb\rc");
-        assert_eq!(sanitized, "a\nb\nc", "line-ending mismatch");
+        let sanitized_again = sanitize_for_telegram("a\r\nb\rc");
+        assert_eq!(sanitized_again, "a\nb\nc", "line-ending mismatch");
     }
 
     /// Pins that bidi controls U+202A-U+202E and U+2066-U+2069 become the
@@ -266,8 +258,11 @@ mod tests {
     fn sanitize_bidi_controls() {
         let sanitized = sanitize_for_telegram("a\u{202E}b");
         assert_eq!(sanitized, "a<U+202E>b", "U+202E mismatch");
-        let sanitized = sanitize_for_telegram("\u{2066}x\u{2069}");
-        assert_eq!(sanitized, "<U+2066>x<U+2069>", "U+2066/U+2069 mismatch");
+        let sanitized_bidi = sanitize_for_telegram("\u{2066}x\u{2069}");
+        assert_eq!(
+            sanitized_bidi, "<U+2066>x<U+2069>",
+            "U+2066/U+2069 mismatch"
+        );
     }
 
     /// Pins that a 9000-unit text splits into 3 chunks, each <= 4000 units,
@@ -371,14 +366,13 @@ mod tests {
     ///
     /// Fails if clean text is altered.
     #[test]
-    fn sanitize_clean_text() -> Result<(), Box<dyn Error>> {
+    fn sanitize_clean_text() {
         let clean = "hello world\nsecond line";
         assert_eq!(
             sanitize_for_telegram(clean),
             clean,
             "clean text must be unchanged"
         );
-        Ok(())
     }
 
     /// Pins that a grapheme whose scalars overflow the budget splits into

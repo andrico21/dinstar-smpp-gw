@@ -328,18 +328,7 @@ const KNOWN_KEYS: &[&str] = &[
 ];
 
 #[cfg(test)]
-#[expect(
-    clippy::missing_errors_doc,
-    reason = "test code is not rendered API documentation"
-)]
-#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "test code returns Result for the ? operator pattern"
-)]
 mod tests {
-
-    use core::error::Error;
 
     use super::{MessageState, Receipt, ReceiptState, parse_receipt_text};
 
@@ -601,7 +590,7 @@ mod tests {
     ///
     /// Fails if the empty parse changes.
     #[test]
-    fn parse_empty() -> Result<(), Box<dyn Error>> {
+    fn parse_empty() {
         let receipt = parse_receipt_text("");
         assert!(receipt.id.is_none(), "id must be None");
         assert!(receipt.stat.is_none(), "stat must be None");
@@ -610,6 +599,5 @@ mod tests {
             ReceiptState::ReportUnknown,
             "empty must be ReportUnknown"
         );
-        Ok(())
     }
 }
