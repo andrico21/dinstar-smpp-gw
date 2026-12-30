@@ -77,7 +77,7 @@ pub enum SmokeSyslog<'pem> {
 }
 
 /// The fakes of one run.
-struct Fakes {
+pub(crate) struct Fakes {
     /// The fake SMSC.
     smsc: SmscServer,
     /// The fake Bot API.
@@ -139,6 +139,39 @@ pub async fn run_smoke(
 }
 
 impl Fakes {
+    /// The fakes of one run, for the tests of this module.
+    pub(crate) const fn new(
+        smsc: SmscServer,
+        api: FakeBotApi,
+        syslog: SyslogServer,
+        limit: Duration,
+    ) -> Self {
+        Self {
+            smsc,
+            api,
+            syslog,
+            limit,
+        }
+    }
+
+    /// The fake SMSC of this run.
+    #[must_use]
+    pub(crate) const fn smsc(&self) -> &SmscServer {
+        &self.smsc
+    }
+
+    /// The fake Bot API of this run.
+    #[must_use]
+    pub(crate) const fn api(&self) -> &FakeBotApi {
+        &self.api
+    }
+
+    /// The syslog collector of this run.
+    #[must_use]
+    pub(crate) const fn syslog(&self) -> &SyslogServer {
+        &self.syslog
+    }
+
     /// Waits until `predicate` holds over the SMSC.
     ///
     /// # Errors
@@ -158,7 +191,7 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    async fn api_shows(
+    pub(crate) async fn api_shows(
         &self,
         step: &'static str,
         method: &str,
@@ -239,7 +272,7 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    async fn receipt(&self) -> Result<(), SmokeError> {
+    pub(crate) async fn receipt(&self) -> Result<(), SmokeError> {
         self.deliver(ESM_RECEIPT, &receipt_text("e2e-1", "DELIVRD"))?;
         self.reaction("the reaction for delivered", "\u{1f44c}")
             .await
@@ -278,7 +311,12 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    async fn line(&self, step: &'static str, one: &str, two: &str) -> Result<(), SmokeError> {
+    pub(crate) async fn line(
+        &self,
+        step: &'static str,
+        one: &str,
+        two: &str,
+    ) -> Result<(), SmokeError> {
         let seen = self
             .syslog
             .wait_for(
@@ -298,7 +336,7 @@ impl Fakes {
     /// # Errors
     ///
     /// Returns [`SmokeError::Step`] when it does not happen.
-    fn check_syslog(&self) -> Result<(), SmokeError> {
+    pub(crate) fn check_syslog(&self) -> Result<(), SmokeError> {
         if self.syslog.broken_count() != 0 {
             return Err(SmokeError::Step("a syslog stream without broken frames"));
         }

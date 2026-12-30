@@ -40,6 +40,7 @@ use crate::{
     fixture_header_len, mo_concatenated, mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd,
     run_smoke, sc_interface_version_tlv,
     script::bind_response_command,
+    smoke::Fakes,
     syslogserver::{Seen, lock, note_accept_error},
 };
 
@@ -2010,5 +2011,278 @@ async fn smoke_without_a_daemon_fails_at_the_first_bind() -> Result<(), Box<dyn 
             "the port of {name}: {ports}"
         );
     }
+    Ok(())
+}
+
+/// The owner of the smoke scenario, as `smoke.rs` pins it.
+const SMOKE_OWNER: i64 = 111_111_111;
+
+/// The receipt text of the smoke scenario, as `smoke.rs` pins it.
+const SMOKE_RECEIPT: &str = "id:e2e-1 sub:001 dlvrd:001 submit date:2612270900 done date:2612270901 stat:DELIVRD err:000 text:";
+
+/// One octet-counted syslog frame of `message`.
+fn counted(message: &str) -> Vec<u8> {
+    format!("{} {message}", message.len()).into_bytes()
+}
+
+/// The fakes of one smoke run, with a short limit.
+async fn smoke_fakes() -> Result<Fakes, Box<dyn Error>> {
+    Ok(Fakes::new(
+        SmscServer::spawn().await?,
+        FakeBotApi::spawn().await?,
+        SyslogServer::spawn_tcp().await?,
+        Duration::from_millis(50),
+    ))
+}
+
+/// One `sendMessage` of the owner with `text`, answered by the fake.
+async fn post_owner_message(api: &FakeBotApi, chat: i64, text: &str) -> Result<(), Box<dyn Error>> {
+    let mut stream = TcpStream::connect(api.addr()).await?;
+    let (_status, _body) = post_json(
+        &mut stream,
+        "smoke",
+        "sendMessage",
+        &json!({ "chat_id": chat, "text": text }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Pins that `Fakes::api_shows` needs the method, the owner's chat id and
+/// the text part in ONE recorded request: a request that misses any of the
+/// three is not enough.
+#[tokio::test]
+async fn smoke_api_shows_needs_method_chat_and_text() -> Result<(), Box<dyn Error>> {
+    let full = smoke_fakes().await?;
+    post_owner_message(full.api(), SMOKE_OWNER, "Smoke inbound sentence").await?;
+    assert!(
+        full.api_shows("the step", "sendMessage", "/text", "Smoke inbound")
+            .await
+            .is_ok(),
+        "the full request is enough"
+    );
+
+    let wrong_method = smoke_fakes().await?;
+    post_owner_message(wrong_method.api(), SMOKE_OWNER, "Smoke inbound sentence").await?;
+    assert!(
+        matches!(
+            wrong_method
+                .api_shows("the step", "setMessageReaction", "/text", "Smoke")
+                .await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "another method is not enough"
+    );
+
+    let wrong_chat = smoke_fakes().await?;
+    post_owner_message(wrong_chat.api(), 222_i64, "Smoke inbound sentence").await?;
+    assert!(
+        matches!(
+            wrong_chat
+                .api_shows("the step", "sendMessage", "/text", "Smoke")
+                .await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "another chat is not enough"
+    );
+
+    let wrong_text = smoke_fakes().await?;
+    post_owner_message(wrong_text.api(), SMOKE_OWNER, "another sentence").await?;
+    assert!(
+        matches!(
+            wrong_text
+                .api_shows("the step", "sendMessage", "/text", "Smoke")
+                .await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "another text is not enough"
+    );
+    Ok(())
+}
+
+/// Pins that `Fakes::line` needs ONE frame with both parts: a frame with
+/// only one of them, or with neither, is not enough.
+#[tokio::test]
+async fn smoke_line_needs_both_parts() -> Result<(), Box<dyn Error>> {
+    let first_only = smoke_fakes().await?;
+    send_plain(first_only.syslog(), &counted("alpha-one only")).await?;
+    assert!(
+        matches!(
+            first_only.line("the step", "alpha-one", "alpha-two").await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "a frame with only the first part is not enough"
+    );
+
+    let second_only = smoke_fakes().await?;
+    send_plain(second_only.syslog(), &counted("beta-two only")).await?;
+    assert!(
+        matches!(
+            second_only.line("the step", "beta-one", "beta-two").await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "a frame with only the second part is not enough"
+    );
+
+    let both = smoke_fakes().await?;
+    send_plain(both.syslog(), &counted("gamma-one gamma-two")).await?;
+    assert!(
+        both.line("the step", "gamma-one", "gamma-two")
+            .await
+            .is_ok(),
+        "a frame with both parts is enough"
+    );
+
+    let neither = smoke_fakes().await?;
+    send_plain(neither.syslog(), &counted("delta-three delta-four")).await?;
+    assert!(
+        matches!(
+            neither.line("the step", "delta-one", "delta-two").await,
+            Err(SmokeError::Step("the step"))
+        ),
+        "a frame with neither part is not enough"
+    );
+    Ok(())
+}
+
+/// Pins that `Fakes::check_syslog` refuses a broken frame and a frame that
+/// is no RFC 5424 line of the daemon.
+///
+/// A frame with a text of the scenario is refused, a stream without an info
+/// line is refused and a clean stream is accepted.
+#[tokio::test]
+async fn smoke_check_syslog_refuses_and_accepts() -> Result<(), Box<dyn Error>> {
+    let broken = smoke_fakes().await?;
+    send_plain(broken.syslog(), b"9 short").await?;
+    let counted_broken = timeout(TEST_TIMEOUT, async {
+        while broken.syslog().broken_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(counted_broken.is_ok(), "the broken frame is counted");
+    assert!(
+        matches!(
+            broken.check_syslog(),
+            Err(SmokeError::Step("a syslog stream without broken frames"))
+        ),
+        "a broken frame is refused"
+    );
+
+    let no_priority = smoke_fakes().await?;
+    send_plain(no_priority.syslog(), &counted("no-pri dinstar-smpp-gw x")).await?;
+    wait_frames(no_priority.syslog(), 1).await?;
+    assert!(
+        matches!(
+            no_priority.check_syslog(),
+            Err(SmokeError::Step("RFC 5424 lines of the daemon only"))
+        ),
+        "a frame without `<` is refused"
+    );
+
+    let other_app = smoke_fakes().await?;
+    send_plain(other_app.syslog(), &counted("<30>1 2 other-app")).await?;
+    wait_frames(other_app.syslog(), 1).await?;
+    assert!(
+        matches!(
+            other_app.check_syslog(),
+            Err(SmokeError::Step("RFC 5424 lines of the daemon only"))
+        ),
+        "a frame without the app name is refused"
+    );
+
+    let private_text = smoke_fakes().await?;
+    send_plain(
+        private_text.syslog(),
+        &counted("<30>1 2 dinstar-smpp-gw Smoke inbound sentence"),
+    )
+    .await?;
+    wait_frames(private_text.syslog(), 1).await?;
+    assert!(
+        matches!(
+            private_text.check_syslog(),
+            Err(SmokeError::Step("a syslog without texts and numbers"))
+        ),
+        "a frame with a text of the scenario is refused"
+    );
+
+    let debug_only = smoke_fakes().await?;
+    send_plain(
+        debug_only.syslog(),
+        &counted("<31>1 2 dinstar-smpp-gw dlmt: receipt applied"),
+    )
+    .await?;
+    wait_frames(debug_only.syslog(), 1).await?;
+    assert!(
+        matches!(
+            debug_only.check_syslog(),
+            Err(SmokeError::Step("an info line in the syslog"))
+        ),
+        "a stream without an info line is refused"
+    );
+
+    let clean = smoke_fakes().await?;
+    send_plain(clean.syslog(), &counted("<30>1 2 dinstar-smpp-gw started")).await?;
+    send_plain(
+        clean.syslog(),
+        &counted("<31>1 2 dinstar-smpp-gw dlmt: receipt applied"),
+    )
+    .await?;
+    wait_frames(clean.syslog(), 2).await?;
+    assert!(clean.check_syslog().is_ok(), "a clean stream passes");
+    Ok(())
+}
+
+/// Waits until `server` collected `count` frames.
+///
+/// # Errors
+///
+/// Returns an error when the limit of `TEST_TIMEOUT` runs out first.
+async fn wait_frames(server: &SyslogServer, count: usize) -> Result<(), Box<dyn Error>> {
+    let arrived = timeout(TEST_TIMEOUT, async {
+        while server.frames().len() < count {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(arrived.is_ok(), "the frames arrive");
+    Ok(())
+}
+
+/// Pins that `Fakes::receipt` delivers a `deliver_sm` with the receipt
+/// `esm_class` 0x04 and the exact receipt text, and then waits for the
+/// delivered reaction.
+#[tokio::test]
+async fn smoke_receipt_delivers_the_receipt() -> Result<(), Box<dyn Error>> {
+    let fakes = smoke_fakes().await?;
+    let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
+    let bind_frame = frame_of(&bind_transmitter(1_u32))?;
+    client.write_all(&bind_frame).await?;
+    let _bind_resp = read_frame(&mut client).await?;
+    let bound = timeout(TEST_TIMEOUT, async {
+        while fakes.smsc().bind_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(bound.is_ok(), "the bind is counted");
+    assert!(
+        matches!(
+            fakes.receipt().await,
+            Err(SmokeError::Step("the reaction for delivered"))
+        ),
+        "without a daemon the receipt waits for the reaction"
+    );
+    let receipt_frame = read_frame(&mut client).await?;
+    let receipt = decode_frame(&receipt_frame)?;
+    let Pdu::DeliverSm(body) = &receipt.pdu else {
+        panic!("the deliver_sm body");
+    };
+    assert_eq!(body.fields.esm_class, 0x04_u8, "the receipt esm_class");
+    assert_eq!(
+        body.fields.short_message.as_ref(),
+        SMOKE_RECEIPT.as_bytes(),
+        "the receipt text"
+    );
     Ok(())
 }
