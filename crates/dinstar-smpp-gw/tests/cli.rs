@@ -381,6 +381,153 @@ fn unknown_key_exit_2() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The report shows the whole effective config: every section, durations as
+/// they are written, secrets by their files, and phone numbers masked.
+#[test]
+fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let mut text = fs::read_to_string(&config)?.replacen(
+        "[[lines]]\n",
+        "[[lines]]\nmsisdn = \"+79990000001\"\n",
+        1,
+    );
+    text.push_str("\n[[retention.history]]\nline = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90\n");
+    fs::write(&config, text)?;
+    let report = dir.path().join("report.txt");
+    let (code, _out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    let written = fs::read_to_string(&report)?;
+    let (_head, json) = written
+        .split_once("# effective config\n")
+        .ok_or("the report has the config")?;
+    let shown: serde_json::Value = serde_json::from_str(json)?;
+    for section in [
+        "instance",
+        "logging",
+        "health",
+        "crypto",
+        "gateway",
+        "lines",
+        "telegram",
+        "limits",
+        "retention",
+    ] {
+        assert!(shown.get(section).is_some(), "the section {section}");
+    }
+    assert_eq!(
+        shown.pointer("/lines/0/msisdn"),
+        Some(&"+7********01".into()),
+        "the own number is masked"
+    );
+    assert_eq!(
+        shown.pointer("/retention/history/0/numbers/0"),
+        Some(&"+7********02".into()),
+        "the other numbers are masked"
+    );
+    assert_eq!(
+        shown.pointer("/gateway/response_timeout"),
+        Some(&"60s".into()),
+        "a duration as it is written"
+    );
+    assert!(!written.contains("7999000000"), "no whole number");
+    Ok(())
+}
+
+/// A line without `msisdn` serializes as `null`, not as an empty list: an
+/// absent number is not confused with a list of numbers.
+#[test]
+fn the_report_keeps_an_absent_msisdn_null() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let report = dir.path().join("report.txt");
+    let (code, _out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    let written = fs::read_to_string(&report)?;
+    let (_head, json) = written
+        .split_once("# effective config\n")
+        .ok_or("the report has the config")?;
+    let shown: serde_json::Value = serde_json::from_str(json)?;
+    assert_eq!(
+        shown.pointer("/lines/0/msisdn"),
+        Some(&serde_json::Value::Null),
+        "an absent msisdn is null"
+    );
+    Ok(())
+}
+
+/// The secrets stay file names: the report names the three secret files and
+/// never holds their contents.
+#[test]
+fn the_report_names_secrets_by_their_files() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let report = dir.path().join("report.txt");
+    let (code, _out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    let written = fs::read_to_string(&report)?;
+    let (_head, json) = written
+        .split_once("# effective config\n")
+        .ok_or("the report has the config")?;
+    let shown: serde_json::Value = serde_json::from_str(json)?;
+    assert_eq!(
+        shown.pointer("/gateway/password_file"),
+        Some(
+            &dir.path()
+                .join("smpp_password")
+                .display()
+                .to_string()
+                .into()
+        ),
+        "the password is named by its file"
+    );
+    assert_eq!(
+        shown.pointer("/telegram/bot_token_file"),
+        Some(
+            &dir.path()
+                .join("telegram_bot_token")
+                .display()
+                .to_string()
+                .into()
+        ),
+        "the bot token is named by its file"
+    );
+    assert_eq!(
+        shown.pointer("/crypto/storage_keys_file"),
+        Some(&dir.path().join("storage_keys").display().to_string().into()),
+        "the storage keys are named by their file"
+    );
+    assert!(!written.contains("secret"), "no secret content");
+    Ok(())
+}
+
 /// `DSGW__GATEWAY__WINDOW=2` overlay is applied (shown in the effective config).
 #[test]
 fn env_overlay_window() -> Result<(), Box<dyn Error>> {

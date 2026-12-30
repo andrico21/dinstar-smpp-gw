@@ -17,8 +17,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use dsgw_observe::MaskedNumber;
 use dsgw_tls::{ClientAuth, PqMode, Roots, Tls12, TlsPolicy};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
 use crate::model::{ChatMode, Destination, Line, TelegramUser};
 
@@ -63,7 +64,7 @@ const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 
 /// The port index of a SIM line (0..=31, §R6.1).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct PortIndex(u32);
 
@@ -117,7 +118,7 @@ impl<'de> Deserialize<'de> for PortIndex {
 }
 
 /// A SIM line id (`[a-z0-9-]{1,32}`, §R6.1).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct LineId(String);
 
@@ -171,7 +172,7 @@ impl<'de> Deserialize<'de> for LineId {
 }
 
 /// A Telegram user id (`i64 > 0`, §R6.1).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct TgUserId(i64);
 
@@ -225,7 +226,7 @@ impl<'de> Deserialize<'de> for TgUserId {
 }
 
 /// A digit string (0..=8 digits, §R6.1).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct DigitString(String);
 
@@ -345,6 +346,16 @@ impl FromStr for DurationStr {
                     value: input.to_owned(),
                 })?;
         Ok(Self(total))
+    }
+}
+
+impl Serialize for DurationStr {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
     }
 }
 
@@ -543,7 +554,7 @@ pub enum RootsMode {
 }
 
 /// The `[instance]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct InstanceConfig {
@@ -558,7 +569,7 @@ pub struct InstanceConfig {
 }
 
 /// The `[logging.syslog.tls]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SyslogTlsConfig {
@@ -579,7 +590,7 @@ pub struct SyslogTlsConfig {
 }
 
 /// The `[logging.syslog]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SyslogConfig {
@@ -600,7 +611,7 @@ pub struct SyslogConfig {
 }
 
 /// The `[logging]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoggingConfig {
@@ -615,7 +626,7 @@ pub struct LoggingConfig {
 }
 
 /// The `[health]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HealthConfig {
@@ -624,7 +635,7 @@ pub struct HealthConfig {
 }
 
 /// The `[crypto]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CryptoConfig {
@@ -635,7 +646,7 @@ pub struct CryptoConfig {
 }
 
 /// The `[gateway.tls]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GatewayTlsConfig {
@@ -648,7 +659,7 @@ pub struct GatewayTlsConfig {
 /// The forbidden web-UI keys (`web_*`, `http_api*`, `admin*`, `ui_*`) are
 /// rejected by [`validate`] with [`ConfigViolation::ForbiddenKey`]: the
 /// struct itself carries `deny_unknown_fields` for the unknown keys.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GatewayConfig {
@@ -740,7 +751,7 @@ pub struct LineConfig {
 }
 
 /// The `[[telegram.users]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TelegramUserConfig {
@@ -761,7 +772,7 @@ pub struct TelegramUserConfig {
 }
 
 /// The `[[telegram.destinations]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct DestinationConfig {
@@ -782,7 +793,7 @@ pub struct DestinationConfig {
 }
 
 /// The `[telegram]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TelegramConfig {
@@ -808,21 +819,39 @@ pub struct TelegramConfig {
     pub destinations: Vec<DestinationConfig>,
 }
 
+/// Serializes a list of phone numbers as a list of masked numbers, as the
+/// logs show them (§R11.3).
+///
+/// # Errors
+///
+/// Propagates the errors of the serializer.
+pub(crate) fn masked_numbers<S>(numbers: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.collect_seq(
+        numbers
+            .iter()
+            .map(|number| format!("{:?}", MaskedNumber::new(number))),
+    )
+}
+
 /// The `[[retention.history]]` entry (§R8.7).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RetentionHistoryConfig {
     /// The line the policy applies to.
     pub line: LineId,
     /// The numbers kept (empty = all).
+    #[serde(serialize_with = "masked_numbers")]
     pub numbers: Vec<String>,
     /// The keep duration in days (1..=3650).
     pub keep_days: u32,
 }
 
 /// The `[retention]` section (§R8.7).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RetentionConfig {
@@ -840,7 +869,7 @@ pub struct RetentionConfig {
 }
 
 /// The `[limits]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LimitsConfig {
@@ -1413,7 +1442,11 @@ pub enum ConfigViolation {
 }
 
 /// The validated configuration (§R6.2, §R12).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Serialized, it is the effective config for a report: phone numbers are
+/// masked, secrets are only named by their files, and what appears twice
+/// here is written once.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ValidConfig {
     /// The instance settings.
@@ -1431,8 +1464,10 @@ pub struct ValidConfig {
     /// The configured lines.
     pub lines: Vec<Line>,
     /// The configured users.
+    #[serde(skip)]
     pub users: Vec<TelegramUser>,
     /// The configured destinations.
+    #[serde(skip)]
     pub destinations: Vec<Destination>,
     /// The limits.
     pub limits: LimitsConfig,
@@ -1440,6 +1475,7 @@ pub struct ValidConfig {
     pub retention: RetentionConfig,
     /// The display time zone, copied from `telegram.display_time_zone`
     /// (§R6.6).
+    #[serde(skip)]
     pub display_time_zone: String,
 }
 

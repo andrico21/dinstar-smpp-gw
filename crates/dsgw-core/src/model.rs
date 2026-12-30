@@ -17,6 +17,9 @@ use uuid::Uuid;
 use crate::config::{DigitString, LineId, PortIndex, TgUserId};
 
 /// A SIM line as configured (`[[lines]]`, plan §R6.1).
+///
+/// Serialized, the MSISDN is masked (§R11.3) and `None` stays `null`, so a
+/// line without a number is not confused with an empty list of numbers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Line {
@@ -39,6 +42,36 @@ pub struct Line {
     pub daily_send_cap: u32,
     /// The national-8 to `+7` rewrite knob (§R5.6).
     pub national_prefix_8_to_plus7: bool,
+}
+
+impl Serialize for Line {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let mut line = serializer.serialize_struct("Line", 9_usize)?;
+        line.serialize_field("id", &self.id)?;
+        line.serialize_field("port", &self.port)?;
+        line.serialize_field("label", &self.label)?;
+        match self.msisdn.as_deref() {
+            Some(msisdn) => line.serialize_field(
+                "msisdn",
+                &format!("{:?}", dsgw_observe::MaskedNumber::new(msisdn)),
+            )?,
+            None => line.serialize_field("msisdn", &None::<String>)?,
+        }
+        line.serialize_field("routing_prefix", &self.routing_prefix)?;
+        line.serialize_field("owner", &self.owner)?;
+        line.serialize_field("send_enabled", &self.send_enabled)?;
+        line.serialize_field("daily_send_cap", &self.daily_send_cap)?;
+        line.serialize_field(
+            "national_prefix_8_to_plus7",
+            &self.national_prefix_8_to_plus7,
+        )?;
+        line.end()
+    }
 }
 
 /// A configured Telegram user (`[[telegram.users]]`, plan §R6.1).

@@ -47,9 +47,17 @@ pub(crate) fn run_check_config(
     for (key, value) in effective_diff_keys(loaded.valid()) {
         lines.push(format!("  {key} = {value}"));
     }
-    let report = out_path
-        .is_some()
-        .then(|| build_report(loaded.valid(), warnings));
+    let report = match out_path
+        .map(|_path| build_report(loaded.valid(), warnings))
+        .transpose()
+    {
+        Ok(report) => report,
+        Err(error) => {
+            let message = format!("the report is not written: {error}\n");
+            let _w0 = env.stderr().write_all(message.as_bytes());
+            return ExitCode::from(1_u8);
+        }
+    };
     if print_screen(lines, report.as_deref(), out_path, env) {
         ExitCode::SUCCESS
     } else {
@@ -137,8 +145,16 @@ fn write_report(path: &Path, text: &str) -> io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-/// Builds the full report text for `--out`.
-fn build_report(valid: &dsgw_core::ValidConfig, warnings: &[StartupWarning]) -> String {
+/// Builds the full report text for `--out`: the effective config is JSON,
+/// with masked phone numbers and the secrets named by their files.
+///
+/// # Errors
+///
+/// Fails when the config cannot be written as JSON.
+fn build_report(
+    valid: &dsgw_core::ValidConfig,
+    warnings: &[StartupWarning],
+) -> Result<String, serde_json::Error> {
     let mut report = String::new();
     report.push_str("# dinstar-smpp-gw check-config report\n");
     report.push_str("status: OK\n");
@@ -147,12 +163,9 @@ fn build_report(valid: &dsgw_core::ValidConfig, warnings: &[StartupWarning]) -> 
         let _w2 = writeln!(report, "  {warning}");
     }
     report.push_str("\n# effective config\n");
-    #[expect(
-        clippy::use_debug,
-        reason = "the effective config is written verbatim as Debug"
-    )]
-    let _w3 = write!(report, "{valid:#?}");
-    report
+    report.push_str(&serde_json::to_string_pretty(valid)?);
+    report.push('\n');
+    Ok(report)
 }
 
 /// The keys whose value differs from the default (§R12).
