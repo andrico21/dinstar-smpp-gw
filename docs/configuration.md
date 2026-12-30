@@ -120,7 +120,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `routing_prefix` | digits | `""` | no | 0 to 8 digits; no prefix may be the start of another one |
 | `owner` | Telegram user id | `111111111` | no | a configured user who lists this line |
 | `send_enabled` | true/false | `true` | no |  |
-| `daily_send_cap` | number | `200` | yes | at least 1; SMS per UTC day |
+| `daily_send_cap` | number | `200` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 | `national_prefix_8_to_plus7` | true/false | `false` | no | reads `8` and ten digits as a Russian number |
 
 ## `[telegram]`
@@ -146,7 +146,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `may_select_line` | true/false | `false` | no | allows `/sms @<line-id> ...` |
 | `allowed_destination_prefixes` | list | `["+7"]` | yes | `+` and 0 to 15 digits; `"+"` allows every number, an empty list none |
 | `per_minute` | number | `5` | yes | at least 1 |
-| `per_day` | number | `50` | yes | at least 1; UTC day |
+| `per_day` | number | `50` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 
 ## `[[telegram.destinations]]`
 
@@ -170,6 +170,23 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `dlr_wait` | duration | `"48h"` | no | how long a final receipt is awaited |
 | `reassembly_timeout` | duration | `"10m"` | no | not longer than `dedup_ttl` |
 | `dedup_ttl` | duration | `"10m"` | no | the same SMS within this time is shown once |
+| `daily_cap_time_zone` | text | `"UTC"` | no | an IANA name such as `Europe/Moscow`; `UTC` when missing |
+
+### The day of the daily caps
+
+`daily_send_cap` and `per_day` start again at midnight in
+`daily_cap_time_zone`. The setting changes nothing else: logs and stored times
+stay in UTC, and the times in Telegram follow `display_time_zone`. The time
+zone rules are part of the program, so a new rule needs a new version.
+
+- **Days with a clock change** are one day, with 23 or 25 hours.
+- **After a change of the time zone** the running day goes on until the first
+  midnight in the new time zone at or after its old end. This one day is up to
+  25 hours longer, and what was sent before still counts. The caps never start
+  again early.
+- **When the clock was wrong** and is set back, the counters stay as well.
+  They start again at the latest three days later.
+- **A backup** contains the running day and its counters.
 
 ## `[retention]`
 

@@ -110,6 +110,8 @@ outbound_pending_ttl = "30m"
 dlr_wait = "48h"
 reassembly_timeout = "10m"
 dedup_ttl = "10m"
+# daily_send_cap and per_day start again at midnight in this time zone.
+daily_cap_time_zone = "UTC"
 
 [retention]
 metadata_ttl = "7d"

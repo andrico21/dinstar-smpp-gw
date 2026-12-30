@@ -528,6 +528,38 @@ fn the_report_names_secrets_by_their_files() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The time zone of the daily caps is in the report; a wrong name exits 2.
+#[test]
+fn the_cap_time_zone_is_checked_and_reported() -> Result<(), Box<dyn Error>> {
+    let line = "daily_cap_time_zone = \"UTC\"";
+    for (name, expected) in [("Europe/Moscow", 0_u8), ("Europe/Moskau", 2_u8)] {
+        let dir = TempDir::new()?;
+        let config = example_config(&dir);
+        let text = fs::read_to_string(&config)?;
+        assert_eq!(text.matches(line).count(), 1, "the example has the setting");
+        fs::write(&config, text.replace(line, &line.replace("UTC", name)))?;
+        let report = dir.path().join("report.json");
+        let args = [
+            "check-config",
+            "--config",
+            config.to_str().ok_or("the path is not UTF-8")?,
+            "--out",
+            report.to_str().ok_or("the path is not UTF-8")?,
+        ];
+        let (code, _stdout, stderr) = run_cli_capture(BARE_HOST, &args);
+        let errors = String::from_utf8(stderr)?;
+        assert_eq!(code, ExitCode::from(expected), "{name}: {errors}");
+        if expected == 0_u8 {
+            let written = fs::read_to_string(&report)?;
+            assert!(written.contains(name), "{name} is in the report");
+        } else {
+            assert!(errors.contains("daily_cap_time_zone"), "{errors}");
+            assert!(!errors.contains(name), "no value of the config: {errors}");
+        }
+    }
+    Ok(())
+}
+
 /// `DSGW__GATEWAY__WINDOW=2` overlay is applied (shown in the effective config).
 #[test]
 fn env_overlay_window() -> Result<(), Box<dyn Error>> {
