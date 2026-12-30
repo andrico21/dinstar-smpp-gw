@@ -3728,18 +3728,49 @@ fn parse_status_refuses_malformed() {
     assert!(result.is_err(), "malformed status must be refused");
 }
 
-/// `check_gid` accepts a non-zero GID.
+/// Pins that `check_gid` accepts a process with no GID of 0, whatever the
+/// launcher gave the test process: the live check is compared with the live
+/// GIDs read from `/proc/self/status`, so the test holds under
+/// `podman --user 41234:0` (GID 0 refused) as well as on a bare host.
 #[test]
-fn check_gid_accepts_nonzero() {
-    let result = dsgw_harden::check_gid(false);
-    assert!(result.is_ok(), "non-zero GID must pass: {result:?}");
+fn check_gid_accepts_nonzero() -> Result<(), Box<dyn core::error::Error>> {
+    let live = dsgw_harden::check_gid();
+    let status_text = std::fs::read_to_string("/proc/self/status")?;
+    let live_gids = dsgw_harden::parse_status(&status_text)?.gids;
+    assert_eq!(
+        live.is_ok(),
+        !live_gids.contains(&0_u32),
+        "the live check must agree with the live GIDs {live_gids:?}: {live:?}"
+    );
+    Ok(())
 }
 
-/// `check_gid` accepts GID 0 when allowed.
+/// Pins that `parse_status` keeps a zero of every GID field, so that
+/// `refuse_gid_zero` can refuse it: each of the four fields alone is zeroed
+/// and the whole array is compared, in the real, effective, saved-set and
+/// filesystem order.
 #[test]
-fn check_gid_accepts_zero_when_allowed() {
-    let result = dsgw_harden::check_gid(true);
-    assert!(result.is_ok(), "allowed GID 0 must pass: {result:?}");
+fn parse_status_keeps_a_zero_gid() -> Result<(), Box<dyn core::error::Error>> {
+    for position in 0..4_usize {
+        let mut gids = [1000_u32; 4];
+        let Some(slot) = gids.get_mut(position) else {
+            assert!(
+                gids.len() == 4_usize,
+                "position {position} is within a four-element array"
+            );
+            continue;
+        };
+        *slot = 0;
+        let status_text = format!(
+            "Uid:\t1000\t1000\t1000\t1000\nGid:\t{}\t{}\t{}\t{}\nCapInh:\t0000000000000000\n\
+             CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n\
+             CapAmb:\t0000000000000000\nNoNewPrivs:\t1\nThreads:\t1\n",
+            gids[0], gids[1], gids[2], gids[3]
+        );
+        let status = dsgw_harden::parse_status(&status_text).map_err(|error| error.to_string())?;
+        assert_eq!(status.gids, gids, "gids mismatch");
+    }
+    Ok(())
 }
 
 /// `held` reads the capability sets.

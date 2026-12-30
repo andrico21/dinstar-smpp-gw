@@ -172,7 +172,7 @@ fn privilege_floor(env: &dyn Env) -> Result<(), HardenError> {
         .map_err(|source| HardenError::StatusUnreadable { source })?;
     let harden = env.harden();
     harden.refuse_privileged_identity(&status)?;
-    harden.check_gid(&status, false)?;
+    harden.check_gid(&status)?;
     let dropped = harden.drop_privileges()?;
     harden.verify(dropped.bounding_cleared)
 }

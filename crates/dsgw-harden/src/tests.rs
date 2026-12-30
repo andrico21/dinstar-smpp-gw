@@ -65,8 +65,8 @@ CapAmb:\t0000000000000000
 NoNewPrivs:\t1
 ";
 
-/// Captured under `podman --user 41234:0 --cap-drop=ALL`, the shipped
-/// posture. GID 0 is deliberate and must not be treated as a failure.
+/// Captured under `podman --user 41234:0 --cap-drop=ALL`. The capabilities
+/// are gone, but GID 0 is refused by `check_gid`.
 const CONTAINER_DROPPED: &str = "\
 Name:\tdinstar-smpp-gw
 Uid:\t41234\t41234\t41234\t41234
@@ -371,12 +371,16 @@ fn a_full_bounding_set_is_refused_when_the_drop_claimed_success() -> Result<(), 
     Ok(())
 }
 
-/// GID 0 is the documented container posture and must not be a failure.
+/// `verify` looks at the drop only; GID 0 is refused on its own.
 #[test]
-fn gid_zero_is_not_a_failure() -> Result<(), Box<dyn Error>> {
+fn gid_zero_is_refused_apart_from_the_drop() -> Result<(), Box<dyn Error>> {
     let status = parsed(CONTAINER_DROPPED)?;
     verify(&status, true)?;
-    assert!(check_gid(true).is_ok(), "the allowance accepts GID 0");
+    assert_error(
+        refuse_gid_zero(&status),
+        |error| matches!(error, PrivilegeError::RunningAsGidZero { .. }),
+        "GID 0",
+    );
     Ok(())
 }
 
@@ -695,14 +699,15 @@ fn the_clear_order_is_ambient_bounding_inheritable_effective_permitted()
     Ok(())
 }
 
-/// Pins the `check_gid` decision table: GID 0 refused unless allowed.
+/// Pins the `check_gid` decision table: GID 0 is refused in every field.
 #[test]
-fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
+fn check_gid_refuses_gid_zero() -> Result<(), Box<dyn Error>> {
     // `check_gid` reads the live process, whose GID is whatever the launcher
-    // set. The decision table is pinned through `refuse_gid_zero`, with a 0
-    // in each of the four fields alone.
+    // set, so the live call only pins that the whole path runs and reports
+    // the kernel's own answer. The decision table is pinned through
+    // `refuse_gid_zero`, with a 0 in each of the four fields alone.
     let bare = parsed(BARE_HOST)?;
-    assert!(refuse_gid_zero(&bare, false).is_ok(), "GID 1000 is fine");
+    assert!(refuse_gid_zero(&bare).is_ok(), "GID 1000 is fine");
     for gids in [
         [0, 1000, 1000, 1000],
         [1000, 0, 1000, 1000],
@@ -718,7 +723,7 @@ fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
         ] = gids;
         assert!(
             matches!(
-                refuse_gid_zero(&status, false),
+                refuse_gid_zero(&status),
                 Err(PrivilegeError::RunningAsGidZero { real, effective, saved, filesystem })
                     if real == expected_real
                         && effective == expected_effective
@@ -727,12 +732,14 @@ fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
             ),
             "{gids:?} must be refused with its four fields"
         );
-        assert!(
-            refuse_gid_zero(&status, true).is_ok(),
-            "the allowance accepts {gids:?}"
-        );
     }
-    assert!(check_gid(true).is_ok(), "the allowance accepts GID 0");
+    let live = check_gid();
+    let live_gids = parse_status(&fs::read_to_string("/proc/self/status")?)?.gids;
+    assert_eq!(
+        live.is_ok(),
+        !live_gids.contains(&0_u32),
+        "the live check must agree with the live GIDs {live_gids:?}: {live:?}"
+    );
     Ok(())
 }
 

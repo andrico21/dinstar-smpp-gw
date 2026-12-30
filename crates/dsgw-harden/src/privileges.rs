@@ -84,13 +84,10 @@ pub enum PrivilegeError {
         filesystem: u32,
     },
 
-    /// The real GID is 0 and the configuration does not allow it.
-    ///
-    /// Some platforms mount secrets readable through GID 0, so the allowance
-    /// is a configuration key (`instance.allow_gid_zero`), not a convention.
+    /// Some GID is 0: the service never needs the root group.
     #[error(
         "startup rejected: running as gid 0 (gid real={real} effective={effective} \
-         saved={saved} fs={filesystem}); set instance.allow_gid_zero to accept it"
+         saved={saved} fs={filesystem}); the service never needs the root group"
     )]
     RunningAsGidZero {
         /// Real GID.
@@ -218,7 +215,7 @@ pub struct DropReport {
 /// Refuses a privileged process: any UID of 0 is rejected.
 ///
 /// Runs before any operator-named path is opened. GID 0 is checked later by
-/// [`check_gid`], because it needs the configuration.
+/// [`check_gid`].
 ///
 /// # Errors
 /// [`PrivilegeError::RunningAsRoot`] naming every UID field, or
@@ -242,18 +239,26 @@ pub(crate) fn refuse_identity_from_status(text: &str) -> Result<(), PrivilegeErr
     refuse_root(&before)
 }
 
-/// Refuses a GID of 0 unless the configuration explicitly allows it.
-///
-/// Some platforms mount secrets readable through GID 0; the allowance is
-/// `instance.allow_gid_zero` and the caller logs it at `warn`.
+/// Refuses a process with any GID of 0. There is no exception.
 ///
 /// # Errors
 /// [`PrivilegeError::RunningAsGidZero`] naming every GID field, or
 /// [`PrivilegeError::StatusUnreadable`] / [`PrivilegeError::MalformedStatus`]
 /// when the kernel's own report cannot be obtained.
 #[inline]
-pub fn check_gid(allow_gid_zero: bool) -> Result<(), PrivilegeError> {
-    refuse_gid_zero(&parse_status(&read_status()?)?, allow_gid_zero)
+pub fn check_gid() -> Result<(), PrivilegeError> {
+    check_gid_from_status(&read_status()?)
+}
+
+/// The GID half of [`check_gid`], with the status text as an input so a test
+/// can feed it a GID the test process itself does not have.
+///
+/// # Errors
+/// [`PrivilegeError::RunningAsGidZero`] naming every GID field, or
+/// [`PrivilegeError::MalformedStatus`] when the text does not parse.
+#[inline]
+pub(crate) fn check_gid_from_status(text: &str) -> Result<(), PrivilegeError> {
+    refuse_gid_zero(&parse_status(text)?)
 }
 
 /// Drops every capability set, then sets `no_new_privs`, clears `dumpable`,
@@ -477,12 +482,12 @@ pub(crate) fn refuse_root(status: &Status) -> Result<(), PrivilegeError> {
     Ok(())
 }
 
-/// Refuses a process whose GID set contains 0, unless `allow_gid_zero`.
+/// Refuses a process whose GID set contains 0.
 ///
 /// # Errors
 /// [`PrivilegeError::RunningAsGidZero`] naming every GID field.
-pub(crate) fn refuse_gid_zero(status: &Status, allow_gid_zero: bool) -> Result<(), PrivilegeError> {
-    if !allow_gid_zero && status.gids.contains(&0_u32) {
+pub(crate) fn refuse_gid_zero(status: &Status) -> Result<(), PrivilegeError> {
+    if status.gids.contains(&0_u32) {
         let [real, effective, saved, filesystem] = status.gids;
         return Err(PrivilegeError::RunningAsGidZero {
             real,

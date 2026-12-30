@@ -204,8 +204,8 @@ impl Harden for SealedEnv {
         self.inner.harden.refuse_privileged_identity(status)
     }
 
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
-        self.inner.harden.check_gid(status, allow_gid_zero)
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
+        self.inner.harden.check_gid(status)
     }
 
     fn drop_privileges(&self) -> Result<HardenDrop, HardenError> {
@@ -280,9 +280,9 @@ impl Harden for DataDirOrderEnv {
         self.inner.harden.refuse_privileged_identity(status)
     }
 
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
         self.record("check_gid");
-        self.inner.harden.check_gid(status, allow_gid_zero)
+        self.inner.harden.check_gid(status)
     }
 
     fn drop_privileges(&self) -> Result<HardenDrop, HardenError> {
@@ -808,7 +808,7 @@ fn gid_zero_exits_4() -> Result<(), Box<dyn Error>> {
     assert_eq!(refused, ExitCode::from(4_u8), "GID 0 must exit 4");
     assert_eq!(
         String::from_utf8_lossy(&err),
-        "refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)\n",
+        "refusing to run: running as gid 0 (gid/egid/sgid/fsgid contains 0)\n",
         "stderr"
     );
     assert_eq!(
@@ -911,7 +911,7 @@ fn healthcheck_gid_zero_exits_4() {
     assert_eq!(code, ExitCode::from(4_u8), "GID 0 must exit 4");
     assert_eq!(
         String::from_utf8_lossy(&err),
-        "refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)\n",
+        "refusing to run: running as gid 0 (gid/egid/sgid/fsgid contains 0)\n",
         "stderr"
     );
     assert_eq!(
@@ -927,7 +927,7 @@ fn healthcheck_gid_zero_exits_4() {
 fn the_real_delegate_refuses_a_zero_in_every_id_field() -> Result<(), Box<dyn Error>> {
     let harden = RealHarden::new();
     harden.refuse_privileged_identity(BARE_HOST)?;
-    harden.check_gid(BARE_HOST, false)?;
+    harden.check_gid(BARE_HOST)?;
     for ids in [
         "0\t1000\t1000\t1000",
         "1000\t0\t1000\t1000",
@@ -936,7 +936,7 @@ fn the_real_delegate_refuses_a_zero_in_every_id_field() -> Result<(), Box<dyn Er
     ] {
         let gid = BARE_HOST.replace("Gid:\t1000\t1000\t1000\t1000", &format!("Gid:\t{ids}"));
         assert!(
-            matches!(harden.check_gid(&gid, false), Err(HardenError::GidZero)),
+            matches!(harden.check_gid(&gid), Err(HardenError::GidZero)),
             "gid {ids}"
         );
         let uid = BARE_HOST.replace("Uid:\t1000\t1000\t1000\t1000", &format!("Uid:\t{ids}"));

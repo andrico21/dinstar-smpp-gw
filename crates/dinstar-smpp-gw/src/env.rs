@@ -30,8 +30,8 @@ pub enum HardenError {
     #[error("refusing to run: running as root (uid/euid/suid/fsuid contains 0)")]
     Root,
 
-    /// The real GID is 0 and the configuration does not allow it.
-    #[error("refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)")]
+    /// Some GID is 0: the service never needs the root group.
+    #[error("refusing to run: running as gid 0 (gid/egid/sgid/fsgid contains 0)")]
     GidZero,
 
     /// `/proc/self/status` could not be read.
@@ -107,13 +107,13 @@ pub trait Harden: Send + Sync {
     /// [`HardenError::MalformedStatus`].
     fn refuse_privileged_identity(&self, status: &str) -> Result<(), HardenError>;
 
-    /// Refuses a GID of 0 unless `allow_gid_zero`.
+    /// Refuses a process with any GID of 0, from `status`.
     ///
     /// # Errors
     ///
     /// [`HardenError::GidZero`], [`HardenError::StatusUnreadable`] or
     /// [`HardenError::MalformedStatus`].
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError>;
+    fn check_gid(&self, status: &str) -> Result<(), HardenError>;
 
     /// Drops every capability set, then `no_new_privs`, `dumpable`,
     /// `RLIMIT_CORE` and the umask.
@@ -174,9 +174,9 @@ impl Harden for RealHarden {
     }
 
     #[inline]
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
         let parsed = dsgw_harden::parse_status(status)?;
-        if allow_gid_zero || !parsed.gids.contains(&0_u32) {
+        if !parsed.gids.contains(&0_u32) {
             return Ok(());
         }
         Err(HardenError::GidZero)
@@ -371,10 +371,10 @@ impl Harden for FakeHarden {
     }
 
     #[inline]
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
         self.record("check_gid");
         let parsed = dsgw_harden::parse_status(status)?;
-        if allow_gid_zero || !parsed.gids.contains(&0_u32) {
+        if !parsed.gids.contains(&0_u32) {
             return Ok(());
         }
         Err(HardenError::GidZero)
