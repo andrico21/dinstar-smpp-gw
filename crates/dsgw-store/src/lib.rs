@@ -6,7 +6,7 @@
 #![expect(clippy::pub_use, reason = "public facade")]
 #![expect(
     clippy::multiple_crate_versions,
-    reason = "postcard's optional embedded-io 0.4/0.6 pair is forced by the §R2 dependency set (OR-27)"
+    reason = "postcard's optional embedded-io 0.4/0.6 pair is forced by the §R2 dependency set (OR-28)"
 )]
 #![expect(
     clippy::missing_inline_in_public_items,
@@ -27,10 +27,6 @@
 #![expect(
     clippy::exhaustive_enums,
     reason = "persisted enums are closed sets: a new variant changes the postcard layout"
-)]
-#![expect(
-    clippy::significant_drop_tightening,
-    reason = "table guards are dropped at the end of the transaction block"
 )]
 #![expect(
     clippy::too_many_lines,

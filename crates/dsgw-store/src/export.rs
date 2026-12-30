@@ -165,6 +165,9 @@ pub(crate) fn restore_rows(
 ) -> Result<RestoreReport, StoreError> {
     let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     let txn = guard.begin_write()?;
+    // redb allows one writer at a time by itself: the lock is only needed
+    // to begin the transaction.
+    drop(guard);
     ensure_empty(&txn)?;
     let mut report = RestoreReport::default();
     let meta_row = read_meta_line(input, 1_u64)?;
@@ -604,6 +607,8 @@ pub(crate) fn dump_rows(
 ) -> Result<DumpReport, StoreError> {
     let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
     let txn = guard.begin_read()?;
+    // The transaction reads a snapshot: writers may go on meanwhile.
+    drop(guard);
     let mut report = DumpReport::default();
     dump_meta(&txn, keyring, out, &mut report)?;
     dump_uuid_table(

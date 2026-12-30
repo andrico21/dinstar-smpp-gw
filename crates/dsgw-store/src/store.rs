@@ -832,6 +832,7 @@ impl Store {
     fn init_tables(&self) -> Result<(), StoreError> {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_write()?;
+        drop(db);
         {
             let mut meta = txn.open_table(META_TABLE)?;
             open_all_tables(&txn)?;
@@ -984,6 +985,8 @@ impl StoreHandle {
         spawn_blocking(move || {
             let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
             let txn = guard.begin_read()?;
+            // The transaction reads a snapshot: writers may go on meanwhile.
+            drop(guard);
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let ids: Vec<Uuid> = open
                 .range(..)?
@@ -1002,8 +1005,11 @@ impl StoreHandle {
                 {
                     Ok(record) => record,
                     Err(err) => {
-                        let mut reported_guard = reported.lock().unwrap_or_else(PoisonError::into_inner);
-                        if reported_guard.insert(id) {
+                        let first = reported
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id);
+                        if first {
                             tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
                         }
                         continue;
@@ -1018,7 +1024,6 @@ impl StoreHandle {
                     rows.push((id, record));
                 }
             }
-            drop(guard);
             Ok(rows)
         })
         .await
@@ -1036,9 +1041,10 @@ impl StoreHandle {
         spawn_blocking(move || {
             let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
             let txn = guard.begin_read()?;
+            // The transaction reads a snapshot: writers may go on meanwhile.
+            drop(guard);
             let open = txn.open_table(INBOUND_OPEN_TABLE)?;
             let count = open.len()?;
-            drop(guard);
             Ok(count)
         })
         .await
@@ -1089,6 +1095,8 @@ where
     spawn_blocking(move || {
         let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = guard.begin_read()?;
+        // The transaction reads a snapshot: writers may go on meanwhile.
+        drop(guard);
         let opened_table = txn.open_table(table)?;
         let mut rows = Vec::new();
         for entry in opened_table.iter()? {
@@ -1096,7 +1104,6 @@ where
             let plaintext = open_bytes(&keyring, &name, key.value().as_ref(), value.value())?;
             rows.push(postcard::from_bytes::<T>(&plaintext)?);
         }
-        drop(guard);
         Ok(rows)
     })
     .await

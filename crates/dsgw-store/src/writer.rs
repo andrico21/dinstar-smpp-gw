@@ -95,6 +95,8 @@ impl StoreWriter {
     fn execute(&self, command: Command) -> Result<CommandResult, StoreError> {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         let txn = db.begin_write()?;
+        // The transaction alone keeps other writers out.
+        drop(db);
         let result = self.execute_in_txn(&txn, command)?;
         txn.commit()?;
         Ok(result)
