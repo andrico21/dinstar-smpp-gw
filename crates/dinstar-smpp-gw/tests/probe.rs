@@ -966,15 +966,35 @@ fn assert_receipt_records(json: &serde_json::Value) -> Result<(), Box<dyn Error>
                 receipt["line"].as_str(),
                 receipt["receipted_message_id"].as_str(),
                 receipt["state"].as_str(),
+                receipt["stat"].as_str(),
+                receipt["err"].as_str(),
             )
         })
         .collect();
     assert_eq!(
         receipts,
         vec![
-            (Some("personal"), Some("m1"), Some("EnRoute")),
-            (Some("personal"), Some("m2"), Some("Failed")),
-            (Some("personal"), Some("m1"), Some("Delivered")),
+            (
+                Some("personal"),
+                Some("m1"),
+                Some("EnRoute"),
+                Some("ENROUTE"),
+                Some("000")
+            ),
+            (
+                Some("personal"),
+                Some("m2"),
+                Some("Failed"),
+                Some("UNDELIV"),
+                Some("000")
+            ),
+            (
+                Some("personal"),
+                Some("m1"),
+                Some("Delivered"),
+                Some("DELIVRD"),
+                Some("000")
+            ),
         ],
         "the receipts are the three in arrival order"
     );

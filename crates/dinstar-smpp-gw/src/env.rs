@@ -7,6 +7,7 @@
 //! Plan §R10.1; the `hardened-linux-daemons` overlay ("Enforce the privilege
 //! floor first").
 
+use core::mem;
 use std::{
     collections::HashMap,
     fs,
@@ -256,7 +257,8 @@ pub trait Env: Send + Sync {
 ///
 /// Buffers stdout and stderr into owned `Vec<u8>` so the [`Env`] trait can
 /// hand out [`MutexGuard`]s; [`RealEnv::flush`] writes the buffers to the
-/// process stdout and stderr at the end of [`cli_main`](crate::cli_main).
+/// process stdout and stderr and empties them, at the end of
+/// [`cli_main`](crate::cli_main) and when a text must be read at once.
 #[derive(Debug)]
 pub struct RealEnv {
     /// The hardening delegate.
@@ -310,14 +312,12 @@ impl Env for RealEnv {
 
     #[inline]
     fn flush(&self) {
-        let out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = mem::take(&mut *self.stdout());
         let _w1 = io::stdout().write_all(&out);
         let _f1 = io::stdout().flush();
-        drop(out);
-        let err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        let err = mem::take(&mut *self.stderr());
         let _w2 = io::stderr().write_all(&err);
         let _f2 = io::stderr().flush();
-        drop(err);
     }
 }
 
@@ -439,6 +439,8 @@ pub struct TestEnv {
     pub harden: FakeHarden,
     /// The variables that the `DSGW__` overlay reads.
     pub variables: HashMap<String, String>,
+    /// The length of the stderr buffer at each [`Env::flush`].
+    pub flushes: Mutex<Vec<usize>>,
 }
 
 impl TestEnv {
@@ -452,6 +454,7 @@ impl TestEnv {
             err: Mutex::new(Vec::new()),
             harden: FakeHarden::new(),
             variables: HashMap::new(),
+            flushes: Mutex::new(Vec::new()),
         }
     }
 
@@ -504,6 +507,15 @@ impl Env for TestEnv {
         } else {
             Some(self.variables.clone())
         }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        let written = self.stderr().len();
+        self.flushes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(written);
     }
 }
 

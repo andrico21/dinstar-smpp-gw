@@ -193,9 +193,10 @@ async fn run_steps(
     .await;
 
     if report.sends.iter().any(accepted) {
-        let _write = env
-            .stderr()
-            .write_all(format!("waiting up to {} s for receipts\n", wait.as_secs()).as_bytes());
+        say(
+            env,
+            &format!("waiting up to {} s for receipts\n", wait.as_secs()),
+        );
         if let Err(error) = link.listen(wait, &recorder, report, all_final).await {
             report.receipts_error = Some(error.to_string());
         }
@@ -216,7 +217,13 @@ fn print_prompt(valid: &ValidConfig, wait: Duration, env: &dyn Env) {
             "Send an SMS with text `probe-port-{port}` to the SIM in port {port} now."
         );
     }
+    say(env, &text);
+}
+
+/// Shows `text` on stderr at once: the owner acts on it while the probe waits.
+fn say(env: &dyn Env, text: &str) {
     let _write = env.stderr().write_all(text.as_bytes());
+    env.flush();
 }
 
 /// The redactor: a per-report random salt and the SHA-256-8 hash (§R14).
@@ -803,6 +810,7 @@ mod tests {
         fs::{self, File},
         io::{Error as IoError, Write as _},
         path::{Path, PathBuf},
+        sync::PoisonError,
     };
 
     use bytes::Bytes;
@@ -823,16 +831,42 @@ mod tests {
 
     use super::{
         INTERFACE_VERSION_34, INTERFACE_VERSION_50, NO_RESPONSE, ProbeError, Redactor, SendTest,
-        all_final, bind_phase, build_submits, request_command, send_phase, unbind_phase,
+        all_final, bind_phase, build_submits, print_prompt, request_command, say, send_phase,
+        unbind_phase,
     };
-    use crate::probe::{
-        MAX_SEND_TESTS, MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
-        config::{TestDestination, send_test_for},
-        link::{Link, Recorder},
-        record::redacted_address,
-        report::ReceiptRecord,
-        truncate_lines,
+    use crate::{
+        TestEnv,
+        probe::{
+            MAX_SEND_TESTS, MAX_SUMMARY_LINES, ProbeConfig, SendRecord, SmppReport,
+            config::{TestDestination, send_test_for},
+            link::{Link, Recorder},
+            record::redacted_address,
+            report::ReceiptRecord,
+            truncate_lines,
+        },
     };
+
+    /// Every prompt is flushed on its own: the owner has to act on it while
+    /// the probe waits, not read it when the probe has ended.
+    ///
+    /// # Panics
+    ///
+    /// When a prompt stays in the buffer.
+    #[test]
+    fn a_prompt_is_shown_at_once() -> Result<(), Box<dyn Error>> {
+        let env = TestEnv::new("");
+        print_prompt(&valid_config()?, Duration::from_secs(5), &env);
+        let first = env.stderr_bytes().len();
+        assert!(first > 0, "the prompt is written");
+        say(&env, "next\n");
+        let flushes = env
+            .flushes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(flushes, vec![first, first + "next\n".len()]);
+        Ok(())
+    }
 
     /// The base config document of the probe test fixture: one line, one
     /// user, one direct destination. The secret paths are substituted by
@@ -1046,6 +1080,8 @@ history = []
             line: "personal".to_owned(),
             receipted_message_id: Some("id-1".to_owned()),
             message_state: None,
+            stat: None,
+            err: None,
             state: "Delivered".to_owned(),
             is_final: true,
             text: String::new(),

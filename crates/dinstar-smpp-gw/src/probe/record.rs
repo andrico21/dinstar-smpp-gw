@@ -161,9 +161,30 @@ fn without_plus(address: &[u8]) -> &[u8] {
 
 /// The redacted form of an address: length, TON/NPI and the salted hash of
 /// its digits, so that `+7...` and `7...` show the same hash.
+///
+/// A numeric address that is no phone number but a port of the gateway
+/// (TON 2 = SMS-SUBMIT routing, NPI 1 = ISDN, value 0..=31 per §R6.1) stays
+/// readable, because decision 0001 needs it.
 pub(crate) fn redacted_address(redactor: &Redactor, address: &[u8], ton: u8, npi: u8) -> String {
+    if ton == 2_u8 && npi == 1_u8 && is_port_index(address) {
+        return format!("<port {}, {ton}/{npi}>", String::from_utf8_lossy(address));
+    }
     let hash = redactor.hash(without_plus(address));
     format!("<{}, {ton}/{npi}, {hash}>", address.len())
+}
+
+/// Whether `address` is the decimal port index of a SIM line (0..=31, §R6.1).
+fn is_port_index(address: &[u8]) -> bool {
+    !address.is_empty()
+        && address.iter().all(u8::is_ascii_digit)
+        && address
+            .iter()
+            .try_fold(0_u32, |value, byte| {
+                value
+                    .checked_mul(10_u32)?
+                    .checked_add(u32::from(byte.wrapping_sub(b'0')))
+            })
+            .is_some_and(|value| value <= 31_u32)
 }
 
 /// The recorded fields of a `deliver_sm` or `data_sm`.
@@ -273,8 +294,23 @@ fn receipt_record(
         message_state,
         is_final: matches!(state, ReceiptState::Delivered | ReceiptState::Failed),
         state: format!("{state:?}"),
+        stat: short_code(parsed.stat),
+        err: short_code(parsed.err),
         text: redacted_text(message, body, redactor),
     }
+}
+
+/// The `stat:` or `err:` of a receipt, when it is what the standard says: a
+/// short code. Anything longer could be private and is left out.
+///
+/// A purely numeric value is a number, not a code: only 1-3 digits (the
+/// `err:` network code of Appendix B) stay.
+fn short_code(value: Option<String>) -> Option<String> {
+    value.filter(|code| {
+        (1_usize..=7_usize).contains(&code.len())
+            && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && !(code.bytes().all(|byte| byte.is_ascii_digit()) && code.len() > 3_usize)
+    })
 }
 
 /// The text of `octets` when the report may show it, else its length.
@@ -432,7 +468,7 @@ mod tests {
     };
     use dsgw_sms::encode_unpacked;
 
-    use super::{hex_encode, is_receipt, record_inbound};
+    use super::{hex_encode, is_receipt, record_inbound, redacted_address, without_plus};
     use crate::probe::{
         SmppReport,
         link::Recorder,
@@ -590,6 +626,77 @@ mod tests {
             format!("<{} bytes>", body.len()),
             "an unknown text is redacted"
         );
+        Ok(())
+    }
+
+    /// The report names why the gateway failed (`stat`, `err`), and drops a
+    /// value that is no short code: it could hold a number or a text.
+    ///
+    /// # Panics
+    ///
+    /// When a reason is lost or a private value is shown.
+    #[test]
+    fn a_receipt_names_its_reason_and_nothing_private() -> Result<(), Box<dyn Error>> {
+        for (text, stat, err) in [
+            ("id:a stat:UNDELIV err:005", Some("UNDELIV"), Some("005")),
+            ("id:a stat:DELIVRD", Some("DELIVRD"), None),
+            ("id:a stat: err:", None, None),
+            ("id:a stat:+7999123 err:79991234", None, None),
+            ("id:a stat:UNDELIV err:7999123", Some("UNDELIV"), None),
+            ("id:a stat:UNDELIV err:799912", Some("UNDELIV"), None),
+            ("id:a stat:UNDELIV err:no route", Some("UNDELIV"), None),
+        ] {
+            let frame = deliver_with(0x04_u8, Bytes::from_static(text.as_bytes()), Vec::new());
+            let mut report = SmppReport::default();
+            record_inbound(&frame, &recorder()?, &mut report);
+            let receipt = report.receipts.first().ok_or("no receipt")?;
+            assert_eq!(receipt.stat.as_deref(), stat, "{text}");
+            assert_eq!(receipt.err.as_deref(), err, "{text}");
+        }
+        Ok(())
+    }
+
+    /// A port of the gateway stays readable, everything else is hashed: the
+    /// port branch reads the TON/NPI and the value, and the hashed form keeps
+    /// its length and its hash.
+    ///
+    /// # Panics
+    ///
+    /// When a port is hidden, a number is shown, or the hash is lost.
+    #[test]
+    fn only_a_port_is_readable_in_an_address() -> Result<(), Box<dyn Error>> {
+        let redactor = Redactor::new()?;
+        for (address, shown) in [
+            ("0", "<port 0, 2/1>"),
+            ("15", "<port 15, 2/1>"),
+            ("31", "<port 31, 2/1>"),
+        ] {
+            assert_eq!(
+                redacted_address(&redactor, address.as_bytes(), 2_u8, 1_u8),
+                shown
+            );
+        }
+        // A port over the index limit, and an alphanumeric TON: no port.
+        for (address, ton, npi) in [("32", 2_u8, 1_u8), ("12", 5_u8, 1_u8), ("12", 2_u8, 0_u8)] {
+            let shown = redacted_address(&redactor, address.as_bytes(), ton, npi);
+            assert!(!shown.contains("port"), "{address}: {shown}");
+        }
+        for hidden in ["", "112", "+7", "MTS", "A1", "79991234567"] {
+            let shown = redacted_address(&redactor, hidden.as_bytes(), 2_u8, 1_u8);
+            assert!(!shown.contains("port"), "{hidden}: {shown}");
+            assert!(
+                hidden.is_empty() || !shown.contains(&format!("<{hidden}")),
+                "{hidden}: {shown}"
+            );
+            assert!(
+                shown.contains(&format!("<{}, 2/1, ", hidden.len())),
+                "{hidden}: {shown}"
+            );
+            assert!(
+                shown.contains(&redactor.hash(without_plus(hidden.as_bytes()))),
+                "{hidden}: {shown}"
+            );
+        }
         Ok(())
     }
 

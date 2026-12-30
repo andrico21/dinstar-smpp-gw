@@ -167,6 +167,11 @@ pub(crate) struct ReceiptRecord {
     pub message_state: Option<u8>,
     /// The parsed receipt state name.
     pub state: String,
+    /// The `stat:` of the receipt text, when it is a short code.
+    pub stat: Option<String>,
+    /// The `err:` of the receipt text, when it is a short code: why the
+    /// gateway could not deliver.
+    pub err: Option<String>,
     /// Whether no later receipt can follow: delivered or failed.
     pub is_final: bool,
     /// The receipt text (redacted).
