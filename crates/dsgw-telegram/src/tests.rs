@@ -1021,22 +1021,92 @@ async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// `chat_buckets` reports the exact per-chat token state: one private and
-/// one group send leave 0.0 tokens in each bucket, keyed by the chat id.
+/// The global bucket allows a burst of 30 calls, and idle time never saves
+/// up more than that: the 31st call waits exactly one refill period.
+///
+/// # Errors
+///
+/// Propagates the clock deadline arithmetic.
+#[tokio::test]
+async fn the_global_burst_is_thirty_calls() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(FakeClock::new(Instant::now()));
+    let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
+    clock.advance(Duration::from_secs(3_600_u64));
+    let now = clock.now();
+    for call in 1..=30_u32 {
+        assert_eq!(limiter.wait_until_global(), now, "call {call} may go");
+        limiter.record_global();
+    }
+    assert_eq!(
+        limiter.wait_until_global(),
+        now.checked_add(Duration::from_millis(33_u64))
+            .ok_or("the clock is before the deadline")?,
+        "the 31st call waits"
+    );
+    Ok(())
+}
+
+/// A bucket taken at the largest instant the clock can reach still moves
+/// one refill period ahead on every `take`: thirty takes push the debt
+/// one period past the burst, so `wait_until_global` reports that exact
+/// deadline, and the clock catching up with it makes the next call go.
+///
+/// # Errors
+///
+/// Propagates the clock deadline arithmetic.
+#[tokio::test]
+async fn a_bucket_at_the_instant_max_still_moves_on_take() -> Result<(), Box<dyn Error>> {
+    let clock = Arc::new(FakeClock::new(Instant::now()));
+    let now = clock.now();
+    let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
+    // The largest instant the clock can reach: double the delta until the
+    // addition overflows, keeping the last instant that still fits (the
+    // loop ends on the overflow, never by running out).
+    let mut delta = Duration::from_secs(1_u64);
+    let mut last = now;
+    while let Some(instant) = now.checked_add(delta) {
+        last = instant;
+        delta = delta.saturating_mul(2_u32);
+    }
+    clock.advance(last.saturating_duration_since(now));
+    let max = clock.now();
+    assert_eq!(max, last, "the clock sits at the largest reachable instant");
+    for _ in 1..=30_u32 {
+        limiter.record_global();
+    }
+    let deadline = max
+        .checked_add(Duration::from_millis(33_u64))
+        .ok_or("the clock is before the deadline")?;
+    assert_eq!(
+        limiter.wait_until_global(),
+        deadline,
+        "thirty takes at the largest instant push the debt one period past the burst"
+    );
+    clock.advance(Duration::from_millis(33_u64));
+    assert_eq!(
+        limiter.wait_until_global(),
+        clock.now(),
+        "the clock catches up with the deadline"
+    );
+    Ok(())
+}
+
+/// `chat_buckets` reports the exact per-chat state: after one private and
+/// one group send each bucket needs one refill period to be full again,
+/// keyed by the chat id.
 #[tokio::test]
 async fn chat_buckets_reports_the_exact_token_state() {
     let limiter = RateLimiter::new(Arc::new(FakeClock::new(Instant::now())));
     limiter.record_send(100_i64, false);
     limiter.record_send(-100_i64, true);
-    let mut buckets = limiter
-        .chat_buckets()
-        .into_iter()
-        .map(|(id, tokens)| (id, tokens.to_bits()))
-        .collect::<Vec<_>>();
+    let mut buckets = limiter.chat_buckets();
     buckets.sort_unstable();
     assert_eq!(
         buckets,
-        vec![(-100_i64, 0.0_f64.to_bits()), (100_i64, 0.0_f64.to_bits())],
+        vec![
+            (-100_i64, Duration::from_secs(3_u64)),
+            (100_i64, Duration::from_secs(1_u64)),
+        ],
         "both buckets are drained and keyed by chat id"
     );
 }

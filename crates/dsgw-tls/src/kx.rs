@@ -409,17 +409,15 @@ pub fn is_handshake_reset(err: &(dyn Error + 'static)) -> bool {
     false
 }
 
-/// Formats an [`ObservedKxGroup`] as its wrapped group's name.
-///
-/// [`NamedGroup`] implements only `Debug`, so the name is rendered through
-/// it (the `use_debug` lint is satisfied by the `Debug`-only type).
-#[expect(
-    clippy::use_debug,
-    reason = "NamedGroup implements Debug but not Display"
-)]
+/// Formats an [`ObservedKxGroup`] as its wrapped group's name; a group
+/// that rustls does not know by name as its number, like `0x4242`.
 impl fmt::Display for ObservedKxGroup {
     #[inline]
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self.inner.name())
+        let group = self.inner.name();
+        match group.as_str() {
+            Some(name) => f.write_str(name),
+            None => write!(f, "{:#06x}", u16::from(group)),
+        }
     }
 }

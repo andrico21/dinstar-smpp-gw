@@ -1055,6 +1055,40 @@ impl SupportedKxGroup for FakeGroup {
     }
 }
 
+/// A test-only [`SupportedKxGroup`] rustls does not know by name: its
+/// `as_str()` is `None`, so the `Display` impl prints its number.
+#[derive(Debug)]
+struct UnknownGroup;
+
+impl SupportedKxGroup for UnknownGroup {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        Err(rustls::Error::General("unknown group".into()))
+    }
+
+    fn start_and_complete(
+        &self,
+        _peer_pub_key: &[u8],
+    ) -> Result<CompletedKeyExchange, rustls::Error> {
+        Err(rustls::Error::General("unknown group".into()))
+    }
+
+    fn ffdhe_group(&self) -> Option<FfdheGroup<'static>> {
+        None
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::Unknown(0x4242_u16)
+    }
+
+    fn fips(&self) -> bool {
+        false
+    }
+
+    fn usable_for_version(&self, _version: ProtocolVersion) -> bool {
+        true
+    }
+}
+
 /// The active key exchange of [`FakeGroup`]: every method is a stub, except
 /// `group`/`ffdhe_group`, which pin the FFDHE2048 identity the wrapper must
 /// delegate.
@@ -1367,6 +1401,31 @@ fn observed_group_inner_ptr_matches_inner() {
     assert!(
         std::ptr::eq(observed.inner_ptr(), inner_ptr),
         "inner_ptr must match the wrapped group"
+    );
+}
+
+/// `Display` of an [`ObservedKxGroup`] prints the group's name; a group
+/// rustls does not know by name prints as its number, like `0x4242`
+/// (`{:#06x}`, not `{}` decimal and not `{:#x}`).
+#[test]
+fn observed_group_display_names_known_groups_and_numbers_unknown() {
+    let recorder = RecordingObserver::new();
+    let observer_dyn: Arc<dyn KxObserver> = {
+        let cloned: Arc<RecordingObserver> = Arc::clone(&recorder);
+        cloned
+    };
+    let known: &'static dyn SupportedKxGroup = rustls::crypto::aws_lc_rs::kx_group::X25519;
+    let known_group = ObservedKxGroup::new(known, "telegram", Arc::clone(&observer_dyn));
+    assert_eq!(
+        format!("{known_group}"),
+        "X25519",
+        "a known group prints its name"
+    );
+    let unknown_group = ObservedKxGroup::new(&UnknownGroup, "telegram", observer_dyn);
+    assert_eq!(
+        format!("{unknown_group}"),
+        "0x4242",
+        "an unknown group prints its number"
     );
 }
 
