@@ -11,7 +11,12 @@ use std::{ffi::OsString, fs, path::Path};
 use jiff::civil::{Date, date};
 use tempfile::TempDir;
 
-use crate::{BoxError, attributes, guidelines_dir, read, tables, verdict::Verdict};
+use crate::{
+    BoxError, attributes,
+    complete::{self, KnownLints},
+    guidelines_dir, read, tables,
+    verdict::Verdict,
+};
 
 /// The day on which the checks run.
 const TODAY: Date = date(2026, 12, 30);
@@ -268,6 +273,119 @@ fn allow_attributes_are_found() -> Result<(), BoxError> {
             "the file {path}"
         );
     }
+    Ok(())
+}
+
+/// (e) A lint that nobody decided about, and an exclusion that is none.
+#[test]
+fn an_undecided_lint_is_found() -> Result<(), BoxError> {
+    let names: Vec<String> = (0..26_u8)
+        .map(|number| format!("made_up_{number}"))
+        .collect();
+    let rows: String = names
+        .iter()
+        .map(String::as_str)
+        .chain([
+            "clippy::exit",
+            "cargo::cargo_one",
+            "clippy::redundant_pub_crate",
+        ])
+        .chain(["unsafe_one"])
+        .flat_map(|name| ["| `", name, "` | reason |\n"])
+        .collect();
+    let guidelines = format!("### Exclusions\n\n| Lint | Why |\n{rows}\n### Next\n| `x` | y |\n");
+    let rustc = "  unsafe-one  allow  text\n  missing-docs  allow  text\n  dead-code  warn  text\n";
+    let restriction = names
+        .iter()
+        .map(|name| format!("clippy::{}", name.replace('_', "-")))
+        .chain(["clippy::exit".to_owned(), "clippy::panic".to_owned()])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let clippy = format!("  clippy::style  clippy::a\n  clippy::restriction  {restriction}\n");
+    let cargo = "<h2 id=\"cargo_one\">x</h2><p>Group: <code class=\"a\">restriction</code>\
+        <h2 id=\"cargo_two\">x</h2><p>Group: <code>style</code></main>";
+    let known = KnownLints::new(rustc.to_owned(), clippy, cargo.to_owned());
+    let verdict = |manifest: &str, text: &str| {
+        complete::profile_is_complete(manifest, text, &known).map(|found| found.to_string())
+    };
+    let name = "(e: profile completeness == 29 exclusion names)";
+    assert_eq!(
+        verdict(PROFILE, &guidelines)?,
+        format!("PASS {name}"),
+        "complete"
+    );
+    assert_eq!(
+        verdict(&PROFILE.replace("missing_docs", "# "), &guidelines)?,
+        format!("FAIL {name}\n  neither in the profile nor excluded: missing_docs"),
+        "a lint that nobody decided about"
+    );
+    assert_eq!(
+        verdict(&format!("{PROFILE}exit = \"deny\"\n"), &guidelines)?,
+        format!("FAIL {name}\n  excluded, but the profile sets it or it does not exist: exit"),
+        "a lint that is excluded and set"
+    );
+    assert_eq!(
+        verdict(
+            PROFILE,
+            &guidelines.replace("| `cargo::cargo_one` | reason |\n", "")
+        )?,
+        format!(
+            "FAIL {name}\n  neither in the profile nor excluded: cargo_one\n  the exclusions table has 28 names, not 29"
+        ),
+        "a row less"
+    );
+    assert!(verdict(PROFILE, "no table").is_err(), "no exclusions table");
+    Ok(())
+}
+
+/// (e) A dashed heading id, an indented lint line and a second-level heading
+/// after the exclusions table are read as the guidelines and the manifest
+/// write them.
+#[test]
+fn the_names_are_read_as_written() -> Result<(), BoxError> {
+    let names: Vec<String> = (0..26_u8)
+        .map(|number| format!("made_up_{number}"))
+        .collect();
+    let rows: String = names
+        .iter()
+        .map(String::as_str)
+        .chain([
+            "clippy::exit",
+            "cargo::cargo-common-metadata",
+            "clippy::redundant_pub_crate",
+        ])
+        .chain(["unsafe_one"])
+        .flat_map(|name| ["| `", name, "` | reason |\n"])
+        .collect();
+    let guidelines = format!("### Exclusions\n\n| Lint | Why |\n{rows}\n## Next\n| `x` | y |\n");
+    let rustc = "  unsafe-one  allow  text\n  missing-docs  allow  text\n  dead-code  warn  text\n";
+    let restriction = names
+        .iter()
+        .map(|name| format!("clippy::{}", name.replace('_', "-")))
+        .chain(["clippy::exit".to_owned(), "clippy::panic".to_owned()])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let clippy = format!("  clippy::style  clippy::a\n  clippy::restriction  {restriction}\n");
+    let cargo = "<h2 id=\"cargo-common-metadata\">x</h2><p>Group: <code class=\"a\">restriction</code>\
+        <h2 id=\"cargo_two\">x</h2><p>Group: <code>style</code></main>";
+    let known = KnownLints::new(rustc.to_owned(), clippy, cargo.to_owned());
+    let verdict = |manifest: &str, text: &str| {
+        complete::profile_is_complete(manifest, text, &known).map(|found| found.to_string())
+    };
+    let name = "(e: profile completeness == 29 exclusion names)";
+    assert_eq!(
+        verdict(PROFILE, &guidelines)?,
+        format!("PASS {name}"),
+        "a dashed id and a second-level heading"
+    );
+    assert_eq!(
+        verdict(
+            &PROFILE.replace("missing_docs", "  missing_docs"),
+            &guidelines
+        )?,
+        format!("PASS {name}"),
+        "an indented lint line"
+    );
     Ok(())
 }
 

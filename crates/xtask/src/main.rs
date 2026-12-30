@@ -1,6 +1,6 @@
 //! `cargo xtask lint-policy`: the lint policy gate (plan section R3.5).
 //!
-//! Several checks, one `PASS`, `FAIL` or `SKIP` line each; the exit code is
+//! Six checks, one `PASS`, `FAIL` or `SKIP` line each; the exit code is
 //! 0 only when none failed:
 //!
 //! - (a) the lint tables of the root manifest equal the profile of the
@@ -9,10 +9,14 @@
 //! - (b) every member manifest inherits them;
 //! - (c) the lint tables of `fuzz/Cargo.toml` equal the root ones;
 //! - (d) there is no `allow` attribute in `crates/` and `fuzz/`;
+//! - (e) the lints that the profile does not set are exactly those of the
+//!   exclusions table of the guidelines;
 //! - (f) every `expect` attribute has a sanctioned form or an approved entry
 //!   in `docs/exceptions.toml`.
 //!
 //! This crate is a tool for developers and CI. It is not part of the daemon.
+
+extern crate alloc;
 
 use core::error::Error;
 use std::{
@@ -29,9 +33,11 @@ use jiff::{Timestamp, tz::TimeZone};
 use crate::verdict::Verdict;
 
 mod attributes;
+mod complete;
 mod tables;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod verdict;
 
 /// Any error: the tool prints it and ends with exit code 1.
@@ -58,7 +64,7 @@ fn guidelines_dir(configured: Option<OsString>, home: Option<OsString>) -> PathB
     )
 }
 
-/// Runs the checks.
+/// Runs the six checks.
 ///
 /// # Errors
 ///
@@ -69,12 +75,14 @@ fn lint_policy(root: &Path) -> Result<Vec<Verdict>, BoxError> {
         format!("{err}; set RUST_GUIDELINES_DIR to a checkout of the commit in RUST_GUIDELINES.md")
     })?;
     let manifest = read(&root.join("Cargo.toml"))?;
+    let known = tools::known_lints()?;
     let today = TimeZone::UTC.to_datetime(Timestamp::now()).date();
     Ok(vec![
         tables::root_equals_profile(&manifest, &guidelines)?,
         tables::members_inherit(root, &manifest)?,
         tables::fuzz_equals_root(root, &manifest)?,
         attributes::no_allow(root)?,
+        complete::profile_is_complete(&manifest, &guidelines, &known)?,
         attributes::expects_are_approved(root, today)?,
     ])
 }
