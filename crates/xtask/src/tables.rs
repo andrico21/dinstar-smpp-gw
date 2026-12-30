@@ -52,28 +52,13 @@ pub(crate) fn root_equals_profile(manifest: &str, guidelines: &str) -> Result<Ve
     ))
 }
 
-/// The entries of one table without `unsafe_code`.
-fn without_unsafe_code(table: Option<&Value>) -> Table {
-    let mut entries = table.and_then(Value::as_table).cloned().unwrap_or_default();
-    let _unsafe_code = entries.remove("unsafe_code");
-    entries
-}
-
 /// Whether a member inherits the profile: `workspace = true`, or its own
-/// tables equal the profile. Only `unsafe_code` may be `deny` there instead
-/// of `forbid`: a test of the binary needs an exception from it.
+/// tables equal the profile.
 fn inherits(lints: &Table, profile: &Table) -> bool {
-    if lints.get("workspace").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    let level = lints
-        .get("rust")
-        .and_then(|rust| rust.get("unsafe_code"))
-        .and_then(Value::as_str);
-    matches!(level, Some("deny" | "forbid"))
-        && TABLES.iter().all(|name| {
-            without_unsafe_code(lints.get(*name)) == without_unsafe_code(profile.get(*name))
-        })
+    lints.get("workspace").and_then(Value::as_bool) == Some(true)
+        || TABLES
+            .iter()
+            .all(|name| lints.get(*name) == profile.get(*name))
 }
 
 /// (b) Every member manifest inherits the profile.

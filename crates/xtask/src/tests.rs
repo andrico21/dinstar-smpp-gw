@@ -40,7 +40,7 @@ default = \"deny\"
 /// The same tables in a member that does not inherit them.
 const OWN_TABLES: &str = "\
 [lints.rust]
-unsafe_code = \"deny\"
+unsafe_code = \"forbid\"
 missing_docs = \"deny\"
 [lints.rustdoc]
 all = \"deny\"
@@ -206,9 +206,9 @@ fn members_inherit_the_profile() -> Result<(), BoxError> {
         (String::new(), bad),
         ("[lints]\nworkspace = false\n".to_owned(), bad),
         (OWN_TABLES.replace("panic = \"deny\"", ""), bad),
-        (OWN_TABLES.replace("unsafe_code = \"deny\"", ""), bad),
+        (OWN_TABLES.replace("unsafe_code = \"forbid\"", ""), bad),
         (
-            OWN_TABLES.replace("unsafe_code = \"deny\"", "unsafe_code = \"allow\""),
+            OWN_TABLES.replace("unsafe_code = \"forbid\"", "unsafe_code = \"deny\""),
             bad,
         ),
     ] {
