@@ -17,7 +17,7 @@ Not protected: someone with root on the host, the owner of the Telegram account,
 
 ## Layers
 
-1. **Privileges.** The process refuses UID 0, and GID 0 unless `instance.allow_gid_zero` is set. It drops all capabilities, sets `no_new_privs`, forbids core dumps and then reads its own status to verify all that. Exit code 4 means that this check failed.
+1. **Privileges.** Before it opens any file, the process refuses UID 0 and GID 0. It drops all capabilities, sets `no_new_privs`, forbids core dumps and then reads its own status to verify all that. Exit code 4 means that this check failed.
 2. **Landlock.** Each command may open only the files it needs. `best-effort` continues on a kernel without Landlock; `required` stops unless the rules are fully enforced.
 3. **Container.** Read-only, all capabilities dropped, user 65532, no shell, a list of allowed system calls ([deploy/seccomp.md](../deploy/seccomp.md)). The images are pinned by digest and the binary is static.
 4. **Supply chain.** `cargo deny`, `cargo audit` and `cargo vet` run in the gate. About 220 crates are exempt in `cargo vet` without a review; that is a starting point, not a proof.

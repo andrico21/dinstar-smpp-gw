@@ -182,10 +182,6 @@ fn effective_diff_keys(valid: &dsgw_core::ValidConfig) -> Vec<(String, String)> 
         valid.instance.worker_threads.to_string(),
     ));
     keys.push((
-        "instance.allow_gid_zero".to_owned(),
-        valid.instance.allow_gid_zero.to_string(),
-    ));
-    keys.push((
         "instance.landlock".to_owned(),
         format!("{:?}", valid.instance.landlock),
     ));

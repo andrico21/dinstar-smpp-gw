@@ -5,7 +5,7 @@
 //! to plan `.omo/plans/dinstar-smpp-gw.md` §R10 and the
 //! `hardened-linux-daemons` overlay: the drop is split from the verification
 //! (`drop_privileges` -> `verify`), the GID-0 check is a separate
-//! [`check_gid`] that the configuration decides, and the Landlock rulesets are
+//! [`check_gid`] without an exception, and the Landlock rulesets are
 //! built per subcommand by [`LandlockPlan`].
 //!
 //! This module is the only place in the workspace that calls capability,
