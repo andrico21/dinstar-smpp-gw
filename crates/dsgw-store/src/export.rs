@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::{
+    cap_day::CapDay,
     envelope::{Envelope, open_bytes},
     error::StoreError,
     keyring::{
@@ -31,13 +32,13 @@ use crate::{
     store::RateScope,
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
-        META_KEY_CHECK, META_SCHEMA, META_TABLE, META_UDH8_REF, META_UDH16_REF,
+        META_CAP_DAY, META_KEY_CHECK, META_SCHEMA, META_TABLE, META_UDH8_REF, META_UDH16_REF,
         OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
         RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
         TG_TOPIC_MAP_TABLE, seal_key_check,
     },
     writer::{
-        conversation_key, msgid_blind, part_key_bytes, rate_key_bytes, tg_key_bytes,
+        conversation_key, msgid_blind, part_key_bytes, rate_key_bytes, read_cap_day, tg_key_bytes,
         topic_key_bytes,
     },
 };
@@ -51,6 +52,8 @@ const DUMP_DOMAIN: &[u8] = b"dump";
 pub(crate) enum DumpRow {
     /// The meta row.
     Meta(Box<MetaRow>),
+    /// The counting day of the daily caps.
+    CapDay(Box<CapDay>),
     /// An outbound row.
     Outbound(Box<OutboundRecord>),
     /// An outbound-by-Telegram index row.
@@ -261,6 +264,10 @@ fn restore_row(
             Ok(())
         }
         DumpRow::Meta(_) => Err(StoreError::Dump { line }),
+        DumpRow::CapDay(cap_day) => {
+            restore_cap_day(txn, &cap_day, report)?;
+            Ok(())
+        }
         DumpRow::PendingDlr(receipt) => {
             restore_pending_dlr(txn, keyring, &receipt, report)?;
             Ok(())
@@ -498,6 +505,21 @@ fn restore_meta(
     drop(meta.insert(META_UDH16_REF, meta_row.udh16_ref.to_le_bytes().as_slice())?);
     let sealed = seal_key_check(keyring)?;
     drop(meta.insert(META_KEY_CHECK, sealed.as_slice())?);
+    Ok(())
+}
+
+/// Restores the counting day: without it, the restored counters would belong
+/// to no day and the caps would start again.
+fn restore_cap_day(
+    txn: &WriteTransaction,
+    cap_day: &CapDay,
+    report: &mut RestoreReport,
+) -> Result<(), StoreError> {
+    let bytes = postcard::to_allocvec(cap_day)?;
+    let mut meta = txn.open_table(META_TABLE)?;
+    drop(meta.insert(META_CAP_DAY, bytes.as_slice())?);
+    drop(meta);
+    report.rows = report.rows.saturating_add(1_u64);
     Ok(())
 }
 
@@ -744,8 +766,8 @@ pub(crate) fn dump_rows(
     Ok(report)
 }
 
-/// Writes the meta row: the schema version, the UDH references and the key
-/// mark.
+/// Writes the meta row (the schema version, the UDH references and the key
+/// mark) and the counting day of the daily caps.
 fn dump_meta(
     txn: &redb::ReadTransaction,
     keyring: &KeyRing,
@@ -772,7 +794,11 @@ fn dump_meta(
             udh16_ref,
             key_mark,
         })),
-    )
+    )?;
+    if let Some(cap_day) = read_cap_day(&meta)? {
+        write_row(out, report, &DumpRow::CapDay(Box::new(cap_day)))?;
+    }
+    Ok(())
 }
 
 /// Writes every sealed row of a `Uuid`-keyed table.

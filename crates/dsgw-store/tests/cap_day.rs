@@ -162,4 +162,27 @@ mod tests {
         assert!(allowed(&handle, "2026-12-31T10:00:00Z", "Pacific/Kiritimati").await?);
         Ok(())
     }
+
+    /// A backup carries the counting day: after a restore the cap is still
+    /// reached, and it starts again at the same time.
+    #[tokio::test]
+    async fn a_restored_store_keeps_the_counting_day() -> Result<(), Box<dyn Error>> {
+        let mut dump = Vec::new();
+        {
+            let dir = TempDir::new()?;
+            let store = open(&dir)?;
+            let handle = store.handle();
+            for _sms in 0_u8..2_u8 {
+                assert!(allowed(&handle, "2026-12-30T22:00:00Z", "Europe/Moscow").await?);
+            }
+            let _report = store.dump_rows(&mut dump)?;
+        }
+        let dir = TempDir::new()?;
+        let store = open(&dir)?;
+        let _report = store.restore_rows(&mut dump.as_slice())?;
+        let handle = store.handle();
+        assert!(!allowed(&handle, "2026-12-31T20:59:59Z", "Europe/Moscow").await?);
+        assert!(allowed(&handle, "2026-12-31T21:00:00Z", "Europe/Moscow").await?);
+        Ok(())
+    }
 }

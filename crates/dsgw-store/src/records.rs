@@ -387,8 +387,7 @@ pub struct RateCounter {
     pub schema: u16,
     /// The name of the `RateScope`: the key is made of it and `day`.
     pub scope: String,
-    /// The UTC day the count belongs to: the number of days since
-    /// 1970-01-01 UTC.
+    /// The number of the counting day the count belongs to.
     pub day: i64,
     /// The number of messages counted for the scope on that day.
     pub count: u32,
