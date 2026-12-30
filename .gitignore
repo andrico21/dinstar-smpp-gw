@@ -9,3 +9,4 @@ fuzz/target/
 fuzz/corpus/*/*
 !fuzz/corpus/*/seed-corpus/
 fuzz/artifacts/
+__pycache__/
