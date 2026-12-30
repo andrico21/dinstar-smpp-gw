@@ -5,7 +5,7 @@ use core::fmt;
 /// What a check found.
 #[derive(Debug)]
 pub(crate) struct Verdict {
-    /// `PASS` or `FAIL`.
+    /// `PASS`, `FAIL` or `SKIP`.
     word: &'static str,
     /// The letter of the check and what it checks.
     name: String,
@@ -26,7 +26,7 @@ impl Verdict {
     /// Nothing to check; counts as passed.
     pub(crate) fn skipped(name: impl Into<String>) -> Self {
         Self {
-            word: "PASS",
+            word: "SKIP",
             name: name.into(),
             details: Vec::new(),
         }
