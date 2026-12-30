@@ -1171,6 +1171,22 @@ async fn another_schema_version_is_refused_at_open() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// The blind index of a known key is a fixed value, calculated apart from
+/// this program: another one would lose every stored message id.
+#[test]
+fn the_blind_index_never_changes() -> Result<(), Box<dyn Error>> {
+    let ring = KeyRing::parse("1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=\n")?;
+    assert_eq!(
+        ring.blind(b"smpp-msgid", b"a-1"),
+        [
+            0xC6, 0x1A, 0xD5, 0x06, 0x00, 0x01, 0xD4, 0xDC, 0x82, 0xDB, 0xA9, 0x20, 0xD9, 0x2A,
+            0xCF, 0xCC
+        ],
+        "HKDF-SHA256, then HMAC-SHA256"
+    );
+    Ok(())
+}
+
 /// The references of long SMS count up, survive a restart and wrap to 0
 /// after the last value (§R8.6): a repeated reference could mix two SMS.
 #[tokio::test]

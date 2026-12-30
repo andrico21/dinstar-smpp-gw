@@ -39,11 +39,11 @@ impl Envelope {
         plaintext: &[u8],
     ) -> Result<Self, StoreError> {
         let kid = keyring.active_kid();
-        let cipher = keyring.cipher(kid);
+        let cipher = keyring.active_cipher();
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce)
             .map_err(|err| StoreError::envelope(format!("getrandom: {err}")))?;
-        let nonce_bytes = XNonce::try_from(&nonce[..]).unwrap_or_else(|_| unreachable!());
+        let nonce_bytes = XNonce::from(nonce);
         let ciphertext = cipher
             .encrypt(
                 &nonce_bytes,
@@ -116,19 +116,18 @@ pub fn open_bytes(
             "envelope version {version}, expected {ENVELOPE_VERSION}"
         )));
     }
-    if !keyring.has_kid(kid) {
+    let Some(cipher) = keyring.cipher(kid) else {
         return Err(StoreError::envelope(format!(
             "envelope kid {kid} not in keys file"
         )));
-    }
-    let Some(nonce_slice) = bytes.get(2_usize..2_usize + NONCE_LEN) else {
+    };
+    let Some((nonce_bytes, ciphertext)) = bytes
+        .get(2_usize..)
+        .and_then(<[u8]>::split_first_chunk::<NONCE_LEN>)
+    else {
         return Err(StoreError::envelope("envelope truncated"));
     };
-    let Some(ciphertext) = bytes.get(2_usize + NONCE_LEN..) else {
-        return Err(StoreError::envelope("envelope truncated"));
-    };
-    let cipher = keyring.cipher(kid);
-    let nonce = XNonce::try_from(nonce_slice).unwrap_or_else(|_| unreachable!());
+    let nonce = XNonce::from(*nonce_bytes);
     cipher
         .decrypt(
             &nonce,

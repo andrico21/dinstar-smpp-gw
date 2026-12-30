@@ -3,7 +3,10 @@
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
 use alloc::collections::BTreeMap;
-use core::fmt::{self, Debug, Formatter};
+use core::{
+    fmt::{self, Debug, Formatter},
+    iter,
+};
 use std::{fs, path::Path};
 
 use base64::{Engine as _, engine::general_purpose};
@@ -11,7 +14,7 @@ use chacha20poly1305::{Key, KeyInit as _, XChaCha20Poly1305};
 use digest::{Mac as _, Update};
 use hkdf::Hkdf;
 use hmac::Hmac;
-use secrecy::{ExposeSecret as _, SecretBox};
+use secrecy::{ExposeSecret as _, ExposeSecretMut as _, SecretBox};
 use sha2::Sha256;
 use zeroize::Zeroize;
 
@@ -76,15 +79,35 @@ impl DerivedKey {
             blind: SecretBox::new(Box::new(blind)),
         })
     }
+
+    /// The cipher of this key.
+    fn cipher(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new(&Key::from(*self.aead.expose_secret()))
+    }
+
+    /// The HMAC of the blind index under this key. HMAC fills a short key
+    /// with zeros to its block of 64 bytes; done here, no length can be
+    /// wrong.
+    fn blind_mac(&self) -> Hmac<Sha256> {
+        let mut block = SecretBox::new(Box::new([0_u8; 64]));
+        for (target, source) in block
+            .expose_secret_mut()
+            .iter_mut()
+            .zip(self.blind.expose_secret())
+        {
+            *target = *source;
+        }
+        Hmac::<Sha256>::new(block.expose_secret().into())
+    }
 }
 
 /// The loaded storage keys: the active write key plus read-only rotation
 /// keys (§R8.3). Never logged; zeroized on drop.
 pub struct KeyRing {
-    /// The active kid (first line of the file).
-    active_kid: u8,
-    /// Every kid's derived material, ordered by kid.
-    keys: BTreeMap<u8, DerivedKey>,
+    /// The active key (first line of the file).
+    active: DerivedKey,
+    /// The read-only keys of the other lines, ordered by kid.
+    older: BTreeMap<u8, DerivedKey>,
 }
 
 impl KeyRing {
@@ -111,8 +134,8 @@ impl KeyRing {
     /// [`StoreError::KeysFile`] when the text is malformed, empty, or
     /// holds a bad kid or key length.
     pub fn parse(text: &str) -> Result<Self, StoreError> {
-        let mut keys = BTreeMap::new();
-        let mut active_kid: Option<u8> = None;
+        let mut active: Option<DerivedKey> = None;
+        let mut older = BTreeMap::new();
         for (line_no, line) in text.lines().enumerate() {
             let number = line_no.saturating_add(1);
             let trimmed = line.trim();
@@ -144,57 +167,58 @@ impl KeyRing {
             let mut fixed = [0_u8; 32];
             fixed.copy_from_slice(&decoded);
             let derived = DerivedKey::derive(kid, &fixed)?;
-            if keys.insert(kid, derived).is_some() {
+            let duplicate = match &active {
+                None => {
+                    active = Some(derived);
+                    false
+                }
+                Some(first) => first.kid == kid || older.insert(kid, derived).is_some(),
+            };
+            if duplicate {
                 return Err(StoreError::keys_file(format!(
                     "line {number}: duplicate kid {kid}"
                 )));
             }
-            if active_kid.is_none() {
-                active_kid = Some(kid);
-            }
         }
-        let Some(first_kid) = active_kid else {
+        let Some(first) = active else {
             return Err(StoreError::keys_file("no key lines".to_owned()));
         };
         Ok(Self {
-            active_kid: first_kid,
-            keys,
+            active: first,
+            older,
         })
     }
 
     /// The active (write) kid.
     #[must_use]
     pub const fn active_kid(&self) -> u8 {
-        self.active_kid
+        self.active.kid
     }
 
-    /// Derives the AEAD key of `kid` and builds the cipher.
-    #[must_use]
-    pub fn cipher(&self, kid: u8) -> XChaCha20Poly1305 {
-        let derived = self
-            .keys
-            .get(&kid)
-            .unwrap_or_else(|| self.keys.values().next().unwrap_or_else(|| unreachable!()));
-        XChaCha20Poly1305::new(&Key::from(*derived.aead.expose_secret()))
+    /// The key with this kid; `None` when the file has no such line.
+    fn key(&self, kid: u8) -> Option<&DerivedKey> {
+        if self.active.kid == kid {
+            Some(&self.active)
+        } else {
+            self.older.get(&kid)
+        }
     }
 
-    /// The blind-index HMAC key of `kid`.
-    #[must_use]
-    pub fn blind_key(&self, kid: u8) -> SecretBox<[u8; 32]> {
-        let derived = self
-            .keys
-            .get(&kid)
-            .unwrap_or_else(|| self.keys.values().next().unwrap_or_else(|| unreachable!()));
-        SecretBox::new(Box::new(*derived.blind.expose_secret()))
+    /// The cipher of the active key.
+    pub(crate) fn active_cipher(&self) -> XChaCha20Poly1305 {
+        self.active.cipher()
+    }
+
+    /// The cipher of `kid`; `None` when the file has no such line.
+    pub(crate) fn cipher(&self, kid: u8) -> Option<XChaCha20Poly1305> {
+        self.key(kid).map(DerivedKey::cipher)
     }
 
     /// `HMAC-SHA256(blind_key_of_active_kid, domain ++ 0x00 ++ bytes)`,
     /// truncated to the first 16 bytes (§R8.4).
     #[must_use]
     pub fn blind(&self, domain: &[u8], bytes: &[u8]) -> [u8; BLIND_LEN] {
-        let blind_key = self.blind_key(self.active_kid);
-        let mut mac = Hmac::<Sha256>::new_from_slice(blind_key.expose_secret())
-            .unwrap_or_else(|_| unreachable!());
+        let mut mac = self.active.blind_mac();
         Update::update(&mut mac, domain);
         Update::update(&mut mac, &[0_u8]);
         Update::update(&mut mac, bytes);
@@ -209,7 +233,7 @@ impl KeyRing {
     /// Whether `kid` is present (read-only keys included).
     #[must_use]
     pub fn has_kid(&self, kid: u8) -> bool {
-        self.keys.contains_key(&kid)
+        self.key(kid).is_some()
     }
 
     /// The daemon log hash of `digits`: the first 4 bytes of
@@ -234,7 +258,7 @@ impl Debug for KeyRing {
 
 impl Drop for KeyRing {
     fn drop(&mut self) {
-        for key in self.keys.values_mut() {
+        for key in iter::once(&mut self.active).chain(self.older.values_mut()) {
             key.aead.zeroize();
             key.blind.zeroize();
         }
