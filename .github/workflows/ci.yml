@@ -41,6 +41,9 @@ jobs:
           path: guidelines
           token: ${{ secrets.RUST_GUIDELINES_TOKEN }}
           persist-credentials: false
+      # Out of the workspace: typos and taplo would check these files too.
+      - name: Move the guidelines away
+        run: mv guidelines "${RUNNER_TEMP}/guidelines"
       - name: Install stable Rust
         run: |
           rustup toolchain install stable --profile minimal -c clippy,rustfmt,rust-docs
@@ -62,7 +65,7 @@ jobs:
           command -v cargo-fuzz || cargo install --locked cargo-fuzz@0.13.2
       - name: The project gate
         env:
-          RUST_GUIDELINES_DIR: ${{ github.workspace }}/guidelines
+          RUST_GUIDELINES_DIR: ${{ runner.temp }}/guidelines
         run: scripts/ci-local.sh --ci
 
   workflows:

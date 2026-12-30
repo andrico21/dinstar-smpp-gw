@@ -20,6 +20,7 @@ mod tests {
     };
 
     use serde_json::Value;
+    use toml::Table;
 
     /// The workspace root: two levels up from this crate's manifest directory.
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -660,5 +661,144 @@ mod tests {
             "the block does not delete the files it wrote"
         );
         Ok(())
+    }
+
+    /// The release workflow: its tag check reads the program version from
+    /// the crate manifest.
+    const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
+
+    /// The manifest the release workflow reads the version from.
+    const PROGRAM_MANIFEST: &str = "crates/dinstar-smpp-gw/Cargo.toml";
+
+    /// The sed range that restricts the version read to the `[package]`
+    /// table: from the `[package]` header to the next table header.
+    const PACKAGE_RANGE: &str = "/^\\[package\\]/,/^\\[/";
+
+    /// The version a `version = "<value>"` line carries, as the sed
+    /// substitution captures it.
+    fn version_line(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("version = \"")?;
+        let value = rest.strip_suffix('"')?;
+        Some(value.to_owned())
+    }
+
+    /// The versions the release sed prints for `text`: every line matching
+    /// `^version = "<value>"$`, restricted to the `[package]` table when
+    /// `package_only` is true and to the whole file when it is false.
+    fn version_lines(text: &str, package_only: bool) -> Vec<String> {
+        let mut in_package = false;
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if package_only {
+                if !in_package {
+                    if line == "[package]" {
+                        in_package = true;
+                    }
+                    continue;
+                }
+                if line.starts_with('[') {
+                    in_package = false;
+                    continue;
+                }
+            }
+            if let Some(value) = version_line(line) {
+                out.push(value);
+            }
+        }
+        out
+    }
+
+    /// The shell expansion of `name`: `${name}`, as the workflow writes it.
+    ///
+    /// Built inside a `format!` macro so the `{name}` is a real argument
+    /// and `literal_string_with_formatting_args` stays quiet.
+    fn shell_var(name: &str) -> String {
+        format!("${{{name}}}")
+    }
+
+    /// Pins that the release workflow reads the version with a sed
+    /// restricted to the `[package]` table of the program manifest, refuses
+    /// an empty version, compares the tag with it, and that the restricted
+    /// sed prints exactly the version the manifest declares.
+    #[test]
+    #[expect(
+        clippy::too_long_first_doc_paragraph,
+        reason = "one paragraph names every part of the check"
+    )]
+    fn release_version_check_reads_the_package_version() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let workflow = fs::read_to_string(root.join(RELEASE_WORKFLOW))?;
+        let sed_lines: Vec<&str> = workflow
+            .lines()
+            .filter(|line| line.contains("sed -n") && line.contains("Cargo.toml"))
+            .collect();
+        let [sed_line] = sed_lines.as_slice() else {
+            return Err(format!("the workflow holds {} sed lines", sed_lines.len()).into());
+        };
+        assert!(
+            sed_line.contains(PACKAGE_RANGE),
+            "the sed is not restricted to the [package] table: {sed_line}"
+        );
+        assert!(
+            sed_line.contains(PROGRAM_MANIFEST),
+            "the sed does not read the program manifest: {sed_line}"
+        );
+        let version_expansion = shell_var("version");
+        assert!(
+            workflow.contains(&format!("test -n \"{version_expansion}\"")),
+            "an empty version is not refused"
+        );
+        let tag_expansion = shell_var("GITHUB_REF_NAME");
+        assert!(
+            workflow.contains(&format!(
+                "test \"{tag_expansion}\" = \"v{version_expansion}\""
+            )),
+            "the tag is not compared with the version"
+        );
+        let manifest = fs::read_to_string(root.join(PROGRAM_MANIFEST))?;
+        let versions = version_lines(&manifest, true);
+        let [version] = versions.as_slice() else {
+            return Err(format!("the restricted sed prints {} versions", versions.len()).into());
+        };
+        let doc: Table = toml::from_str(&manifest)?;
+        let package = doc
+            .get("package")
+            .ok_or("the manifest has no [package] table")?;
+        let parsed = package
+            .get("version")
+            .and_then(|value| value.as_str())
+            .ok_or("the manifest has no package version")?;
+        assert_eq!(version, parsed, "the sed version drifted from the manifest");
+        Ok(())
+    }
+
+    /// A manifest whose dependency table carries its own `version = "..."`
+    /// line: the reviewer's example of a manifest that grows.
+    const DEPENDENCY_VERSION_MANIFEST: &str = concat!(
+        "[package]\n",
+        "name = \"dinstar-smpp-gw\"\n",
+        "version = \"0.1.0\"\n",
+        "\n",
+        "[dependencies.smpp]\n",
+        "version = \"5.0.0\"\n",
+    );
+
+    /// Pins that the restricted sed keeps the dependency version out: the
+    /// example manifest yields only the package version, while the
+    /// unrestricted sed (the form the reviewer removed) yields both.
+    #[test]
+    fn release_version_check_ignores_dependency_versions() {
+        let restricted = version_lines(DEPENDENCY_VERSION_MANIFEST, true);
+        assert_eq!(
+            restricted,
+            vec!["0.1.0".to_owned()],
+            "the restricted sed must print only the package version"
+        );
+        let unrestricted = version_lines(DEPENDENCY_VERSION_MANIFEST, false);
+        assert_eq!(
+            unrestricted,
+            vec!["0.1.0".to_owned(), "5.0.0".to_owned()],
+            "the unrestricted sed must print both versions"
+        );
     }
 }

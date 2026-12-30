@@ -38,9 +38,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: The tag is the version of the workspace
+      - name: The tag is the version of the program
         run: |
-          version="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' crates/dinstar-smpp-gw/Cargo.toml)"
+          echo "tag ${GITHUB_REF_NAME}, version ${version}"
+          test -n "${version}"
           test "${GITHUB_REF_NAME}" = "v${version}"
       - name: Build the image
         run: |
