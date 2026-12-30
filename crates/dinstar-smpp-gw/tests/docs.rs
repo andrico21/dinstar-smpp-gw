@@ -343,7 +343,7 @@ mod tests {
         );
         assert_eq!(
             wanted.len(),
-            98,
+            97,
             "the example has this many keys: {wanted:?}"
         );
         assert_eq!(page_keys(&page), wanted, "docs/configuration.md");

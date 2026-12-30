@@ -730,12 +730,12 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
         (
             "port = 2775",
             "port = 2775\npassword = \"my-secret-pw\" oops",
-            "is not valid TOML at line 38, column 27",
+            "is not valid TOML at line 37, column 27",
         ),
         (
             "port = 2775",
             "port = +79991234567x",
-            "is not valid TOML at line 37, column 8",
+            "is not valid TOML at line 36, column 8",
         ),
         (
             "port = 2775",
@@ -755,7 +755,7 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
         (
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback",
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback\napi_base_url = \"http://127.0.0.1:1\"",
-            "is not valid TOML at line 81, column 1",
+            "is not valid TOML at line 80, column 1",
         ),
     ];
     for (old, new, expected) in cases {

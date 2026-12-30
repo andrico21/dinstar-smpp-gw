@@ -300,7 +300,6 @@ impl Base {
 [instance]
 data_dir = "{}"
 worker_threads = 2
-allow_gid_zero = false
 landlock = "best-effort"
 
 [logging]
@@ -3771,6 +3770,25 @@ fn parse_status_keeps_a_zero_gid() -> Result<(), Box<dyn core::error::Error>> {
         assert_eq!(status.gids, gids, "gids mismatch");
     }
     Ok(())
+}
+
+/// The setting that allowed GID 0 is gone: a config that still has it is an
+/// error that names it.
+#[test]
+fn allow_gid_zero_is_an_unknown_setting() {
+    let base = Base::new();
+    let old = base
+        .document
+        .replace("[instance]\n", "[instance]\nallow_gid_zero = false\n");
+    let error = toml::from_str::<Config>(&old)
+        .err()
+        .map(|err| err.to_string());
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|text| text.contains("unknown field `allow_gid_zero`")),
+        "the old setting: {error:?}"
+    );
 }
 
 /// `held` reads the capability sets.

@@ -22,7 +22,6 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | --- | --- | --- | --- | --- |
 | `data_dir` | path | `"/var/lib/dinstar-smpp-gw"` | no | not empty; created with mode 0700 when missing. Holds the store and the lock |
 | `worker_threads` | number | `2` | no | at least 1 |
-| `allow_gid_zero` | true/false | `false` | no | `false` refuses to run with the root group |
 | `landlock` | `off`, `best-effort`, `required` | `"best-effort"` | no | `required` stops when the kernel cannot enforce all rules |
 
 ## `[logging]`

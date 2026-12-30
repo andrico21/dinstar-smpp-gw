@@ -1,7 +1,6 @@
 [instance]
 data_dir = "/var/lib/dinstar-smpp-gw"
 worker_threads = 2
-allow_gid_zero = false
 landlock = "best-effort"            # off | best-effort | required
 
 [logging]

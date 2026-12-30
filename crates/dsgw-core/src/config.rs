@@ -629,8 +629,6 @@ pub struct InstanceConfig {
     pub data_dir: PathBuf,
     /// The tokio worker threads (default 2).
     pub worker_threads: u32,
-    /// Whether GID 0 is allowed.
-    pub allow_gid_zero: bool,
     /// The Landlock mode.
     pub landlock: LandlockMode,
 }

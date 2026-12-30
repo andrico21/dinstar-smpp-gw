@@ -841,7 +841,6 @@ mod tests {
 [instance]
 data_dir = "@DATA_DIR@"
 worker_threads = 2
-allow_gid_zero = false
 landlock = "best-effort"
 
 [logging]
