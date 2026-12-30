@@ -17,10 +17,6 @@
 )]
 #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
-    clippy::unnecessary_wraps,
-    reason = "test fns keep the Result shape for uniformity"
-)]
-#![expect(
     clippy::assertions_on_constants,
     reason = "a let-else or destructuring else-arm that always fails"
 )]
@@ -173,7 +169,7 @@ fn assert_error_display(result: Result<(), PrivilegeError>, needle: &str) {
 /// calls on the status text, so a body that returns `Ok(())` without
 /// parsing or refusing fails the fixture half.
 #[test]
-fn refuse_privileged_identity_refuses_a_root_identity() -> Result<(), Box<dyn Error>> {
+fn refuse_privileged_identity_refuses_a_root_identity() {
     let live = refuse_privileged_identity();
     assert!(
         live.is_ok(),
@@ -192,7 +188,6 @@ fn refuse_privileged_identity_refuses_a_root_identity() -> Result<(), Box<dyn Er
         ),
         "a root identity must be refused with every field named"
     );
-    Ok(())
 }
 
 /// Pins that `drop_privileges` really drops: afterwards the calling thread
@@ -489,7 +484,7 @@ fn a_retained_capability_is_refused() -> Result<(), Box<dyn Error>> {
 /// A partially understood status file is refused rather than defaulted,
 /// because every default here is the permissive one.
 #[test]
-fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> {
+fn an_incomplete_or_malformed_status_is_refused() {
     for (name, text) in [
         (
             "missing NoNewPrivs",
@@ -560,7 +555,6 @@ fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> 
     ] {
         assert_malformed(&text, &format!("{name} must be refused"));
     }
-    Ok(())
 }
 
 /// Pins that `decimal` accepts only the digits procfs writes: a leading `+`
@@ -568,7 +562,7 @@ fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> 
 /// `str::parse` also accepts) must be refused, and a valid decimal must
 /// parse to the exact value.
 #[test]
-fn decimal_accepts_only_ascii_digits() -> Result<(), Box<dyn Error>> {
+fn decimal_accepts_only_ascii_digits() {
     assert_eq!(decimal("1"), Some(1_u64));
     assert_eq!(decimal("1000"), Some(1000_u64));
     assert_eq!(decimal("0"), Some(0_u64));
@@ -598,7 +592,6 @@ fn decimal_accepts_only_ascii_digits() -> Result<(), Box<dyn Error>> {
         None,
         "an overflow is not a u64"
     );
-    Ok(())
 }
 
 /// Pins that `capability_mask` accepts only the lowercase hex of exactly the
@@ -606,7 +599,7 @@ fn decimal_accepts_only_ascii_digits() -> Result<(), Box<dyn Error>> {
 /// non-hex character must be refused, and a valid mask must parse to the
 /// exact value.
 #[test]
-fn capability_mask_accepts_only_lowercase_hex_of_procfs_width() -> Result<(), Box<dyn Error>> {
+fn capability_mask_accepts_only_lowercase_hex_of_procfs_width() {
     assert_eq!(
         capability_mask("0000000000000000"),
         Some(0_u64),
@@ -647,7 +640,6 @@ fn capability_mask_accepts_only_lowercase_hex_of_procfs_width() -> Result<(), Bo
         None,
         "an empty mask is not what procfs writes"
     );
-    Ok(())
 }
 
 /// The clear order is load-bearing, and nothing else would notice if it
@@ -746,7 +738,7 @@ fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
 
 /// Pins the per-subcommand Landlock plan builders (plan §R10.2).
 #[test]
-fn landlock_plans_match_the_subcommand_table() -> Result<(), Box<dyn Error>> {
+fn landlock_plans_match_the_subcommand_table() {
     let run = LandlockPlan::build(
         Subcommand::Run,
         [Path::new("/etc/resolv.conf").to_path_buf()],
@@ -846,7 +838,6 @@ fn landlock_plans_match_the_subcommand_table() -> Result<(), Box<dyn Error>> {
         "healthcheck has no filesystem access"
     );
     assert!(healthcheck.rules().is_empty(), "healthcheck has no rules");
-    Ok(())
 }
 
 /// Sandboxes the test process to a `TempDir` only, then asserts that reading
@@ -971,7 +962,7 @@ fn landlock_required_accepts_a_rule_on_a_file() -> Result<(), Box<dyn Error>> {
 /// `ABI` variant, including `ABI::Unsupported` and the whole `V2..V9` range
 /// (a wrong value in the middle of the ladder is invisible otherwise).
 #[test]
-fn abi_version_maps_every_status_to_the_exact_number() -> Result<(), Box<dyn Error>> {
+fn abi_version_maps_every_status_to_the_exact_number() {
     use landlock::{ABI, LandlockStatus};
     assert_eq!(abi_version(LandlockStatus::NotEnabled), 0_u32);
     assert_eq!(abi_version(LandlockStatus::NotImplemented), 0_u32);
@@ -997,13 +988,12 @@ fn abi_version_maps_every_status_to_the_exact_number() -> Result<(), Box<dyn Err
             "the numeric ABI of {abi:?} is pinned"
         );
     }
-    Ok(())
 }
 
 /// Pins that `required` refuses every ruleset that is not fully enforced,
 /// and that best-effort refuses none.
 #[test]
-fn required_accepts_only_a_fully_enforced_ruleset() -> Result<(), Box<dyn Error>> {
+fn required_accepts_only_a_fully_enforced_ruleset() {
     use landlock::RulesetStatus;
     assert!(
         unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::Required),
@@ -1025,7 +1015,6 @@ fn required_accepts_only_a_fully_enforced_ruleset() -> Result<(), Box<dyn Error>
         !unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::BestEffort),
         "a partially enforced ruleset in best-effort mode must keep going"
     );
-    Ok(())
 }
 
 /// Pins that `apply_landlock` reports the kernel's own Landlock ABI - the

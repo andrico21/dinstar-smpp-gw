@@ -19,10 +19,6 @@
     reason = "test code keeps fully-qualified paths for readability"
 )]
 #![expect(
-    clippy::let_underscore_untyped,
-    reason = "test code discards results without a binding"
-)]
-#![expect(
     clippy::default_numeric_fallback,
     reason = "test literals are small and unambiguous"
 )]
@@ -30,30 +26,18 @@
     clippy::indexing_slicing,
     reason = "test code indexes fixed-size tables and small buffers"
 )]
-#![expect(
-    clippy::single_char_lifetime_names,
-    reason = "test helper types use short lifetimes"
-)]
-#![expect(
-    clippy::renamed_function_params,
-    reason = "test helpers name formatter parameters explicitly"
-)]
 #![expect(clippy::mem_forget, reason = "the temp CA file must outlive the test")]
 #![expect(
     clippy::std_instead_of_core,
     clippy::std_instead_of_alloc,
     reason = "test code imports from std for brevity"
 )]
-#![expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "test code keeps the closure form for symmetry"
-)]
 
 use std::{
     error::Error,
     fmt::{self, Debug, Formatter},
     io::Error as IoError,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -110,22 +94,22 @@ const GOLDEN_LINE: &str = concat!(
 /// A message text with a manual `Debug` that never prints the text itself
 /// (the `SmsText` shape of plan §R11.3; the real type lands in todo 14).
 #[derive(Clone, Copy, Eq, PartialEq)]
-struct SmsText<'a>(&'a str);
+struct SmsText<'writer>(&'writer str);
 
 impl Debug for SmsText<'_> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "<redacted {} chars>", self.0.chars().count())
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted {} chars>", self.0.chars().count())
     }
 }
 
 /// A `Debug` wrapper that renders the wrapped value's `Debug` output, so a
 /// `format!("{:?}", ...)` of a `MaskedNumber` renders the masked form.
 #[derive(Clone, Copy)]
-struct DebugWrapper<'a>(&'a dyn Debug);
+struct DebugWrapper<'writer>(&'writer dyn Debug);
 
 impl Debug for DebugWrapper<'_> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -159,7 +143,7 @@ impl KxObserver for RecordingObserver {
     fn completed(&self, endpoint: &str, group: NamedGroup) {
         self.records
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .push((endpoint.to_owned(), group));
     }
 }
@@ -530,11 +514,11 @@ async fn tcp_sender_frames_and_reconnects() -> Result<(), Box<dyn Error>> {
     let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
 
     // First connection: the sender writes one frame.
-    let _ = sender.try_send(b"first".to_vec());
+    let _: bool = sender.try_send(b"first".to_vec());
     let (mut first, _first_addr) = listener.accept().await?;
     let first_frame: Vec<u8> = octet_counting_frame(b"first");
     let mut first_buf: Vec<u8> = vec![0_u8; first_frame.len()];
-    let _ = first.read_exact(&mut first_buf).await?;
+    let _: usize = first.read_exact(&mut first_buf).await?;
     assert_eq!(first_buf, first_frame, "first frame mismatch");
 
     // Drop the first connection; the sender detects EOF and reconnects.
@@ -550,11 +534,11 @@ async fn tcp_sender_frames_and_reconnects() -> Result<(), Box<dyn Error>> {
 
     // Queue the second frame only after the reconnect is observed, so the
     // sender's reconnect loop (1s backoff) cannot race the queueing.
-    let _ = sender.try_send(b"second".to_vec());
+    let _: bool = sender.try_send(b"second".to_vec());
 
     let second_frame: Vec<u8> = octet_counting_frame(b"second");
     let mut second_buf: Vec<u8> = vec![0_u8; second_frame.len()];
-    let _ = second.read_exact(&mut second_buf).await?;
+    let _: usize = second.read_exact(&mut second_buf).await?;
     assert_eq!(second_buf, second_frame, "second frame mismatch");
 
     cancel.cancel();
@@ -578,7 +562,7 @@ async fn tls_sender_handshakes_and_frames() -> Result<(), Box<dyn Error>> {
             let mut tls_stream: tokio_rustls::server::TlsStream<TcpStream> =
                 acceptor.accept(stream).await?;
             let mut buf: Vec<u8> = Vec::new();
-            let _ = tls_stream.read_to_end(&mut buf).await?;
+            let _: usize = tls_stream.read_to_end(&mut buf).await?;
             tls_stream.flush().await?;
             Ok(())
         }
@@ -604,7 +588,7 @@ async fn tls_sender_handshakes_and_frames() -> Result<(), Box<dyn Error>> {
     let task: tokio::task::JoinHandle<()> =
         spawn_sender(config, Some(client_config), rx, cancel.clone());
 
-    let _ = sender.try_send(b"tls-frame".to_vec());
+    let _: bool = sender.try_send(b"tls-frame".to_vec());
 
     tokio::time::timeout(Duration::from_secs(10_u64), accept_task)
         .await
@@ -867,17 +851,14 @@ impl SharedWriter {
     fn bytes(&self) -> Vec<u8> {
         self.0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 }
 
 impl std::io::Write for SharedWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         guard.extend_from_slice(buf);
         drop(guard);
         Ok(buf.len())
@@ -888,10 +869,10 @@ impl std::io::Write for SharedWriter {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedWriter {
+impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for SharedWriter {
     type Writer = Self;
 
-    fn make_writer(&'a self) -> Self::Writer {
+    fn make_writer(&'writer self) -> Self::Writer {
         self.clone()
     }
 }
@@ -1141,7 +1122,7 @@ async fn tcp_sender_connects_to_a_host_name() -> Result<(), Box<dyn Error>> {
     let cancel: CancellationToken = CancellationToken::new();
     let task: tokio::task::JoinHandle<()> = spawn_sender(config, None, rx, cancel.clone());
 
-    let _ = sender.try_send(b"by-name".to_vec());
+    let _: bool = sender.try_send(b"by-name".to_vec());
     let (mut peer, _peer_addr) =
         tokio::time::timeout(Duration::from_secs(10_u64), listener.accept())
             .await
@@ -1464,7 +1445,7 @@ async fn cancel_ends_a_blocked_write() -> Result<(), Box<dyn Error>> {
     let first: Vec<u8> = octet_counting_frame(&vec![b'x'; 0x0010_0000_usize]);
     assert!(sender.try_send(first), "first send failed");
     let mut one: [u8; 1] = [0_u8; 1];
-    let _read: usize = socket.read_exact(&mut one).await?;
+    let _: usize = socket.read_exact(&mut one).await?;
 
     // 31 more 1 MiB frames: 32 MiB in total, more than the loopback socket
     // buffers hold, so the sender blocks on the write.
