@@ -2,7 +2,7 @@
 #
 # Separate cargo workspace (root Cargo.toml `exclude = ["fuzz"]`). The four
 # lint tables below are byte-identical to the root ones;
-# scripts/check-lint-policy.py check (c) enforces equality.
+# `cargo xtask lint-policy` check (c) enforces equality.
 
 [package]
 name = "dsgw-smpp-codec-fuzz"

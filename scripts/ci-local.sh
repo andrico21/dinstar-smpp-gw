@@ -74,7 +74,7 @@ add_leg "fmt" 'cargo fmt --all --check && {
 }'
 
 # Leg 4: lint policy
-add_leg "lint-policy" 'python3 scripts/check-lint-policy.py'
+add_leg "lint-policy" 'cargo xtask lint-policy'
 
 # Leg 5: cargo check with warnings denied
 add_leg "check" 'CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets --all-features --keep-going'

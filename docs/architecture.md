@@ -14,6 +14,7 @@
 | `dsgw-smpp` | the SMPP session: bind, window, timers, reconnect | `dsgw-smpp-codec`, `dsgw-tls` |
 | `dsgw-core` | rules, routing, the pipelines, the Telegram dialogue | all of the above |
 | `dsgw-testkit` | fakes for tests and the bin `dsgw-fakes` | `dsgw-smpp-codec` |
+| `xtask` | checks for developers and CI: `cargo xtask lint-policy`; not part of the daemon | none |
 | `dinstar-smpp-gw` | the program: command line, start, supervision, health | all |
 
 A test (`crates/dinstar-smpp-gw/tests/architecture.rs`) keeps the dependencies inside this table. `fuzz/` is a workspace of its own.

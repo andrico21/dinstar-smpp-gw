@@ -4,7 +4,7 @@
 # advisory-ignore | license | other), location (path or crate), lint_or_item,
 # reason, owner_ruling_date (YYYY-MM-DD or PENDING), ruling (text).
 #
-# scripts/check-lint-policy.py fails on any PENDING date and on any `expect(`
+# `cargo xtask lint-policy` fails on any PENDING date and on any `expect(`
 # attribute (crates/ and fuzz/) that is neither a sanctioned §R3.6 form nor
 # covered by an entry whose location and lint_or_item match.
 

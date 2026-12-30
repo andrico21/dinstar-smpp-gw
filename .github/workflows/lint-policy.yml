@@ -53,4 +53,4 @@ jobs:
       - name: Check the lint policy
         env:
           RUST_GUIDELINES_DIR: ${{ runner.temp }}/guidelines
-        run: python3 scripts/check-lint-policy.py
+        run: cargo xtask lint-policy

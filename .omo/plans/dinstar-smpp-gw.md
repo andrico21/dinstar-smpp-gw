@@ -243,10 +243,11 @@ Repository root `/home/andrico/dinstar-smpp-gw` (git repo initialised by todo 1;
 | `dsgw-smpp` | lib | Tokio ESME session: framing, bind/negotiation, window, timers, reconnect, events | `dsgw-smpp-codec`, `dsgw-tls` |
 | `dsgw-core` | lib | Domain config/model, authorization, routing/isolation, pipelines (inbound, outbound, DLR), Telegram UX, membership guard, retention sweeper, `DeviceTransport`/`Messenger` traits, `LeaderGate` | all libs above |
 | `dsgw-testkit` | lib + bin `dsgw-fakes` | Test-only fakes: `FakeSmsc`, `FakeBotApi` (plain `serde_json::Value`), fixtures; bin used by the container smoke | `dsgw-smpp-codec` only |
+| `xtask` | bin | Checks for developers and CI (`cargo xtask lint-policy`, §R3.5); never in the shipped binary | - |
 | `dinstar-smpp-gw` | bin | CLI (`run`, `check-config`, `healthcheck`, `probe`, `export`, `import`, `version`), config loading, startup ordering, supervision, health/metrics HTTP | all |
 | `dsgw-dinstar-legacy` | lib (conditional, todo 42) | Dinstar "Old Version" TCP API codec + server | - |
 
-`fuzz/` is a separate cargo workspace (root `Cargo.toml` `exclude = ["fuzz"]`) whose `Cargo.toml` carries the four lint tables **byte-identical** to the root ones. `scripts/check-lint-policy.py` enforces this (§R3.5).
+`fuzz/` is a separate cargo workspace (root `Cargo.toml` `exclude = ["fuzz"]`) whose `Cargo.toml` carries the four lint tables **byte-identical** to the root ones. `cargo xtask lint-policy` enforces this (§R3.5).
 
 Dependency direction is enforced by a test in `dinstar-smpp-gw/tests/architecture.rs`. It parses every `crates/*/Cargo.toml` with the `toml` crate (dev-dependency; no process spawning, which `disallowed-methods` forbids) and asserts that no first-party `path` edge in `[dependencies]` (and `[build-dependencies]`) lies outside the table above. `[dev-dependencies]` are out of scope: any crate may dev-depend on `dsgw-testkit`.
 
@@ -319,12 +320,12 @@ Bans (`deny.toml [bans] deny`), reasons in comments:
    [resolver]
    incompatible-publish-age = "deny"
    ```
-5. **`scripts/check-lint-policy.py`** (stdlib Python 3; exit non-zero on any failure). Checks:
-   - (a) the root lint tables equal the guideline profile, extracted from `$RUST_GUIDELINES_DIR/RUST_GUIDELINES.md` (default `/home/andrico/rust-guidelines`, checked out at the commit pinned in `RUST_GUIDELINES.md`) or, if that directory is absent, from `https://raw.githubusercontent.com/andrico21/rust-guidelines/<sha>/RUST_GUIDELINES.md`;
+5. **`cargo xtask lint-policy`** (the workspace crate `crates/xtask`, not part of the shipped binary; exit non-zero on any failure; the owner decided on 2026-12-30 that the repository holds Rust and shell only). Checks:
+   - (a) the root lint tables equal the guideline profile, extracted from `$RUST_GUIDELINES_DIR/RUST_GUIDELINES.md` (default `/home/andrico/rust-guidelines`, checked out at the commit pinned in `RUST_GUIDELINES.md`); without that file the check ends with an error, because the repository is private;
    - (b) every member manifest has `[lints]` with `workspace = true`;
    - (c) `fuzz/Cargo.toml` lint tables equal the root ones (prints `SKIP (no fuzz/)` and counts as passing while `fuzz/` does not exist);
    - (d) there are no `#[allow(` or `#![allow(` in `crates/` or `fuzz/` (grep);
-   - (e) the core section 9 completeness check (the bash/python snippet of "Keeping the profile complete", ported) prints exactly 27 names: the 29 rows of the core exclusions table minus `clippy::redundant_pub_crate` and `cargo::manual_readme`, which the profile lists with level `allow` (so the manifest contains them);
+   - (e) the core section 9 completeness check (the snippet of "Keeping the profile complete", ported) prints exactly 27 names: the 29 rows of the core exclusions table minus `clippy::redundant_pub_crate` and `cargo::manual_readme`, which the profile lists with level `allow` (so the manifest contains them);
    - (f) every `expect(` lint attribute matches a sanctioned form (§R3.6) or has a register entry.
 6. **Exception register `docs/exceptions.toml`.** Each entry has: `id`, `kind` (`expect` | `deny-skip` | `duplicate-crate` | `advisory-ignore` | `license` | `other`), `location` (path or crate), `lint_or_item`, `reason`, `owner_ruling_date` (YYYY-MM-DD), `ruling` (text).
    - The pre-approved owner rulings of 2026-12-16 are the first entries: (1) semver-checks informational; (2) nightly for the fuzz job and local fuzz script only; (3) gate tools pinned at the latest releases (cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-vet 0.10.5); (4) the sanctioned core section 9 expect forms; (5) the aws-lc-rs provider; (6) a date-pinned nightly rustfmt for the `cargo fmt --check` leg only (the import-grouping options of `rustfmt.toml`), approved by the owner 2026-12-16 in a separate question.
@@ -913,7 +914,7 @@ Source: findings F6 (DWG SMS API v1.4).
      1. `typos`
      2. `taplo fmt --check` + `taplo lint`
      3. `cargo fmt --all --check` (stable), plus the nightly fmt check when the toolchain from `scripts/toolchains.env` is installed (SKIP otherwise, FAIL with `--ci`)
-     4. `python3 scripts/check-lint-policy.py`
+     4. `cargo xtask lint-policy`
      5. `CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets --all-features --keep-going`
      6. `cargo clippy --workspace --all-targets --all-features -- -D warnings`, then per library `cargo clippy -p <lib> --all-targets -- -D warnings`
      7. `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`
@@ -1040,7 +1041,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 - [x] 2. Gate scripts, exception register and supply-chain bootstrap (`scripts/`, `docs/exceptions.toml`, `supply-chain/`)
   What to do / Must NOT do:
-  - Write `scripts/check-lint-policy.py` with checks (a)-(f) of §R3.5. Python 3 stdlib only (`tomllib`, `re`, `subprocess`, `urllib`); each check prints one `PASS`/`FAIL` line and the reasons.
+  - Write the crate `crates/xtask` (`cargo xtask lint-policy`) with checks (a)-(f) of §R3.5, without new dependencies; each check prints one `PASS`/`FAIL` line and the reasons.
     - The (e) completeness check ports the core section 9 "Keeping the profile complete" snippet (`RUST_GUIDELINES.md` lines 2018-2040) and compares the printed set with the 27 names in the exclusions table (lines 1967-1997).
     - The (f) expect gate parses every `expect(` attribute in `crates/**/*.rs` and `fuzz/**/*.rs` (including `cfg_attr(..., expect(...))`). An occurrence passes if it matches one of the sanctioned forms of §R3.6 (compared by lint set plus reason text), or if `docs/exceptions.toml` has an entry with matching `location` and `lint_or_item` and a `owner_ruling_date` that is a valid date (not `PENDING`).
   - Write `docs/exceptions.toml` with the six 2026-12-16 owner rulings (§R3.6) as entries `OR-1`..`OR-6`.
@@ -1055,7 +1056,7 @@ Source: findings F6 (DWG SMS API v1.4).
   References: §R3.5-§R3.9, §R17.1; `RUST_GUIDELINES.md` lines 1651-1671 (policy), 1919-1921 (inheritance), 3293-3330 (required CI tools), 3041-3056 (cargo vet); owner brief section 8 (one-screen output).
   Acceptance criteria (agent-executable):
   - `bash scripts/install-tools.sh` exits 0;
-  - `python3 scripts/check-lint-policy.py` exits 0 and prints 6 PASS lines;
+  - `cargo xtask lint-policy` exits 0 and prints 6 PASS lines;
   - `scripts/ci-local.sh` exits 0, and `scripts/ci-local.sh | wc -l` <= 24;
   - `cargo vet --locked` exits 0.
   QA scenarios:
@@ -1073,7 +1074,7 @@ Source: findings F6 (DWG SMS API v1.4).
   - Write `scripts/fetch-refs.sh`:
     - download every §R0.4 document to `docs/refs/` (gitignored), verify each SHA-256 (fail on mismatch);
     - download RFCs 3629, 2781, 3966, 5424, 5425, 5426, 6587, 9325, 9846, 10024, 9457 as `.txt`;
-    - create a Python venv in `target/refs-venv` (bootstrapping pip with `python3 -m venv` + `get-pip.py` when `ensurepip` is missing, as the planner had to), install `pypdf==7.4.0`, and extract every PDF to `docs/refs/<name>.txt` with `=== PAGE n ===` markers.
+    - with `pdftotext` (poppler), extract every PDF to `docs/refs/<name>.txt` with `=== PAGE n ===` markers.
   - Write `docs/references.md` (tracked; `docs/refs/` itself stays untracked) listing each source, URL, SHA-256 and what it is used for (§R0).
   - MUST NOT: commit PDFs or extracted texts (licensing), or skip checksum verification.
   Closes: GAP-11 (supports GAP-1/2/3)
@@ -1121,7 +1122,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Acceptance criteria:
   - `docs/research/lint-trap-spike.md` exists with sections (a)-(q), each containing a fenced code block and a "lints observed" line;
   - `test ! -d spikes`;
-  - `python3 scripts/check-lint-policy.py` exits 0 (no PENDING entries left).
+  - `cargo xtask lint-policy` exits 0 (no PENDING entries left).
   QA scenarios:
   - happy: the clippy transcript of the spike crate before deletion, saved to evidence;
   - failure: for pattern (e), first write the match with a `_ =>` arm, capture the clippy error, then the fixed version.
@@ -1287,7 +1288,7 @@ Source: findings F6 (DWG SMS API v1.4).
   What to do / Must NOT do:
   - `crates/dsgw-smpp-codec/tests/golden.rs` with hex fixtures in `crates/dsgw-smpp-codec/tests/fixtures/*.hex`: at least one per PDU type, taken from the spec examples or computed by hand from the spec tables, each documented with its spec section.
   - A proptest `decode_never_panics` over arbitrary bytes, with lengths focused on boundaries (15, 16, 17, 254, 255, 256, max-1, max, max+1).
-  - `fuzz/`: a separate cargo workspace (§R1) with targets `decode_pdu` and `decode_tlvs`, seed corpus = the golden fixtures (binary), and lint tables identical to the root (check-lint-policy (c)).
+  - `fuzz/`: a separate cargo workspace (§R1) with targets `decode_pdu` and `decode_tlvs`, seed corpus = the golden fixtures (binary), and lint tables identical to the root (`cargo xtask lint-policy` (c)).
   - A local fuzz smoke: `cargo +$FUZZ_NIGHTLY fuzz run decode_pdu -- -max_total_time=60` exits 0.
   - MUST NOT: run fuzzing in `ci-local.sh` beyond the build check (leg 15).
   Closes: GAP-1, GAP-2, GAP-11
@@ -1295,7 +1296,7 @@ Source: findings F6 (DWG SMS API v1.4).
   References: overlay binary-wire-protocols "Test obligations"; §R17.1 leg 15; lint-trap spike (o).
   Acceptance criteria:
   - nextest passes;
-  - `python3 scripts/check-lint-policy.py` (c) PASS;
+  - `cargo xtask lint-policy` (c) PASS;
   - the 60-second fuzz run transcript shows `Done ... runs` with no crash.
   QA scenarios:
   - happy: fuzz 60s;
@@ -2157,9 +2158,9 @@ Source: findings F6 (DWG SMS API v1.4).
   Parallelization: Wave 6 | Blocked by: 33-39 | Blocks: 47
   References: §R0-§R19; owner brief; findings.
   Acceptance criteria:
-  - every §R12 key appears in `docs/configuration.md` (a script compares the keys of `deploy/config.example.toml` with the doc);
-  - `typos` and the markdown link check (`lychee` is not required; use a small Python link checker for relative links in `scripts/check-doc-links.py`) pass.
-  QA scenarios: happy: the key-coverage script passes; failure: remove one key from the doc -> the script fails (record), then revert. Evidence `.omo/evidence/task-41-dinstar-smpp-gw.txt`.
+  - every §R12 key appears in `docs/configuration.md` (the test `every_setting_is_documented` compares the keys of `deploy/config.example.toml` with the doc);
+  - `typos` and the markdown link check (`lychee` is not required; the tests in `crates/dinstar-smpp-gw/tests/docs.rs` check the relative links) pass.
+  QA scenarios: happy: the key-coverage test passes; failure: `a_missing_setting_is_found`. Evidence `.omo/evidence/task-41-dinstar-smpp-gw.txt`.
   Commit: Y | docs: architecture, configuration, operations, security and future seams
   Recommended task executor category: writing.
 
@@ -2224,14 +2225,14 @@ Source: findings F6 (DWG SMS API v1.4).
     - the `README.md` rows.
   - The owner commits and pushes (or asks the agent to). After the owner confirms the commit SHA:
     - update `RUST_GUIDELINES.md` in this repo (the pinned commit, the load order, the "pending review" note removed);
-    - update the pin used by `scripts/check-lint-policy.py`;
+    - update the pin used by `cargo xtask lint-policy`;
     - update the project overlay's "The project" facts to what the repository now verifiably contains (paths, crate list, CI legs), on a follow-up branch in the guidelines repo for the owner.
   - If the core at the new commit changed the lint profile, re-sync the root lint tables (they must equal the core).
   - MUST NOT: push to the guidelines repo without the owner's explicit request.
   Closes: GAP-14
   Parallelization: Wave 7 (can run any time after 2 once the owner acts) | Blocked by: owner | Blocks: 47
   References: D16; `/home/andrico/rust-guidelines/README.md` ("How a project points agents at it", "Keep project overlays factual").
-  Acceptance criteria: `RUST_GUIDELINES.md` names a commit SHA that contains `overlays/projects/dinstar-smpp-gw.md` (`git -C /home/andrico/rust-guidelines cat-file -e <sha>:overlays/projects/dinstar-smpp-gw.md`); `check-lint-policy.py` PASS.
+  Acceptance criteria: `RUST_GUIDELINES.md` names a commit SHA that contains `overlays/projects/dinstar-smpp-gw.md` (`git -C /home/andrico/rust-guidelines cat-file -e <sha>:overlays/projects/dinstar-smpp-gw.md`); `cargo xtask lint-policy` PASS.
   QA scenarios: happy: the pointer check; failure: a wrong SHA -> the cat-file check fails (record). Evidence `.omo/evidence/task-45-dinstar-smpp-gw.txt`.
   Commit: Y | docs(guidelines): pin overlays commit
   Recommended task executor category: quick.
@@ -2242,7 +2243,7 @@ Source: findings F6 (DWG SMS API v1.4).
   - Then:
     - set `rust-version = "1.101"`;
     - delete every `dead_code_pub_in_binary` expectation (and its register entries) per core section 9;
-    - re-run the completeness check (`check-lint-policy.py` (e)). If new lints appear that the pinned core profile does not yet list, STOP and ask the owner to update the guidelines repository first (lints are added there, never locally);
+    - re-run the completeness check (`cargo xtask lint-policy` (e)). If new lints appear that the pinned core profile does not yet list, STOP and ask the owner to update the guidelines repository first (lints are added there, never locally);
     - run the full `scripts/ci-local.sh`.
   - MUST NOT: add lints locally that are not in the core profile; keep a now-unfulfilled expectation.
   Closes: GAP-15
@@ -2308,7 +2309,7 @@ Source: findings F6 (DWG SMS API v1.4).
 | IS-8 | 18, 33, 37, 39 | health headers test; `/readyz` semantics; `podman healthcheck run` | task-33, task-38 |
 | IS-9 | 25, 26, 27 | probe tests (a)-(e); summary <= 24 lines; owner-approved decision record | task-25, task-26, task-27 |
 | IS-10 | 22, 28, 42, 43, 44 | `DeviceTransport` fakes; legacy e2e variants if active | task-28, task-43 |
-| IS-11 | 1, 2, 4, 11, 40, 47 | `check-lint-policy.py` negative tests; `ci-local.sh` full; zizmor/actionlint | task-2, task-47 |
+| IS-11 | 1, 2, 4, 11, 40, 47 | the negative tests of `crates/xtask`; `ci-local.sh` full; zizmor/actionlint | task-2, task-47 |
 | IS-12 | 5, 37, 38, 39, 40 | podman build/run; smoke; release workflow lint | task-37, task-38, task-40 |
 | IS-13 | 22, 41 | traits with fakes used by tests; `docs/future-channels.md`, `docs/ha.md` exist | task-22, task-41 |
 | IS-14 | 45 | the pointer SHA contains the project overlay | task-45 |
