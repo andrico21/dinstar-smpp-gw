@@ -33,7 +33,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{MutexGuard, PoisonError, mpsc},
+    sync::{Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::Instant,
 };
@@ -213,13 +213,7 @@ impl Harden for SealedEnv {
     }
 
     fn verify(&self, bounding_cleared: bool) -> Result<(), HardenError> {
-        self.inner.harden.verify(bounding_cleared)?;
-        if self.seal_fails {
-            // The config is gone before the Landlock step, so the step's
-            // own removal of it fails.
-            let _removed = fs::remove_file(&self.config);
-        }
-        Ok(())
+        self.inner.harden.verify(bounding_cleared)
     }
 
     fn apply_landlock(
@@ -227,10 +221,86 @@ impl Harden for SealedEnv {
         plan: &LandlockPlan,
         mode: LandlockMode,
     ) -> Result<HardenLandlock, HardenError> {
+        if self.seal_fails {
+            // The config is gone already, so the step's own removal fails.
+            let _removed = fs::remove_file(&self.config);
+        }
         fs::remove_file(&self.config).map_err(|source| HardenError::RemoveFailed {
             path: self.config.clone(),
             source,
         })?;
+        self.inner.harden.apply_landlock(plan, mode)
+    }
+}
+
+/// An environment that records, at every hardening call, whether `data_dir`
+/// exists at that moment: the order of the floor and of the `data_dir`
+/// creation is then observable from the recorded pairs.
+struct DataDirOrderEnv {
+    /// The recording environment that does everything else.
+    inner: TestEnv,
+    /// The `instance.data_dir` the subcommand creates in step 3.
+    data_dir: PathBuf,
+    /// One `(call, data_dir exists)` pair per hardening call, in order.
+    seen: Mutex<Vec<(String, bool)>>,
+}
+
+impl DataDirOrderEnv {
+    /// Records the call `name` and whether `data_dir` exists at that moment.
+    fn record(&self, name: &str) {
+        let exists = self.data_dir.exists();
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((name.to_owned(), exists));
+    }
+}
+
+impl Env for DataDirOrderEnv {
+    fn read_status(&self) -> io::Result<String> {
+        self.inner.read_status()
+    }
+
+    fn stdout(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.inner.stdout()
+    }
+
+    fn stderr(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.inner.stderr()
+    }
+
+    fn harden(&self) -> &dyn Harden {
+        self
+    }
+}
+
+impl Harden for DataDirOrderEnv {
+    fn refuse_privileged_identity(&self, status: &str) -> Result<(), HardenError> {
+        self.record("refuse_privileged_identity");
+        self.inner.harden.refuse_privileged_identity(status)
+    }
+
+    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+        self.record("check_gid");
+        self.inner.harden.check_gid(status, allow_gid_zero)
+    }
+
+    fn drop_privileges(&self) -> Result<HardenDrop, HardenError> {
+        self.record("drop_privileges");
+        self.inner.harden.drop_privileges()
+    }
+
+    fn verify(&self, bounding_cleared: bool) -> Result<(), HardenError> {
+        self.record("verify");
+        self.inner.harden.verify(bounding_cleared)
+    }
+
+    fn apply_landlock(
+        &self,
+        plan: &LandlockPlan,
+        mode: LandlockMode,
+    ) -> Result<HardenLandlock, HardenError> {
+        self.record("apply_landlock");
         self.inner.harden.apply_landlock(plan, mode)
     }
 }
@@ -724,10 +794,9 @@ fn root_fixture_exit_4() {
     );
 }
 
-/// The program refuses GID 0 with exit 4 before it drops anything, and runs
-/// with `allow_gid_zero = true`.
+/// The program refuses GID 0 with exit 4 before it drops anything.
 #[test]
-fn gid_zero_exits_4_unless_allowed() -> Result<(), Box<dyn Error>> {
+fn gid_zero_exits_4() -> Result<(), Box<dyn Error>> {
     let gid_zero = BARE_HOST.replace("Gid:\t1000\t1000\t1000\t1000", "Gid:\t0\t0\t0\t0");
     assert_ne!(gid_zero, BARE_HOST, "the fixture has GID 0");
     let dir = TempDir::new()?;
@@ -747,14 +816,109 @@ fn gid_zero_exits_4_unless_allowed() -> Result<(), Box<dyn Error>> {
         ["refuse_privileged_identity", "check_gid"],
         "nothing runs after the refusal"
     );
-
-    let text = fs::read_to_string(&config)?;
-    let allowed = text.replace("allow_gid_zero = false", "allow_gid_zero = true");
-    assert_ne!(allowed, text, "the example config has the key");
-    fs::write(&config, allowed)?;
-    let (accepted, _accepted_out, _accepted_err) = run_cli_capture(&gid_zero, &args);
-    assert_eq!(accepted, ExitCode::SUCCESS, "the allowance accepts GID 0");
     Ok(())
+}
+
+/// The privilege floor runs before anything else, for every command: also
+/// before a usage error and before a config file that does not exist.
+#[test]
+fn the_privilege_floor_comes_first() {
+    const FLOOR: [&str; 4] = [
+        "refuse_privileged_identity",
+        "check_gid",
+        "drop_privileges",
+        "verify",
+    ];
+    let root = BARE_HOST.replace("Uid:\t1000", "Uid:\t0");
+    for (args, code) in [
+        (vec!["no-such-command"], 64_u8),
+        (vec!["version"], 0_u8),
+        (vec!["check-config", "--config", "/nonexistent.toml"], 2_u8),
+        (vec!["run", "--config", "/nonexistent.toml"], 2_u8),
+    ] {
+        let (exit, _out, _err, calls, _rules) = run_cli_capture_env(BARE_HOST, &args);
+        assert_eq!(exit, ExitCode::from(code), "{args:?}");
+        assert_eq!(calls, FLOOR, "{args:?}");
+        let (refused, _root_out, _root_err, root_calls, _root_rules) =
+            run_cli_capture_env(&root, &args);
+        assert_eq!(refused, ExitCode::from(4_u8), "root: {args:?}");
+        assert_eq!(root_calls, ["refuse_privileged_identity"], "root: {args:?}");
+    }
+}
+
+/// The `data_dir` is created after the privilege floor and before Landlock:
+/// the floor's `drop_privileges` sees it missing, the Landlock step sees the
+/// directory with mode 0o700 (§R10.1 steps 1 and 3).
+#[test]
+fn the_data_dir_is_created_after_the_floor() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let data_dir = dir.path().join("data");
+    let text = fs::read_to_string(&config)?
+        .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
+    fs::write(&config, text)?;
+    let env = DataDirOrderEnv {
+        inner: TestEnv::new(BARE_HOST),
+        data_dir: data_dir.clone(),
+        seen: Mutex::new(Vec::new()),
+    };
+    let code = cli_main(
+        [
+            "dinstar-smpp-gw",
+            "import",
+            "--config",
+            &config.display().to_string(),
+            "--input",
+            &dir.path().join("none.age").display().to_string(),
+            "--identity-file",
+            &dir.path().join("none.key").display().to_string(),
+        ]
+        .into_iter()
+        .map(OsString::from),
+        &env,
+    );
+    assert_eq!(code, ExitCode::from(3_u8), "the identity file is missing");
+    let seen = env.seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = |name: &str| {
+        seen.iter()
+            .find(|(call, _)| call.as_str() == name)
+            .map(|(_, exists)| *exists)
+            .ok_or_else(|| format!("{name} is missing: {seen:?}"))
+    };
+    assert!(
+        !at("drop_privileges")?,
+        "the floor runs before the data_dir is created: {seen:?}"
+    );
+    assert!(
+        at("apply_landlock")?,
+        "Landlock runs after the data_dir is created: {seen:?}"
+    );
+    drop(seen);
+    let mode = fs::metadata(&data_dir)?.permissions().mode() & 0o777_u32;
+    assert_eq!(mode, 0o700_u32, "only the owner opens the data folder");
+    Ok(())
+}
+
+/// The healthcheck goes through the privilege floor like every other
+/// command: a GID-0 healthcheck is refused with exit 4 before it drops
+/// anything and before it connects to the port.
+#[test]
+fn healthcheck_gid_zero_exits_4() {
+    let gid_zero = BARE_HOST.replace("Gid:\t1000\t1000\t1000\t1000", "Gid:\t0\t0\t0\t0");
+    assert_ne!(gid_zero, BARE_HOST, "the fixture has GID 0");
+    let (code, _out, err, calls, _rules) =
+        run_cli_capture_env(&gid_zero, &["healthcheck", "--port", "9464"]);
+    assert_eq!(code, ExitCode::from(4_u8), "GID 0 must exit 4");
+    assert_eq!(
+        String::from_utf8_lossy(&err),
+        "refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)\n",
+        "stderr"
+    );
+    assert_eq!(
+        calls,
+        ["refuse_privileged_identity", "check_gid"],
+        "nothing runs after the refusal"
+    );
 }
 
 /// The real hardening delegate, not only the fake of the other tests,
@@ -775,7 +939,6 @@ fn the_real_delegate_refuses_a_zero_in_every_id_field() -> Result<(), Box<dyn Er
             matches!(harden.check_gid(&gid, false), Err(HardenError::GidZero)),
             "gid {ids}"
         );
-        harden.check_gid(&gid, true)?;
         let uid = BARE_HOST.replace("Uid:\t1000\t1000\t1000\t1000", &format!("Uid:\t{ids}"));
         assert!(
             matches!(

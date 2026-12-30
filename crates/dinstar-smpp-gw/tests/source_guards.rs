@@ -271,36 +271,37 @@ mod tests {
         Ok(())
     }
 
-    /// In `startup.rs`, `refuse_privileged_identity` comes before the first
-    /// `load_config(`.
+    /// In `startup.rs`, `cli_main` calls the privilege floor before it parses
+    /// the arguments, and both come before the first `load_config(`.
     #[test]
     fn startup_order_guard() -> Result<(), BoxError> {
-        let root = Path::new(ROOT);
-        let startup = root.join("crates/dinstar-smpp-gw/src/startup.rs");
+        let startup = Path::new(ROOT).join("crates/dinstar-smpp-gw/src/startup.rs");
         let text = fs::read_to_string(&startup)?;
-        let mut refuse_line = None;
-        let mut load_line = None;
-        for (index, line_text) in text.lines().enumerate() {
-            let line = Line {
-                number: index + 1,
-                text: line_text.to_owned(),
-            };
-            if !code_line(&line) {
-                continue;
-            }
-            if refuse_line.is_none() && line_text.contains("refuse_privileged_identity") {
-                refuse_line = Some(line.number);
-            }
-            if load_line.is_none() && line_text.contains("load_config(") {
-                load_line = Some(line.number);
-            }
+        let first = |needle: &str| {
+            text.lines()
+                .enumerate()
+                .find(|(index, line_text)| {
+                    code_line(&Line {
+                        number: index.saturating_add(1),
+                        text: (*line_text).to_owned(),
+                    }) && line_text.contains(needle)
+                })
+                .map(|(index, _line)| index.saturating_add(1))
+                .ok_or_else(|| format!("{needle} is missing in startup.rs"))
+        };
+        let order = [
+            first("pub fn cli_main")?,
+            first("privilege_floor(env)")?,
+            first("parse_args(args)")?,
+            first("load_config(")?,
+        ];
+        // Strictly increasing: two needles on one line, or one needle that is
+        // a substring of another, must not pass as an order.
+        let mut previous = 0_usize;
+        for line in &order {
+            assert!(previous < *line, "the order of the lines: {order:?}");
+            previous = *line;
         }
-        let refuse = refuse_line.ok_or("refuse_privileged_identity( missing in startup.rs")?;
-        let load = load_line.ok_or("load_config( missing in startup.rs")?;
-        assert!(
-            refuse < load,
-            "refuse_privileged_identity (line {refuse}) must precede load_config (line {load})"
-        );
         Ok(())
     }
 

@@ -1,22 +1,20 @@
-//! The startup ordering (plan §R10.1): `cli_main` implements steps 1-10 for
+//! The startup ordering (plan §R10.1): `cli_main` implements steps 1-7 for
 //! every subcommand.
 //!
 //! The exact order:
-//! 1. parse argv with clap (no file I/O);
-//! 2. `harden::refuse_privileged_identity()`: read `/proc/self/status`; refuse
-//!    any UID 0 (exit 4). Runs before any operator-named path is opened;
+//! 1. the privilege floor, before anything else: read `/proc/self/status`,
+//!    refuse any UID 0 and any GID 0, `harden::drop_privileges()` and
+//!    `harden::verify()` (exit 4). No operator-named path is opened before;
+//! 2. parse argv with clap (no file I/O);
 //! 3. for subcommands that take `--config`: read the config file, the secret
 //!    files, validate (exit 2 on invalid config); then, for `run`/`probe`/
 //!    `import` only, create `instance.data_dir` (mode 0o700) if missing;
-//! 4. GID-0 check (refuse unless `instance.allow_gid_zero`);
-//! 5. `harden::drop_privileges()`;
-//! 6. `harden::verify()` (MUST run before Landlock);
-//! 7. `harden::apply_landlock(ruleset_for_subcommand)`;
-//! 8. init logging (stdout and syslog sinks);
-//! 9. build the tokio runtime;
-//! 10. `block_on(run(...))`.
+//! 4. `harden::apply_landlock(ruleset_for_subcommand)`;
+//! 5. init logging (stdout and syslog sinks);
+//! 6. build the tokio runtime;
+//! 7. `block_on(run(...))`.
 //!
-//! Errors before step 8 are written to stderr via [`std::io::Write`], one
+//! Errors before step 5 are written to stderr via [`std::io::Write`], one
 //! line, and the process returns an [`ExitCode`].
 
 use std::{
@@ -67,28 +65,18 @@ pub fn cli_main<A>(args: A, env: &dyn Env) -> ExitCode
 where
     A: Iterator<Item = OsString>,
 {
-    // Step 1: parse argv with clap (no file I/O).
-    let cli = match parse_args(args) {
-        Ok(cli) => cli,
-        Err(error) => return report_usage(&error, env),
-    };
-
-    // Step 2: refuse a privileged identity, before any operator-named path.
-    let status = match env.read_status() {
-        Ok(status) => status,
-        Err(source) => {
-            let _write = env
-                .stderr()
-                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
-            env.flush();
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-    if let Err(error) = env.harden().refuse_privileged_identity(&status) {
+    // Step 1: the privilege floor. Nothing may run before it.
+    if let Err(error) = privilege_floor(env) {
         let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
         env.flush();
         return ExitCode::from(EXIT_PRIVILEGE);
     }
+
+    // Step 2: parse argv with clap (no file I/O).
+    let cli = match parse_args(args) {
+        Ok(cli) => cli,
+        Err(error) => return report_usage(&error, env),
+    };
 
     let code = match cli.selected() {
         Command::Version => {
@@ -96,7 +84,7 @@ where
             ExitCode::SUCCESS
         }
         Command::Healthcheck { port } => {
-            // healthcheck skips steps 3-4 (§R10.1).
+            // healthcheck skips step 3 (§R10.1).
             run_healthcheck_subcommand(*port, env)
         }
         Command::Run { config } => {
@@ -173,6 +161,22 @@ where
     code
 }
 
+/// Refuses UID 0 and GID 0, drops every privilege and verifies the result.
+///
+/// # Errors
+///
+/// The first unmet requirement. The program must not go on then.
+fn privilege_floor(env: &dyn Env) -> Result<(), HardenError> {
+    let status = env
+        .read_status()
+        .map_err(|source| HardenError::StatusUnreadable { source })?;
+    let harden = env.harden();
+    harden.refuse_privileged_identity(&status)?;
+    harden.check_gid(&status, false)?;
+    let dropped = harden.drop_privileges()?;
+    harden.verify(dropped.bounding_cleared)
+}
+
 /// Prints a clap result that is no command: a usage error goes to stderr
 /// with exit 64, `--help` and `--version` go to stdout with exit 0 (§R10.4).
 fn report_usage(error: &ClapError, env: &dyn Env) -> ExitCode {
@@ -203,7 +207,7 @@ struct ExtraPaths<'paths> {
     identity_file: Option<&'paths Path>,
 }
 
-/// Runs a config-taking subcommand through steps 3-10 (§R10.1).
+/// Runs a config-taking subcommand through steps 3-7 (§R10.1).
 fn run_subcommand(
     config_path: &Path,
     extra: ExtraPaths<'_>,
@@ -265,40 +269,7 @@ fn run_subcommand(
     // The hostname is read before Landlock, so the read is not restricted.
     let hostname = read_hostname();
 
-    // Step 4: GID-0 check.
-    let status = match env.read_status() {
-        Ok(status) => status,
-        Err(source) => {
-            let _write = env
-                .stderr()
-                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-    if let Err(error) = env
-        .harden()
-        .check_gid(&status, loaded.valid().instance.allow_gid_zero)
-    {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
-
-    // Step 5: drop privileges.
-    let drop_report = match env.harden().drop_privileges() {
-        Ok(report) => report,
-        Err(error) => {
-            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-
-    // Step 6: verify (MUST run before Landlock).
-    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
-
-    // Step 7: apply Landlock.
+    // Step 4: apply Landlock.
     let plan = build_landlock_plan(
         harden_subcommand,
         config_path,
@@ -339,7 +310,7 @@ fn create_data_dir(path: &Path) -> io::Result<()> {
         .create(path)
 }
 
-/// Steps 8-10 of the startup order (§R10.1): logging, the tokio runtime and
+/// Steps 5-7 of the startup order (§R10.1): logging, the tokio runtime and
 /// the subcommand body.
 fn run_body(
     config_path: &Path,
@@ -388,7 +359,7 @@ fn read_hostname() -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Runs the `check-config` subcommand through steps 3-7 (§R10.1).
+/// Runs the `check-config` subcommand through steps 3-4 (§R10.1).
 fn run_check_config_subcommand(
     config_path: &Path,
     out_path: Option<&Path>,
@@ -410,40 +381,7 @@ fn run_check_config_subcommand(
         }
     };
 
-    // Step 4: GID-0 check.
-    let status = match env.read_status() {
-        Ok(status) => status,
-        Err(source) => {
-            let _write = env
-                .stderr()
-                .write_all(format!("startup: /proc/self/status unreadable: {source}\n").as_bytes());
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-    if let Err(error) = env
-        .harden()
-        .check_gid(&status, loaded.valid().instance.allow_gid_zero)
-    {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
-
-    // Step 5: drop privileges.
-    let drop_report = match env.harden().drop_privileges() {
-        Ok(report) => report,
-        Err(error) => {
-            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-
-    // Step 6: verify.
-    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
-
-    // Step 7: apply Landlock.
+    // Step 4: apply Landlock.
     let mut files = config_files(loaded.valid());
     files.push(config_path.to_path_buf());
     let plan = LandlockPlan::for_check_config(files, out_path.map(PathBuf::from));
@@ -452,29 +390,13 @@ fn run_check_config_subcommand(
         return ExitCode::from(EXIT_PRIVILEGE);
     }
 
-    // Steps 8-10: the check-config output.
+    // Steps 5-7: the check-config output.
     run_check_config(&loaded, out_path, env)
 }
 
-/// Runs the `healthcheck` subcommand through steps 2-7 (§R10.1).
+/// Runs the `healthcheck` subcommand through step 4 (§R10.1).
 fn run_healthcheck_subcommand(port: u16, env: &dyn Env) -> ExitCode {
-    // healthcheck skips steps 3-4 (§R10.1).
-    // Step 5: drop privileges.
-    let drop_report = match env.harden().drop_privileges() {
-        Ok(report) => report,
-        Err(error) => {
-            let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-            return ExitCode::from(EXIT_PRIVILEGE);
-        }
-    };
-
-    // Step 6: verify.
-    if let Err(error) = env.harden().verify(drop_report.bounding_cleared) {
-        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
-        return ExitCode::from(EXIT_PRIVILEGE);
-    }
-
-    // Step 7: apply Landlock (empty ruleset for healthcheck).
+    // Step 4: apply Landlock (empty ruleset for healthcheck).
     let plan = LandlockPlan::healthcheck();
     if let Err(error) = env
         .harden()
@@ -484,7 +406,7 @@ fn run_healthcheck_subcommand(port: u16, env: &dyn Env) -> ExitCode {
         return ExitCode::from(EXIT_PRIVILEGE);
     }
 
-    // Steps 8-10: the healthcheck.
+    // Steps 5-7: the healthcheck.
     run_healthcheck(port, env)
 }
 
