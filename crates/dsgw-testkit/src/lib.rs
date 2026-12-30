@@ -23,6 +23,11 @@
 //! `/bot<token>/<method>`, `serde_json::Value` bodies, a scripted updates
 //! queue, scripted error responses per method and a request log. It does
 //! not depend on `dsgw-telegram`, so no dev-dependency cycle exists.
+//!
+//! # `SyslogServer`
+//!
+//! [`SyslogServer`] collects octet-counted syslog frames over plain TCP or
+//! TLS on `127.0.0.1:0`.
 
 #![cfg_attr(
     not(test),
@@ -32,6 +37,10 @@
     )
 )]
 #![expect(clippy::pub_use, reason = "public facade")]
+#![expect(
+    clippy::multiple_crate_versions,
+    reason = "untrusted 0.7.1 (aws-lc-rs) and windows-sys 0.52.0 (ring) are forced by the §R2 crypto set (OR-28)"
+)]
 
 extern crate alloc;
 
@@ -42,6 +51,7 @@ mod fakesmsc;
 mod fixtures;
 mod script;
 mod smscserver;
+mod syslogserver;
 
 #[cfg(test)]
 mod tests;

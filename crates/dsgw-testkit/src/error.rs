@@ -5,6 +5,7 @@ use core::fmt;
 use std::io;
 
 use dsgw_smpp_codec::{CommandId, CommandStatus, DecodeError, EncodeError};
+use rustls::pki_types::pem;
 
 /// Errors produced by [`FakeSmsc`](crate::FakeSmsc) and its script.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -53,6 +54,21 @@ pub enum FakeBotApiError {
     /// The server task vanished before resolving its outcome.
     #[error("bot API server task vanished")]
     ServerVanished,
+}
+
+/// Errors produced by [`SyslogServer`](crate::SyslogServer).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SyslogServerError {
+    /// The listener could not be bound.
+    #[error("syslog server: {0}")]
+    Io(#[from] io::Error),
+    /// The certificate or the key is not a PEM text.
+    #[error("syslog certificate: {0}")]
+    Pem(#[from] pem::Error),
+    /// The certificate or the key was refused by the TLS library.
+    #[error("syslog tls: {0}")]
+    Tls(#[from] rustls::Error),
 }
 
 /// A human-readable shape of a received PDU, for error messages.

@@ -175,8 +175,11 @@ mod tests {
         rel.starts_with("crates/dsgw-harden")
     }
 
-    /// The TLS builders live only in `crates/dsgw-tls/src` and in the
+    /// The client builder lives only in `crates/dsgw-tls/src` and in the
     /// sanctioned test code of dsgw-tls, dsgw-testkit and dsgw-observe.
+    ///
+    /// The server builder is also allowed in the syslog collector, see
+    /// `tls_server_allowed`.
     fn tls_allowed(rel: &Path) -> bool {
         if rel.starts_with("crates/dsgw-tls/src") {
             return true;
@@ -185,6 +188,13 @@ mod tests {
             && (rel.starts_with("crates/dsgw-tls")
                 || rel.starts_with("crates/dsgw-testkit")
                 || rel.starts_with("crates/dsgw-observe"))
+    }
+
+    /// The server builder is also allowed in the syslog collector of the
+    /// test fakes (plan todo 15: "`ServerConfig` only in `dsgw-tls` tests and
+    /// `dsgw-testkit`"), which is not a test file by its name.
+    fn tls_server_allowed(rel: &Path) -> bool {
+        tls_allowed(rel) || rel == Path::new("crates/dsgw-testkit/src/syslogserver.rs")
     }
 
     /// `caps::`, `prctl`, `setrlimit` and `umask(` appear only in
@@ -205,16 +215,19 @@ mod tests {
         Ok(())
     }
 
-    /// `ClientConfig::builder` and `ServerConfig::builder` appear only in
-    /// `crates/dsgw-tls/src` and the sanctioned test code.
+    /// `ClientConfig::builder` appears only in `crates/dsgw-tls/src` and the
+    /// sanctioned test code.
+    ///
+    /// `ServerConfig::builder` is also allowed in the syslog collector of
+    /// dsgw-testkit (`tls_server_allowed`).
     #[test]
     fn tls_builder_guard() -> Result<(), BoxError> {
         let root = Path::new(ROOT);
         let files = source_files(root)?;
         let mut violations = Vec::new();
-        for needle in TLS_NEEDLES {
-            violations.extend(scan(root, &files, needle, code_line, tls_allowed)?);
-        }
+        let [client, server] = TLS_NEEDLES;
+        violations.extend(scan(root, &files, client, code_line, tls_allowed)?);
+        violations.extend(scan(root, &files, server, code_line, tls_server_allowed)?);
         assert!(
             violations.is_empty(),
             "tls builder violations: {}",
@@ -329,6 +342,33 @@ mod tests {
             first_statement.text.trim()
         );
         Ok(())
+    }
+
+    /// Pins that the server-builder exception is exactly the syslog
+    /// collector.
+    ///
+    /// `tls_allowed` refuses it (it is no test file by its name) and
+    /// `tls_server_allowed` allows it, while the client builder stays
+    /// under `tls_allowed` alone.
+    #[test]
+    fn tls_server_exception_is_the_syslog_collector() {
+        let syslog = Path::new("crates/dsgw-testkit/src/syslogserver.rs");
+        assert!(
+            !tls_allowed(syslog),
+            "the collector is no test file, the client builder stays refused"
+        );
+        assert!(
+            tls_server_allowed(syslog),
+            "the server builder is allowed in the collector"
+        );
+        assert!(
+            tls_allowed(Path::new("crates/dsgw-testkit/src/tests.rs")),
+            "the testkit test code stays allowed for both builders"
+        );
+        assert!(
+            !tls_server_allowed(Path::new("crates/dsgw-testkit/src/fixtures.rs")),
+            "a non-test file without the exception is refused"
+        );
     }
 
     /// A made-up text with `prctl` is found by the checker: the code line

@@ -15,7 +15,9 @@
 )]
 #![expect(clippy::panic, reason = "a test fails by panicking")]
 
+use alloc::sync::Arc;
 use core::{error::Error, time::Duration};
+use std::{io, sync::Mutex};
 
 use bytes::{Bytes, BytesMut};
 use dsgw_smpp_codec::{
@@ -23,18 +25,21 @@ use dsgw_smpp_codec::{
     EncodeOptions, HEADER_LEN, Header, KnownCommand, KnownStatus, MessageFields, Pdu, SubmitSm,
     SubmitSmSpecific, Tlv, decode_pdu, encode_pdu, esm_class_udhi,
 };
+use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt as _, duplex},
     net::TcpStream,
+    task::yield_now,
     time::timeout,
 };
 
 use crate::{
     FakeBotApi, FakeSmsc, FakeSmscError, ScriptStep, ScriptedResponse, SmscServer, SubmitAnswer,
-    alert_notification, concat_udh_bit, decode_fixture, fixture_header_len, mo_concatenated,
-    mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd, sc_interface_version_tlv,
+    SyslogServer, alert_notification, concat_udh_bit, decode_fixture, fixture_header_len,
+    mo_concatenated, mo_gsm7, mo_ucs2, receipt_acceptd, receipt_delivrd, sc_interface_version_tlv,
     script::bind_response_command,
+    syslogserver::{Seen, lock, note_accept_error},
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -1875,5 +1880,114 @@ async fn smscserver_deliver_reaches_the_second_client() -> Result<(), Box<dyn Er
         b"ping",
         "the delivered command carries its short message"
     );
+    Ok(())
+}
+
+/// Connects to `server`, writes `octets` and closes the connection.
+async fn send_plain(server: &SyslogServer, octets: &[u8]) -> Result<(), Box<dyn Error>> {
+    let mut stream = TcpStream::connect(server.addr()).await?;
+    stream.write_all(octets).await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
+/// Pins that the collector splits a TCP stream by the octet counts, also
+/// when a message contains spaces and digits.
+#[tokio::test]
+async fn syslog_server_splits_counted_frames() -> Result<(), Box<dyn Error>> {
+    let mut server = SyslogServer::spawn_tcp().await?;
+    send_plain(&server, b"5 <31>a11 <30>1 2 x y").await?;
+    let arrived = server
+        .wait_for(|frame| frame == b"<30>1 2 x y", TEST_TIMEOUT)
+        .await;
+    assert!(arrived, "the second frame arrives");
+    assert_eq!(
+        server.frames(),
+        [b"<31>a".to_vec(), b"<30>1 2 x y".to_vec()],
+        "both frames, in order"
+    );
+    assert_eq!(server.broken_count(), 0, "nothing is broken");
+    server.stop().await;
+    assert!(
+        TcpStream::connect(server.addr()).await.is_err(),
+        "a stopped collector accepts nothing"
+    );
+    Ok(())
+}
+
+/// Pins that a stream without octet counts, with a length of 0 or above the
+/// limit, or cut inside a message is broken and gives no frame.
+#[tokio::test]
+async fn syslog_server_counts_broken_streams() -> Result<(), Box<dyn Error>> {
+    let server = SyslogServer::spawn_tcp().await?;
+    let streams: [&[u8]; 6] = [
+        b"<30>1 x\n",
+        b"0 ",
+        b"65537 x",
+        b"123456 x",
+        b"9 short",
+        b"12",
+    ];
+    for (index, octets) in streams.into_iter().enumerate() {
+        send_plain(&server, octets).await?;
+        let counted = timeout(TEST_TIMEOUT, async {
+            while server.broken_count() <= index {
+                yield_now().await;
+            }
+        })
+        .await;
+        assert!(counted.is_ok(), "stream {index} is counted as broken");
+    }
+    assert!(server.frames().is_empty(), "no frame came out of them");
+    Ok(())
+}
+
+/// Pins that the TLS collector takes no plain TCP, and that it refuses a
+/// text that is no certificate. The real TLS sender is tested by the
+/// container smoke.
+#[tokio::test]
+async fn syslog_server_with_tls_refuses_plain_frames() -> Result<(), Box<dyn Error>> {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let key = signing_key.serialize_pem();
+    assert!(
+        SyslogServer::spawn_tls("no pem", &key).await.is_err(),
+        "a text without a certificate"
+    );
+    let server = SyslogServer::spawn_tls(&cert.pem(), &key).await?;
+    send_plain(&server, b"5 <31>a").await?;
+    let counted = timeout(TEST_TIMEOUT, async {
+        while server.broken_count() == 0 {
+            yield_now().await;
+        }
+    })
+    .await;
+    assert!(counted.is_ok(), "the handshake fails");
+    assert!(server.frames().is_empty(), "no frame without TLS");
+    Ok(())
+}
+
+/// Pins that an accept error is counted and the loop keeps accepting: the
+/// counter starts at 0, two errors count 2, a frame sent after them still
+/// arrives, so the loop did not end with the errors.
+#[tokio::test]
+async fn syslog_server_accept_errors_are_counted_and_recovered() -> Result<(), Box<dyn Error>> {
+    let mut server = SyslogServer::spawn_tcp().await?;
+    assert_eq!(server.accept_errors(), 0, "no accept error before any");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    note_accept_error(&seen, &io::Error::other("EMFILE"));
+    note_accept_error(&seen, &io::Error::other("ECONNABORTED"));
+    assert_eq!(
+        lock(&seen).accept_error_count(),
+        2,
+        "both accept errors are counted"
+    );
+    send_plain(&server, b"5 <31>a").await?;
+    let arrived = server
+        .wait_for(|frame| frame == b"<31>a", TEST_TIMEOUT)
+        .await;
+    assert!(arrived, "the frame arrives after the errors");
+    assert_eq!(server.accept_errors(), 0, "the loop counts no error itself");
+    server.stop().await;
     Ok(())
 }

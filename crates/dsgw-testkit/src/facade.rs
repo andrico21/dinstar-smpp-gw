@@ -2,7 +2,7 @@
 #![expect(clippy::pub_use, reason = "public facade")]
 
 pub use crate::{
-    error::{FakeBotApiError, FakeSmscError},
+    error::{FakeBotApiError, FakeSmscError, SyslogServerError},
     fakebotapi::{FakeBotApi, RecordedRequest, ScriptedResponse},
     fakesmsc::{DEFAULT_MAX_PDU_LEN, FakeSmsc, ReceivedPdu, Script, ScriptOutcome},
     fixtures::{
@@ -12,4 +12,5 @@ pub use crate::{
     },
     script::ScriptStep,
     smscserver::{SmscServer, SubmitAnswer},
+    syslogserver::SyslogServer,
 };
