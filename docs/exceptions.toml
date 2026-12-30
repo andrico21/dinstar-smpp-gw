@@ -356,20 +356,6 @@ ruling = "assertions_on_constants on the always-failing else-arm approved 2026-1
 "crates/dsgw-sms/src/address.rs" = 6
 "crates/dsgw-tls/src/tests.rs" = 4
 
-# OR-27: multi-line `#[expect(...)]` / `#![cfg_attr(..., expect(...))]`
-# attributes: the lint-policy scanner reads one line at a time, so a
-# multi-line expect parses as an empty lint set and empty reason. Covered
-# here as a scanner artifact; the real forms are the sanctioned §R3.6 ones
-# (OR-4) plus OR-25/OR-26.
-[[entry]]
-id = "OR-27"
-kind = "expect"
-location = "crates/**"
-lint_or_item = ""
-reason = "multi-line expect attributes parse as empty on the scanner's single-line pass"
-owner_ruling_date = "2026-12-16"
-ruling = "multi-line expect scanner artifact covered 2026-12-16"
-
 # OR-31: the `#![expect(clippy::mem_forget, ...)]` in the dsgw-observe and
 # dsgw-tls test modules: the temp CA file/dir must outlive the test, so the
 # test forgets the Arc to keep the path alive past the test's scope.
