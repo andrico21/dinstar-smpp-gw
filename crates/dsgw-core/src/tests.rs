@@ -92,6 +92,7 @@ mod bridge;
 mod dlr;
 mod guard;
 mod ingest;
+mod limits;
 mod metered;
 mod outbound;
 mod retention;
@@ -2743,6 +2744,11 @@ fn canonical_sender_table() {
         "TON 5 stays unchanged"
     );
     assert_eq!(
+        canonical_sender(Some(&line), 1, "BANKNAME", &valid),
+        "BANKNAME",
+        "a name stays unchanged, whatever its TON says"
+    );
+    assert_eq!(
         canonical_sender(Some(&line), 1, "900", &valid),
         "900",
         "a short code stays unchanged"
@@ -2753,6 +2759,11 @@ fn canonical_sender_table() {
         canonical_sender(Some(&line), 0, "89991234567", &knobbed),
         "+79991234567",
         "the knob rewrites national-8"
+    );
+    assert_eq!(
+        canonical_sender(Some(&line), 5, "89991234567", &knobbed),
+        "89991234567",
+        "a name of digits is no number"
     );
     assert_eq!(
         canonical_sender(Some(&line), 1, "89991234567", &knobbed),
