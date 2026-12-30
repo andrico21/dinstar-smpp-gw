@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Base, LINE_ID, LogCapture};
+use super::{Base, LINE_ID, LogCapture, captured_text};
 use crate::{
     RetentionSweeper, SWEEP_INTERVAL, Shared,
     config::{RetentionHistoryConfig, ValidConfig},
@@ -151,14 +151,14 @@ async fn wait_policies(store: &RecordingStore, count: usize) {
 
 /// Waits until the captured log contains `needle` at least once, in rounds
 /// of 10 ms with a 10 s hang guard; panics with what it saw.
-async fn wait_logged(capture: &LogCapture, needle: &str) {
+async fn wait_logged(needle: &str) {
     for _ in 0..1_000 {
-        if capture.text().contains(needle) {
+        if captured_text().contains(needle) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the log must contain {needle:?}, saw: {}", capture.text());
+    panic!("the log must contain {needle:?}, saw: {}", captured_text());
 }
 
 /// A `ValidConfig` whose `[[retention.history]]` carries one rule for the
@@ -367,8 +367,8 @@ async fn log_report_logs_only_when_a_count_is_not_zero() -> Result<(), Box<dyn c
         })
     };
     wait_policies(&store, 1).await;
-    wait_logged(&capture, "retention: the sweep deleted rows").await;
-    let logged = capture.text();
+    wait_logged("retention: the sweep deleted rows").await;
+    let logged = captured_text();
     assert_eq!(
         logged.matches("retention: the sweep deleted rows").count(),
         1,
@@ -386,7 +386,7 @@ async fn log_report_logs_only_when_a_count_is_not_zero() -> Result<(), Box<dyn c
     tokio::time::sleep(SWEEP_INTERVAL).await;
     wait_policies(&store, 2).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let after_zero = capture.text();
+    let after_zero = captured_text();
     assert_eq!(
         after_zero
             .matches("retention: the sweep deleted rows")

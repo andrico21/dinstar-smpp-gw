@@ -14,10 +14,6 @@
     reason = "test code keeps fully-qualified paths for readability"
 )]
 #![expect(
-    clippy::let_underscore_untyped,
-    reason = "test code discards results without a binding"
-)]
-#![expect(
     clippy::default_numeric_fallback,
     reason = "test code spells numeric literals without suffixes"
 )]
@@ -37,10 +33,6 @@
 #![expect(
     clippy::too_many_lines,
     reason = "the validation table tests are one long table"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "test docs name rustls/rcgen items in prose"
 )]
 #![expect(
     clippy::too_long_first_doc_paragraph,
@@ -3011,7 +3003,7 @@ fn parse_error_shows_no_number() {
 #[test]
 fn example_config_validates() {
     let document = std::fs::read_to_string(EXAMPLE_CONFIG).unwrap_or_else(|_| unreachable!());
-    let base_dir = Path::new(EXAMPLE_CONFIG)
+    let _base_dir: &Path = Path::new(EXAMPLE_CONFIG)
         .parent()
         .unwrap_or_else(|| unreachable!());
     let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
@@ -3038,7 +3030,6 @@ fn example_config_validates() {
             &storage_keys.display().to_string(),
         )
         .replace("/var/lib/dinstar-smpp-gw", &data_dir.display().to_string());
-    let _ = base_dir;
     let mut config = parse_config(&substituted);
     config.raw = substituted;
     let result = validate(&config);
@@ -4113,7 +4104,7 @@ fn envelope_seal_round_trips() {
 // dsgw-testkit (§R18.5).
 // ---------------------------------------------------------------------------
 
-/// `FakeSmsc` walks a bind + enquire_link script over duplex.
+/// `FakeSmsc` walks a bind + `enquire_link` script over duplex.
 #[tokio::test]
 async fn fake_smsc_bind_and_enquire() {
     let (client_stream, server_stream) = duplex(64 * 1024);
@@ -4395,7 +4386,7 @@ async fn fake_smsc_responds_to_submit() {
     assert!(done.is_ok(), "script must complete: {done:?}");
 }
 
-/// `FakeSmsc` reports the max_pdu_len.
+/// `FakeSmsc` reports the `max_pdu_len`.
 #[tokio::test]
 async fn fake_smsc_max_pdu_len() {
     let (_client, server) = duplex(1024);
@@ -4637,7 +4628,7 @@ fn fixture_alert_notification_decodes() {
 // dsgw-tls: KxObserver (§R9.5).
 // ---------------------------------------------------------------------------
 
-/// A recording KxObserver.
+/// A recording `KxObserver`.
 #[derive(Debug)]
 struct RecordingObserver {
     /// The recorded completions.
@@ -5212,7 +5203,7 @@ fn header_decode_refuses_invalid_length() {
     assert!(result.is_err(), "invalid command length must be refused");
 }
 
-/// `esm_class_udhi` and `esm_message_type` read the esm_class.
+/// `esm_class_udhi` and `esm_message_type` read the `esm_class`.
 #[test]
 fn esm_class_helpers_read() {
     assert!(
@@ -5840,7 +5831,6 @@ impl PipelineFixture {
                 let part: ReassemblyPart =
                     postcard::from_bytes(&plaintext).unwrap_or_else(|_| unreachable!());
                 parts.push(part);
-                let _ = &parts;
             }
             parts
         })
@@ -6528,26 +6518,39 @@ impl LogCapture {
         CAPTURED.with(|captured| *captured.borrow_mut() = Some(Vec::new()));
         Self
     }
+}
 
-    /// A lossy UTF-8 copy of this thread's captured bytes.
-    fn text(&self) -> String {
-        let text = CAPTURED.with(|captured| {
-            captured
-                .borrow()
-                .as_deref()
-                .map_or_else(String::new, |bytes| {
-                    String::from_utf8_lossy(bytes).into_owned()
-                })
-        });
-        let _ = self;
-        text
-    }
+/// The captured text of this thread, read by the tests.
+fn captured_text() -> String {
+    CAPTURED.with(|captured| {
+        captured
+            .borrow()
+            .as_deref()
+            .map_or_else(String::new, |bytes| {
+                String::from_utf8_lossy(bytes).into_owned()
+            })
+    })
 }
 
 impl Drop for LogCapture {
     fn drop(&mut self) {
         CAPTURED.with(|captured| *captured.borrow_mut() = None);
     }
+}
+
+/// Pins that `captured_text` returns the lossy text of this thread's
+/// captured log buffer while a `LogCapture` guard is alive and an empty
+/// string once the guard is dropped.
+#[test]
+fn captured_text_reads_the_thread_buffer() {
+    let capture = LogCapture::start();
+    tracing::info!("captured_text probe line");
+    assert!(
+        captured_text().contains("captured_text probe line"),
+        "the probe line must be captured"
+    );
+    drop(capture);
+    assert_eq!(captured_text(), "", "the buffer is cleared on drop");
 }
 
 /// Pins that `is_concat_part` accepts only real parts of a long SMS and
@@ -6682,7 +6685,7 @@ async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
     assert!(parts.is_empty(), "reassembly is empty: {parts:?}");
     let mut logged = String::new();
     for _ in 0..100 {
-        logged = capture.text();
+        logged = captured_text();
         if logged.matches("impossible part numbers").count() >= 3 {
             break;
         }
@@ -7297,7 +7300,7 @@ async fn pipeline_message_payload_tlv_is_stored() {
 }
 
 /// A concatenated message carried entirely in `message_payload` TLVs
-/// (empty `short_message`, esm_class 0x40): the UDH is parsed and stripped
+/// (empty `short_message`, `esm_class` 0x40): the UDH is parsed and stripped
 /// from the payload and the parts reassemble into one delivery.
 #[tokio::test]
 async fn pipeline_message_payload_concatenated_with_udh() {
@@ -7365,7 +7368,7 @@ async fn pipeline_message_payload_concatenated_with_udh() {
 }
 
 /// A receipt whose text arrives in a `message_payload` TLV (empty
-/// `short_message`, esm_class 0x04) is stored with state `Delivered` and
+/// `short_message`, `esm_class` 0x04) is stored with state `Delivered` and
 /// the text-form `id:` as message id.
 #[tokio::test]
 async fn pipeline_receipt_text_in_message_payload() {
@@ -8821,7 +8824,7 @@ async fn pipeline_unknown_line_quarantines() {
         )
         .await;
     });
-    let _ = &pipeline2;
+    let _pipeline2: &tokio::task::JoinHandle<()> = &pipeline2;
     events_tx
         .send(deliver_event(deliver_command(
             1_u32,
@@ -9499,7 +9502,7 @@ async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::
 }
 
 /// A Held row survives a restart: the new worker sends at most 2 commands
-/// (RecoverDelivering, ResolveConversation) while the destination stays
+/// (`RecoverDelivering`, `ResolveConversation`) while the destination stays
 /// paused; on unpause exactly 1 delivery reaches the conversation owner.
 #[tokio::test]
 async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>> {
@@ -10142,8 +10145,8 @@ fn pipeline_gsm_classes_ignore_latin1() {
     );
 }
 
-/// (m) esm_class 0x08 (SME ack): acked, nothing delivered; esm_class 0x20:
-/// stored as an EnRoute receipt.
+/// (m) `esm_class` 0x08 (SME ack): acked, nothing delivered; `esm_class` 0x20:
+/// stored as an `EnRoute` receipt.
 #[tokio::test]
 async fn pipeline_esm_class_receipts() {
     let fixture = PipelineFixture::new();
@@ -10650,8 +10653,8 @@ async fn pipeline_receipt_network_error_code_is_stored() {
 }
 
 /// A receipt with no `message_state` TLV and no `stat:` text defaults to
-/// `EnRoute` for esm_class 0x20 (intermediate) and `ReportUnknown` for
-/// esm_class 0x04 (final).
+/// `EnRoute` for `esm_class` 0x20 (intermediate) and `ReportUnknown` for
+/// `esm_class` 0x04 (final).
 #[tokio::test]
 async fn pipeline_intermediate_receipt_defaults() {
     let fixture = PipelineFixture::new();
@@ -11590,7 +11593,7 @@ async fn pipeline_smpp_transport_maps_a_malformed_pdu() -> Result<(), Box<dyn co
 
 /// One response per inbound PDU over the real session (todo 28, §R4.13):
 /// the mapped [`TransportEvent::Deliver`] acknowledges exactly once and the
-/// FakeSmsc records exactly one `deliver_sm_resp`.
+/// `FakeSmsc` records exactly one `deliver_sm_resp`.
 #[tokio::test]
 async fn pipeline_smpp_transport_answers_once() -> Result<(), Box<dyn core::error::Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
@@ -11807,7 +11810,7 @@ async fn pipeline_data_sm_is_stored() -> Result<(), Box<dyn core::error::Error>>
 }
 
 /// A bound transport submits one segment as a `submit_sm` (todo 29): the
-/// FakeSmsc receives the PDU, the addressing (§R4.9) and the `data_coding`
+/// `FakeSmsc` receives the PDU, the addressing (§R4.9) and the `data_coding`
 /// (§R5.4) come from the config, and the session maps the outcome onto
 /// [`SubmitReceipt`].
 #[tokio::test]
@@ -11886,13 +11889,10 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
         .into_iter()
         .find_map(|pdu| {
             let command = pdu.command?;
-            #[expect(
-                clippy::wildcard_enum_match_arm,
-                reason = "the match only cares about SubmitSm"
-            )]
-            match command.pdu {
-                Pdu::SubmitSm(submit) => Some(submit),
-                _ => None,
+            if let Pdu::SubmitSm(submit) = command.pdu {
+                Some(submit)
+            } else {
+                None
             }
         })
         .unwrap_or_else(|| unreachable!("the submit_sm must be recorded"));
@@ -11991,8 +11991,8 @@ fn transmission_count_boundary_matches_max_segments() {
 }
 
 /// Pins the plain single-segment PDU (todo 28): "hello" with `udh8` planned
-/// as one segment carries no UDH: esm_class 0, `short_message` exactly the
-/// UTF-16BE of "hello" (10 octets), sm_length 10, no TLV.
+/// as one segment carries no UDH: `esm_class` 0, `short_message` exactly the
+/// UTF-16BE of "hello" (10 octets), `sm_length` 10, no TLV.
 #[test]
 fn build_submit_single_segment_is_plain() -> Result<(), Box<dyn core::error::Error>> {
     let config = valid_config_with(crate::config::LongMessageMode::Udh8);
@@ -12010,9 +12010,9 @@ fn build_submit_single_segment_is_plain() -> Result<(), Box<dyn core::error::Err
 }
 
 /// Pins the udh8 multipart PDU (todo 28): 71 x U+043F with reference 0x2A
-/// plans 2 segments; segment 1 of 2 carries esm_class 0x40 and the UDH
-/// `[0x05, 0x00, 0x03, 0x2A, 0x02, 0x01]` before the text (sm_length 140),
-/// segment 2 of 2 the sequence `0x02` (sm_length 14).
+/// plans 2 segments; segment 1 of 2 carries `esm_class` 0x40 and the UDH
+/// `[0x05, 0x00, 0x03, 0x2A, 0x02, 0x01]` before the text (`sm_length` 140),
+/// segment 2 of 2 the sequence `0x02` (`sm_length` 14).
 #[test]
 fn build_submit_udh8_multipart() -> Result<(), Box<dyn core::error::Error>> {
     let config = valid_config_with(crate::config::LongMessageMode::Udh8);
@@ -12060,7 +12060,7 @@ fn build_submit_udh16_multipart() -> Result<(), Box<dyn core::error::Error>> {
 }
 
 /// Pins the SAR PDU (todo 28): 71 x U+043F, segment 2 of 2; with TLVs allowed
-/// esm_class is 0, the text is 2 octets (1 unit) and the TLVs are
+/// `esm_class` is 0, the text is 2 octets (1 unit) and the TLVs are
 /// `SarMsgRefNum` `[0x00, 0x2A]`, `SarTotalSegments` `[0x02]` and
 /// `SarSegmentSeqnum` `[0x02]`; without TLVs allowed the PDU is rejected with
 /// the raw value of `EsmeRinvTlvStream`.
@@ -12103,7 +12103,7 @@ fn build_submit_sar_multipart() -> Result<(), Box<dyn core::error::Error>> {
 }
 
 /// Pins the payload PDU (todo 28): 71 x U+043F, 1 of 1; with TLVs allowed
-/// sm_length is 0, `short_message` is empty and exactly one `MessagePayload`
+/// `sm_length` is 0, `short_message` is empty and exactly one `MessagePayload`
 /// TLV carries the 142 octets of the joined text; without TLVs allowed the
 /// PDU is rejected.
 #[test]

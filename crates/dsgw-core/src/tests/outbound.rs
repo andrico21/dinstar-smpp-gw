@@ -30,7 +30,7 @@ use uuid::{Uuid, Version};
 
 use super::{
     DEST_MASKED, DEST_NUMBER, LINE_ID, LogCapture, OWNER, PIPELINE_TIMEOUT, PipelineFixture,
-    SECOND, ScriptedStore, TestConnector, advance, line_id, udh8,
+    SECOND, ScriptedStore, TestConnector, advance, captured_text, line_id, udh8,
 };
 use crate::{
     config::{DigitString, LineId, LongMessageMode, PortIndex, TgUserId},
@@ -274,10 +274,10 @@ async fn wait_paused(fixture: &PipelineFixture, id: Uuid) -> OutboundRecord {
 /// Waits until the capture contains `needle` (5 s limit), then panics with
 /// the captured text. The capture is not `Send` (it reads a thread-local
 /// buffer), so the loop runs synchronously and only the sleep is awaited.
-async fn wait_logged(capture: &LogCapture, needle: &str) -> String {
+async fn wait_logged(needle: &str) -> String {
     let mut logged = String::new();
     for _ in 0..500 {
-        logged = capture.text();
+        logged = captured_text();
         if logged.contains(needle) {
             return logged;
         }
@@ -409,7 +409,7 @@ impl Connector for QueueConnector {
 }
 
 /// (g) Disconnected, `advance(1799)`, 3 passes: still Pending;
-/// `advance(2)`: Expired, 0 calls, one ThumbsDown and "Not sent: gateway
+/// `advance(2)`: Expired, 0 calls, one `ThumbsDown` and "Not sent: gateway
 /// unavailable".
 #[tokio::test]
 async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error>> {
@@ -1024,7 +1024,7 @@ async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>
 
 /// (a) One segment, Bound, script Ok("m-1"): the row becomes Submitted with
 /// `message_ids` `["m-1"]`, exactly one call with segment 1 of 1 and
-/// `udh_ref` None (one transmission needs no reference), one ThumbsUp
+/// `udh_ref` None (one transmission needs no reference), one `ThumbsUp`
 /// reaction and no Reply; the DLR wake fires once and 3 more passes still
 /// leave exactly one call.
 #[tokio::test]
@@ -1306,7 +1306,7 @@ async fn list_outbound_failure_is_logged_at_most_once_per_minute()
         0_usize,
         "both injected failures were really used"
     );
-    let logged = capture.text();
+    let logged = captured_text();
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: list outbound failed"))
@@ -1323,7 +1323,7 @@ async fn list_outbound_failure_is_logged_at_most_once_per_minute()
     Ok(())
 }
 
-/// (u) A row whose `tg_message` does not fit an `i32` (0x1_0000_0000): the
+/// (u) A row whose `tg_message` does not fit an `i32` (`0x1_0000_0000`): the
 /// row is Submitted with one call, but the error "the Telegram message id
 /// does not fit" is logged and no reaction is made.
 #[tokio::test]
@@ -1354,7 +1354,7 @@ async fn finish_with_an_unmappable_tg_message_logs_and_does_not_react()
             .unwrap_or(0x1_0000_0000_i64),
         "the stored row keeps the unmappable tg_message"
     );
-    let logged = wait_logged(&capture, "outbound: the Telegram message id does not fit").await;
+    let logged = wait_logged("outbound: the Telegram message id does not fit").await;
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: the Telegram message id does not fit"))
@@ -1493,7 +1493,7 @@ async fn finish_with_a_zero_tg_message_logs_and_does_not_react()
     assert_eq!(transport.calls().len(), 1, "exactly one call");
     // The error is logged after the `Submitted` transition is committed,
     // so waiting for the state is not enough: wait for the log line.
-    let logged = wait_logged(&capture, "outbound: the Telegram message id does not fit").await;
+    let logged = wait_logged("outbound: the Telegram message id does not fit").await;
     let error_lines = logged
         .lines()
         .filter(|line| line.contains("outbound: the Telegram message id does not fit"))
@@ -1885,7 +1885,7 @@ async fn pending_backoff_failure_leaves_the_row_submitting()
 
 /// (p2) the same, but the deferred submit is never released and
 /// `gateway.shutdown_grace` is "1s": the pipeline task ends anyway (a 5 s
-/// timeout around the JoinHandle), after a restart Unknown.
+/// timeout around the `JoinHandle`), after a restart Unknown.
 #[tokio::test]
 async fn unreleased_deferred_submit_ends_the_pipeline_at_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -2327,7 +2327,7 @@ async fn a_sent_sms_has_no_reply_row() -> Result<(), Box<dyn std::error::Error>>
 }
 
 /// (a3) A script `Rejected(0x0b)` answer: the row ends Rejected with one
-/// transport call, one ThumbsDown reaction and one Reply
+/// transport call, one `ThumbsDown` reaction and one Reply
 /// "Not sent: rejected by the gateway (0x0000000b)" without a Retry button.
 #[tokio::test]
 async fn rejected_answer_ends_as_rejected_without_retry() -> Result<(), Box<dyn std::error::Error>>
@@ -2515,7 +2515,7 @@ async fn begin_submit_failure_pauses_the_line_and_retries() -> Result<(), Box<dy
 }
 
 /// (a7) Cancel before the first pass with a Pending row and Bound: the
-/// pipeline task ends (within a 5 s timeout around the JoinHandle), there
+/// pipeline task ends (within a 5 s timeout around the `JoinHandle`), there
 /// are 0 transport calls and the row is Pending.
 #[tokio::test]
 async fn cancel_before_the_first_pass_submits_nothing() -> Result<(), Box<dyn std::error::Error>> {
@@ -2678,7 +2678,7 @@ async fn three_segments_stop_after_two_accepted() -> Result<(), Box<dyn std::err
 }
 
 /// (b2) 3 segments, all Ok: Submitted, `message_ids` `["a", "b", "c"]`, one
-/// ThumbsUp reaction.
+/// `ThumbsUp` reaction.
 #[tokio::test]
 async fn three_segments_all_accepted_are_submitted() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -2944,7 +2944,7 @@ async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std:
 /// (d) One segment, script [Throttled, Ok("m-1")]: after the first call 3
 /// passes the row is still Pending with exactly 1 call; `advance(9)` (the
 /// throttle pause is 10 s) still 1 call; `advance(2)` submits it: Submitted,
-/// exactly 2 calls, one ThumbsUp.
+/// exactly 2 calls, one `ThumbsUp`.
 #[tokio::test]
 async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -3262,7 +3262,7 @@ async fn throttle_watchdog_finishes_a_paused_row_as_unknown()
     Ok(())
 }
 
-/// Not bound while sending, one segment, script [NotBound, Ok("x")]: the row
+/// Not bound while sending, one segment, script [`NotBound`, Ok("x")]: the row
 /// is Pending again, after the pause Submitted, exactly 2 calls.
 #[tokio::test]
 async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
@@ -3307,7 +3307,7 @@ async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
     Ok(())
 }
 
-/// Not bound while sending, 3 segments, script [Ok("a"), NotBound, Ok("b"),
+/// Not bound while sending, 3 segments, script [Ok("a"), `NotBound`, Ok("b"),
 /// Ok("c")]: the segments 1, 2, 2, 3 with one reference, Submitted.
 #[tokio::test]
 async fn not_bound_multi_segment_resumes_at_the_same_segment()
@@ -3538,7 +3538,7 @@ async fn audit_events_cover_every_terminal_outcome() -> Result<(), Box<dyn core:
             };
         let _id = finished_as(script, prepare, state, end, secs).await?;
     }
-    let logged = capture.text();
+    let logged = captured_text();
     let lines: Vec<&str> = logged
         .lines()
         .filter(|line| line.contains("sms_submit_result"))
@@ -3640,7 +3640,7 @@ fn submits(fake: &FakeSmsc) -> Vec<SubmitSm> {
         .collect()
 }
 
-/// Pins (todo 29): a whole 71-char UCS-2 message reaches the FakeSmsc as two
+/// Pins (todo 29): a whole 71-char UCS-2 message reaches the `FakeSmsc` as two
 /// `submit_sm` PDUs — the §R4.9 addressing (`9179991234567`, ton 0, npi 1),
 /// `data_coding` 8, `esm_class` 0x40, the 8-bit UDH concatenation header
 /// `[5, 0, 3, R, 2, seq]` with one shared reference, the UTF-16BE text after

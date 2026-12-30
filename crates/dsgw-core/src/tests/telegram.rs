@@ -1,4 +1,4 @@
-//! TelegramMessenger tests (todo 31): the messenger over `FakeBotApi`
+//! `TelegramMessenger` tests (todo 31): the messenger over `FakeBotApi`
 //! with its own fake clock (the rate limiter moves the clock), the error
 //! mapping, the status replies that survive a restart and the reaction
 //! fallbacks (plan §R6.4-§R6.9).
@@ -31,7 +31,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{DEST_NUMBER, LogCapture, OWNER, PipelineFixture};
+use super::{DEST_NUMBER, LogCapture, OWNER, PipelineFixture, captured_text};
 use crate::{
     inbound::StorePort,
     messenger::{Messenger as _, Reaction, RetryButton},
@@ -714,7 +714,7 @@ async fn deliver_splits_long_text_into_chunks() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// (b) (400 "message thread not found") -> TopicGone; 403 -> Permanent;
+/// (b) (400 "message thread not found") -> `TopicGone`; 403 -> Permanent;
 /// 500 -> Retryable.
 #[tokio::test]
 async fn deliver_maps_errors() -> Result<(), Box<dyn Error>> {
@@ -986,8 +986,8 @@ async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// (f) `react` ThumbsUp answered with 400 -> one sendMessage "Sent";
-/// ThumbsDown with 400 -> none.
+/// (f) `react` `ThumbsUp` answered with 400 -> one sendMessage "Sent";
+/// `ThumbsDown` with 400 -> none.
 #[tokio::test]
 async fn react_bad_request_sends_status_reply() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
@@ -1044,7 +1044,7 @@ async fn react_bad_request_sends_status_reply() -> Result<(), Box<dyn Error>> {
 /// bot token does not occur.
 #[tokio::test]
 async fn logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
     let cancel = CancellationToken::new();
@@ -1064,7 +1064,7 @@ async fn logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
     }
 
     fixture.wait_requests(1).await;
-    let text = capture.text();
+    let text = captured_text();
     assert!(
         !text.contains(TOKEN),
         "the token must not occur in the logs: {text:?}"

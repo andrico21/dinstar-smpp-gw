@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, advance,
+    DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, advance, captured_text,
     outbound::{insert, row, start},
 };
 use crate::{
@@ -445,15 +445,15 @@ impl DlrFixture {
 /// Waits until the capture contains `needle` (10 s limit), then panics with
 /// the captured text. The capture is not `Send` (it reads a thread-local
 /// buffer), so the loop runs synchronously and only the sleep is awaited.
-async fn wait_logged(capture: &LogCapture, needle: &str) -> String {
+async fn wait_logged(needle: &str) -> String {
     for _ in 0..1_000 {
-        let logged = capture.text();
+        let logged = captured_text();
         if logged.contains(needle) {
             return logged;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the log must contain {needle:?}, saw: {}", capture.text());
+    panic!("the log must contain {needle:?}, saw: {}", captured_text());
 }
 
 /// Builds one `DeliverRequest` carrying a DELIVRD receipt for `message_id`.
@@ -542,7 +542,7 @@ async fn record_message_id(fixture: &PipelineFixture, id: Uuid, segment: u16, me
         .await;
 }
 
-/// (a) One segment, DELIVRD -> Delivered, exactly one React ThumbsUpDouble,
+/// (a) One segment, DELIVRD -> Delivered, exactly one React `ThumbsUpDouble`,
 /// no Reply, and `tg_outbox` stays empty.
 #[tokio::test]
 async fn dlr_delivered_reacts_once() {
@@ -651,7 +651,7 @@ async fn dlr_intermediate_then_delivered() {
 }
 
 /// (c) Two segments: DELIVRD for the first: no call; UNDELIV with err 69 and
-/// network error 0x2D for the second -> Failed, one ThumbsDown, one Reply
+/// network error 0x2D for the second -> Failed, one `ThumbsDown`, one Reply
 /// "Not delivered (error 69, network error 45)", `retry` is None, and
 /// `tg_outbox` has exactly one row with that text.
 #[tokio::test]
@@ -798,7 +798,7 @@ async fn dlr_case_insensitive_match() {
 }
 
 /// (f) Submitted, `advance` 48 h minus 10 s and a wake: still Submitted;
-/// `advance(20)` and a wake: NoReport, no messenger call at all, and the
+/// `advance(20)` and a wake: `NoReport`, no messenger call at all, and the
 /// pass logs exactly one INFO line counting the expired row (`count=1`).
 #[tokio::test]
 async fn dlr_no_report_after_dlr_wait() {
@@ -844,7 +844,7 @@ async fn dlr_no_report_after_dlr_wait() {
         harness.reacts()
     );
     assert!(harness.replies().is_empty(), "no reply");
-    let logged = wait_logged(&capture, "rows expired without a report").await;
+    let logged = wait_logged("rows expired without a report").await;
     assert_eq!(
         logged.matches("rows expired without a report").count(),
         1,
@@ -968,7 +968,7 @@ async fn dlr_apply_receipt_failure_retries() {
     assert_eq!(pending.len(), 1, "the receipt is still pending");
     assert!(harness.reacts().is_empty(), "no call");
     // The failed pass logs exactly one ERROR line counting the failure.
-    let logged = wait_logged(&capture, "dlr: apply receipt failed").await;
+    let logged = wait_logged("dlr: apply receipt failed").await;
     assert_eq!(
         logged.matches("dlr: apply receipt failed").count(),
         1,
@@ -1156,7 +1156,7 @@ async fn dlr_tg_outbox_rows() {
 /// Pins the real pipeline and the DLR processor on one fixture: the
 /// pipeline submits "hello" (the row ends Submitted), the receipt for the
 /// submitted id reaches the processor and the row ends Delivered with one
-/// ThumbsUpDouble. The test never calls `RecordMessageIds` or `Transition`
+/// `ThumbsUpDouble`. The test never calls `RecordMessageIds` or `Transition`
 /// itself.
 #[tokio::test]
 async fn dlr_receipt_reaches_the_sent_message() {
@@ -1190,7 +1190,7 @@ async fn dlr_receipt_reaches_the_sent_message() {
 
 /// Pins that two submitted segments need two receipts: after the receipt
 /// for the first segment and a finished pass the row is still Submitted
-/// with no ThumbsUpDouble; after the receipt for the second segment it is
+/// with no `ThumbsUpDouble`; after the receipt for the second segment it is
 /// Delivered.
 #[tokio::test]
 async fn dlr_two_sent_segments_need_two_receipts() {

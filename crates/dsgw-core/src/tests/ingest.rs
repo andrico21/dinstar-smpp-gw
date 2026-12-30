@@ -1,4 +1,4 @@
-//! UpdateIngest tests (todo 31): every update that sends no SMS is one
+//! `UpdateIngest` tests (todo 31): every update that sends no SMS is one
 //! `IngestUpdate` with the right reply, the stored offset and the reply
 //! record (plan §R6.4, §R6.6).
 
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::{
     DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore, advance,
-    line_id,
+    captured_text, line_id,
     telegram::{BotClock, TOKEN, TgFixture, build_client, run_outbox},
 };
 use crate::{
@@ -641,7 +641,7 @@ async fn the_commands_are_registered_before_the_first_poll() -> Result<(), Box<d
 /// `getUpdates` is still recorded.
 #[tokio::test]
 async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dyn Error>> {
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
     let (messenger, sender) = tg.messenger();
@@ -684,7 +684,7 @@ async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dy
         .filter(|request| request.method == "setMyCommands")
         .count();
     assert!(refusals >= 1, "the refused setMyCommands was sent");
-    let log = capture.text();
+    let log = captured_text();
     assert!(
         log.contains("setMyCommands failed"),
         "the refusal was served and logged: {log}"
@@ -696,7 +696,7 @@ async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dy
 /// 400 and a closed port (a new client on a port of a dropped listener).
 #[tokio::test]
 async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
     let (messenger, sender) = tg.messenger();
@@ -748,7 +748,7 @@ async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> 
     drop(timeout(TEST_TIMEOUT, ingester_task).await);
     drop(timeout(TEST_TIMEOUT, outbox).await);
 
-    let text = capture.text();
+    let text = captured_text();
     assert!(
         !text.contains(TOKEN),
         "the token must not occur in the logs: {text:?}"
@@ -1114,7 +1114,7 @@ impl StorePort for RaceStore {
 #[tokio::test]
 async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let mut update = text_update(7, 100, "secret text");
     let mut from = User::default();
     from.id = 999;
@@ -1129,7 +1129,7 @@ async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn 
     );
     assert!(rows(&fixture).await?.is_empty(), "no row for a stranger");
     assert_eq!(offset(&fixture).await?, Some(8), "the offset moved");
-    let log = capture.text();
+    let log = captured_text();
     assert!(
         log.contains("unknown user"),
         "the log names the unknown user: {log}"
@@ -1646,7 +1646,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let update = text_update(801, 800, "/sms +79991234567 sekret");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
@@ -1667,7 +1667,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
     let denied_outcome = denied_ingester.process(&denied_update).await?.outcome;
     assert_eq!(denied_outcome, IngestOutcome::Done);
 
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_attempt").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("+7********67").count(), 2, "{log}");
@@ -1681,11 +1681,11 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
 #[tokio::test]
 async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let update = text_update(811, 810, "/sms sekret words here");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert!(!log.contains("sekret"), "no text: {log}");
     Ok(())
@@ -1696,7 +1696,7 @@ async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
     scripted.add_fail(fails_ingest);
     let scripted_port: Arc<ScriptedStore> = Arc::clone(&scripted);
@@ -1717,7 +1717,7 @@ async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error
     assert!(rows(&fixture).await?.is_empty(), "no row");
     assert!(outbox(&fixture).await?.is_empty(), "no reply");
     assert_eq!(offset(&fixture).await?, Some(0), "the offset did not move");
-    let log = capture.text();
+    let log = captured_text();
     assert!(!log.contains("sms_send_attempt"), "no audit: {log}");
     let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
@@ -1881,7 +1881,7 @@ async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn E
 #[tokio::test]
 async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     create_conversation(&fixture, SECOND, "personal", "+79993333333", OWNER, 0, None).await?;
     let update = user_update(941, 100, OWNER, OWNER, None, None, "/sms +79993333333 hi");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
@@ -1890,7 +1890,7 @@ async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error
     let reply = replies.first().ok_or("the denial reply is missing")?;
     assert_eq!(reply.text, "This conversation belongs to another user");
     assert!(rows(&fixture).await?.is_empty(), "no row");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     Ok(())
 }
@@ -1900,7 +1900,7 @@ async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error
 #[tokio::test]
 async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     create_conversation(
         &fixture,
         SECOND,
@@ -1918,7 +1918,7 @@ async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn 
     let reply = replies.first().ok_or("the denial reply is missing")?;
     assert_eq!(reply.text, "This conversation belongs to another user");
     assert!(rows(&fixture).await?.is_empty(), "no row");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     Ok(())
 }
@@ -1946,7 +1946,7 @@ async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<
 #[tokio::test]
 async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let race = Arc::new(RaceStore {
         inner: fixture.handle.clone(),
         inserted: AtomicBool::new(false),
@@ -1974,7 +1974,7 @@ async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
         rows_by_tg_message(&outbound, &[100]).is_empty(),
         "no row of OWNER: {outbound:?}"
     );
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     assert_eq!(offset(&fixture).await?, Some(972));
@@ -2130,7 +2130,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
         allow_shared_chat: false,
         allowed_extra_member_ids: Vec::new(),
     });
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
@@ -2143,7 +2143,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
     assert_eq!(answer.remove_button, None, "the button stays");
     let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
     assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     assert_eq!(log.matches("sms_send_denied").count(), 0, "{log}");
     assert_eq!(offset(&fixture).await?, Some(1102));
@@ -2156,7 +2156,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
 #[tokio::test]
 async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
@@ -2168,7 +2168,7 @@ async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Err
     assert_eq!(answer.remove_button, None, "the button stays");
     let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
     assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     assert_eq!(log.matches("sms_send_denied").count(), 0, "{log}");
     Ok(())
@@ -2194,12 +2194,12 @@ async fn ingest_retry_by_unknown_user_moves_offset_without_answer() -> Result<()
 
 /// Pins (i): two callbacks with different update ids -> "Retrying" +
 /// remove (OWNER, 900), then "Already retried"; the row is Pending with
-/// the new pending_since and exactly one `sms_send_attempt` with
+/// the new `pending_since` and exactly one `sms_send_attempt` with
 /// `retry = true`.
 #[tokio::test]
 async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let before = get_row(&fixture, id).await?.ok_or("the row is missing")?;
@@ -2236,7 +2236,7 @@ async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
         row.pending_since, before.pending_since,
         "the pending_since is new"
     );
-    let log = capture.text();
+    let log = captured_text();
     let attempts = log.matches("sms_send_attempt").count();
     assert_eq!(attempts, 1, "exactly one attempt: {log}");
     assert!(log.contains("retry=true"), "the attempt is a retry: {log}");
@@ -2250,7 +2250,7 @@ async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let mut record = retry_row();
     record.line = "work".to_owned();
     let id = insert_row(&fixture, record).await;
@@ -2270,7 +2270,7 @@ async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<d
     assert_eq!(reply.chat, OWNER);
     let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
     assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     Ok(())
@@ -2285,7 +2285,7 @@ async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<d
 #[tokio::test]
 async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let mut record = retry_row();
     record.chat = -100;
     let id = insert_row(&fixture, record).await;
@@ -2305,7 +2305,7 @@ async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<d
     assert_eq!(reply.chat, -100, "the reply names the row chat");
     let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
     assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     Ok(())
@@ -2317,7 +2317,7 @@ async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<d
 #[tokio::test]
 async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let capture = LogCapture::start();
+    let _capture = LogCapture::start();
     let id = insert_row(&fixture, retry_row()).await;
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
@@ -2349,7 +2349,7 @@ async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error
     assert_eq!(reply.chat, OWNER);
     let row = get_row(&fixture, id).await?.ok_or("the row is missing")?;
     assert_eq!(row.state, OutboundState::Unknown, "the row stays Unknown");
-    let log = capture.text();
+    let log = captured_text();
     assert_eq!(log.matches("sms_send_denied").count(), 1, "{log}");
     assert_eq!(log.matches("sms_send_attempt").count(), 0, "{log}");
     let allowed = ingest(&fixture);
