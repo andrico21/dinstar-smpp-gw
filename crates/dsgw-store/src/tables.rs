@@ -134,7 +134,7 @@ pub(crate) fn seal_key_check(keyring: &KeyRing) -> Result<Vec<u8>, StoreError> {
 /// loaded keys; [`StoreError::Envelope`] on other failures.
 pub(crate) fn open_key_check(keyring: &KeyRing, bytes: &[u8]) -> Result<(), StoreError> {
     let plaintext = crate::envelope::open_bytes(keyring, "meta", META_KEY_CHECK.as_bytes(), bytes)
-        .map_err(|_| StoreError::KeyMismatch)?;
+        .map_err(|_err| StoreError::KeyMismatch)?;
     if plaintext == KEY_CHECK_PLAINTEXT {
         Ok(())
     } else {

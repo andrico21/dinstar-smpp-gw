@@ -758,6 +758,7 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::Locked`] when the instance lock is held;
+    /// [`StoreError::Io`] when the lock file cannot be opened or locked;
     /// [`StoreError::Schema`] on a version mismatch;
     /// [`StoreError::KeyMismatch`] when the sealed key check fails;
     /// [`StoreError::Redb`] on a redb failure.
@@ -769,9 +770,15 @@ impl Store {
             .read(true)
             .write(true)
             .open(&lock_path)?;
-        lock_file.try_lock().map_err(|_| StoreError::Locked {
-            path: lock_path.display().to_string(),
-        })?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(StoreError::Locked {
+                    path: lock_path.display().to_string(),
+                });
+            }
+            Err(TryLockError::Error(err)) => return Err(StoreError::Io(err)),
+        }
 
         let db_path = data_dir.join(DB_FILE);
         let db = if db_path.exists() {

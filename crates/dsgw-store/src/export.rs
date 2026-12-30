@@ -187,7 +187,7 @@ pub(crate) fn restore_rows(
             return Err(StoreError::Dump { line });
         }
         let dump_row: DumpRow =
-            serde_json::from_str(trimmed).map_err(|_| StoreError::Dump { line })?;
+            serde_json::from_str(trimmed).map_err(|_err| StoreError::Dump { line })?;
         restore_row(&txn, keyring, dump_row, line, &mut report, same_key)?;
         line = line.saturating_add(1_u64);
     }
@@ -207,7 +207,8 @@ fn read_meta_line(input: &mut dyn BufRead, line: u64) -> Result<MetaRow, StoreEr
     if trimmed.is_empty() {
         return Err(StoreError::Dump { line });
     }
-    let dump_row: DumpRow = serde_json::from_str(trimmed).map_err(|_| StoreError::Dump { line })?;
+    let dump_row: DumpRow =
+        serde_json::from_str(trimmed).map_err(|_err| StoreError::Dump { line })?;
     let DumpRow::Meta(meta_row) = dump_row else {
         return Err(StoreError::Dump { line });
     };

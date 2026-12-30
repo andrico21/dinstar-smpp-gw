@@ -56,10 +56,6 @@
     clippy::needless_pass_by_value,
     reason = "owned command payloads move into the transaction"
 )]
-#![expect(
-    clippy::map_err_ignore,
-    reason = "the lock error is replaced by the into_inner recovery"
-)]
 
 extern crate alloc;
 

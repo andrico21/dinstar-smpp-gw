@@ -88,7 +88,7 @@ fn parse_recipients(recipients: &[String]) -> Result<Vec<Recipient>, BackupError
     for (offset, text) in recipients.iter().enumerate() {
         let recipient = text
             .parse::<Recipient>()
-            .map_err(|_| BackupError::Recipient {
+            .map_err(|_err| BackupError::Recipient {
                 index: offset.saturating_add(1),
             })?;
         parsed.push(recipient);
@@ -187,12 +187,12 @@ impl BackupReader {
     /// identity fits; [`BackupError::Damaged`] when the file is damaged or
     /// no age file; the io errors otherwise.
     pub fn open(input: &Path, identity_file: &Path) -> Result<Self, BackupError> {
-        let identity = File::open(identity_file).map_err(|_| BackupError::Identity)?;
+        let identity = File::open(identity_file).map_err(|_err| BackupError::Identity)?;
         let file_identities = IdentityFile::from_buffer(BufReader::new(identity))
-            .map_err(|_| BackupError::Identity)?;
+            .map_err(|_err| BackupError::Identity)?;
         let identities = file_identities
             .into_identities()
-            .map_err(|_| BackupError::Identity)?;
+            .map_err(|_err| BackupError::Identity)?;
         if identities.is_empty() {
             return Err(BackupError::Identity);
         }
