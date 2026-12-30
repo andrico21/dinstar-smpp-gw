@@ -1,0 +1,54 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo39.md: DONE
+
+model: omp default
+steps: 3 done of 3, attempts: 5, minutes: 39, sessions cut by loop-breaker: 0
+
+1. [done] dsgw-testkit: two smoke tests wait for the last effect before the short  651d45b (1 attempts)
+2. [done] The smoke script without its second script d630ba4 (2 attempts)
+   - reviewer said: scripts/container-smoke.sh:96-97: The [gateway] host/port rewrite lost its section scope and its value independence. The removed awk set `gateway` on every `[` line and rewrote `host = ` and `port = ` only inside [gateway], matching ANY port value. The new sed rewrites `host = ` in EVERY section and rewrites the port only on the literal string `2775`.
+   - reviewer said: scripts/container-smoke.sh:105: `s|^# ca_file = .*|` matches only `#` plus exactly one space. The removed pattern `^#\?[[:space:]]*ca_file = ` matched the commented form with any spacing AND the already-uncommented `ca_file = `.
+   - reviewer said: scripts/container-smoke.sh:106: `s|^listen = .*|` matches only an uncommented line. The removed pattern `^#\?[[:space:]]*listen = ` also matched `#listen = ...`.
+   - reviewer said: scripts/container-smoke.sh:109: The tcp cleanup range now ends at `^\[health\]` instead of at the next `[` header. The removed awk stopped at whatever section followed; the sed keeps scanning for `[health]` and, finding none, runs the range to EOF.
+   - reviewer said: scripts/container-smoke.sh:81,135,153,163,165: `${options[@]+"${options[@]}"}` and `${mounts[@]+"${mounts[@]}"}` became bare `"${options[@]}"` / `"${mounts[@]}"` while the script still runs under `set -u`. On bash older than 4.4 an empty array expansion is an unbound variable, so the guard the deleted test pinned ("an empty options array expands under set -u", "an empty mounts array expands under set -u") is gone.
+3. [done] Quadlet units for rootless Podman and their instructions f048ded (2 attempts)
+   - reviewer said: deploy/quadlet/README.md:70, deploy/quadlet/dinstar-smpp-gw-data.volume:6, deploy/quadlet/dinstar-smpp-gw.container:44: All three new files were written without a final newline, so the step's diff is not the one the step gives. `git diff` prints `\ No newline at end of file` after README.md:70, after the volume's `VolumeName=dinstar-smpp-gw-data` (volume:6) and after `WantedBy=default.target` (container:44), and the three blob hashes differ from the ones named in the step (473b97d/2ba2435/029b667 instead of 9f1ff8b/8a24119/4ef41e4). Every other line, name, number and comment matches. The done-when requires "the diff equals the one above"; with the same content plus one trailing newline in each file it does.
+   - reviewer said: deploy/quadlet/README.md:32: The secrets block does not do what its own sentence promises. Line 26 says "Write each one into a file that only you can read, create the Podman secret from it and delete the file", but the block writes only `storage_keys` (line 30) and then creates three secrets: `smpp_password` (line 32) and `telegram_bot_token` (line 33) name files that nothing in the block ever writes, and no command deletes any file, although line 36 then says "Keep a copy of `storage_keys` in a safe place before you delete it". Two of the three `podman secret create` lines and the whole deletion step are missing instructions.
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.21s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.20s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.75s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+test result: ok. 521 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.66s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

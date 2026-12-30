@@ -2106,7 +2106,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | build(seccomp): allowlist profile verified by container smoke test
   Recommended task executor category: deep-low - empirical syscall discovery with an objective pass/fail.
 
-- [ ] 39. Rootless Podman Quadlet units and deployment example
+- [x] 39. Rootless Podman Quadlet units and deployment example
   What to do / Must NOT do:
   - Write `deploy/quadlet/dinstar-smpp-gw.container` and `deploy/quadlet/dinstar-smpp-gw-data.volume` exactly per §R16.3. Write `deploy/quadlet/README.md` with the install commands for `~/.config/containers/systemd/`:
     - `podman secret create` for each secret, from files;
