@@ -40,10 +40,6 @@
     clippy::too_many_arguments,
     reason = "writer commands carry their full parameter set"
 )]
-#![expect(
-    clippy::needless_pass_by_value,
-    reason = "owned command payloads move into the transaction"
-)]
 
 extern crate alloc;
 

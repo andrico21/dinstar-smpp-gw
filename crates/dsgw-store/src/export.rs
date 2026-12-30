@@ -250,7 +250,7 @@ fn restore_row(
             Ok(())
         }
         DumpRow::Inbound(record) => {
-            restore_inbound(txn, keyring, *record, report)?;
+            restore_inbound(txn, keyring, &record, report)?;
             Ok(())
         }
         DumpRow::OutboundByTg(_) | DumpRow::SmppMsgid(_) | DumpRow::InboundOpen(_) => {
@@ -259,43 +259,43 @@ fn restore_row(
         }
         DumpRow::Meta(_) => Err(StoreError::Dump { line }),
         DumpRow::PendingDlr(receipt) => {
-            restore_pending_dlr(txn, keyring, *receipt, report)?;
+            restore_pending_dlr(txn, keyring, &receipt, report)?;
             Ok(())
         }
         DumpRow::Reassembly(part) => {
-            restore_reassembly(txn, keyring, *part, report)?;
+            restore_reassembly(txn, keyring, &part, report)?;
             Ok(())
         }
         DumpRow::Conversations(record) => {
-            restore_conversation(txn, keyring, *record, report)?;
+            restore_conversation(txn, keyring, &record, report)?;
             Ok(())
         }
         DumpRow::TgMsgMap(entry) => {
-            restore_tg_msg_map(txn, keyring, *entry, report)?;
+            restore_tg_msg_map(txn, keyring, &entry, report)?;
             Ok(())
         }
         DumpRow::TgTopicMap(entry) => {
-            restore_tg_topic_map(txn, keyring, *entry, report)?;
+            restore_tg_topic_map(txn, keyring, &entry, report)?;
             Ok(())
         }
         DumpRow::RateCounters(counter) => {
-            restore_rate_counter(txn, keyring, *counter, report)?;
+            restore_rate_counter(txn, keyring, &counter, report)?;
             Ok(())
         }
         DumpRow::InboundDedup(dedup_row) => {
-            restore_inbound_dedup(txn, keyring, *dedup_row, report, same_key)?;
+            restore_inbound_dedup(txn, keyring, &dedup_row, report, same_key)?;
             Ok(())
         }
         DumpRow::Quarantine(record) => {
-            restore_quarantine(txn, keyring, *record, report)?;
+            restore_quarantine(txn, keyring, &record, report)?;
             Ok(())
         }
         DumpRow::TgOutbox(record) => {
-            restore_tg_outbox(txn, keyring, *record, report)?;
+            restore_tg_outbox(txn, keyring, &record, report)?;
             Ok(())
         }
         DumpRow::History(record) => {
-            restore_history(txn, keyring, *record, report)?;
+            restore_history(txn, keyring, &record, report)?;
             Ok(())
         }
     }
@@ -306,7 +306,7 @@ fn restore_row(
 fn restore_pending_dlr(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    receipt: ReceiptRecord,
+    receipt: &ReceiptRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let Some(message_id) = receipt.message_id.as_ref() else {
@@ -329,10 +329,10 @@ fn restore_pending_dlr(
 fn restore_reassembly(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    part: ReassemblyPart,
+    part: &ReassemblyPart,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
-    let blind = keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(&part));
+    let blind = keyring.blind(DOMAIN_REASSEMBLY, &part_key_bytes(part));
     let sealed = seal_row(keyring, "reassembly", &blind, &part)?;
     let mut reassembly = txn.open_table(REASSEMBLY_TABLE)?;
     drop(reassembly.insert(blind.as_slice(), sealed.as_slice())?);
@@ -345,7 +345,7 @@ fn restore_reassembly(
 fn restore_conversation(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    record: ConversationRecord,
+    record: &ConversationRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let conv_key = conversation_key(&record.line, &record.remote);
@@ -363,7 +363,7 @@ fn restore_conversation(
 fn restore_tg_msg_map(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    entry: TgMapEntry,
+    entry: &TgMapEntry,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let blind = keyring.blind(DOMAIN_TGMSG, &tg_key_bytes(entry.chat, entry.id));
@@ -380,7 +380,7 @@ fn restore_tg_msg_map(
 fn restore_tg_topic_map(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    entry: TgMapEntry,
+    entry: &TgMapEntry,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let Ok(topic_id) = i32::try_from(entry.id) else {
@@ -400,7 +400,7 @@ fn restore_tg_topic_map(
 fn restore_rate_counter(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    counter: RateCounter,
+    counter: &RateCounter,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let scope = RateScope {
@@ -421,7 +421,7 @@ fn restore_rate_counter(
 fn restore_inbound_dedup(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    dedup_row: DedupRow,
+    dedup_row: &DedupRow,
     report: &mut RestoreReport,
     same_key: bool,
 ) -> Result<(), StoreError> {
@@ -441,7 +441,7 @@ fn restore_inbound_dedup(
 fn restore_quarantine(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    record: QuarantineRecord,
+    record: &QuarantineRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let sealed = seal_row(keyring, "quarantine", record.id.as_bytes(), &record)?;
@@ -456,7 +456,7 @@ fn restore_quarantine(
 fn restore_tg_outbox(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    record: TgOutboxRecord,
+    record: &TgOutboxRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let sealed = seal_row(keyring, "tg_outbox", record.id.as_bytes(), &record)?;
@@ -471,7 +471,7 @@ fn restore_tg_outbox(
 fn restore_history(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    record: HistoryRecord,
+    record: &HistoryRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let sealed = seal_row(keyring, "history", record.id.as_bytes(), &record)?;
@@ -575,7 +575,7 @@ fn restore_outbound(
 fn restore_inbound(
     txn: &WriteTransaction,
     keyring: &KeyRing,
-    record: InboundRecord,
+    record: &InboundRecord,
     report: &mut RestoreReport,
 ) -> Result<(), StoreError> {
     let mut inbound = txn.open_table(INBOUND_TABLE)?;
@@ -761,7 +761,7 @@ fn dump_meta(
     write_row(
         out,
         report,
-        DumpRow::Meta(Box::new(MetaRow {
+        &DumpRow::Meta(Box::new(MetaRow {
             schema_version,
             udh8_ref,
             udh16_ref,
@@ -789,7 +789,7 @@ where
         let row = open_bytes(keyring, name, key.value().as_ref(), value.value())
             .and_then(|plaintext| postcard::from_bytes::<T>(&plaintext).map_err(StoreError::from));
         if let Ok(record) = row {
-            write_row(out, report, build(record))?;
+            write_row(out, report, &build(record))?;
         } else {
             report.unreadable = report.unreadable.saturating_add(1_u64);
             tracing::error!(
@@ -813,7 +813,7 @@ fn dump_uuid_ids(
     let redb_table = txn.open_table(table)?;
     for entry in redb_table.iter()? {
         let (key, _value) = entry?;
-        write_row(out, report, build(key.value()))?;
+        write_row(out, report, &build(key.value()))?;
     }
     Ok(())
 }
@@ -837,7 +837,7 @@ where
         let row = open_bytes(keyring, name, key.value(), value.value())
             .and_then(|plaintext| postcard::from_bytes::<T>(&plaintext).map_err(StoreError::from));
         if let Ok(record) = row {
-            write_row(out, report, build(key.value(), record))?;
+            write_row(out, report, &build(key.value(), record))?;
         } else {
             report.unreadable = report.unreadable.saturating_add(1_u64);
             tracing::error!(
@@ -865,7 +865,7 @@ fn dump_outbound_by_tg(
             .map(|id| DumpRow::OutboundByTg(Box::new(IdRow { id })))
             .map_err(StoreError::from);
         if let Ok(dump_row) = row {
-            write_row(out, report, dump_row)?;
+            write_row(out, report, &dump_row)?;
         } else {
             report.unreadable = report.unreadable.saturating_add(1_u64);
             tracing::error!(
@@ -879,7 +879,11 @@ fn dump_outbound_by_tg(
 }
 
 /// Writes one `DumpRow` as a JSON line and counts it.
-fn write_row(out: &mut dyn Write, report: &mut DumpReport, row: DumpRow) -> Result<(), StoreError> {
+fn write_row(
+    out: &mut dyn Write,
+    report: &mut DumpReport,
+    row: &DumpRow,
+) -> Result<(), StoreError> {
     serde_json::to_writer(&mut *out, &row).map_err(|err| StoreError::Io(err.into()))?;
     out.write_all(b"\n").map_err(StoreError::Io)?;
     report.rows = report.rows.saturating_add(1_u64);

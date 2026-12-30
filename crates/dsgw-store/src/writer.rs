@@ -209,7 +209,7 @@ impl StoreWriter {
             Command::NextUdh8Ref => Self::next_udh8_ref(txn),
             Command::NextUdh16Ref => Self::next_udh16_ref(txn),
             Command::RecordHistoryIfOptedIn { record, policy } => {
-                self.record_history_if_opted_in(txn, record, &policy)
+                self.record_history_if_opted_in(txn, &record, &policy)
             }
             Command::Sweep { now, policy } => self.sweep(txn, now, &policy),
             Command::ResolveConversation {
@@ -1750,7 +1750,7 @@ impl StoreWriter {
     fn record_history_if_opted_in(
         &self,
         txn: &WriteTransaction,
-        record: HistoryRecord,
+        record: &HistoryRecord,
         policy: &HistoryPolicy,
     ) -> Result<CommandResult, StoreError> {
         let mut history = txn.open_table(HISTORY_TABLE)?;
