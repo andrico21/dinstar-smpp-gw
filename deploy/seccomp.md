@@ -1,0 +1,38 @@
+# The seccomp profile of the container
+
+`deploy/seccomp.json` lists the system calls the daemon may use. Every other call fails with `EPERM`. The plan sections are §R16.2 and todo 38.
+
+## How the list was made
+
+1. The static binary of the production image ran natively under `strace -ff` through the whole scenario of `scripts/container-smoke.sh`: inbound SMS, reply, receipt, reconnect, SIGHUP and SIGTERM, with syslog over TCP and over TLS and with `landlock = "required"`. After it came `healthcheck`, `check-config`, `export`, `import`, `probe smpp`, `probe telegram-tls` and `version`. This gave 60 names on x86_64 (kernel 6.18, 2026-12-30).
+2. The calls below were added by hand.
+3. Every name is also allowed by Podman's default profile (`/usr/share/containers/seccomp.json`), so this profile only takes away.
+
+## Added by hand
+
+| Calls | Reason |
+| --- | --- |
+| `rt_sigreturn`, `exit`, `exit_group`, `restart_syscall`, `futex`, `sched_yield`, `nanosleep`, `clock_nanosleep`, `getrandom`, `mmap`, `munmap`, `mprotect`, `madvise`, `brk`, `set_robust_list`, `rseq`, `sigaltstack`, `execve` | the runtime set that todo 38 names; 12 of these 18 were observed by strace too |
+| `mremap`, `lseek`, `readv`, `access`, `statx`, `mkdir`, `rename`, `unlink` | the standard library and the store use them on paths the scenario does not take, such as a growing buffer or a new data directory |
+| `clock_gettime`, `gettimeofday` | the fallback when the vDSO is not available |
+| `sendmsg`, `recvmsg` | socket calls the DNS resolver of a libc may use |
+| `tkill`, `tgkill` | the abort after a panic |
+| `close_range` | the container runtime may close its files after the profile is active |
+| `openat`, `newfstatat`, `ppoll`, `dup3`, `pipe2`, `faccessat`, `unlinkat`, `renameat`, `renameat2`, `mkdirat`, `fchmodat` | aarch64 does not have the older calls that x86_64 uses |
+
+The profile holds 92 names: the 48 that only strace observed and the 44 added here. 12 of the added names, all in the first row, were observed too, so the strace run gave 48 + 12 = 60 names.
+
+aarch64 was not measured: there is no such machine here. Run `scripts/container-smoke.sh` on one before the image is used there.
+
+## Special rules
+
+- `clone` is allowed only without a `CLONE_NEW*` flag: the mask is `0x7E020080`. The mask now covers `CLONE_NEWTIME` (0x80) too, so the rule rejects every `CLONE_NEW*` flag.
+- `clone3` fails with `ENOSYS` (38), because a filter cannot look at its flags. A libc then uses `clone`.
+- `execve` is needed for the start of the container only. Afterwards the daemon starts no program: clippy forbids the process functions in all crates.
+- Never add: `ptrace`, `process_vm_*`, `kexec_*`, `*mount*`, `pivot_root`, `bpf`, `perf_event_open`, `keyctl`, `add_key`, `request_key`, `init_module`, `finit_module`, `delete_module`, `userfaultfd`, `unshare`, `setns`, `execveat`.
+
+## How to check a change
+
+`scripts/container-smoke.sh` has to end with `SMOKE PASS`. When a call is missing, the log of the daemon shows `Operation not permitted`. Without `epoll_pwait`, for example, the daemon ends at its start and the script fails; that was tried.
+
+A profile with `SCMP_ACT_LOG` is not used: a rootless user cannot read the audit log, and `strace` gives the same list.

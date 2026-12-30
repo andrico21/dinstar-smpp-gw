@@ -19,6 +19,8 @@ mod tests {
         path::{Path, PathBuf},
     };
 
+    use serde_json::Value;
+
     /// The workspace root: two levels up from this crate's manifest directory.
     const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -407,22 +409,27 @@ mod tests {
         Ok(())
     }
 
-    /// The last line of each container file, exactly as todo 37 wrote it.
-    const CONTAINER_LAST_LINES: [(&str, &str); 2] = [
+    /// The last line of each deploy file, exactly as its step wrote it.
+    const DEPLOY_LAST_LINES: [(&str, &str); 4] = [
         (
             "deploy/Containerfile",
             r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
         ),
         (".containerignore", "**/*.bak"),
+        ("deploy/seccomp.json", "}"),
+        (
+            "deploy/seccomp.md",
+            "A profile with `SCMP_ACT_LOG` is not used: a rootless user cannot read the audit log, and `strace` gives the same list.",
+        ),
     ];
 
-    /// Pins that `deploy/Containerfile` and `.containerignore` end with one
-    /// newline after their exact last line, so any appended line starts on
-    /// a new line instead of gluing onto the last pattern.
+    /// Pins that every deploy file ends with one newline after its exact
+    /// last line, so any appended line starts on a new line instead of
+    /// gluing onto the last pattern.
     #[test]
-    fn container_files_end_with_a_newline() -> Result<(), BoxError> {
+    fn deploy_files_end_with_a_newline() -> Result<(), BoxError> {
         let root = Path::new(ROOT);
-        for (rel, last_line) in CONTAINER_LAST_LINES {
+        for (rel, last_line) in DEPLOY_LAST_LINES {
             let text = fs::read_to_string(root.join(rel))?;
             let without_final_newline = text
                 .strip_suffix('\n')
@@ -437,6 +444,148 @@ mod tests {
                 .ok_or_else(|| format!("{rel} has no lines"))?;
             assert_eq!(actual_last, last_line, "{rel} last line drifted");
         }
+        Ok(())
+    }
+
+    /// The `CLONE_NEW*` flags of `clone` (linux/sched.h), including
+    /// `CLONE_NEWTIME` (0x80).
+    const CLONE_NEW_FLAGS: [u64; 8] = [
+        0x0000_0080_u64,
+        0x0002_0000_u64,
+        0x0200_0000_u64,
+        0x0400_0000_u64,
+        0x0800_0000_u64,
+        0x1000_0000_u64,
+        0x2000_0000_u64,
+        0x4000_0000_u64,
+    ];
+
+    /// The rule of the profile whose `names` list holds `name`.
+    fn rule<'profile>(
+        profile: &'profile Value,
+        name: &'profile str,
+    ) -> Result<&'profile Value, BoxError> {
+        let syscalls = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .ok_or("the profile has no syscalls list")?;
+        syscalls
+            .iter()
+            .find(|candidate| {
+                candidate
+                    .get("names")
+                    .and_then(Value::as_array)
+                    .is_some_and(|names| names.iter().any(|entry| entry.as_str() == Some(name)))
+            })
+            .ok_or_else(|| "no rule names the call".into())
+    }
+
+    /// Pins that the `clone` mask covers every `CLONE_NEW*` flag, that the
+    /// mask is the one the document names, and that the `clone3` rule fails
+    /// with ENOSYS (38).
+    #[test]
+    fn clone_rules_match_the_document() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let profile: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
+        let clone = rule(&profile, "clone")?;
+        let args = clone
+            .get("args")
+            .and_then(Value::as_array)
+            .ok_or("the clone rule has no args")?;
+        let arg = args.first().ok_or("the clone rule has no arg")?;
+        let mask = arg
+            .get("value")
+            .and_then(Value::as_u64)
+            .ok_or("the clone arg has no value")?;
+        assert_eq!(mask, 0x7E02_0080_u64, "the clone mask drifted");
+        for flag in CLONE_NEW_FLAGS {
+            assert_ne!(
+                mask & flag,
+                0,
+                "the clone mask misses the flag {flag:#010x}"
+            );
+        }
+        let clone3 = rule(&profile, "clone3")?;
+        assert_eq!(
+            clone3.get("errnoRet").and_then(Value::as_i64),
+            Some(38),
+            "the clone3 errno drifted"
+        );
+        let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
+        assert!(
+            doc.contains("0x7E020080"),
+            "the document does not name the clone mask"
+        );
+        Ok(())
+    }
+
+    /// The call names the "Added by hand" table of the document lists.
+    fn added_by_hand(doc: &str) -> Vec<String> {
+        doc.lines()
+            .filter(|line| line.starts_with("| `"))
+            .flat_map(|line| {
+                line.split('|')
+                    .nth(1)
+                    .unwrap_or_default()
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+
+    /// Pins that the accounting closes: the profile holds 92 allowed names,
+    /// the table lists 44 of them, the 48 that remain are the observed-only
+    /// names, and 48 + 12 gives the 60 names the strace run reported.
+    #[test]
+    fn seccomp_accounting_closes() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let profile: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
+        let allowed = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .and_then(|rules| rules.first())
+            .and_then(|rule| rule.get("names"))
+            .and_then(Value::as_array)
+            .ok_or("the profile has no allowed names")?;
+        assert_eq!(allowed.len(), 92, "the allowed name count drifted");
+        let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
+        let added = added_by_hand(&doc);
+        assert_eq!(added.len(), 44, "the table name count drifted");
+        let added_names: Vec<&str> = added.iter().map(String::as_str).collect();
+        for name in &added_names {
+            assert!(
+                names.contains(name),
+                "{name} is in the table but not in the profile"
+            );
+        }
+        let observed_only = names
+            .iter()
+            .filter(|name| !added_names.contains(&**name))
+            .count();
+        assert_eq!(observed_only, 48, "the observed-only count drifted");
+        let total = observed_only
+            .checked_add(added_names.len())
+            .ok_or("the counts overflow")?;
+        assert_eq!(total, names.len(), "the counts do not add up");
+        let strace = observed_only.checked_add(12).ok_or("the counts overflow")?;
+        assert_eq!(strace, 60, "the strace count does not close");
+        assert!(
+            doc.contains("92 names"),
+            "the document does not claim 92 names"
+        );
+        assert!(
+            doc.contains("60 names"),
+            "the document does not claim 60 names"
+        );
+        assert!(
+            doc.contains("12 of these 18"),
+            "the document does not say 12 were observed"
+        );
         Ok(())
     }
 }
