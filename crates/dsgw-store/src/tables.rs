@@ -83,6 +83,9 @@ pub(crate) const META_UDH8_REF: &str = "udh8_ref";
 /// The meta key for the 16-bit UDH reference.
 pub(crate) const META_UDH16_REF: &str = "udh16_ref";
 
+/// The meta key for the counting day of the daily caps (§R6.4).
+pub(crate) const META_CAP_DAY: &str = "cap_day";
+
 /// The meta key for the sealed key check (§R8.3).
 pub(crate) const META_KEY_CHECK: &str = "key_check";
 

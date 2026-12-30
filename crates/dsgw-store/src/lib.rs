@@ -36,6 +36,7 @@
 extern crate alloc;
 
 mod backup;
+mod cap_day;
 mod envelope;
 mod error;
 mod export;

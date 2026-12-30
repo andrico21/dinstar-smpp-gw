@@ -9,12 +9,14 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use redb::{Database, ReadableTable as _, ReadableTableMetadata as _, WriteTransaction};
+use jiff::tz::TimeZone;
+use redb::{Database, ReadableTable, ReadableTableMetadata as _, WriteTransaction};
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::{
+    cap_day::CapDay,
     envelope::{Envelope, open_bytes},
     error::StoreError,
     keyring::{
@@ -35,9 +37,10 @@ use crate::{
     },
     tables::{
         CONVERSATIONS_TABLE, HISTORY_TABLE, INBOUND_DEDUP_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE,
-        META_TABLE, META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF, OUTBOUND_BY_TG_TABLE,
-        OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE, RATE_COUNTERS_TABLE, REASSEMBLY_TABLE,
-        SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE, TG_TOPIC_MAP_TABLE,
+        META_CAP_DAY, META_TABLE, META_TG_OFFSET, META_UDH8_REF, META_UDH16_REF,
+        OUTBOUND_BY_TG_TABLE, OUTBOUND_TABLE, PENDING_DLR_TABLE, QUARANTINE_TABLE,
+        RATE_COUNTERS_TABLE, REASSEMBLY_TABLE, SMPP_MSGID_TABLE, TG_MSG_MAP_TABLE, TG_OUTBOX_TABLE,
+        TG_TOPIC_MAP_TABLE,
     },
 };
 
@@ -205,6 +208,7 @@ impl StoreWriter {
                 conversation,
             } => self.map_tg_topic(txn, chat, topic_id, &conversation),
             Command::AckTgOutbox { id } => Self::ack_tg_outbox(txn, id),
+            Command::CapDay { now, zone } => Self::cap_day(txn, now, &zone),
             Command::CheckAndIncrement { scopes, limits } => {
                 self.check_and_increment(txn, &scopes, &limits)
             }
@@ -1650,6 +1654,25 @@ impl StoreWriter {
         Ok(CommandResult::AckTgOutbox)
     }
 
+    /// Finds the counting day of the daily caps and saves it (§R6.4).
+    fn cap_day(
+        txn: &WriteTransaction,
+        now: jiff::Timestamp,
+        zone: &TimeZone,
+    ) -> Result<CommandResult, StoreError> {
+        let mut meta = txn.open_table(META_TABLE)?;
+        let mut running = read_cap_day(&meta)?;
+        if running.is_none() && !txn.open_table(RATE_COUNTERS_TABLE)?.is_empty()? {
+            running = Some(CapDay::utc(now));
+        }
+        let current = CapDay::at(running.as_ref(), now, zone);
+        if running.as_ref() != Some(&current) {
+            let bytes = postcard::to_allocvec(&current)?;
+            drop(meta.insert(META_CAP_DAY, bytes.as_slice())?);
+        }
+        Ok(CommandResult::CapDay(current.number()))
+    }
+
     /// Checks and increments rate counters (§R6.4).
     fn check_and_increment(
         &self,
@@ -2007,6 +2030,10 @@ impl StoreWriter {
         report.quarantine_deleted = row_count(&quarantine_keys);
         drop(quarantine);
 
+        // The running day can be older than the cutoff after a change of the
+        // time zone. Its counters stay.
+        let running_day =
+            read_cap_day(&txn.open_table(META_TABLE)?)?.map(|running| running.number());
         let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
         let rate_cutoff = now_secs.saturating_sub(i64::from(
             policy.rate_counter_ttl_days.saturating_mul(86_400_u32),
@@ -2019,8 +2046,10 @@ impl StoreWriter {
                 let decoded =
                     open_record::<RateCounter>(self, "rate_counters", key.value(), value.value())
                         .ok();
-                let expired = decoded
-                    .is_none_or(|counter| counter.day.saturating_mul(86_400_i64) < rate_cutoff);
+                let expired = decoded.is_none_or(|counter| {
+                    Some(counter.day) != running_day
+                        && counter.day.saturating_mul(86_400_i64) < rate_cutoff
+                });
                 expired.then(|| key.value().to_vec())
             })
             .collect();
@@ -2255,6 +2284,22 @@ fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
     })
 }
 
+/// Reads the running counting day from meta (plaintext).
+///
+/// # Errors
+///
+/// [`StoreError::Meta`] when the row is damaged.
+pub(crate) fn read_cap_day(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<Option<CapDay>, StoreError> {
+    meta.get(META_CAP_DAY)?
+        .map(|guard| {
+            postcard::from_bytes(guard.value())
+                .map_err(|_damaged| StoreError::Meta { name: META_CAP_DAY })
+        })
+        .transpose()
+}
+
 /// Builds the canonical bytes of a `(chat, message)` pair.
 pub(crate) fn tg_key_bytes(chat: i64, msg_id: i64) -> Vec<u8> {
     let mut bytes = chat.to_le_bytes().to_vec();
@@ -2284,7 +2329,7 @@ pub(crate) fn part_key_bytes(part: &ReassemblyPart) -> Vec<u8> {
 }
 
 /// Builds the canonical rate-counter key bytes (§R8.6): the scope name,
-/// one `0x00` octet and the UTC day as little-endian `i64`.
+/// one `0x00` octet and the counting day as little-endian `i64`.
 pub(crate) fn rate_key_bytes(scope: &RateScope) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(scope.name.as_bytes());

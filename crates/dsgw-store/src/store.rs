@@ -14,6 +14,7 @@ use std::{
     thread,
 };
 
+use jiff::tz::TimeZone;
 use redb::{Database, ReadableDatabase as _, ReadableTable as _, ReadableTableMetadata as _};
 use serde::de::DeserializeOwned;
 use tokio::{
@@ -271,6 +272,14 @@ pub enum Command {
         /// The outbox row id.
         id: Uuid,
     },
+    /// The number of the counting day of the daily caps (§R6.4): the
+    /// running one, or a new one when it is over.
+    CapDay {
+        /// The current time.
+        now: jiff::Timestamp,
+        /// The time zone in which a day starts.
+        zone: TimeZone,
+    },
     /// Check and increment rate counters (§R6.4).
     CheckAndIncrement {
         /// The scopes to check.
@@ -378,7 +387,7 @@ pub struct ReassemblyGroup {
 pub struct RateScope {
     /// The scope name.
     pub name: String,
-    /// The UTC day: the number of days since 1970-01-01 UTC.
+    /// The number of the counting day, the answer to [`Command::CapDay`].
     pub day: i64,
 }
 
@@ -633,6 +642,8 @@ pub enum CommandResult {
     AckTgOutbox,
     /// The check-and-increment result.
     CheckAndIncrement(RateCheckOutcome),
+    /// The number of the counting day.
+    CapDay(i64),
     /// The next 8-bit UDH reference.
     NextUdh8Ref(u8),
     /// The next 16-bit UDH reference.

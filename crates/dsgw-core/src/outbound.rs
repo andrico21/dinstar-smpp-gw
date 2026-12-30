@@ -861,6 +861,7 @@ where
                 | CommandResult::MapTgTopic
                 | CommandResult::AckTgOutbox
                 | CommandResult::CheckAndIncrement(_)
+                | CommandResult::CapDay(_)
                 | CommandResult::NextUdh8Ref(_)
                 | CommandResult::NextUdh16Ref(_)
                 | CommandResult::RecordHistoryIfOptedIn
