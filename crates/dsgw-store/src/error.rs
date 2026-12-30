@@ -70,6 +70,12 @@ pub enum StoreError {
         /// Human-readable cause.
         reason: String,
     },
+    /// A row of the meta table has a wrong length: the file is damaged.
+    #[error("meta row {name} is damaged")]
+    Meta {
+        /// The key of the row.
+        name: &'static str,
+    },
     /// A base64 decode failed.
     #[error("base64: {0}")]
     Base64(#[from] base64::DecodeError),

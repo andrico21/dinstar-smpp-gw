@@ -1171,6 +1171,44 @@ async fn another_schema_version_is_refused_at_open() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// A meta row of a wrong length is an error that names the row. The writer
+/// goes on afterwards, and the store is not opened with a damaged version.
+#[tokio::test]
+async fn a_damaged_meta_row_is_an_error() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let data = TempDir::new_in(dir.path())?;
+    let keys = fixture_keys(&dir);
+    {
+        let store = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?))?;
+        let handle = store.handle();
+        for row in ["udh8_ref", "udh16_ref", "tg_offset", "schema_version"] {
+            write_meta(&handle, row, vec![1_u8; 3]).await?;
+        }
+        for (row, command) in [
+            ("udh8_ref", StoreCommand::NextUdh8Ref),
+            ("udh16_ref", StoreCommand::NextUdh16Ref),
+            ("tg_offset", StoreCommand::TgOffset),
+        ] {
+            let answer = handle.send(command).await;
+            assert!(
+                matches!(&answer, Err(StoreError::Meta { name }) if *name == row),
+                "the damaged row {row}: {answer:?}"
+            );
+        }
+        let saved = handle.send(StoreCommand::RecoverDelivering).await;
+        assert!(
+            matches!(saved, Ok(CommandResult::RecoverDelivering(0))),
+            "the writer goes on: {saved:?}"
+        );
+    }
+    let refused = Store::open(data.path(), Arc::new(KeyRing::load(&keys)?));
+    assert!(
+        matches!(&refused, Err(StoreError::Meta { name }) if *name == "schema_version"),
+        "a damaged version: {refused:?}"
+    );
+    Ok(())
+}
+
 /// The blind index of a known key is a fixed value, calculated apart from
 /// this program: another one would lose every stored message id.
 #[test]

@@ -285,6 +285,7 @@ impl WithDataCoding for StoreError {
             | Self::Udh(_)
             | Self::Ucs2(_)
             | Self::Envelope { reason: _ }
+            | Self::Meta { name: _ }
             | Self::Base64(_)
             | Self::Uuid(_)
             | Self::Timestamp(_)

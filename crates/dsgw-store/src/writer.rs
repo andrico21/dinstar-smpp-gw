@@ -657,9 +657,10 @@ impl StoreWriter {
     ) -> Result<(), StoreError> {
         let entry = DedupEntry {
             schema: SCHEMA_VERSION,
-            expires_at: delivery.received_at.as_second().saturating_add(
-                i64::try_from(delivery.dedup_ttl_secs).unwrap_or_else(|_| unreachable!()),
-            ),
+            expires_at: delivery
+                .received_at
+                .as_second()
+                .saturating_add(i64::try_from(delivery.dedup_ttl_secs).unwrap_or(i64::MAX)),
             id,
         };
         let sealed = seal(self, "inbound_dedup", dedup_key, &entry)?;
@@ -955,7 +956,7 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from)?;
-                let id = uuid_from_slice(key.value().as_ref());
+                let id = key.value();
                 let result = open_record(self, "inbound", key.value().as_ref(), value.value());
                 Ok((id, result))
             })
@@ -1506,9 +1507,11 @@ impl StoreWriter {
     /// Reads the stored Telegram offset, read-only.
     fn tg_offset(txn: &WriteTransaction) -> Result<CommandResult, StoreError> {
         let meta = txn.open_table(META_TABLE)?;
-        let offset = meta.get(META_TG_OFFSET)?.map(|guard| {
-            i64::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
-        });
+        let offset = meta
+            .get(META_TG_OFFSET)?
+            .map(|guard| meta_value(META_TG_OFFSET, guard.value()))
+            .transpose()?
+            .map(i64::from_le_bytes);
         Ok(CommandResult::TgOffset(offset))
     }
 
@@ -1871,7 +1874,7 @@ impl StoreWriter {
         let mut ids = HashSet::new();
         for entry in outbound.range(..).map_err(StoreError::from)? {
             let (key, _value) = entry.map_err(StoreError::from)?;
-            let _new: bool = ids.insert(uuid_from_slice(key.value().as_ref()));
+            let _new: bool = ids.insert(key.value());
         }
         Ok(ids)
     }
@@ -1910,7 +1913,7 @@ impl StoreWriter {
                     && record
                         .final_at
                         .is_some_and(|final_at| final_at.as_second() < unknown_cutoff))
-                .then(|| (uuid_from_slice(key.value().as_ref()), record))
+                .then(|| (key.value(), record))
             })
             .collect();
         let mut expired_count = 0_u64;
@@ -1951,9 +1954,7 @@ impl StoreWriter {
         report.unknown_expired = unknown_expired;
 
         let mut dedup = txn.open_table(INBOUND_DEDUP_TABLE)?;
-        let dedup_cutoff = now_secs.saturating_sub(
-            i64::try_from(policy.dedup_ttl_secs).unwrap_or_else(|_| unreachable!()),
-        );
+        let dedup_cutoff = cutoff(now_secs, policy.dedup_ttl_secs);
         let dedup_keys: Vec<Vec<u8>> = dedup
             .range(..)
             .map_err(StoreError::from)?
@@ -1967,13 +1968,11 @@ impl StoreWriter {
         for key in &dedup_keys {
             drop(dedup.remove(key.as_slice())?);
         }
-        report.dedup_deleted = u64::try_from(dedup_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.dedup_deleted = row_count(&dedup_keys);
         drop(dedup);
 
         let mut pending_dlr = txn.open_table(PENDING_DLR_TABLE)?;
-        let dlr_cutoff = now_secs.saturating_sub(
-            i64::try_from(policy.pending_dlr_ttl_secs).unwrap_or_else(|_| unreachable!()),
-        );
+        let dlr_cutoff = cutoff(now_secs, policy.pending_dlr_ttl_secs);
         let dlr_keys: Vec<Vec<u8>> = pending_dlr
             .range(..)
             .map_err(StoreError::from)?
@@ -1987,8 +1986,7 @@ impl StoreWriter {
         for key in &dlr_keys {
             drop(pending_dlr.remove(key.as_slice())?);
         }
-        report.pending_dlr_deleted =
-            u64::try_from(dlr_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.pending_dlr_deleted = row_count(&dlr_keys);
         drop(pending_dlr);
 
         let mut quarantine = txn.open_table(QUARANTINE_TABLE)?;
@@ -2000,15 +1998,13 @@ impl StoreWriter {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
                 let record: QuarantineRecord =
                     open_record(self, "quarantine", key.value().as_ref(), value.value()).ok()?;
-                (record.created_at.as_second() < quarantine_cutoff)
-                    .then(|| uuid_from_slice(key.value().as_ref()))
+                (record.created_at.as_second() < quarantine_cutoff).then(|| key.value())
             })
             .collect();
         for key in &quarantine_keys {
             drop(quarantine.remove(*key)?);
         }
-        report.quarantine_deleted =
-            u64::try_from(quarantine_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.quarantine_deleted = row_count(&quarantine_keys);
         drop(quarantine);
 
         let mut rate_counters = txn.open_table(RATE_COUNTERS_TABLE)?;
@@ -2031,7 +2027,7 @@ impl StoreWriter {
         for key in &rate_keys {
             drop(rate_counters.remove(key.as_slice())?);
         }
-        report.rate_deleted = u64::try_from(rate_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.rate_deleted = row_count(&rate_keys);
         drop(rate_counters);
 
         let mut history = txn.open_table(HISTORY_TABLE)?;
@@ -2040,7 +2036,7 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let id = uuid_from_slice(key.value().as_ref());
+                let id = key.value();
                 let record: HistoryRecord =
                     open_record(self, "history", key.value().as_ref(), value.value()).ok()?;
                 Some((id, record))
@@ -2061,8 +2057,7 @@ impl StoreWriter {
         for key in &history_keys {
             drop(history.remove(*key)?);
         }
-        report.history_deleted =
-            u64::try_from(history_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.history_deleted = row_count(&history_keys);
         drop(history);
 
         let mut inbound = txn.open_table(INBOUND_TABLE)?;
@@ -2084,15 +2079,14 @@ impl StoreWriter {
                     open_record(self, "inbound", key.value().as_ref(), value.value()).ok()?;
                 let final_at = record.created_at;
                 (record.state == InboundState::Delivered && final_at.as_second() < metadata_cutoff)
-                    .then(|| uuid_from_slice(key.value().as_ref()))
+                    .then(|| key.value())
             })
             .collect();
         for key in &inbound_keys {
             drop(inbound.remove(*key)?);
             drop(inbound_open.remove(*key)?);
         }
-        report.inbound_deleted =
-            u64::try_from(inbound_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.inbound_deleted = row_count(&inbound_keys);
 
         let outbound_rows: Vec<(Uuid, OutboundRecord)> = outbound
             .range(..)
@@ -2101,7 +2095,7 @@ impl StoreWriter {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
                 let record: OutboundRecord =
                     open_record(self, "outbound", key.value().as_ref(), value.value()).ok()?;
-                Some((uuid_from_slice(key.value().as_ref()), record))
+                Some((key.value(), record))
             })
             .collect();
         let mut outbound_keys: Vec<Uuid> = Vec::new();
@@ -2119,8 +2113,7 @@ impl StoreWriter {
         for key in &outbound_keys {
             drop(outbound.remove(*key)?);
         }
-        report.outbound_deleted =
-            u64::try_from(outbound_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.outbound_deleted = row_count(&outbound_keys);
 
         let conversation_keys: Vec<Vec<u8>> = conversations
             .range(..)
@@ -2136,8 +2129,7 @@ impl StoreWriter {
         for key in &conversation_keys {
             drop(conversations.remove(key.as_slice())?);
         }
-        report.conversations_deleted =
-            u64::try_from(conversation_keys.len()).unwrap_or_else(|_| unreachable!());
+        report.conversations_deleted = row_count(&conversation_keys);
 
         drop(outbound);
         drop(conversations);
@@ -2165,6 +2157,11 @@ fn finish_outbound(record: &mut OutboundRecord, now: jiff::Timestamp) {
 /// The sweep cutoff: the seconds before `now_secs` that a TTL allows.
 fn cutoff(now_secs: i64, ttl_secs: u64) -> i64 {
     now_secs.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX))
+}
+
+/// The number of rows for the sweep report.
+fn row_count<T>(rows: &[T]) -> u64 {
+    u64::try_from(rows.len()).unwrap_or(u64::MAX)
 }
 
 /// Seals `value` (postcard-encoded) under the active kid with the
@@ -2230,30 +2227,32 @@ where
     Ok(Some(open_record(writer, name, row_key, guard.value())?))
 }
 
+/// The value of a meta row, which has a fixed length.
+///
+/// # Errors
+///
+/// [`StoreError::Meta`] when it has another length.
+pub(crate) fn meta_value<const LEN: usize>(
+    name: &'static str,
+    value: &[u8],
+) -> Result<[u8; LEN], StoreError> {
+    value
+        .try_into()
+        .map_err(|_length| StoreError::Meta { name })
+}
+
 /// Reads the 8-bit UDH reference from meta (plaintext).
 fn read_udh8(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u8, StoreError> {
-    let guard = meta.get(META_UDH8_REF)?;
-    Ok(guard.map_or_default(|udh8_guard| {
-        u8::from_le_bytes(
-            udh8_guard
-                .value()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!()),
-        )
-    }))
+    meta.get(META_UDH8_REF)?.map_or(Ok(0), |guard| {
+        meta_value(META_UDH8_REF, guard.value()).map(u8::from_le_bytes)
+    })
 }
 
 /// Reads the 16-bit UDH reference from meta (plaintext).
 fn read_udh16(meta: &redb::Table<'_, &str, &[u8]>) -> Result<u16, StoreError> {
-    let guard = meta.get(META_UDH16_REF)?;
-    Ok(guard.map_or_default(|udh16_guard| {
-        u16::from_le_bytes(
-            udh16_guard
-                .value()
-                .try_into()
-                .unwrap_or_else(|_| unreachable!()),
-        )
-    }))
+    meta.get(META_UDH16_REF)?.map_or(Ok(0), |guard| {
+        meta_value(META_UDH16_REF, guard.value()).map(u16::from_le_bytes)
+    })
 }
 
 /// Builds the canonical bytes of a `(chat, message)` pair.
@@ -2330,11 +2329,6 @@ fn dedup_key_bytes(delivery: &DeliverRequest) -> Vec<u8> {
     bytes.extend_from_slice(&delivery.udh_seq.unwrap_or_default().to_le_bytes());
     bytes.extend_from_slice(&delivery.user_data);
     bytes
-}
-
-/// Parses 16 raw bytes into a `Uuid`.
-fn uuid_from_slice(bytes: &[u8]) -> Uuid {
-    Uuid::from_slice(bytes).unwrap_or_else(|_| unreachable!())
 }
 
 /// The reassembly group key (§R5.5).

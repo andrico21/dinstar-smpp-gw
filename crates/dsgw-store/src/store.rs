@@ -35,7 +35,7 @@ use crate::{
         DB_FILE, HISTORY_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK,
         META_SCHEMA, META_TABLE, open_all_tables, open_key_check, seal_key_check,
     },
-    writer::StoreWriter,
+    writer::{StoreWriter, meta_value},
 };
 
 /// The open store: redb database, keys and the writer actor handle.
@@ -836,9 +836,11 @@ impl Store {
         {
             let mut meta = txn.open_table(META_TABLE)?;
             open_all_tables(&txn)?;
-            let existing_schema = meta.get(META_SCHEMA)?.map(|guard| {
-                u16::from_le_bytes(guard.value().try_into().unwrap_or_else(|_| unreachable!()))
-            });
+            let existing_schema = meta
+                .get(META_SCHEMA)?
+                .map(|guard| meta_value(META_SCHEMA, guard.value()))
+                .transpose()?
+                .map(u16::from_le_bytes);
             let key_check = meta
                 .get(META_KEY_CHECK)?
                 .map(|guard| guard.value().to_vec());

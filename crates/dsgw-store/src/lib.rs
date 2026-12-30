@@ -17,10 +17,6 @@
     reason = "private helpers propagate StoreError with ?; the section adds nothing"
 )]
 #![expect(
-    clippy::unreachable,
-    reason = "infallible conversions (fixed-size arrays, known lengths) panic-free by construction"
-)]
-#![expect(
     clippy::exhaustive_structs,
     reason = "persisted records are closed sets: a new field changes the postcard layout"
 )]
