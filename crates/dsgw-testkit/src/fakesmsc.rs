@@ -1189,16 +1189,14 @@ pub(crate) const fn response_command(
 }
 
 /// The `interface_version` of a bind request, when the PDU is one.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Pdu is non_exhaustive with 30+ variants; every non-bind variant maps to None"
-)]
 const fn bind_request_version(command: &Command) -> Option<u8> {
-    match &command.pdu {
-        Pdu::BindTransmitter(request)
-        | Pdu::BindReceiver(request)
-        | Pdu::BindTransceiver(request) => Some(request.interface_version),
-        _ => None,
+    if let Pdu::BindTransmitter(request)
+    | Pdu::BindReceiver(request)
+    | Pdu::BindTransceiver(request) = &command.pdu
+    {
+        Some(request.interface_version)
+    } else {
+        None
     }
 }
 

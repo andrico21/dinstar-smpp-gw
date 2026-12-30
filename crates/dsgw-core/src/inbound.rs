@@ -1401,10 +1401,6 @@ impl DeliveryWorker {
 
     /// One delivery pass.
     #[inline]
-    #[expect(
-        clippy::arithmetic_side_effects,
-        reason = "the elapsed time between two timestamps cannot overflow"
-    )]
     async fn drain_once(&self) {
         // Row changes that the store could not save are resent first
         // (todo 29): at most once per second.
@@ -1417,8 +1413,9 @@ impl DeliveryWorker {
                     .last_store_error_log
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                let due =
-                    last.is_none_or(|previous| now - previous >= SignedDuration::from_secs(60));
+                let due = last.is_none_or(|previous| {
+                    now.duration_since(previous) >= SignedDuration::from_secs(60)
+                });
                 if due {
                     *last = Some(now);
                 }

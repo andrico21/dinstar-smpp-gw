@@ -437,15 +437,14 @@ fn bind_attempt(
             };
         }
     };
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Pdu is non_exhaustive with 30+ variants; only bind responses carry bind fields"
-    )]
-    let (sc_interface_version, system_id, tlvs_allowed) = match &response.pdu {
-        Pdu::BindTransceiverResp(resp)
-        | Pdu::BindTransmitterResp(resp)
-        | Pdu::BindReceiverResp(resp) => bind_attempt_fields(resp),
-        _ => (None, String::new(), false),
+    let (sc_interface_version, system_id, tlvs_allowed) = if let Pdu::BindTransceiverResp(resp)
+    | Pdu::BindTransmitterResp(resp)
+    | Pdu::BindReceiverResp(resp) =
+        &response.pdu
+    {
+        bind_attempt_fields(resp)
+    } else {
+        (None, String::new(), false)
     };
     BindAttempt {
         command,

@@ -350,10 +350,6 @@ fn run_body(
     env: &dyn Env,
     harden_subcommand: HardenSubcommand,
 ) -> ExitCode {
-    #[expect(
-        clippy::wildcard_enum_match_arm,
-        reason = "Subcommand is #[non_exhaustive]; the wildcard covers future variants"
-    )]
     match harden_subcommand {
         HardenSubcommand::Run => start_run(
             config_path,
@@ -379,7 +375,7 @@ fn run_body(
             };
             run_import(&loaded, input, identity_file, env)
         }
-        _ => ExitCode::SUCCESS,
+        HardenSubcommand::CheckConfig | HardenSubcommand::Healthcheck | _ => ExitCode::SUCCESS,
     }
 }
 

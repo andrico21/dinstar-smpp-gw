@@ -167,15 +167,14 @@ pub(crate) fn load_valid(path: &Path) -> Result<ValidConfig, LoadError> {
     let valid = validate(&config).map_err(|violations| {
         // A world-writable secret is a key/secret problem (exit 3), not an
         // invalid config (exit 2): the first such violation wins.
-        #[expect(
-            clippy::wildcard_enum_match_arm,
-            reason = "ConfigViolation is #[non_exhaustive]; the wildcard covers future variants"
-        )]
-        let world_writable = violations.iter().find_map(|violation| match violation {
-            dsgw_core::ConfigViolation::SecretFileWorldWritable { path: secret_path } => {
+        let world_writable = violations.iter().find_map(|violation| {
+            if let dsgw_core::ConfigViolation::SecretFileWorldWritable { path: secret_path } =
+                violation
+            {
                 Some(secret_path.clone())
+            } else {
+                None
             }
-            _ => None,
         });
         if let Some(secret_path) = world_writable {
             return LoadError::SecretWorldWritable { path: secret_path };
