@@ -992,18 +992,18 @@ impl StoreHandle {
             let table = txn.open_table(INBOUND_TABLE)?;
             let mut rows = Vec::new();
             for id in ids {
-                let Some(guard) = table.get(id)? else {
+                let Some(row_guard) = table.get(id)? else {
                     continue;
                 };
-                let record = match open_bytes(&keyring, "inbound", id.as_bytes(), guard.value())
+                let record = match open_bytes(&keyring, "inbound", id.as_bytes(), row_guard.value())
                     .and_then(|plaintext| {
                         postcard::from_bytes::<InboundRecord>(&plaintext).map_err(StoreError::from)
                     })
                 {
                     Ok(record) => record,
                     Err(err) => {
-                        let mut reported = reported.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if reported.insert(id) {
+                        let mut reported_guard = reported.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if reported_guard.insert(id) {
                             tracing::error!(%id, %err, "store: due_inbound skipped an unreadable row");
                         }
                         continue;

@@ -187,8 +187,9 @@ impl BackupReader {
     /// identity fits; [`BackupError::Damaged`] when the file is damaged or
     /// no age file; the io errors otherwise.
     pub fn open(input: &Path, identity_file: &Path) -> Result<Self, BackupError> {
-        let identity = File::open(identity_file).map_err(|_err| BackupError::Identity)?;
-        let file_identities = IdentityFile::from_buffer(BufReader::new(identity))
+        let identity_file_handle =
+            File::open(identity_file).map_err(|_err| BackupError::Identity)?;
+        let file_identities = IdentityFile::from_buffer(BufReader::new(identity_file_handle))
             .map_err(|_err| BackupError::Identity)?;
         let identities = file_identities
             .into_identities()

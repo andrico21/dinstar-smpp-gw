@@ -537,8 +537,8 @@ fn restore_outbound(
                 .unwrap_or(u16::MAX)
                 .saturating_add(1_u16),
         };
-        let sealed = seal_row(keyring, "smpp_msgid", &blind, &entry)?;
-        drop(smpp_msgid.insert(blind.as_slice(), sealed.as_slice())?);
+        let sealed_msgid = seal_row(keyring, "smpp_msgid", &blind, &entry)?;
+        drop(smpp_msgid.insert(blind.as_slice(), sealed_msgid.as_slice())?);
     }
     drop(smpp_msgid);
 
@@ -548,10 +548,10 @@ fn restore_outbound(
             record.next_segment = None;
             record.pause_started_at = None;
             record.not_before = None;
-            let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
-            let sealed = seal_row(keyring, "outbound", record.id.as_bytes(), &record)?;
-            drop(outbound.insert(record.id, sealed.as_slice())?);
-            drop(outbound);
+            let mut outbound_submitting = txn.open_table(OUTBOUND_TABLE)?;
+            let sealed_resubmit = seal_row(keyring, "outbound", record.id.as_bytes(), &record)?;
+            drop(outbound_submitting.insert(record.id, sealed_resubmit.as_slice())?);
+            drop(outbound_submitting);
             report.uncertain = report.uncertain.saturating_add(1_u64);
         }
         OutboundState::Submitted

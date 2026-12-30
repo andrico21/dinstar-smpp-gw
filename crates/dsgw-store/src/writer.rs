@@ -327,7 +327,7 @@ impl StoreWriter {
         }
         drop(conversations);
         let mut outbound = txn.open_table(OUTBOUND_TABLE)?;
-        let mut outbound_by_tg = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
+        let mut outbound_by_tg_write = txn.open_table(OUTBOUND_BY_TG_TABLE)?;
         let sealed = seal(
             self,
             "outbound",
@@ -335,7 +335,10 @@ impl StoreWriter {
             &request.record,
         )?;
         drop(outbound.insert(request.record.id, sealed.as_slice())?);
-        drop(outbound_by_tg.insert(blind.as_slice(), request.record.id.as_bytes().as_slice())?);
+        drop(
+            outbound_by_tg_write
+                .insert(blind.as_slice(), request.record.id.as_bytes().as_slice())?,
+        );
         Ok(IngestOutcome::Inserted)
     }
 
@@ -828,7 +831,7 @@ impl StoreWriter {
                     read_blind_record::<MsgIdEntry>(self, &smpp_msgid, "smpp_msgid", &blind)
                         .ok()
                         .flatten()
-                        .map(|entry| (entry.outbound_id, entry.segment))
+                        .map(|msg_id_entry| (msg_id_entry.outbound_id, msg_id_entry.segment))
                 });
             rows.push(PendingReceipt {
                 key: key.value().to_vec(),
@@ -1438,8 +1441,8 @@ impl StoreWriter {
             outbound_id: id,
             segment,
         };
-        let sealed = seal(self, "smpp_msgid", &blind, &entry)?;
-        drop(smpp_msgid.insert(blind.as_slice(), sealed.as_slice())?);
+        let sealed_msgid = seal(self, "smpp_msgid", &blind, &entry)?;
+        drop(smpp_msgid.insert(blind.as_slice(), sealed_msgid.as_slice())?);
         Ok(CommandResult::RecordMessageIds)
     }
 
@@ -1627,8 +1630,8 @@ impl StoreWriter {
                 id: i64::from(topic_id),
                 conversation: key,
             };
-            let sealed = seal(self, "tg_topic_map", &map_blind, &entry)?;
-            drop(tg_topic_map.insert(map_blind.as_slice(), sealed.as_slice())?);
+            let sealed_topic = seal(self, "tg_topic_map", &map_blind, &entry)?;
+            drop(tg_topic_map.insert(map_blind.as_slice(), sealed_topic.as_slice())?);
         }
         Ok(CommandResult::AckTgOutbox)
     }
@@ -1825,12 +1828,12 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let entry: TgMapEntry =
+                let msg_entry: TgMapEntry =
                     open_record(self, "tg_msg_map", key.value(), value.value()).ok()?;
-                let blind = self.keyring.blind(DOMAIN_CONV, &entry.conversation);
+                let blind = self.keyring.blind(DOMAIN_CONV, &msg_entry.conversation);
                 (removed_conversations
                     .iter()
-                    .any(|key| key.as_slice() == blind.as_slice())
+                    .any(|removed_key| removed_key.as_slice() == blind.as_slice())
                     || !live_conversations.contains(blind.as_slice()))
                 .then(|| key.value().to_vec())
             })
@@ -1844,12 +1847,12 @@ impl StoreWriter {
             .map_err(StoreError::from)?
             .filter_map(|entry| {
                 let (key, value) = entry.map_err(StoreError::from).ok()?;
-                let entry: TgMapEntry =
+                let topic_entry: TgMapEntry =
                     open_record(self, "tg_topic_map", key.value(), value.value()).ok()?;
-                let blind = self.keyring.blind(DOMAIN_CONV, &entry.conversation);
+                let blind = self.keyring.blind(DOMAIN_CONV, &topic_entry.conversation);
                 (removed_conversations
                     .iter()
-                    .any(|key| key.as_slice() == blind.as_slice())
+                    .any(|removed_key| removed_key.as_slice() == blind.as_slice())
                     || !live_conversations.contains(blind.as_slice()))
                 .then(|| key.value().to_vec())
             })

@@ -37,10 +37,6 @@
     reason = "re-reads of a table row reuse the previous binding name"
 )]
 #![expect(
-    clippy::shadow_unrelated,
-    reason = "per-table locals reuse short names inside one transaction"
-)]
-#![expect(
     clippy::significant_drop_tightening,
     reason = "table guards are dropped at the end of the transaction block"
 )]
