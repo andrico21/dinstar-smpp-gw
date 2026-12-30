@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
 # fetch-refs.sh - download the primary specifications (plan §R0.4) into
 # docs/refs/ (gitignored), verify SHA-256 checksums, and extract every PDF
-# to plain text with "=== PAGE n ===" markers using pypdf.
+# to plain text with "=== PAGE n ===" markers using pdftotext (poppler).
 #
 # Idempotent: a file whose checksum already matches is not re-downloaded.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REFS_DIR="$REPO_ROOT/docs/refs"
-VENV_DIR="$REPO_ROOT/target/refs-venv"
-PYPDF_VERSION="7.4.0"
-GET_PIP_URL="https://bootstrap.pypa.io/get-pip.py"
 
 mkdir -p "$REFS_DIR"
 
@@ -80,58 +77,37 @@ for n in 3629 2781 3966 5424 5425 5426 6587 9325 9846 10024 9457; do
 done
 
 # ---------------------------------------------------------------------------
-# Python venv + pypdf
-# ---------------------------------------------------------------------------
-
-if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  echo "creating venv: $VENV_DIR"
-  python3 -m venv "$VENV_DIR" || {
-    # Distro pythons may lack ensurepip; bootstrap pip with get-pip.py.
-    echo "venv creation failed (likely missing ensurepip); bootstrapping pip"
-    rm -rf "$VENV_DIR"
-    python3 -m venv --without-pip "$VENV_DIR"
-    get_pip="$(mktemp)"
-    curl --fail --location --silent --show-error --output "$get_pip" "$GET_PIP_URL"
-    "$VENV_DIR/bin/python" "$get_pip"
-    rm -f "$get_pip"
-  }
-fi
-
-if ! "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
-  echo "bootstrapping pip via get-pip.py"
-  get_pip="$(mktemp)"
-  curl --fail --location --silent --show-error --output "$get_pip" "$GET_PIP_URL"
-  "$VENV_DIR/bin/python" "$get_pip"
-  rm -f "$get_pip"
-fi
-
-if ! "$VENV_DIR/bin/python" -m pip show "pypdf" >/dev/null 2>&1; then
-  echo "installing pypdf==$PYPDF_VERSION"
-  "$VENV_DIR/bin/python" -m pip install --quiet "pypdf==$PYPDF_VERSION"
-fi
-
-# ---------------------------------------------------------------------------
 # PDF -> text extraction with "=== PAGE n ===" markers
 # ---------------------------------------------------------------------------
 
-"$VENV_DIR/bin/python" - "$REFS_DIR" <<'PYEOF'
-import pathlib
-import sys
+for tool in pdftotext pdfinfo awk; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "$tool is missing: the PDFs are not extracted (poppler-utils provides pdftotext and pdfinfo)" >&2
+    exit 1
+  fi
+done
 
-from pypdf import PdfReader
+shopt -s nullglob
+pdfs=("$REFS_DIR"/*.pdf)
+shopt -u nullglob
 
-refs_dir = pathlib.Path(sys.argv[1])
+# The extraction writes to a temp file first; remove it on every exit path,
+# so a failing pdftotext or awk leaves nothing behind in docs/refs/.
+extract_tmp=""
+trap 'rm -f "$extract_tmp"' EXIT
 
-for pdf in sorted(refs_dir.glob("*.pdf")):
-    out = pdf.with_suffix(".txt")
-    reader = PdfReader(str(pdf))
-    parts = []
-    for i, page in enumerate(reader.pages, start=1):
-        parts.append(f"=== PAGE {i} ===\n")
-        parts.append(page.extract_text() or "")
-        parts.append("\n")
-    out.write_text("".join(parts), encoding="utf-8")
-    print(f"extracted: {pdf.name} -> {out.name} ({len(reader.pages)} pages)")
-PYEOF
+for pdf in "${pdfs[@]}"; do
+  out="${pdf%.pdf}.txt"
+  extract_tmp="$(mktemp "$REFS_DIR/.extract.XXXXXX")"
+  # pdftotext ends every page with a form feed.
+  pdftotext -enc UTF-8 "$pdf" - |
+    awk 'BEGIN { RS = "\f" } { printf "=== PAGE %d ===\n%s\n", NR, $0 }' >"$extract_tmp"
+  mv "$extract_tmp" "$out"
+  extract_tmp=""
+  # pdfinfo reads the page count from the PDF itself, independently of the
+  # extracted text.
+  pages="$(pdfinfo "$pdf" | awk '/^Pages:/ { print $2 }')"
+  echo "extracted: $(basename "$pdf") -> $(basename "$out") ($pages pages)"
+done
 
 echo "done: references in $REFS_DIR"
