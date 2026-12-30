@@ -344,6 +344,33 @@ fn golden_dinstar_bind_transceiver_resp() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins how the real device names the SIM of an inbound SMS: the port is the
+/// whole `destination_addr`, with TON 2 and NPI 1 (decision 0001).
+#[test]
+fn golden_dinstar_deliver_sm_port() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-deliver_sm_port");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    let Pdu::DeliverSm(ref deliver) = decoded.pdu else {
+        return Err("no deliver_sm".into());
+    };
+    assert_eq!(
+        deliver.fields.source_addr,
+        Bytes::from_static(b"79990000001")
+    );
+    assert_eq!(deliver.fields.dest_addr_ton, 2_u8, "dest_addr_ton");
+    assert_eq!(deliver.fields.dest_addr_npi, 1_u8, "dest_addr_npi");
+    assert_eq!(deliver.fields.destination_addr, Bytes::from_static(b"1"));
+    assert_eq!(deliver.fields.protocol_id, 0x34_u8, "protocol_id");
+    assert_eq!(deliver.fields.data_coding, 0_u8, "data_coding");
+    assert_eq!(
+        deliver.fields.short_message,
+        Bytes::from_static(b"probe-port-1")
+    );
+    assert_eq!(deliver.tlvs, Vec::new(), "the device sends no TLV");
+    round_trip(&decoded);
+    Ok(())
+}
+
 /// Pins the dinstar `submit_sm` UCS-2 short golden frame (todo 36): TON 1,
 /// NPI 1, destination "+79990000001" (12 octets), `data_coding` 8,
 /// `esm_class` 0, `registered_delivery` 1, 12-octet `short_message`.

@@ -1,0 +1,4 @@
+# dinstar-deliver_sm_port: an SMS to the SIM in port 1, as the real device hands it over
+# Layout from the probe of 2026-12-30 (docs/decisions/0001-device-transport.md):
+# the destination is the port, TON 2, NPI 1, protocol_id 0x34. The sender is a fixture.
+0000003900000005000000000000003f000101373939393030303030303100020131000034000000000000000c70726f62652d706f72742d31
