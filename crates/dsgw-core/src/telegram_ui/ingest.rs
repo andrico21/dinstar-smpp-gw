@@ -727,7 +727,13 @@ impl UpdateIngest {
             }));
         };
         let unix_minute = now.as_second().div_euclid(60);
-        let day = now.as_second().div_euclid(86_400);
+        let cap_day = Command::CapDay {
+            now,
+            zone: config.limits.daily_cap_time_zone.zone().clone(),
+        };
+        let CommandResult::CapDay(day) = self.store.send(cap_day).await? else {
+            return Err(StoreError::Writer("unexpected answer to CapDay".to_owned()));
+        };
         let scopes = vec![
             RateScope {
                 name: format!("user-minute:{user}:{unix_minute}"),

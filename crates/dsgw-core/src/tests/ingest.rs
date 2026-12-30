@@ -19,7 +19,7 @@ use dsgw_store::{
 };
 use dsgw_telegram::{CallbackQuery, Chat, Clock, Message, SendMessage, Update, User};
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
-use jiff::Timestamp;
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
@@ -1637,6 +1637,80 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
     let outcome = ingester.process(&seventh).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
     assert_eq!(rows(&fixture).await?.len(), 6, "six rows");
+    Ok(())
+}
+
+/// The daily cap of the line starts again at midnight in the configured time
+/// zone, and not a second earlier.
+#[tokio::test]
+async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Error>> {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.lines[0].daily_send_cap = 1;
+    fixture.config.telegram.users[0].per_minute = 100;
+    fixture.config.limits.daily_cap_time_zone = "Asia/Kolkata".parse()?;
+    let ingester = ingest(&fixture);
+    let now = fixture.time_source().now();
+    let midnight = now
+        .to_zoned_datetime(TimeZone::get("Asia/Kolkata")?)
+        .tomorrow()?
+        .start_of_day()?
+        .timestamp();
+    let rest = u64::try_from(midnight.as_second().saturating_sub(now.as_second()))?;
+    // The minute cap is 100, so the per-minute scope never interferes, and
+    // the boundary keeps at least 60 s of clock: the injected clock also
+    // runs on in real time.
+    let before = rest.saturating_sub(120);
+    let after = rest.saturating_add(120);
+    for (update_id, wait, expected) in [
+        (651, 0, IngestOutcome::Inserted),
+        (652, before, IngestOutcome::Done),
+        (653, after.saturating_sub(before), IngestOutcome::Inserted),
+        (654, 60, IngestOutcome::Done),
+    ] {
+        advance(&fixture, wait);
+        let update = text_update(update_id, update_id, "/sms +79991234567 hi");
+        let outcome = ingester.process(&update).await?.outcome;
+        assert_eq!(outcome, expected, "update {update_id}");
+    }
+    let replies = outbox(&fixture).await?;
+    let last = replies.last().ok_or("the reply is missing")?;
+    assert_eq!(last.text, "Daily cap reached for this line");
+    Ok(())
+}
+
+/// Pins that the daily cap of the line ends at local midnight even when the
+/// per-minute cap is 1: the denial of 662 and 664 comes from the day
+/// boundary, and 663 on the new day is never denied by the minute scope.
+#[tokio::test]
+async fn ingest_sms_daily_cap_is_not_the_minute_cap() -> Result<(), Box<dyn Error>> {
+    let mut fixture = PipelineFixture::new();
+    fixture.config.lines[0].daily_send_cap = 1;
+    fixture.config.telegram.users[0].per_minute = 1;
+    fixture.config.limits.daily_cap_time_zone = "Asia/Kolkata".parse()?;
+    let ingester = ingest(&fixture);
+    let now = fixture.time_source().now();
+    let midnight = now
+        .to_zoned_datetime(TimeZone::get("Asia/Kolkata")?)
+        .tomorrow()?
+        .start_of_day()?
+        .timestamp();
+    let rest = u64::try_from(midnight.as_second().saturating_sub(now.as_second()))?;
+    let before = rest.saturating_sub(120);
+    let after = rest.saturating_add(120);
+    for (update_id, wait, expected) in [
+        (661, 0, IngestOutcome::Inserted),
+        (662, before, IngestOutcome::Done),
+        (663, after.saturating_sub(before), IngestOutcome::Inserted),
+        (664, 60, IngestOutcome::Done),
+    ] {
+        advance(&fixture, wait);
+        let update = text_update(update_id, update_id, "/sms +79991234567 hi");
+        let outcome = ingester.process(&update).await?.outcome;
+        assert_eq!(outcome, expected, "update {update_id}");
+    }
+    let replies = outbox(&fixture).await?;
+    let last = replies.last().ok_or("the reply is missing")?;
+    assert_eq!(last.text, "Daily cap reached for this line");
     Ok(())
 }
 
