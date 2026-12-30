@@ -366,3 +366,16 @@ lint_or_item = "RUSTSEC-2026-0374"
 reason = "basic-toml is unmaintained, build-time only, via age 0.13"
 owner_ruling_date = "2026-12-27"
 ruling = "advisory ignored for the encrypted backup, approved 2026-12-27 (todo 34)"
+
+# OR-34: the daemon must never start another program (clippy.toml,
+# disallowed-methods). `cargo xtask lint-policy` is a tool for developers and
+# CI, not part of the daemon; check (e) asks `rustc` and `clippy-driver` for
+# their lints.
+[[entry]]
+id = "OR-34"
+kind = "expect"
+location = "crates/xtask/**"
+lint_or_item = "clippy::disallowed_methods"
+reason = "a developer tool, not the daemon"
+owner_ruling_date = "2026-12-30"
+ruling = "starting rustc and clippy-driver in crates/xtask approved 2026-12-30"
