@@ -91,6 +91,7 @@ use crate::{
 mod bridge;
 mod dlr;
 mod guard;
+mod inbound_edges;
 mod ingest;
 mod limits;
 mod metered;
