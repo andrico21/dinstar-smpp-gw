@@ -80,9 +80,9 @@ fn expecting(list: &str) -> String {
 /// Pins the printed form of the three results.
 #[test]
 fn verdicts_are_printed() {
-    let passed = Verdict::of("a: x", Vec::new()).with_note("note".to_owned());
-    assert_eq!(passed.to_string(), "PASS (a: x)\n  note", "a note");
-    assert!(!passed.failed(), "a note is no problem");
+    let passed = Verdict::of("a: x", Vec::new());
+    assert_eq!(passed.to_string(), "PASS (a: x)", "no problems");
+    assert!(!passed.failed(), "no problem passes the check");
     let failed = Verdict::of("b: y", vec!["one".to_owned(), "two".to_owned()]);
     assert_eq!(failed.to_string(), "FAIL (b: y)\n  one\n  two", "problems");
     assert!(failed.failed(), "a problem fails the check");
@@ -440,23 +440,220 @@ fn unapproved_expects_are_found() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// (f) A list that goes on in the next line is counted, and it needs the
-/// entry with the empty item.
+/// (d) An attribute over several lines, one inside `cfg_attr` and one in a
+/// function are found as well; a comment and a string are none.
 #[test]
-fn unread_expects_are_counted() -> Result<(), BoxError> {
+fn hidden_allow_attributes_are_found() -> Result<(), BoxError> {
+    let word = "allow";
+    for (text, line) in [
+        (
+            format!("#[\n    {word}(\n        unused\n    )\n]\nfn one() {{}}\n"),
+            2_u32,
+        ),
+        (
+            format!("#[cfg_attr(test, {word}(unused))]\nfn one() {{}}\n"),
+            1_u32,
+        ),
+        (
+            format!(
+                "#![cfg_attr(\n    not(test),\n    deny(missing_docs),\n    {word}(unused)\n)]\n"
+            ),
+            4_u32,
+        ),
+        (
+            format!("fn one() {{\n    #[{word}(unused)]\n    let x = 1;\n}}\n"),
+            2_u32,
+        ),
+        (format!("# [ {word} (unused) ]\nfn one() {{}}\n"), 1_u32),
+    ] {
+        let temp = TempDir::new()?;
+        write(temp.path(), "crates/one/src/a.rs", &text)?;
+        let verdict = attributes::no_allow(temp.path())?.to_string();
+        assert!(
+            verdict.starts_with("FAIL")
+                && verdict.contains(&format!("\n  crates/one/src/a.rs:{line}: ")),
+            "{text}: {verdict}"
+        );
+    }
     let temp = TempDir::new()?;
-    let text = expecting("\n    dead_code,\n    reason = \"x\"\n");
-    write(temp.path(), "crates/one/src/a.rs", &text)?;
-    assert!(
-        attributes::expects_are_approved(temp.path(), TODAY)?.failed(),
-        "nothing covers it"
+    let text = format!(
+        "// #[{word}(unused)]\n/// #[{word}(unused)]\nfn {word}(x: [u8; 1]) -> &'static str {{\n    {word}(x);\n    \"#[{word}(unused)]\"\n}}\n"
     );
-    let register = REGISTER.replace("clippy::panic", "");
-    write(temp.path(), "docs/exceptions.toml", &register)?;
+    write(temp.path(), "crates/one/src/a.rs", &text)?;
+    assert!(!attributes::no_allow(temp.path())?.failed(), "{text}");
+    Ok(())
+}
+
+/// (d) and (f) A path segment named `allow` or `expect` is no attribute:
+/// only the attribute itself counts.
+#[test]
+fn a_path_segment_is_no_attribute() -> Result<(), BoxError> {
+    let temp = TempDir::new()?;
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &format!(
+            "#[dinstar::{word}(unused)]\nfn one() {{}}\n",
+            word = "allow"
+        ),
+    )?;
+    assert_eq!(
+        attributes::no_allow(temp.path())?.to_string(),
+        "PASS (d: no allow attributes in crates/ fuzz/)",
+        "a path segment"
+    );
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &format!(
+            "#[cfg::{word}(dead_code)]\nfn one() {{}}\n",
+            word = "expect"
+        ),
+    )?;
     assert_eq!(
         attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
-        "PASS (f: expect gate (1 occurrences))\n  1 of them go on in the next line and are not read",
-        "covered and counted"
+        "PASS (f: expect gate (0 occurrences))",
+        "a path segment"
+    );
+    Ok(())
+}
+
+/// A file that is not Rust is an error, not a file without attributes.
+#[test]
+fn a_file_that_is_not_rust_is_an_error() -> Result<(), BoxError> {
+    let temp = TempDir::new()?;
+    write(temp.path(), "crates/one/src/a.rs", "fn one( {}\n")?;
+    assert!(attributes::no_allow(temp.path()).is_err(), "check (d)");
+    assert!(
+        attributes::expects_are_approved(temp.path(), TODAY).is_err(),
+        "check (f)"
+    );
+    Ok(())
+}
+
+/// (f) A list over several lines is read like one in a line, also inside
+/// `cfg_attr`: every lint in it needs an approval.
+#[test]
+fn expects_over_several_lines_are_read() -> Result<(), BoxError> {
+    for (lints, passes) in [
+        ("clippy::panic", true),
+        ("clippy::panic_in_result_fn", false),
+        ("clippy::panic,\n    dead_code", false),
+        ("dead_code", false),
+    ] {
+        let list = format!("\n    {lints},\n    reason = \"x\"\n");
+        let inner = format!("#![cfg_attr(\n    test,\n    {}({list})\n)]", "expect");
+        for text in [expecting(&list), inner] {
+            let temp = TempDir::new()?;
+            write(temp.path(), "docs/exceptions.toml", REGISTER)?;
+            write(temp.path(), "crates/one/src/a.rs", &text)?;
+            let verdict = attributes::expects_are_approved(temp.path(), TODAY)?;
+            assert_eq!(!verdict.failed(), passes, "{text}: {verdict}");
+        }
+    }
+    Ok(())
+}
+
+/// (f) An entry with places approves exactly the number of attributes it
+/// names in each file: one more, one less and another file are found.
+#[test]
+fn places_are_counted() -> Result<(), BoxError> {
+    let register = format!(
+        "{}\n[entry.places]\n\"crates/one/src/a.rs\" = 2\n",
+        REGISTER.replace("clippy::panic", "dead_code")
+    );
+    let one = format!(
+        "{}\nfn one() {{}}\n",
+        expecting("\n    dead_code,\n    reason = \"x\"\n")
+    );
+    for (first, second, problem) in [
+        (2, 0, None),
+        (
+            3,
+            0,
+            Some("a.rs: dead_code: 2 approved, 3 found, lines [1, 6, 11]"),
+        ),
+        (
+            1,
+            0,
+            Some("a.rs: dead_code: 2 approved, 1 found, lines [1]"),
+        ),
+        (
+            2,
+            1,
+            Some("b.rs: dead_code: 0 approved, 1 found, lines [1]"),
+        ),
+    ] {
+        let temp = TempDir::new()?;
+        write(temp.path(), "docs/exceptions.toml", &register)?;
+        write(temp.path(), "crates/one/src/a.rs", &one.repeat(first))?;
+        write(temp.path(), "crates/one/src/b.rs", &one.repeat(second))?;
+        let verdict = attributes::expects_are_approved(temp.path(), TODAY)?.to_string();
+        let name = format!("(f: expect gate ({} occurrences))", first + second);
+        assert_eq!(
+            verdict,
+            problem.map_or_else(
+                || format!("PASS {name}"),
+                |text| format!("FAIL {name}\n  crates/one/src/{text}")
+            ),
+            "{first} and {second}"
+        );
+    }
+    Ok(())
+}
+
+/// (f) A plain entry and a places entry that approve the same lint in one
+/// file: the attribute is counted once, against the places entry.
+#[test]
+fn a_plain_and_a_places_entry_count_one_attribute() -> Result<(), BoxError> {
+    let register = format!(
+        "{}\n[[entry]]\nid = \"OR-2\"\nlocation = \"crates/one/src/a.rs\"\nlint_or_item = \"dead_code\"\nowner_ruling_date = \"2026-12-30\"\n[entry.places]\n\"crates/one/src/a.rs\" = 1\n",
+        REGISTER.replace("clippy::panic", "dead_code")
+    );
+    let temp = TempDir::new()?;
+    write(temp.path(), "docs/exceptions.toml", &register)?;
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &format!(
+            "{}\nfn one() {{}}\n",
+            expecting("\n    dead_code,\n    reason = \"x\"\n")
+        ),
+    )?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "PASS (f: expect gate (1 occurrences))",
+        "one attribute, one places entry"
+    );
+    Ok(())
+}
+
+/// (f) A `[entry.places]` value that is not an integer is named, not read
+/// as 0.
+#[test]
+fn a_places_value_that_is_not_an_integer_is_named() -> Result<(), BoxError> {
+    let register = format!(
+        "{}\n[entry.places]\n\"crates/one/src/a.rs\" = \"2\"\n",
+        REGISTER.replace("clippy::panic", "dead_code")
+    );
+    let temp = TempDir::new()?;
+    write(temp.path(), "docs/exceptions.toml", &register)?;
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &format!(
+            "{}\nfn one() {{}}\n",
+            expecting("\n    dead_code,\n    reason = \"x\"\n")
+        ),
+    )?;
+    let verdict = attributes::expects_are_approved(temp.path(), TODAY)?.to_string();
+    assert!(
+        verdict.contains("OR-1: places of crates/one/src/a.rs is not an integer: \"2\""),
+        "{verdict}"
+    );
+    assert!(
+        verdict.contains("crates/one/src/a.rs: dead_code: 0 approved, 1 found, lines [1]"),
+        "{verdict}"
     );
     Ok(())
 }
@@ -481,34 +678,47 @@ fn entries_need_a_ruling() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// (f) A list that closes on its line is read, also when it holds no
-/// lint-shaped entry: it is not counted as going on in the next line.
+/// (f) A list without a lint is a problem; a call of a function with the
+/// same name is no attribute.
 #[test]
-fn closed_lists_are_read() -> Result<(), BoxError> {
+fn a_list_needs_a_lint() -> Result<(), BoxError> {
     let temp = TempDir::new()?;
-    let register = REGISTER.replace("clippy::panic", "");
-    write(temp.path(), "docs/exceptions.toml", &register)?;
-    write(
-        temp.path(),
-        "crates/one/src/a.rs",
-        &format!("{}\n", expecting("rustfmt::*, reason = \"x\"")),
-    )?;
     write(
         temp.path(),
         "crates/one/src/b.rs",
-        &format!("let x = f().{}(\"text\");\n", "expect"),
+        &format!("fn one() {{\n    f().{}(\"text\");\n}}\n", "expect"),
     )?;
     assert_eq!(
         attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
-        "PASS (f: expect gate (2 occurrences))",
-        "both lists close on their line, no note"
+        "PASS (f: expect gate (0 occurrences))",
+        "a call"
+    );
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &expecting("reason = \"x\""),
+    )?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "FAIL (f: expect gate (1 occurrences))\n  crates/one/src/a.rs:1: no lint is named",
+        "only a reason"
+    );
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &expecting("rustfmt::*, reason = \"x\""),
+    )?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "FAIL (f: expect gate (1 occurrences))\n  crates/one/src/a.rs: rustfmt::*: 0 approved, 1 found, lines [1]",
+        "a lint-shaped name is no filter"
     );
     Ok(())
 }
 
-/// (f) Without any attribute the check prints no note.
+/// (f) Without any attribute the check passes.
 #[test]
-fn a_clean_tree_prints_no_note() -> Result<(), BoxError> {
+fn a_clean_tree_passes() -> Result<(), BoxError> {
     let temp = TempDir::new()?;
     write(temp.path(), "crates/one/src/a.rs", "fn main() {}\n")?;
     assert_eq!(

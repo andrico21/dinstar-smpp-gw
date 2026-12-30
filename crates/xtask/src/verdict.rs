@@ -9,7 +9,7 @@ pub(crate) struct Verdict {
     word: &'static str,
     /// The letter of the check and what it checks.
     name: String,
-    /// The reasons or notes, one line each.
+    /// The reasons, one line each.
     details: Vec<String>,
 }
 
@@ -30,12 +30,6 @@ impl Verdict {
             name: name.into(),
             details: Vec::new(),
         }
-    }
-
-    /// Adds a line that does not change the result.
-    pub(crate) fn with_note(mut self, note: String) -> Self {
-        self.details.push(note);
-        self
     }
 
     /// Whether the check failed.
