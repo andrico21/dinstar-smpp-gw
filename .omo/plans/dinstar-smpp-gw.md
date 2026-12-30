@@ -2122,7 +2122,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | deploy(quadlet): rootless hardened Podman units
   Recommended task executor category: quick.
 
-- [ ] 40. GitHub Actions workflows (SHA-pinned), Dependabot with cooldown, workflow linting
+- [x] 40. GitHub Actions workflows (SHA-pinned), Dependabot with cooldown, workflow linting
   What to do / Must NOT do:
   - Write `.github/workflows/ci.yml`, `scheduled.yml`, `release.yml` and `.github/dependabot.yml` per §R17.2 and §R16.4.
     - Re-verify every action SHA with `gh api repos/<o>/<r>/releases/latest` + the tag ref (dereference annotated tags) before writing; update any newer one and record it in the evidence.

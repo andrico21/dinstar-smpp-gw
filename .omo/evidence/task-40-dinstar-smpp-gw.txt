@@ -1,0 +1,54 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo40.md: DONE
+
+model: omp default
+steps: 3 done of 3, attempts: 6, minutes: 22, sessions cut by loop-breaker: 0
+requirement still open after the last audit: Repository settings documented in docs/operations.md (secret scanning, push protection, branch protection requiring gate): docs/operations.md does not exist yet; per the plan it is created by a later todo (line 2151) and the settings are an owner action. The todo's own 'what to do' list and acceptance criteria do not name it, so this is out of scope here, but it is the one §R17.2 bullet with no artifact in this change.
+
+1. [done] CI: the workflows for the gate and the lint policy, and Dependabot 75cb861 (2 attempts)
+   - reviewer said: .github/workflows/ci.yml:41 (path: target/rust-guidelines) together with :54 (Swatinem/rust-cache): The private guidelines repo is checked out into target/, which is exactly the directory rust-cache saves and restores, and the cache step runs AFTER the guidelines checkout. actions/cache restore extracts its archive over the destination instead of cleaning it, so on a cache hit the previously cached target/rust-guidelines is laid over the fresh checkout: files present in both commits get the OLD content, files the new commit deleted stay on disk. The gate then reads a mixture of two guideline commits through RUST_GUIDELINES_DIR.
+   - reviewer said: .github/workflows/ci.yml:35 and .github/workflows/lint-policy.yml:36 (sha="$(grep -oE '[0-9a-f]{40}' RUST_GUIDELINES.md | head -n 1)"): The step runs under the default bash -e without pipefail, so the pipeline status is head's, which is always 0. A RUST_GUIDELINES.md containing no 40-hex string therefore sets sha= and the step still succeeds; ref: is then empty and actions/checkout silently falls back to the default branch of andrico21/rust-guidelines. The same grep takes the first 40-hex run in the file even when an earlier 40-hex token is not the pin. Either way the error is swallowed and the job goes green against the wrong guidelines.
+   - reviewer said: .github/dependabot.yml:21, .github/workflows/ci.yml:86, .github/workflows/lint-policy.yml:53: All three new files end without a trailing newline (the DIFF carries \ No newline at end of file for each), while the lead's diff has a final newline on every one. The step's done-when says the diff equals the one above; git diff of the commit does not equal it for these three files.
+2. [done] CI: the weekly workflow and the signed release da1270f (2 attempts)
+   - reviewer said: .github/workflows/release.yml:120: Both new files end without a trailing newline, but the lead's diff ends with one: the actual git diff prints '\ No newline at end of file' after the last line of each file, so the committed diff does not equal the lead's diff (a 'Done when' condition). .github/workflows/scheduled.yml:146 has the same missing newline.
+   - reviewer said: .github/workflows/scheduled.yml:123: cargo update --dry-run 2>&1 | tee deps.txt: the run shell is bash -e without pipefail, so the step's exit status is tee's (0) and a failing cargo update is swallowed; the deps job goes green and the weekly 'List the possible updates' reports nothing.
+3. [done] CI: the version of the release and the place of the guidelines fcff2b1 (2 attempts)
+   - reviewer said: .github/workflows/release.yml:43: The new sed drops the section restriction the removed one had (`/^\[workspace\.package\]/,/^\[/`): it now prints EVERY line of `crates/dinstar-smpp-gw/Cargo.toml` that starts with `version = "`, not only the `[package]` one, so `version` can hold more than one line and the tag comparison silently compares against all of them.
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.12s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.20s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.67s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.11s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 523 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.52s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
