@@ -29,8 +29,8 @@ mod tests {
         ChannelSignals, RunDeps, RunError, Secrets, Signal, Signals, run_daemon,
     };
     use dsgw_core::{
-        ChatMode, Config, GuardError, InterfaceVersion, LineId, RetentionConfig, SyslogTransport,
-        TgUserId, ValidConfig, validate,
+        ChatMode, Config, GuardError, InboundLineResolution, InterfaceVersion, LineId,
+        RetentionConfig, SyslogTransport, TgUserId, ValidConfig, validate,
     };
     use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, build_logging, init_logging};
     use dsgw_smpp_codec::{
@@ -145,6 +145,10 @@ mod tests {
         valid.gateway.host = "127.0.0.1".to_owned();
         valid.gateway.port = 1;
         valid.gateway.tls = None;
+        let line = valid.lines.first_mut().ok_or("the fixture has no line")?;
+        line.routing_prefix = String::new().parse()?;
+        // The fake gateway names a phone number, not a port, and takes any number.
+        valid.gateway.inbound_line_resolution = InboundLineResolution::OnlyLine;
         Ok(valid)
     }
 

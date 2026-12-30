@@ -3144,7 +3144,7 @@ fn example_config_has_the_values_of_decision_0001() {
     assert_eq!(config.gateway.bind, BindMode::Transceiver, "bind");
     assert_eq!(
         config.gateway.inbound_line_resolution,
-        InboundLineResolution::OnlyLine,
+        InboundLineResolution::Port,
         "inbound_line_resolution"
     );
     assert_eq!(config.gateway.inbound_line_tlv, None, "inbound_line_tlv");
@@ -3166,7 +3166,11 @@ fn example_config_has_the_values_of_decision_0001() {
         .lines
         .first()
         .unwrap_or_else(|| unreachable!("the first line"));
-    assert_eq!(first_line.routing_prefix.as_str(), "", "routing_prefix");
+    assert_eq!(
+        first_line.routing_prefix.as_str(),
+        "00000",
+        "routing_prefix"
+    );
 }
 
 // ---------------------------------------------------------------------------

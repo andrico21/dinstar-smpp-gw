@@ -28,7 +28,7 @@ mod tests {
         ANNA, BORIS, CLARA, FORUM, IN_LONG, IN_ONE, IN_TWO, LINE_A, LINE_B, OUT_CROSS, OUT_LONG,
         OUT_ONE, OUT_TWO, OWNER, SECOND, STORAGE_KEYS, STRANGER, World, add_work_line,
         callback_update, check_log, command_update, find, logs, logs_text, long_part,
-        member_update, receipt_text, reply_update, request_chat_id, topic_update,
+        member_update, receipt_text, reply_update, request_chat_id, topic_update, two_ports,
     };
 
     /// Pins that an inbound Unicode SMS reaches the owner once.
@@ -693,6 +693,51 @@ mod tests {
                 !text.contains(CLARA),
                 "the refused destination leaked into the forum: {text}"
             );
+        }
+        daemon.stop().await?;
+        world.audit(true)?;
+        Ok(())
+    }
+
+    /// Pins two SIMs of one gateway the way the real one is set up: an SMS
+    /// names the port of its SIM, an answer carries the prefix of the same
+    /// SIM, and an SMS that names no known port reaches nobody.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_ports_are_kept_apart_both_ways() -> Result<(), Box<dyn Error>> {
+        let world = World::new(two_ports).await?;
+        let daemon = world.start().await?;
+        world.sms(CLARA, "", OUT_CROSS)?;
+        world.sms(CLARA, "2", OUT_CROSS)?;
+        world.sms(ANNA, "0", IN_ONE)?;
+        let _inbound = world.wait_text(OWNER, IN_ONE).await?;
+        world.sms(BORIS, "1", IN_TWO)?;
+        let work = world.wait_text(FORUM, IN_TWO).await?;
+        let thread = work
+            .body
+            .get("message_thread_id")
+            .and_then(Value::as_i64)
+            .ok_or("the forum delivery carries no message_thread_id")?;
+        world
+            .api()
+            .push_sticky_update(topic_update(840, SECOND, thread, thread, OUT_TWO));
+        let _first = world.wait_submits(1).await;
+        world.api().push_sticky_update(command_update(
+            841,
+            OWNER,
+            &format!("/sms {ANNA} {OUT_ONE}"),
+        ));
+        assert_eq!(
+            world.wait_submits(2).await,
+            vec![
+                ("0000179997654321".to_owned(), OUT_TWO.to_owned()),
+                ("0000079991234512".to_owned(), OUT_ONE.to_owned()),
+            ],
+            "each answer leaves from the SIM of its line"
+        );
+        for chat in [OWNER, FORUM] {
+            for text in world.sent_texts(chat) {
+                assert!(!text.contains(OUT_CROSS), "an unknown port reached {chat}");
+            }
         }
         daemon.stop().await?;
         world.audit(true)?;

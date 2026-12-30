@@ -99,7 +99,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `outbound_gsm7` | true/false | `false` | no | `true` sends short alphabets as GSM 7-bit; otherwise everything is UCS-2 |
 | `long_message` | `udh8`, `udh16`, `sar`, `payload` | `"udh8"` | no | how a long SMS is split. `sar` and `payload` need a gateway that allows TLVs; ours did not |
 | `registered_delivery` | true/false | `true` | no | asks for receipts |
-| `inbound_line_resolution` | `only-line`, `destination-addr`, `tlv` | `"only-line"` | no | `only-line` needs exactly one line; `destination-addr` needs `msisdn` on every line; `tlv` needs `inbound_line_tlv` |
+| `inbound_line_resolution` | `port`, `only-line`, `destination-addr`, `tlv` | `"port"` | no | how an SMS finds its line. `port`: the gateway names the port of the SIM, see [G3](device-runbook.md#g3---one-rule-per-sim); an unknown port goes to quarantine. `only-line` needs exactly one line **and** one SIM in the gateway; `destination-addr` needs `msisdn` on every line; `tlv` needs `inbound_line_tlv` |
 | `inbound_line_tlv` | number | `5121` | no | optional; the tag that carries the line |
 
 ## `[gateway.tls]`
@@ -116,7 +116,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `port` | number | `0` | no | 0 to 31; unique |
 | `label` | text | `"Personal SIM"` | no | not empty; shown in Telegram |
 | `msisdn` | phone number | `"+79990000001"` | no | optional; `+` and digits; unique |
-| `routing_prefix` | digits | `""` | no | 0 to 8 digits; no prefix may be the start of another one |
+| `routing_prefix` | digits | `"00000"` | no | 0 to 8 digits; no prefix may be the start of another one; chooses the SIM together with a rule on the gateway, see [G3](device-runbook.md#g3---one-rule-per-sim); not with `dest_plus` |
 | `owner` | Telegram user id | `111111111` | no | a configured user who lists this line |
 | `send_enabled` | true/false | `true` | no |  |
 | `daily_send_cap` | number | `200` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |

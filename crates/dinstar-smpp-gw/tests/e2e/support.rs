@@ -906,8 +906,32 @@ fn base_config(dir: &TempDir) -> Result<ValidConfig, Box<dyn Error>> {
     valid.gateway.tls = None;
     let line = valid.lines.first_mut().ok_or("the fixture has no line")?;
     line.msisdn = Some(LINE_A.to_owned());
+    line.routing_prefix = String::new().parse()?;
+    // The fake gateway names a phone number, not a port, and takes any number.
+    valid.gateway.inbound_line_resolution = InboundLineResolution::OnlyLine;
     valid.display_time_zone = "UTC".to_owned();
     Ok(valid)
+}
+
+/// Two SIMs as decision 0001 sets them up: the port names the line of an
+/// inbound SMS, the routing prefix chooses the SIM of an outbound one.
+///
+/// # Errors
+/// When the example config has no line, user or destination to copy.
+pub(crate) fn two_ports(config: &mut ValidConfig) -> Result<(), Box<dyn Error>> {
+    add_work_line(config)?;
+    config.gateway.inbound_line_resolution = InboundLineResolution::Port;
+    for line in &mut config.lines {
+        line.msisdn = None;
+        // "000" and the port in two digits, the rule of
+        // docs/device-runbook.md G3: without the padding a port of 10
+        // would spell "000010", whose start "00001" is the prefix of
+        // port 1, and validate() would refuse the config. The raw
+        // `get()` is used because `PortIndex`'s `Display` ignores the
+        // `{:02}` width.
+        line.routing_prefix = format!("000{:02}", line.port.get()).parse()?;
+    }
+    Ok(())
 }
 
 /// Adds line B ("work", port 1, owner SECOND, forum FORUM) to a config.
@@ -935,4 +959,44 @@ pub(crate) fn add_work_line(config: &mut ValidConfig) -> Result<(), Box<dyn Erro
     destination.mode = ChatMode::Forum;
     config.destinations.push(destination);
     Ok(())
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::missing_errors_doc,
+    clippy::missing_panics_doc,
+    reason = "test code is not rendered API documentation"
+)]
+#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+mod tests {
+    use core::error::Error;
+
+    use tempfile::TempDir;
+
+    use super::{base_config, two_ports};
+
+    /// Pins that `two_ports` spells the routing prefix of every port as
+    /// the documented rule: `000` and the port in two digits.
+    ///
+    /// The old spelling `format!("0000{}", port)` agrees only for ports
+    /// 0 to 9; for port 10 it yields "000010", whose start "00001" is
+    /// the prefix of port 1, so the prefixes become ambiguous and
+    /// `validate` refuses the config.
+    #[test]
+    fn two_ports_spells_the_documented_rule_for_every_port() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let mut config = base_config(&dir)?;
+        for port in 0_u32..=31 {
+            let line = config.lines.first_mut().ok_or("the fixture has no line")?;
+            line.port = port.to_string().parse()?;
+            two_ports(&mut config)?;
+            let built = config.lines.first().ok_or("the fixture has no line")?;
+            assert_eq!(
+                built.routing_prefix.as_str(),
+                format!("000{port:02}"),
+                "the prefix of port {port}"
+            );
+        }
+        Ok(())
+    }
 }
