@@ -19,6 +19,7 @@ use std::{
 
 use dsgw_observe::MaskedNumber;
 use dsgw_tls::{ClientAuth, PqMode, Roots, Tls12, TlsPolicy};
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
 use crate::model::{ChatMode, Destination, Line, TelegramUser};
@@ -360,6 +361,72 @@ impl Serialize for DurationStr {
 }
 
 impl<'de> Deserialize<'de> for DurationStr {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse::<Self>().map_err(DeError::custom)
+    }
+}
+
+/// The time zone in which the daily caps start again
+/// (`limits.daily_cap_time_zone`, §R12), an IANA name. The names and rules
+/// are part of the program: the container image has no time zone files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CapTimeZone(TimeZone);
+
+impl CapTimeZone {
+    /// The time zone.
+    #[must_use]
+    #[inline]
+    pub const fn zone(&self) -> &TimeZone {
+        &self.0
+    }
+}
+
+impl Default for CapTimeZone {
+    #[inline]
+    fn default() -> Self {
+        Self(TimeZone::UTC)
+    }
+}
+
+impl fmt::Display for CapTimeZone {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.iana_name().unwrap_or("UTC"))
+    }
+}
+
+impl FromStr for CapTimeZone {
+    type Err = ConfigViolation;
+
+    #[inline]
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        TimeZone::get(input)
+            .ok()
+            .filter(|zone| !zone.is_unknown())
+            .map(Self)
+            .ok_or_else(|| ConfigViolation::BadCapTimeZone {
+                value: input.to_owned(),
+            })
+    }
+}
+
+impl Serialize for CapTimeZone {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapTimeZone {
     #[inline]
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -885,6 +952,9 @@ pub struct LimitsConfig {
     pub reassembly_timeout: DurationStr,
     /// The dedup TTL.
     pub dedup_ttl: DurationStr,
+    /// The time zone in which the daily caps start again.
+    #[serde(default)]
+    pub daily_cap_time_zone: CapTimeZone,
 }
 
 /// The full configuration (§R12).
@@ -949,6 +1019,12 @@ pub enum ConfigViolation {
     /// A duration string is malformed.
     #[error("invalid duration {value:?}")]
     BadDuration {
+        /// The offending value.
+        value: String,
+    },
+    /// The `daily_cap_time_zone` is no IANA name.
+    #[error("limits daily_cap_time_zone {value:?} is not a known time zone")]
+    BadCapTimeZone {
         /// The offending value.
         value: String,
     },

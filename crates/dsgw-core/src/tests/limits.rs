@@ -2,11 +2,11 @@
 //! line in a chat.
 
 use super::{
-    Base, LINE_ID, OWNER, base_valid, base_violations, line_id, owner_id, secret_file, sms_context,
-    violations,
+    Base, LINE_ID, OWNER, base_valid, base_violations, line_id, owner_id, parse_config,
+    secret_file, sms_context, violations,
 };
 use crate::{
-    config::{ConfigViolation, DurationStr, LineId, RetentionHistoryConfig, validate},
+    config::{CapTimeZone, ConfigViolation, DurationStr, LineId, RetentionHistoryConfig, validate},
     resolve::{Denial, resolve_target},
 };
 
@@ -162,4 +162,47 @@ fn a_number_of_seven_digits_is_accepted() {
         }),
         "six digits"
     );
+}
+
+/// The time zone of the daily caps is an IANA name in any case; every other
+/// name is an error that shows it.
+#[test]
+fn the_cap_time_zone_is_an_iana_name() {
+    for (name, shown) in [
+        ("Europe/Moscow", "Europe/Moscow"),
+        ("europe/moscow", "Europe/Moscow"),
+        ("UTC", "UTC"),
+    ] {
+        let zone = name.parse::<CapTimeZone>().map(|zone| zone.to_string());
+        assert_eq!(zone, Ok(shown.to_owned()), "{name}");
+    }
+    for name in [
+        "",
+        "Moscow",
+        "Europe/Moskau",
+        "+03:00",
+        "MSK-3",
+        "Etc/Unknown",
+    ] {
+        assert_eq!(
+            name.parse::<CapTimeZone>(),
+            Err(ConfigViolation::BadCapTimeZone {
+                value: name.to_owned()
+            }),
+            "{name}"
+        );
+    }
+}
+
+/// Without the setting the caps start again at midnight UTC.
+#[test]
+fn the_cap_time_zone_is_utc_by_default() {
+    let base = Base::new();
+    let without = base
+        .document
+        .replace("dedup_ttl = \"10m\"\n", "dedup_ttl = \"10m\"");
+    assert_ne!(without, base.document, "the [limits] key is present");
+    let config = parse_config(&without);
+    assert_eq!(config.limits.daily_cap_time_zone, CapTimeZone::default());
+    assert_eq!(config.limits.daily_cap_time_zone.to_string(), "UTC");
 }
