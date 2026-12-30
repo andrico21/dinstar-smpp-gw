@@ -15,6 +15,7 @@ version = "0.1.0"
 workspace = true
 
 [dependencies]
+jiff = { workspace = true }
 toml = { version = "1.2.3", features = ["parse", "serde", "std"] }
 
 [dev-dependencies]

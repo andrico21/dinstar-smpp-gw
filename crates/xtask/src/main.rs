@@ -7,7 +7,10 @@
 //!   guidelines, read from `$RUST_GUIDELINES_DIR/RUST_GUIDELINES.md`, or from
 //!   `$HOME/rust-guidelines/RUST_GUIDELINES.md` when the variable is unset;
 //! - (b) every member manifest inherits them;
-//! - (c) the lint tables of `fuzz/Cargo.toml` equal the root ones.
+//! - (c) the lint tables of `fuzz/Cargo.toml` equal the root ones;
+//! - (d) there is no `allow` attribute in `crates/` and `fuzz/`;
+//! - (f) every `expect` attribute has a sanctioned form or an approved entry
+//!   in `docs/exceptions.toml`.
 //!
 //! This crate is a tool for developers and CI. It is not part of the daemon.
 
@@ -21,8 +24,11 @@ use std::{
     process::ExitCode,
 };
 
+use jiff::{Timestamp, tz::TimeZone};
+
 use crate::verdict::Verdict;
 
+mod attributes;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -63,10 +69,13 @@ fn lint_policy(root: &Path) -> Result<Vec<Verdict>, BoxError> {
         format!("{err}; set RUST_GUIDELINES_DIR to a checkout of the commit in RUST_GUIDELINES.md")
     })?;
     let manifest = read(&root.join("Cargo.toml"))?;
+    let today = TimeZone::UTC.to_datetime(Timestamp::now()).date();
     Ok(vec![
         tables::root_equals_profile(&manifest, &guidelines)?,
         tables::members_inherit(root, &manifest)?,
         tables::fuzz_equals_root(root, &manifest)?,
+        attributes::no_allow(root)?,
+        attributes::expects_are_approved(root, today)?,
     ])
 }
 

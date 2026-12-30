@@ -8,9 +8,13 @@
 
 use std::{ffi::OsString, fs, path::Path};
 
+use jiff::civil::{Date, date};
 use tempfile::TempDir;
 
-use crate::{BoxError, guidelines_dir, read, tables, verdict::Verdict};
+use crate::{BoxError, attributes, guidelines_dir, read, tables, verdict::Verdict};
+
+/// The day on which the checks run.
+const TODAY: Date = date(2026, 12, 30);
 
 /// Four small lint tables.
 const PROFILE: &str = "\
@@ -41,6 +45,15 @@ panic = \"deny\"
 default = \"deny\"
 ";
 
+/// A register with one approved entry for `clippy::panic` in `crates/one`.
+const REGISTER: &str = "\
+[[entry]]
+id = \"OR-1\"
+location = \"crates/one/**\"
+lint_or_item = \"clippy::panic\"
+owner_ruling_date = \"2026-12-30\"
+";
+
 /// Writes `text` into `path` below `root`.
 ///
 /// # Errors
@@ -53,12 +66,18 @@ fn write(root: &Path, path: &str, text: &str) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// An attribute with `list` in its parentheses. Built here, so that the real
+/// check does not find it in this file.
+fn expecting(list: &str) -> String {
+    format!("#[{}({list})]", "expect")
+}
+
 /// Pins the printed form of the three results.
 #[test]
 fn verdicts_are_printed() {
-    let passed = Verdict::of("a: x", Vec::new());
-    assert_eq!(passed.to_string(), "PASS (a: x)", "no problem");
-    assert!(!passed.failed(), "it passed");
+    let passed = Verdict::of("a: x", Vec::new()).with_note("note".to_owned());
+    assert_eq!(passed.to_string(), "PASS (a: x)\n  note", "a note");
+    assert!(!passed.failed(), "a note is no problem");
     let failed = Verdict::of("b: y", vec!["one".to_owned(), "two".to_owned()]);
     assert_eq!(failed.to_string(), "FAIL (b: y)\n  one\n  two", "problems");
     assert!(failed.failed(), "a problem fails the check");
@@ -218,6 +237,166 @@ fn fuzz_tables_equal_the_root() -> Result<(), BoxError> {
         tables::fuzz_equals_root(temp.path(), PROFILE)?.to_string(),
         "FAIL (c: fuzz tables == root tables)\n  [workspace.lints.clippy] differs",
         "a changed level"
+    );
+    Ok(())
+}
+
+/// (d) Both forms of the attribute are found in both directories.
+#[test]
+fn allow_attributes_are_found() -> Result<(), BoxError> {
+    for (path, mark) in [
+        ("crates/one/src/lib.rs", "#"),
+        ("crates/one/tests/deep/two.rs", "#!"),
+        ("fuzz/fuzz_targets/one.rs", "#"),
+    ] {
+        let temp = TempDir::new()?;
+        write(temp.path(), "crates/one/src/main.rs", "fn main() {}\n")?;
+        write(
+            temp.path(),
+            "fuzz/target/out.rs",
+            &format!("#[{}(unused)]\n", "allow"),
+        )?;
+        assert!(
+            !attributes::no_allow(temp.path())?.failed(),
+            "a clean tree passes, build output does not count"
+        );
+        let attribute = format!("{mark}[{}(unused)]", "allow");
+        write(temp.path(), path, &format!("//! Text.\n  {attribute}\n"))?;
+        assert_eq!(
+            attributes::no_allow(temp.path())?.to_string(),
+            format!("FAIL (d: no allow attributes in crates/ fuzz/)\n  {path}:2: {attribute}"),
+            "the file {path}"
+        );
+    }
+    Ok(())
+}
+
+/// (f) What a source line needs to pass.
+#[test]
+fn unapproved_expects_are_found() -> Result<(), BoxError> {
+    let sanctioned = "clippy::panic_in_result_fn, reason = \"a test fails by panicking\"";
+    for (path, list, passes) in [
+        ("crates/one/src/a.rs", sanctioned, true),
+        ("fuzz/a.rs", sanctioned, true),
+        (
+            "crates/one/src/a.rs",
+            "clippy::panic_in_result_fn, reason = \"x\"",
+            false,
+        ),
+        (
+            "crates/one/src/a.rs",
+            "clippy::missing_panics_doc, clippy::missing_errors_doc, reason = \"test code is not rendered API documentation\"",
+            true,
+        ),
+        (
+            "crates/one/src/a.rs",
+            "clippy::panic, reason = \"any (text)\"",
+            true,
+        ),
+        (
+            "crates/one2/src/a.rs",
+            "clippy::panic, reason = \"x\"",
+            false,
+        ),
+        (
+            "crates/one/src/a.rs",
+            "clippy::unwrap_used, reason = \"x\"",
+            false,
+        ),
+        (
+            "crates/one/src/a.rs",
+            "clippy::panic, dead_code, reason = \"x\"",
+            false,
+        ),
+    ] {
+        let temp = TempDir::new()?;
+        write(temp.path(), "docs/exceptions.toml", REGISTER)?;
+        write(temp.path(), path, &format!("{}\n", expecting(list)))?;
+        let verdict = attributes::expects_are_approved(temp.path(), TODAY)?;
+        assert_eq!(!verdict.failed(), passes, "{path}: {list}: {verdict}");
+        assert!(
+            verdict.to_string().contains("(1 occurrences)"),
+            "one attribute: {verdict}"
+        );
+    }
+    Ok(())
+}
+
+/// (f) A list that goes on in the next line is counted, and it needs the
+/// entry with the empty item.
+#[test]
+fn unread_expects_are_counted() -> Result<(), BoxError> {
+    let temp = TempDir::new()?;
+    let text = expecting("\n    dead_code,\n    reason = \"x\"\n");
+    write(temp.path(), "crates/one/src/a.rs", &text)?;
+    assert!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.failed(),
+        "nothing covers it"
+    );
+    let register = REGISTER.replace("clippy::panic", "");
+    write(temp.path(), "docs/exceptions.toml", &register)?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "PASS (f: expect gate (1 occurrences))\n  1 of them go on in the next line and are not read",
+        "covered and counted"
+    );
+    Ok(())
+}
+
+/// (f) An entry without a past day fails the check, also when unused.
+#[test]
+fn entries_need_a_ruling() -> Result<(), BoxError> {
+    for (day, passes) in [
+        ("2026-12-30", true),
+        ("2026-12-31", false),
+        ("PENDING", false),
+        ("", false),
+        ("20261216", false),
+        ("2026-02-30", false),
+    ] {
+        let temp = TempDir::new()?;
+        let register = REGISTER.replace("2026-12-30", day);
+        write(temp.path(), "docs/exceptions.toml", &register)?;
+        let verdict = attributes::expects_are_approved(temp.path(), TODAY)?;
+        assert_eq!(!verdict.failed(), passes, "the day {day:?}: {verdict}");
+    }
+    Ok(())
+}
+
+/// (f) A list that closes on its line is read, also when it holds no
+/// lint-shaped entry: it is not counted as going on in the next line.
+#[test]
+fn closed_lists_are_read() -> Result<(), BoxError> {
+    let temp = TempDir::new()?;
+    let register = REGISTER.replace("clippy::panic", "");
+    write(temp.path(), "docs/exceptions.toml", &register)?;
+    write(
+        temp.path(),
+        "crates/one/src/a.rs",
+        &format!("{}\n", expecting("rustfmt::*, reason = \"x\"")),
+    )?;
+    write(
+        temp.path(),
+        "crates/one/src/b.rs",
+        &format!("let x = f().{}(\"text\");\n", "expect"),
+    )?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "PASS (f: expect gate (2 occurrences))",
+        "both lists close on their line, no note"
+    );
+    Ok(())
+}
+
+/// (f) Without any attribute the check prints no note.
+#[test]
+fn a_clean_tree_prints_no_note() -> Result<(), BoxError> {
+    let temp = TempDir::new()?;
+    write(temp.path(), "crates/one/src/a.rs", "fn main() {}\n")?;
+    assert_eq!(
+        attributes::expects_are_approved(temp.path(), TODAY)?.to_string(),
+        "PASS (f: expect gate (0 occurrences))",
+        "nothing to say"
     );
     Ok(())
 }
