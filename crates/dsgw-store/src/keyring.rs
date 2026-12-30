@@ -115,31 +115,30 @@ impl KeyRing {
         let mut keys = BTreeMap::new();
         let mut active_kid: Option<u8> = None;
         for (line_no, line) in text.lines().enumerate() {
+            let number = line_no.saturating_add(1);
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let (kid_raw, key_raw) = trimmed.split_once(' ').ok_or_else(|| {
-                StoreError::keys_file(format!("line {}: expected \"<kid> <base64>\"", line_no + 1))
+                StoreError::keys_file(format!("line {number}: expected \"<kid> <base64>\""))
             })?;
-            let kid: u8 = kid_raw.parse().map_err(|err| {
-                StoreError::keys_file(format!("line {}: bad kid: {err}", line_no + 1))
-            })?;
+            let kid: u8 = kid_raw
+                .parse()
+                .map_err(|err| StoreError::keys_file(format!("line {number}: bad kid: {err}")))?;
             if kid == 0_u8 {
                 return Err(StoreError::keys_file(format!(
-                    "line {}: kid {kid} outside 1..=255",
-                    line_no + 1
+                    "line {number}: kid {kid} outside 1..=255"
                 )));
             }
             let decoded = base64::engine::general_purpose::STANDARD
                 .decode(key_raw.trim())
                 .map_err(|err| {
-                    StoreError::keys_file(format!("line {}: bad base64: {err}", line_no + 1))
+                    StoreError::keys_file(format!("line {number}: bad base64: {err}"))
                 })?;
             if decoded.len() != 32_usize {
                 return Err(StoreError::keys_file(format!(
-                    "line {}: key is {} bytes, expected 32",
-                    line_no + 1,
+                    "line {number}: key is {} bytes, expected 32",
                     decoded.len()
                 )));
             }
@@ -148,8 +147,7 @@ impl KeyRing {
             let derived = DerivedKey::derive(kid, &fixed)?;
             if keys.insert(kid, derived).is_some() {
                 return Err(StoreError::keys_file(format!(
-                    "line {}: duplicate kid {kid}",
-                    line_no + 1
+                    "line {number}: duplicate kid {kid}"
                 )));
             }
             if active_kid.is_none() {
@@ -164,7 +162,7 @@ impl KeyRing {
 
     /// The active (write) kid.
     #[must_use]
-    pub fn active_kid(&self) -> u8 {
+    pub const fn active_kid(&self) -> u8 {
         self.active_kid
     }
 
@@ -200,7 +198,9 @@ impl KeyRing {
         Update::update(&mut mac, bytes);
         let output = mac.finalize();
         let mut out = [0_u8; BLIND_LEN];
-        out.copy_from_slice(&output.as_bytes()[..BLIND_LEN]);
+        for (target, source) in out.iter_mut().zip(output.as_bytes()) {
+            *target = *source;
+        }
         out
     }
 
@@ -216,7 +216,7 @@ impl KeyRing {
     pub fn log_hash(&self, digits: &str) -> String {
         let digest = self.blind(DOMAIN_LOG, digits.as_bytes());
         let mut out = String::with_capacity(8_usize);
-        for byte in &digest[..4_usize] {
+        for byte in digest.iter().take(4_usize) {
             out.push(char::from_digit(u32::from(byte >> 4_u32), 16_u32).unwrap_or('0'));
             out.push(char::from_digit(u32::from(byte & 0x0F_u8), 16_u32).unwrap_or('0'));
         }
@@ -242,7 +242,14 @@ impl Drop for KeyRing {
 /// Builds the AAD of one row (§R8.5): `DOMAIN ++ 0x00 ++ table ++ 0x00 ++ key`.
 #[must_use]
 pub(crate) fn aad(table: &str, key: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(DOMAIN.len() + 1 + table.len() + 1 + key.len());
+    let mut out = Vec::with_capacity(
+        DOMAIN
+            .len()
+            .saturating_add(1)
+            .saturating_add(table.len())
+            .saturating_add(1)
+            .saturating_add(key.len()),
+    );
     out.extend_from_slice(DOMAIN);
     out.push(0_u8);
     out.extend_from_slice(table.as_bytes());

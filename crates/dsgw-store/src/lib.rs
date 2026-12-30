@@ -37,20 +37,12 @@
     reason = "persisted enums are closed sets: a new variant changes the postcard layout"
 )]
 #![expect(
-    clippy::arithmetic_side_effects,
-    reason = "length arithmetic on bounded inputs; saturating forms used where it matters"
-)]
-#![expect(
     clippy::shadow_reuse,
     reason = "re-reads of a table row reuse the previous binding name"
 )]
 #![expect(
     clippy::shadow_unrelated,
     reason = "per-table locals reuse short names inside one transaction"
-)]
-#![expect(
-    clippy::missing_const_for_fn,
-    reason = "const promotion is not required for the public surface"
 )]
 #![expect(
     clippy::map_unwrap_or,
@@ -91,10 +83,6 @@
 #![expect(
     clippy::map_err_ignore,
     reason = "the lock error is replaced by the into_inner recovery"
-)]
-#![expect(
-    clippy::indexing_slicing,
-    reason = "fixed-layout slicing with checked bounds"
 )]
 
 extern crate alloc;

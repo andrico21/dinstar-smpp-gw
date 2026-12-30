@@ -51,7 +51,12 @@ impl Envelope {
                 },
             )
             .map_err(|err| StoreError::envelope(format!("seal: {err}")))?;
-        let mut bytes = Vec::with_capacity(1 + 1 + NONCE_LEN + ciphertext.len());
+        let mut bytes = Vec::with_capacity(
+            1_usize
+                .saturating_add(1)
+                .saturating_add(NONCE_LEN)
+                .saturating_add(ciphertext.len()),
+        );
         bytes.push(ENVELOPE_VERSION);
         bytes.push(kid);
         bytes.extend_from_slice(&nonce);
@@ -61,7 +66,7 @@ impl Envelope {
 
     /// The kid recorded in the envelope header.
     #[must_use]
-    pub fn kid(&self) -> u8 {
+    pub const fn kid(&self) -> u8 {
         self.kid
     }
 

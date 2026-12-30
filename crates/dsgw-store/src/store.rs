@@ -876,7 +876,7 @@ impl Store {
 
     /// The keys.
     #[must_use]
-    pub fn keyring(&self) -> &Arc<KeyRing> {
+    pub const fn keyring(&self) -> &Arc<KeyRing> {
         &self.keyring
     }
 
