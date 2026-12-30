@@ -2165,7 +2165,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Conditional - active only per owner-approved decision 0001
 
-- [ ] 42. (CONDITIONAL: decision 0001 = Legacy) Legacy TCP API capture probe, owner gate G1', and codec crate `dsgw-dinstar-legacy`
+- [x] 42. (CONDITIONAL: decision 0001 = Legacy) Legacy TCP API capture probe, owner gate G1', and codec crate `dsgw-dinstar-legacy` (skipped per decision 0001)
   What to do / Must NOT do:
   - If decision 0001 is not Legacy: mark this todo `[x]` with the note "skipped per decision 0001" and do nothing else.
   - Otherwise:
@@ -2182,7 +2182,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(legacy): Dinstar legacy TCP API codec from captured frames
   Recommended task executor category: deep-low.
 
-- [ ] 43. (CONDITIONAL: decision 0001 = Legacy) Legacy transport implementing `DeviceTransport`
+- [x] 43. (CONDITIONAL: decision 0001 = Legacy) Legacy transport implementing `DeviceTransport` (skipped per decision 0001)
   What to do / Must NOT do:
   - If not Legacy: mark `[x]` with "skipped per decision 0001".
   - Otherwise, TDD `dsgw-core/src/transport_legacy.rs`:
@@ -2200,7 +2200,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | feat(core): legacy Dinstar transport selected by device probe
   Recommended task executor category: unspecified-high.
 
-- [ ] 44. (CONDITIONAL: decision 0001 says TRX rejected) Transmitter + receiver session pair
+- [x] 44. (CONDITIONAL: decision 0001 says TRX rejected) Transmitter + receiver session pair (skipped per decision 0001)
   What to do / Must NOT do:
   - If TRX was accepted: mark `[x]` with "skipped per decision 0001".
   - Otherwise: `dsgw-smpp/src/pair.rs` runs two sessions (TX for submits, RX for delivers) behind the same `SessionHandle` API. The state is bound only when both are bound; losing either -> in-flight submits Ambiguous. Config `bind = "transmitter+receiver"` becomes valid.
