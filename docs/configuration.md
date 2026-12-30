@@ -1,0 +1,189 @@
+# Configuration
+
+The program reads one TOML file, by default `/etc/dinstar-smpp-gw/config.toml`. Start from `deploy/config.example.toml` and check your version:
+
+```sh
+dinstar-smpp-gw check-config --config config.toml
+```
+
+Exit code 0 means valid, 2 invalid, 3 a problem with a secret file. With `--out <file>`, the whole result goes to a file.
+
+- **Every key is required** unless the table says "optional". An unknown key is an error.
+- **Secrets** are never in this file. A key marked "secret" names a file. It must be a regular file that is not readable or writable for everyone.
+- **Durations** are texts such as `"30s"`, `"10m"`, `"48h"`, `"7d"`.
+- **Environment.** `DSGW__<SECTION>__<KEY>` overrides a single value, for example `DSGW__GATEWAY__PORT=2776`.
+- **Reload.** SIGHUP reads the file again. Only keys marked "yes" change then. For the others the log says "restart required", and the old value stays. A new or removed user or line needs a restart too. A file with an error changes nothing.
+
+The column "Example" shows the value in `deploy/config.example.toml`. `scripts/check-doc-config.py` compares this page with that file.
+
+## `[instance]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `data_dir` | path | `"/var/lib/dinstar-smpp-gw"` | no | not empty; created with mode 0700 when missing. Holds the store and the lock |
+| `worker_threads` | number | `2` | no | at least 1 |
+| `allow_gid_zero` | true/false | `false` | no | `false` refuses to run with the root group |
+| `landlock` | `off`, `best-effort`, `required` | `"best-effort"` | no | `required` stops when the kernel cannot enforce all rules |
+
+## `[logging]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `format` | `json`, `text` | `"json"` | no |  |
+| `filter` | text | `"info"` | yes | not empty; syntax of `tracing` filters. The environment variable `RUST_LOG` wins at the start |
+| `pii` | `masked`, `hashed` | `"masked"` | yes | how phone numbers appear: `+7********12` or a short hash |
+
+## `[logging.syslog]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `enabled` | true/false | `false` | no | the section `[logging.syslog]` may be missing |
+| `transport` | `udp`, `tcp`, `tls` | `"tls"` | no | `tls` needs `[logging.syslog.tls]` |
+| `address` | host:port | `"logs.example.net:6514"` | no | not empty |
+| `facility` | text | `"daemon"` | no | a syslog facility in lower case, for example `daemon`, `user`, `auth` |
+| `max_message_len` | number | `2048` | no | at least 1; longer messages are cut with `udp` |
+| `hostname` | text | `"bridge-1"` | no | optional; default: the name in `/etc/hostname` |
+
+## `[logging.syslog.tls]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `server_name` | text | `"logs.example.net"` | no | not empty; the name in the certificate of the server |
+| `roots` | `webpki`, `file`, `webpki+file` | `"webpki"` | no | which certificate authorities count; the last two need `ca_file` |
+| `ca_file` | path | `"/run/secrets/syslog_ca"` | no | optional |
+| `client_cert_file` | path | `"/run/secrets/syslog_cert"` | no | optional; only together with `client_key_file` |
+| `client_key_file` | path | `"/run/secrets/syslog_key"` | no | optional; only together with `client_cert_file` |
+| `min_tls` | `1.2`, `1.3` | `"1.3"` | no |  |
+| `pq_mode` | `prefer`, `require`, `off` | `"prefer"` | no | see [security.md](security.md#encryption) |
+
+## `[health]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `listen` | address:port | `"0.0.0.0:9464"` | no | port 1024 or higher |
+
+## `[crypto]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `storage_keys_file` | path | `"/run/secrets/dsgw_storage_keys"` | no | secret; lines `<number> <base64 of 32 bytes>`, the first one is used for writing |
+| `export_recipients` | list of text | `["age1pq..."]` | no | at least one `age1pq...` key; other kinds are refused by `export` |
+
+## `[gateway]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `transport` | `smpp` | `"smpp"` | no | `legacy` is refused: not built |
+| `host` | IP address | `"192.0.2.10"` | no | a name is refused |
+| `port` | number | `2775` | no | not 0 |
+| `system_id` | text | `"dsgw"` | no | 1 to 15 characters |
+| `password_file` | path | `"/run/secrets/dsgw_smpp_password"` | no | secret; at most 8 ASCII characters |
+| `system_type` | text | `""` | no | may be empty, at most 15 characters |
+| `interface_version` | `auto`, `3.4`, `5.0` | `"auto"` | no | `auto` tries 5.0 first, then 3.4 |
+| `bind` | `transceiver` | `"transceiver"` | no | the other modes are refused: not built |
+| `window` | number | `1` | no | 1 to 16; how many SMS may wait for an answer at the same time |
+| `bind_timeout` | duration | `"15s"` | no | not longer than `response_timeout` |
+| `response_timeout` | duration | `"60s"` | no | after this time without an answer, an SMS is "Outcome unknown" |
+| `enquire_link_interval` | duration | `"30s"` | no | not longer than `response_timeout` |
+| `reconnect_min` | duration | `"2s"` | no | not longer than `reconnect_max` |
+| `reconnect_max` | duration | `"120s"` | no |  |
+| `throttle_pause` | duration | `"10s"` | no | not longer than `response_timeout` |
+| `shutdown_grace` | duration | `"10s"` | no | not longer than `response_timeout` |
+| `max_pdu_len` | number | `66560` | no | 1024 to 16777215 |
+| `dest_ton` | number | `0` | no | type of number of the recipient; 0 = unknown |
+| `dest_npi` | number | `1` | no | numbering plan of the recipient; 1 = ISDN |
+| `dest_plus` | true/false | `false` | no | `true` sends `+7999...`, `false` sends `7999...` |
+| `source_addr` | text | `""` | no | at most 21 characters; the device is expected to replace it |
+| `source_ton` | number | `0` | no |  |
+| `source_npi` | number | `0` | no |  |
+| `dc0_alphabet` | `gsm7-unpacked`, `gsm7-packed`, `latin1` | `"gsm7-unpacked"` | no | how an SMS with `data_coding` 0 is read |
+| `outbound_gsm7` | true/false | `false` | no | `true` sends short alphabets as GSM 7-bit; otherwise everything is UCS-2 |
+| `long_message` | `udh8`, `udh16`, `sar`, `payload` | `"udh8"` | no | how a long SMS is split. `sar` and `payload` need a gateway that allows TLVs; ours did not |
+| `registered_delivery` | true/false | `true` | no | asks for receipts |
+| `inbound_line_resolution` | `only-line`, `destination-addr`, `tlv` | `"only-line"` | no | `only-line` needs exactly one line; `destination-addr` needs `msisdn` on every line; `tlv` needs `inbound_line_tlv` |
+| `inbound_line_tlv` | number | `5121` | no | optional; the tag that carries the line |
+
+## `[gateway.tls]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `enabled` | true/false | `false` | no | optional section; the Dinstar gateway has no documented TLS |
+
+## `[[lines]]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `id` | text | `"personal"` | no | 1 to 32 characters `a-z`, `0-9`, `-`; unique |
+| `port` | number | `0` | no | 0 to 31; unique |
+| `label` | text | `"Personal SIM"` | no | not empty; shown in Telegram |
+| `msisdn` | phone number | `"+79990000001"` | no | optional; `+` and digits; unique |
+| `routing_prefix` | digits | `""` | no | 0 to 8 digits; no prefix may be the start of another one |
+| `owner` | Telegram user id | `111111111` | no | a configured user who lists this line |
+| `send_enabled` | true/false | `true` | no |  |
+| `daily_send_cap` | number | `200` | yes | at least 1; SMS per UTC day |
+| `national_prefix_8_to_plus7` | true/false | `false` | no | reads `8` and ten digits as a Russian number |
+
+## `[telegram]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `bot_token_file` | path | `"/run/secrets/dsgw_telegram_bot_token"` | no | secret |
+| `api_base_url` | URL | `"https://api.telegram.org"` | no | `https`; `http` only for the own machine |
+| `proxy_url_file` | path | `"/run/secrets/dsgw_telegram_proxy"` | no | optional; secret; `http`, `https`, `socks5` or `socks5h` |
+| `poll_timeout` | duration | `"50s"` | no | not longer than `pq_fallback_cooldown` |
+| `display_time_zone` | text | `"UTC"` | no | not empty, for example `UTC` or `Europe/Berlin` |
+| `pq_mode` | `prefer`, `require`, `off` | `"prefer"` | no | see [security.md](security.md#encryption) |
+| `pq_fallback_cooldown` | duration | `"1h"` | no |  |
+| `min_tls` | `1.2`, `1.3` | `"1.3"` | no |  |
+
+## `[[telegram.users]]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `id` | Telegram user id | `111111111` | no | unique |
+| `name` | text | `"owner"` | no | not empty |
+| `lines` | list of line ids | `["personal"]` | no | exactly the lines this user owns |
+| `may_select_line` | true/false | `false` | no | allows `/sms @<line-id> ...` |
+| `allowed_destination_prefixes` | list | `["+7"]` | yes | `+` and 0 to 15 digits; `"+"` allows every number, an empty list none |
+| `per_minute` | number | `5` | yes | at least 1 |
+| `per_day` | number | `50` | yes | at least 1; UTC day |
+
+## `[[telegram.destinations]]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `user` | Telegram user id | `111111111` | no | one entry for each user and line |
+| `line` | line id | `"personal"` | no |  |
+| `chat_id` | chat id | `111111111` | no | `direct`: the user id; `forum`: a negative number |
+| `mode` | `direct`, `forum` | `"direct"` | no |  |
+| `default_for_chat` | true/false | `true` | no | exactly one `true` in a shared chat |
+| `allow_shared_chat` | true/false | `false` | no | several lines of the same user in one chat; needed on all of them. Different users never share a chat |
+| `allowed_extra_member_ids` | list of user ids | `[]` | no | who else may be in the forum |
+
+## `[limits]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `max_segments` | number | `6` | no | 1 to 255; parts of one outgoing SMS |
+| `inbound_backlog_max` | number | `10000` | no | at least 1; above it, the gateway is asked to try again later |
+| `outbound_pending_ttl` | duration | `"30m"` | no | not longer than `dlr_wait` |
+| `dlr_wait` | duration | `"48h"` | no | how long a final receipt is awaited |
+| `reassembly_timeout` | duration | `"10m"` | no | not longer than `dedup_ttl` |
+| `dedup_ttl` | duration | `"10m"` | no | the same SMS within this time is shown once |
+
+## `[retention]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `metadata_ttl` | duration | `"7d"` | yes | not longer than `conversation_ttl` |
+| `unknown_body_ttl` | duration | `"7d"` | yes | not longer than `metadata_ttl`; how long the text of an "Outcome unknown" stays for a Retry |
+| `conversation_ttl` | duration | `"30d"` | yes | after the last message |
+| `quarantine_ttl` | duration | `"7d"` | yes | not longer than `conversation_ttl` |
+
+## `[[retention.history]]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `line` | line id | `"personal"` | yes | optional section. **Without it no text is kept after the delivery** |
+| `numbers` | list of phone numbers | `["+79990000002"]` | yes | an empty list means every number |
+| `keep_days` | number | `90` | yes | 1 to 3650 |

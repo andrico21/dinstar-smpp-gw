@@ -1,0 +1,126 @@
+# Operations
+
+The commands assume the setup of [deploy/quadlet/README.md](../deploy/quadlet/README.md): rootless Podman, the unit `dinstar-smpp-gw`, the volume `dinstar-smpp-gw-data`.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | ended as asked |
+| 1 | an error while running, for example Telegram could not be reached at the start |
+| 2 | the configuration is invalid, or a command cannot do what was asked |
+| 3 | a secret or the storage key is missing, wrong or open for others |
+| 4 | the process has rights it must not have |
+| 5 | another process uses the data directory |
+| 64 | wrong command line |
+
+## Secrets
+
+| Podman secret | Content |
+| --- | --- |
+| `dsgw_telegram_bot_token` | the token of the bot |
+| `dsgw_smpp_password` | the SMPP password, at most 8 ASCII characters |
+| `dsgw_storage_keys` | the key of the store |
+
+To change the token or the password: `podman secret rm <name>`, `podman secret create <name> <file>`, then restart the unit. The storage key cannot be changed like this, see [below](#changing-the-storage-key). A daemon with the wrong storage key ends with exit code 3 and changes nothing.
+
+## Backup and restore
+
+Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the secret half there. With `age` 1.3 or newer this should be `age-keygen -pq -o identity.txt` (unverified: `age` was not installed where this was written). The public half begins with `age1pq1`.
+
+A backup needs the data directory for itself, so the daemon stops for a moment:
+
+```sh
+systemctl --user stop dinstar-smpp-gw
+IMAGE=ghcr.io/andrico21/dinstar-smpp-gw:0.1.0   # the image of the unit
+
+dsgw() {
+  local volume=$1 key=$2; shift 2
+  podman run --rm --network none --read-only --cap-drop=all \
+    --security-opt=no-new-privileges \
+    --security-opt seccomp="$HOME/.config/dinstar-smpp-gw/seccomp.json" \
+    -v "$volume:/var/lib/dinstar-smpp-gw:Z" \
+    -v "$HOME/.config/dinstar-smpp-gw/config.toml:/etc/dinstar-smpp-gw/config.toml:ro,Z" \
+    --secret dsgw_telegram_bot_token,target=/run/secrets/dsgw_telegram_bot_token,uid=65532,gid=65532,mode=0400 \
+    --secret dsgw_smpp_password,target=/run/secrets/dsgw_smpp_password,uid=65532,gid=65532,mode=0400 \
+    --secret "$key,target=/run/secrets/dsgw_storage_keys,uid=65532,gid=65532,mode=0400" \
+    "$@"
+}
+
+name="backup-$(date +%F).age"
+dsgw dinstar-smpp-gw-data dsgw_storage_keys "$IMAGE" export --out "/var/lib/dinstar-smpp-gw/$name"
+podman unshare cat "$(podman volume inspect dinstar-smpp-gw-data --format '{{.Mountpoint}}')/$name" > "$name"
+podman unshare rm "$(podman volume inspect dinstar-smpp-gw-data --format '{{.Mountpoint}}')/$name"
+systemctl --user start dinstar-smpp-gw
+```
+
+A restore works only into an empty data directory:
+
+```sh
+podman secret create dsgw_identity identity.txt
+chmod 0644 "$name"   # it is encrypted; the user in the container has to read it
+dsgw dinstar-smpp-gw-new dsgw_storage_keys \
+  -v "$PWD/$name:/backup.age:ro,Z" \
+  --secret dsgw_identity,target=/run/secrets/identity,uid=65532,gid=65532,mode=0400 \
+  "$IMAGE" import --input /backup.age --identity-file /run/secrets/identity
+podman secret rm dsgw_identity
+```
+
+Then set `VolumeName=dinstar-smpp-gw-new` in `dinstar-smpp-gw-data.volume`, run `systemctl --user daemon-reload` and start the unit.
+
+**A restored store is older than the world.** SMS that were waiting to be sent are not sent: you get "Outcome unknown" with a Retry button. A `/sms` that Telegram still offers can be handled a second time if it was handled after the backup. Look at what was sent since the backup before you press Retry.
+
+## Changing the storage key
+
+1. Make a backup as above.
+2. Create a second secret with a new key: `printf '1 %s\n' "$(head -c 32 /dev/urandom | base64)"`.
+3. Restore into a new volume, with the name of the new secret instead of `dsgw_storage_keys`.
+4. Set the new volume and the new secret in the unit files, then start the daemon.
+5. Delete the old volume when everything works.
+
+Putting a new key in front of the old one in the same file is not enough: the program refuses to start with exit code 3.
+
+## Logs
+
+The daemon writes one line per event to its standard output; `journalctl --user -u dinstar-smpp-gw` shows them. Texts never appear. Numbers are masked, or hashed with `pii = "hashed"`.
+
+The target `dsgw_core::audit` records each attempt to send, each refusal and each result. A filter that hides it leads to a warning at the start.
+
+Syslog can be switched on in addition. When the server is away, up to 4096 lines wait; after that, lines are dropped and counted. **Known weakness:** a wrong certificate of the syslog server is logged only at the level `debug`. Watch `dsgw_syslog_dropped_total`, or look for the first lines on the server after the setup.
+
+## Health and metrics
+
+| Address | Answer |
+| --- | --- |
+| `/healthz` | 200 while the process works |
+| `/readyz` | 200 when the store is open and Telegram answered within two minutes, otherwise 503. The connection to the gateway is not part of it |
+| `/metrics` | Prometheus text format |
+
+Suggested alerts:
+
+| Condition | Meaning |
+| --- | --- |
+| `dsgw_smpp_session_state` is not 3 for 5 minutes | no connection to the gateway: no SMS in either direction |
+| `dsgw_destination_paused` is 1 | a chat is paused: unexpected members, missing rights of the bot, or the bot is blocked. SMS wait |
+| `dsgw_inbound_backlog_full_total` grows | too many SMS wait for Telegram; the gateway is asked to keep new ones |
+| `dsgw_tls_pq_fallback_total` grows | connections to Telegram were reset; the classical key exchange is used for a while |
+| `dsgw_store_errors_total` grows | the disk or the store has a problem |
+| `dsgw_syslog_dropped_total` grows | log lines are lost on the way to the syslog server |
+
+`dsgw_smpp_session_state`: 0 disconnected, 1 connecting, 2 binding, 3 bound, 4 unbinding.
+
+## Known trade-offs
+
+- **The same SMS twice within 10 minutes is shown once.** The gateway may repeat an SMS whose confirmation was lost, and such a copy looks exactly like a second SMS with the same text from the same sender. `limits.dedup_ttl` sets the time.
+- **A Telegram message can appear twice** after a crash at the wrong moment. The program prefers that to a lost SMS.
+- **An outgoing SMS is never repeated by itself.** If the connection breaks before the gateway answers, you decide with the Retry button.
+- **A reload needs the same file.** An editor that replaces the file makes the daemon keep the old settings; then restart.
+- **Telegram is needed at the start.** Without it the daemon ends, and systemd tries again every 10 seconds. SMS wait on the gateway in the meantime (unverified how many it keeps, and for how long).
+
+## Settings of the GitHub repository
+
+Made by hand, by the owner:
+
+- secret scanning and push protection: on;
+- protection of the branch `main`: changes only through pull requests, the check `gate` required. A pull request that changes only Markdown files does not start `gate`, so GitHub would wait for it for ever: merge such a change as an administrator, or do not make the check required;
+- the secret `RUST_GUIDELINES_TOKEN`: a fine-grained token that can only read the private repository with the guidelines. The checks of Dependabot need it a second time, under "Dependabot secrets".
