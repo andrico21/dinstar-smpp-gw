@@ -34,17 +34,6 @@
 //! - Every send omits `parse_mode` (plain text only, D3).
 
 #![expect(clippy::pub_use, reason = "public facade")]
-#![cfg_attr(
-    test,
-    allow(
-        unfulfilled_lint_expectations,
-        reason = "the wildcard_imports expect is fulfilled only under some compilation modes"
-    )
-)]
-#![expect(
-    clippy::wildcard_imports,
-    reason = "the public facade re-exports every item the binary crate uses"
-)]
 #![expect(
     clippy::multiple_crate_versions,
     reason = "untrusted 0.7.1 (aws-lc-rs) and windows-sys 0.52.0 (ring) are forced by the §R2 crypto set (OR-28)"
@@ -63,4 +52,13 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use facade::*;
+pub use facade::{
+    AnswerCallbackQuery, ApiError, ApiResponse, BanChatMember, BotClient, BotCommand,
+    BotCommandScope, CallbackQuery, Chat, ChatMember, ChatMemberUpdated, Clock, CountingObserver,
+    CreateForumTopic, DEFAULT_PQ_COOLDOWN, DeleteWebhook, EditMessageReplyMarkup, ForumTopic,
+    GetChat, GetChatMember, GetChatMemberCount, GetMe, GetUpdates, InlineKeyboardButton,
+    InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageEntity, PqFallback, RateLimiter,
+    ReactionType, ReplyParameters, ResponseParameters, SendMessage, SetMessageReaction,
+    SetMyCommands, SystemClock, TELEGRAM_ENDPOINT, TelegramError, UnbanChatMember, Update, User,
+    try_connection,
+};

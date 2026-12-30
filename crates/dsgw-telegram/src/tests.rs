@@ -1,15 +1,8 @@
-//! Unit tests of the telegram client (plan todo 20): the FakeBotApi
-//! scenarios (getUpdates parse, no `parse_mode`, 429 retry_after with a
-//! fake clock, 409 conflict, closed-port network error, HTTP CONNECT
+//! Unit tests of the telegram client (plan todo 20): the `FakeBotApi`
+//! scenarios (`getUpdates` parse, no `parse_mode`, 429 `retry_after` with
+//! a fake clock, 409 conflict, closed-port network error, HTTP CONNECT
 //! proxy) and the QA failure (`message thread not found` →
 //! [`ApiError::ThreadNotFound`]).
-#![cfg_attr(
-    test,
-    allow(
-        unfulfilled_lint_expectations,
-        reason = "the test-module expects are fulfilled only under some compilation modes"
-    )
-)]
 #![expect(
     clippy::missing_errors_doc,
     clippy::missing_panics_doc,
@@ -20,26 +13,10 @@
     clippy::std_instead_of_alloc,
     reason = "test code imports from std for brevity"
 )]
-#![expect(
-    clippy::let_underscore_untyped,
-    reason = "test code discards results without a binding"
-)]
 #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-#![expect(
-    clippy::clone_on_ref_ptr,
-    reason = "test code clones Arc handles to hand them to the API under test"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "test docs name rustls/reqwest items in prose"
-)]
 #![expect(
     clippy::too_long_first_doc_paragraph,
     reason = "test helper docs carry the full rationale up front"
-)]
-#![expect(
-    clippy::unused_async,
-    reason = "test helpers keep the async shape for uniformity"
 )]
 
 use core::{error::Error, time::Duration};
@@ -62,11 +39,11 @@ use tokio::{
 };
 
 use crate::{
-    AnswerCallbackQuery, ApiError, BanChatMember, BotClient, BotCommand, ChatMember, Clock,
+    AnswerCallbackQuery, ApiError, BanChatMember, BotClient, BotCommand, Chat, ChatMember, Clock,
     CountingObserver, CreateForumTopic, EditMessageReplyMarkup, GetChat, GetChatMember,
-    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, PqFallback, ReactionType,
-    SendMessage, SetMessageReaction, SetMyCommands, SystemClock, TelegramError, UnbanChatMember,
-    limiter::RateLimiter,
+    GetChatMemberCount, InlineKeyboardButton, InlineKeyboardMarkup, Message, PqFallback,
+    ReactionType, SendMessage, SetMessageReaction, SetMyCommands, SystemClock, TelegramError,
+    UnbanChatMember, User, limiter::RateLimiter,
 };
 
 /// The hang guard of every real-time test (10 s).
@@ -96,10 +73,8 @@ impl FakeClock {
 
     /// The recorded sleep deadlines.
     fn sleeps(&self) -> Vec<Instant> {
-        self.sleeps
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let recorded = self.sleeps.lock().unwrap_or_else(PoisonError::into_inner);
+        Vec::from(recorded.as_slice())
     }
 
     /// Moves the clock forward by `delta` (the program time).
@@ -138,7 +113,7 @@ impl KxObserver for NoopObserver {
 /// # Errors
 ///
 /// Propagates the TLS-config and client-build errors.
-async fn build_client(
+fn build_client(
     api_base_url: &str,
     proxy_url: Option<&str>,
     clock: &Arc<dyn Clock>,
@@ -174,12 +149,12 @@ async fn build_client(
 /// # Errors
 ///
 /// Propagates the TLS-config and client-build errors.
-async fn build_client_with_limit(
+fn build_client_with_limit(
     api_base_url: &str,
     request_limit: Duration,
 ) -> Result<BotClient, TelegramError> {
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut client = build_client(api_base_url, None, &system_clock, None).await?;
+    let mut client = build_client(api_base_url, None, &system_clock, None)?;
     client.set_request_limit(request_limit);
     Ok(client)
 }
@@ -254,9 +229,9 @@ async fn slow_server(
 /// # Errors
 ///
 /// Propagates the TLS-config and client-build errors.
-async fn client_for(fake: &FakeBotApi) -> Result<BotClient, TelegramError> {
+fn client_for(fake: &FakeBotApi) -> Result<BotClient, TelegramError> {
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    build_client(&fake.base_url(), None, &system_clock, None).await
+    build_client(&fake.base_url(), None, &system_clock, None)
 }
 
 /// `getUpdates` parses the queued updates into the typed [`Update`](crate::Update)s.
@@ -283,7 +258,7 @@ async fn get_updates_parses_typed_updates() -> Result<(), Box<dyn Error>> {
             "data": "retry:42",
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let updates = timeout(
         TEST_TIMEOUT,
@@ -349,7 +324,7 @@ async fn send_message_body_has_no_parse_mode() -> Result<(), Box<dyn Error>> {
             "chat": { "id": 100_i32, "type": "private" },
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let request = SendMessage {
         chat_id: 100_i64,
@@ -399,8 +374,8 @@ async fn retry_after_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
         },
     );
     let fake_clock = Arc::new(FakeClock::new(Instant::now()));
-    let clock: Arc<dyn Clock> = fake_clock.clone();
-    let client = build_client(&fake.base_url(), None, &clock, None).await?;
+    let clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(&fake_clock);
+    let client = build_client(&fake.base_url(), None, &clock, None)?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let user = result??;
@@ -441,7 +416,7 @@ async fn retry_after_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
 async fn conflict_409_is_not_retried() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response("getUpdates", ScriptedResponse::Conflict);
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let result = timeout(TEST_TIMEOUT, client.get_updates(None, None, None)).await;
     let error = result?;
@@ -480,7 +455,7 @@ async fn closed_port_network_error_hides_the_token() -> Result<(), Box<dyn Error
     let addr = listener.local_addr()?;
     drop(listener);
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&format!("http://{addr}"), None, &system_clock, None).await?;
+    let client = build_client(&format!("http://{addr}"), None, &system_clock, None)?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let error = result?;
@@ -522,8 +497,7 @@ async fn hung_server_times_out() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(silent_server(listener));
-    let client =
-        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+    let client = build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200))?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let error = result?;
@@ -548,8 +522,7 @@ async fn truncated_body_network_error_hides_the_token() -> Result<(), Box<dyn Er
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(truncated_server(listener));
-    let client =
-        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+    let client = build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200))?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let error = result?;
@@ -622,7 +595,7 @@ async fn broken_update_does_not_stop_the_others() -> Result<(), Box<dyn Error>> 
             status: 200_u16,
         },
     );
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let updates = timeout(
         TEST_TIMEOUT,
@@ -688,7 +661,7 @@ async fn reply_to_message_is_parsed() -> Result<(), Box<dyn Error>> {
             },
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let request = SendMessage::new(100_i64, "reply".to_owned());
     let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
@@ -724,7 +697,7 @@ async fn send_message_new_disables_link_preview() -> Result<(), Box<dyn Error>> 
             "chat": { "id": 100_i32, "type": "private" },
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let request = SendMessage::new(100_i64, "hello".to_owned());
     let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
@@ -776,8 +749,7 @@ async fn send_and_body_read_share_one_limit() -> Result<(), Box<dyn Error>> {
         headers,
         body,
     ));
-    let client =
-        build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200)).await?;
+    let client = build_client_with_limit(&format!("http://{addr}"), Duration::from_millis(200))?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let error = result?;
@@ -806,7 +778,7 @@ async fn reply_to_builder_takes_a_message_id() -> Result<(), Box<dyn Error>> {
             "chat": { "id": 100_i32, "type": "private" },
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let request = SendMessage::new(100_i64, "reply".to_owned()).reply_to(Some(19_i64));
     let message = timeout(TEST_TIMEOUT, client.send_message(&request)).await??;
@@ -842,7 +814,7 @@ async fn send_message_future_is_send() -> Result<(), Box<dyn Error>> {
     {
     }
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client("https://api.telegram.org", None, &system_clock, None).await?;
+    let client = build_client("https://api.telegram.org", None, &system_clock, None)?;
     let request = SendMessage::new(100_i64, "hello".to_owned());
     let future = BotClient::send_message(&client, &request);
     assert_send(&future);
@@ -866,8 +838,7 @@ async fn proxy_config_records_the_connect_line() -> Result<(), Box<dyn Error>> {
         Some(&format!("http://{proxy_addr}")),
         &system_clock,
         None,
-    )
-    .await?;
+    )?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await;
     let error = result?;
@@ -905,7 +876,7 @@ async fn thread_not_found_is_typed() -> Result<(), Box<dyn Error>> {
             description: "Bad Request: message thread not found".to_owned(),
         },
     );
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
     let request = SendMessage {
         chat_id: 100_i64,
@@ -996,7 +967,7 @@ async fn rate_limiter_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
-    let limiter = RateLimiter::new(clock.clone());
+    let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
     limiter.record_send(100_i64, true);
     let start = clock.now();
     clock.advance(Duration::from_millis(1_500_u64));
@@ -1018,7 +989,7 @@ async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error
     Ok(())
 }
 
-/// record_global drains the global bucket: 31 calls on a frozen clock
+/// `record_global` drains the global bucket: 31 calls on a frozen clock
 /// leave -1 tokens, so the next global wait is exactly 2 * 33 ms.
 ///
 /// # Errors
@@ -1027,7 +998,7 @@ async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error
 #[tokio::test]
 async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
-    let limiter = RateLimiter::new(clock.clone());
+    let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
     let now = clock.now();
     for _ in 0..31_u32 {
         limiter.record_global();
@@ -1050,12 +1021,11 @@ async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> 
     Ok(())
 }
 
-/// chat_buckets reports the exact per-chat token state: one private and
+/// `chat_buckets` reports the exact per-chat token state: one private and
 /// one group send leave 0.0 tokens in each bucket, keyed by the chat id.
 #[tokio::test]
 async fn chat_buckets_reports_the_exact_token_state() {
-    let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Instant::now()));
-    let limiter = RateLimiter::new(Arc::clone(&clock));
+    let limiter = RateLimiter::new(Arc::new(FakeClock::new(Instant::now())));
     limiter.record_send(100_i64, false);
     limiter.record_send(-100_i64, true);
     let mut buckets = limiter
@@ -1085,32 +1055,32 @@ async fn membership_calls_skip_the_message_limit() -> Result<(), Box<dyn Error>>
     let fake = FakeBotApi::spawn().await?;
     fake.forum_fixture(-100_i64, 42_i64, 7_i64);
     let fake_clock = Arc::new(FakeClock::new(Instant::now()));
-    let clock: Arc<dyn Clock> = fake_clock.clone();
-    let client = build_client(&fake.base_url(), None, &clock, None).await?;
+    let clock: Arc<dyn Clock> = Arc::<FakeClock>::clone(&fake_clock);
+    let client = build_client(&fake.base_url(), None, &clock, None)?;
 
-    let _message = timeout(
+    let _message: Message = timeout(
         TEST_TIMEOUT,
         client.send_message(&SendMessage::new(-100_i64, "one".to_owned())),
     )
     .await??;
 
-    let _chat = timeout(TEST_TIMEOUT, client.get_chat(&GetChat::new(-100_i64))).await??;
-    let _member = timeout(
+    let _chat: Chat = timeout(TEST_TIMEOUT, client.get_chat(&GetChat::new(-100_i64))).await??;
+    let _member: ChatMember = timeout(
         TEST_TIMEOUT,
         client.get_chat_member(&GetChatMember::new(-100_i64, 7_i64)),
     )
     .await??;
-    let _count = timeout(
+    let _count: u32 = timeout(
         TEST_TIMEOUT,
         client.get_chat_member_count(&GetChatMemberCount::new(-100_i64)),
     )
     .await??;
-    let _banned = timeout(
+    let _banned: bool = timeout(
         TEST_TIMEOUT,
         client.ban_chat_member(&BanChatMember::new(-100_i64, 9_i64)),
     )
     .await??;
-    let _unbanned = timeout(
+    let _unbanned: bool = timeout(
         TEST_TIMEOUT,
         client.unban_chat_member(&UnbanChatMember::new(-100_i64, 9_i64, true)),
     )
@@ -1121,7 +1091,7 @@ async fn membership_calls_skip_the_message_limit() -> Result<(), Box<dyn Error>>
         "the membership calls slept no time"
     );
 
-    let _second = timeout(
+    let _second: Message = timeout(
         TEST_TIMEOUT,
         client.send_message(&SendMessage::new(-100_i64, "two".to_owned())),
     )
@@ -1151,9 +1121,9 @@ async fn metrics_record_the_request() -> Result<(), Box<dyn Error>> {
     }));
     let metrics = Arc::new(Metrics::new("0.1.0"));
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics))?;
 
-    let _user = timeout(TEST_TIMEOUT, client.get_me()).await??;
+    let _user: User = timeout(TEST_TIMEOUT, client.get_me()).await??;
 
     let text = metrics.encode_text()?;
     assert!(
@@ -1205,7 +1175,7 @@ async fn every_method_maps_to_its_own_metric_label() -> Result<(), Box<dyn Error
     );
     let metrics = Arc::new(Metrics::new("0.1.0"));
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics))?;
 
     timeout(TEST_TIMEOUT, client.delete_webhook(false)).await??;
     let sent = timeout(
@@ -1309,7 +1279,7 @@ async fn the_membership_and_command_methods_map_to_their_own_metric_label()
     fake.set_member_count(-100_i64, 3_i64);
     let metrics = Arc::new(Metrics::new("0.1.0"));
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics))?;
 
     let count = timeout(
         TEST_TIMEOUT,
@@ -1374,7 +1344,7 @@ async fn a_conflict_is_counted() -> Result<(), Box<dyn Error>> {
     fake.script_response("getUpdates", ScriptedResponse::Conflict);
     let metrics = Arc::new(Metrics::new("0.1.0"));
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics))?;
 
     let error = timeout(TEST_TIMEOUT, client.get_updates(None, None, None)).await?;
     let Some(TelegramError::Conflict409) = error.as_ref().err() else {
@@ -1411,8 +1381,7 @@ async fn an_unreachable_server_is_counted() -> Result<(), Box<dyn Error>> {
         None,
         &system_clock,
         Some(&metrics),
-    )
-    .await?;
+    )?;
 
     let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
     let Some(TelegramError::Network { kind: _, source: _ }) = error.as_ref().err() else {
@@ -1447,7 +1416,7 @@ async fn an_unreadable_answer_is_counted() -> Result<(), Box<dyn Error>> {
     );
     let metrics = Arc::new(Metrics::new("0.1.0"));
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics)).await?;
+    let client = build_client(&fake.base_url(), None, &system_clock, Some(&metrics))?;
 
     let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
     let Some(TelegramError::Decode(_)) = error.as_ref().err() else {
@@ -1491,8 +1460,7 @@ async fn a_timeout_is_counted() -> Result<(), Box<dyn Error>> {
         None,
         &system_clock,
         Some(&metrics),
-    )
-    .await?;
+    )?;
     client.set_request_limit(Duration::from_millis(200));
 
     let error = timeout(TEST_TIMEOUT, client.get_me()).await?;
@@ -1545,13 +1513,8 @@ async fn proxy_task(listener: TcpListener) -> Result<String, Box<dyn Error + Sen
 
 /// The unused-import guard: `Value` is referenced here so the import stays
 /// used.
-#[expect(
-    clippy::unused_async,
-    reason = "the guard keeps the async shape for uniformity"
-)]
-async fn _imports_guard() -> Result<(), Box<dyn Error>> {
+fn _imports_guard() {
     drop(Value::Null);
-    Ok(())
 }
 
 /// [`ChatMember::is_in_chat`]: `creator`, `administrator` and `member`
@@ -1615,7 +1578,7 @@ async fn is_in_chat_maps_every_status() -> Result<(), Box<dyn Error>> {
 }
 
 /// Pins that a reaction serialises in the Bot API format: the tag
-/// `type` with the snake_case variant name, `emoji` for an emoji
+/// `type` with the `snake_case` variant name, `emoji` for an emoji
 /// reaction and `custom_emoji_id` for a custom-emoji reaction, and
 /// that `setMessageReaction` carries the same object at
 /// `/reaction/0`.
@@ -1666,15 +1629,15 @@ async fn a_request_carries_no_null() -> Result<(), Box<dyn Error>> {
             "chat": { "id": 100_i32, "type": "private" },
         },
     }));
-    let client = client_for(&fake).await?;
+    let client = client_for(&fake)?;
 
-    let _user = timeout(TEST_TIMEOUT, client.get_me()).await??;
-    let _plain_message = timeout(
+    let _user: User = timeout(TEST_TIMEOUT, client.get_me()).await??;
+    let _plain_message: Message = timeout(
         TEST_TIMEOUT,
         client.send_message(&SendMessage::new(100_i64, "hi".to_owned())),
     )
     .await??;
-    let _reply_message = timeout(
+    let _reply_message: Message = timeout(
         TEST_TIMEOUT,
         client.send_message(
             &SendMessage::new(100_i64, "hi".to_owned())
@@ -1978,8 +1941,7 @@ async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let server = tokio::spawn(redirecting_server(listener, target));
-    let client =
-        build_client_with_limit(&format!("http://{addr}"), Duration::from_secs(5_u64)).await?;
+    let client = build_client_with_limit(&format!("http://{addr}"), Duration::from_secs(5_u64))?;
 
     let result = timeout(TEST_TIMEOUT, client.get_me()).await?;
     assert!(
@@ -1999,16 +1961,16 @@ async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn http_needs_a_real_loopback_host() -> Result<(), Box<dyn Error>> {
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let _client = build_client("http://127.0.0.1:8080/base", None, &system_clock, None).await?;
+    let _client = build_client("http://127.0.0.1:8080/base", None, &system_clock, None)?;
     for url in [
         "http://localhost:x@other.example",
         "http://127.0.0.1@other.example",
         "http://other.example/@localhost",
     ] {
-        let result = build_client(url, None, &system_clock, None).await;
+        let result = build_client(url, None, &system_clock, None);
         assert!(result.is_err(), "{url} is not loopback");
     }
-    let _bracketed = build_client("http://[::1]:8080/base", None, &system_clock, None).await?;
-    let _bare = build_client("http://::1/base", None, &system_clock, None).await?;
+    let _bracketed = build_client("http://[::1]:8080/base", None, &system_clock, None)?;
+    let _bare = build_client("http://::1/base", None, &system_clock, None)?;
     Ok(())
 }
