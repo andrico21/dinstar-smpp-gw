@@ -21,8 +21,8 @@ use std::{
     ffi::OsString,
     fs::{self, DirBuilder},
     io::{self, Write as _},
-    os::unix::fs::DirBuilderExt as _,
-    path::{Path, PathBuf, absolute},
+    os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
+    path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf, absolute},
     process::ExitCode,
 };
 
@@ -443,12 +443,35 @@ fn build_landlock_plan(
 
 /// The folder of the config file, or `None` when it has none.
 ///
-/// A reload then also reads a file that replaced the one of the start. `None` for `/`: that rule would open the
-/// whole disk, and a missing folder has no rule to place. The config file has a rule of its own in any case.
+/// A reload then also reads a file that replaced the one of the start. `None`
+/// for `/`, also behind a link: that rule would open the whole disk. The root
+/// is known by its device and inode, because `canonicalize` needs `readlink`,
+/// which `deploy/seccomp.json` refuses. `.` and `..` components are dropped,
+/// so the folder is the one the config file really lives in.
 fn config_folder(config_path: &Path) -> Option<PathBuf> {
     let file = absolute(config_path).ok()?;
-    let folder = fs::canonicalize(file.parent()?).ok()?;
-    folder.parent().is_some().then_some(folder)
+    let mut folder = PathBuf::new();
+    let mut components = file.components();
+    if components.next_back().is_some() {
+        // The last component is the file name, never a folder.
+    }
+    for component in components {
+        match component {
+            Component::Normal(part) => folder.push(part),
+            Component::RootDir => {
+                folder.push(MAIN_SEPARATOR_STR);
+            }
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => {
+                if folder.pop() {
+                    // The `..` steps out of the last folder.
+                }
+            }
+        }
+    }
+    let found = fs::metadata(&folder).ok()?;
+    let root = fs::metadata("/").ok()?;
+    ((found.dev(), found.ino()) != (root.dev(), root.ino())).then_some(folder)
 }
 
 /// Every file the config names that the process must read (§R10.2): the
@@ -503,7 +526,7 @@ fn enforce_landlock(
 #[cfg(test)]
 mod tests {
     use core::error::Error;
-    use std::{fs, io, path::Path};
+    use std::{fs, io, os::unix::fs::symlink, path::Path};
 
     use dsgw_harden::Subcommand as HardenSubcommand;
     use tempfile::TempDir;
@@ -587,6 +610,54 @@ mod tests {
             fs::canonicalize(".").ok(),
             "a relative path"
         );
+    }
+
+    /// Pins that a link to `/` does not open the whole disk either.
+    ///
+    /// # Errors
+    ///
+    /// When the link cannot be made, or its target becomes a rule.
+    #[test]
+    fn the_root_behind_a_link_is_no_config_folder() -> Result<(), Box<dyn Error>> {
+        let temp = TempDir::new()?;
+        let link = temp.path().join("link");
+        symlink("/", &link)?;
+        if config_folder(&link.join("config.toml")).is_some() {
+            return Err(Box::new(io::Error::other("the root must not get a rule")));
+        }
+        Ok(())
+    }
+
+    /// Pins that the folder is the one the config file really lives in, also
+    /// when the path holds `..` or a trailing slash: the rule must land on
+    /// the real folder, not on the textual parent.
+    ///
+    /// # Errors
+    ///
+    /// When the temp dir or the inner folder cannot be made, the config file
+    /// cannot be written, or another folder is returned.
+    #[test]
+    fn the_config_folder_is_the_real_folder_also_behind_dot_components()
+    -> Result<(), Box<dyn Error>> {
+        let temp = TempDir::new()?;
+        let folder = fs::canonicalize(temp.path())?;
+        let inner = folder.join("inner");
+        fs::create_dir_all(&inner)?;
+        let config = inner.join("config.toml");
+        fs::write(&config, "")?;
+        let dotdot = config_folder(&inner.join("..").join("config.toml"));
+        if dotdot.as_deref() != Some(folder.as_path()) {
+            return Err(Box::new(io::Error::other(format!(
+                "a `..` component must resolve to the real folder, got {dotdot:?}"
+            ))));
+        }
+        let slash = config_folder(Path::new(&format!("{}/", inner.display())));
+        if slash.as_deref() != Some(folder.as_path()) {
+            return Err(Box::new(io::Error::other(format!(
+                "a trailing slash must resolve to the real folder, got {slash:?}"
+            ))));
+        }
+        Ok(())
     }
 
     /// Pins that `build_landlock_plan` gives `run` a read-only rule on the
