@@ -967,7 +967,6 @@ metadata_ttl = "7d"
 unknown_body_ttl = "7d"
 conversation_ttl = "30d"
 quarantine_ttl = "7d"
-history = []
 "#;
 
     /// Writes one secret file with the owner-only mode the config

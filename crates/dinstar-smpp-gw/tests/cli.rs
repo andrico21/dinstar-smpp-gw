@@ -503,7 +503,7 @@ fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
         "the own number is masked"
     );
     assert_eq!(
-        shown.pointer("/retention/history/0/numbers/0"),
+        shown.pointer("/retention/history/0/allowlist/0"),
         Some(&"+7********02".into()),
         "the other numbers are masked"
     );

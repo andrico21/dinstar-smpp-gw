@@ -44,7 +44,7 @@ pub fn sweep_policy(config: &ValidConfig) -> SweepPolicy {
     policy
 }
 
-/// Builds one [`HistoryPolicy`] per `[[retention.history]]` entry (§R8.7).
+/// Builds one [`HistoryPolicy`] per `[sim.<name>.history]` block (§R8.7).
 #[must_use]
 #[inline]
 pub fn history_rules(config: &ValidConfig) -> Vec<HistoryPolicy> {
@@ -54,9 +54,9 @@ pub fn history_rules(config: &ValidConfig) -> Vec<HistoryPolicy> {
         .iter()
         .map(|entry| HistoryPolicy {
             line: entry.line.to_string(),
-            enabled: true,
-            allowlist: entry.numbers.clone(),
-            denylist: Vec::new(),
+            enabled: entry.enabled,
+            allowlist: entry.allowlist.clone(),
+            denylist: entry.denylist.clone(),
             keep_days: entry.keep_days,
         })
         .collect()

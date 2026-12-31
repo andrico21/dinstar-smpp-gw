@@ -1944,7 +1944,7 @@ fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>>
         "the line reaches the policy"
     );
     assert_eq!(
-        entry.numbers,
+        entry.allowlist,
         Vec::<String>::new(),
         "an empty list stays empty"
     );
@@ -2004,7 +2004,7 @@ fn example_history_block_is_valid_when_uncommented() -> Result<(), Box<dyn core:
         "the line reaches the policy"
     );
     assert_eq!(
-        entry.numbers,
+        entry.allowlist,
         vec!["+79990000002".to_owned()],
         "the named number reaches the policy"
     );
@@ -2026,13 +2026,217 @@ fn keep_days_out_of_range() {
             .history
             .push(crate::config::RetentionHistoryConfig {
                 line: line_id(),
-                numbers: Vec::new(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
                 keep_days: 0,
             });
     });
     assert!(
         violations.contains(&ConfigViolation::KeepDaysOutOfRange { days: 0 }),
         "must report KeepDaysOutOfRange: {violations:?}"
+    );
+}
+
+/// Pins that every SIM has its own history block, and that a SIM without
+/// one saves nothing.
+#[test]
+fn each_sim_has_its_own_history() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let block = |name: &str, rest: &str| {
+        format!(
+            "\n[sim.{name}]\nport = {}\nrouting_prefix = \"0000{}\"\nallowlist_to = []\n\
+             [sim.{name}.telegram]\nuser = 111111111\n{rest}",
+            name.len(),
+            name.len()
+        )
+    };
+    let config = parse_config(&format!(
+        "{example}\n[sim.personal.history]\nenabled = true\nkeep_days = 90\n{}{}",
+        block(
+            "ab",
+            "[sim.ab.history]\nenabled = false\nkeep_days = 7\n\
+             allowlist = [\"+7999\"]\ndenylist = [\"900\", \"MyBank\"]\n"
+        ),
+        block("abc", "")
+    ));
+    let shown: Vec<_> = config
+        .retention
+        .history
+        .iter()
+        .map(|entry| {
+            (
+                entry.line.as_str(),
+                entry.enabled,
+                entry.keep_days,
+                entry.allowlist.join(" "),
+                entry.denylist.join(" "),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("personal", true, 90, String::new(), String::new()),
+            ("ab", false, 7, "+7999".to_owned(), "900 MyBank".to_owned()),
+        ]
+    );
+    Ok(())
+}
+
+/// Pins which entries a history list may have; the message names the place
+/// and not the entry.
+#[test]
+fn bad_history_entry() {
+    let violations = base_violations(|config| {
+        config
+            .retention
+            .history
+            .push(crate::config::RetentionHistoryConfig {
+                line: line_id(),
+                enabled: true,
+                allowlist: ["+7", "+", "900", "MyBank", "+7a", " "]
+                    .map(str::to_owned)
+                    .to_vec(),
+                denylist: vec![
+                    "x".repeat(20),
+                    "x".repeat(21),
+                    "+1234567890123456".to_owned(),
+                ],
+                keep_days: 90,
+            });
+    });
+    let bad = |list, position| ConfigViolation::BadHistoryEntry {
+        line: line_id().to_string(),
+        list,
+        position,
+    };
+    assert_eq!(
+        violations,
+        vec![
+            bad("allowlist", 5),
+            bad("allowlist", 6),
+            bad("denylist", 2),
+            bad("denylist", 3),
+        ]
+    );
+    assert!(
+        !format!("{violations:?}").contains("1234567890"),
+        "no number"
+    );
+}
+
+/// Pins that the old `[[retention.history]]` form keeps history on: it has
+/// no `enabled` key, and the default of `history_enabled_default` replaces
+/// the `enabled: true` that `history_rules` used to hardcode.
+#[test]
+fn the_old_history_form_defaults_to_enabled() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let with_rule = format!(
+        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n"
+    );
+    let history = parse_config(&with_rule).retention.history;
+    assert_eq!(history.len(), 1, "an entry turns it on");
+    assert!(
+        history[0].enabled,
+        "the old form must keep history on without an enabled key"
+    );
+    Ok(())
+}
+
+/// Pins that the old `[[retention.history]]` section and the new
+/// `[sim.<name>.history]` block merge into one list: the file entries come
+/// first, the per-SIM entries after, and the `numbers` alias feeds the
+/// allowlist of the old entry.
+#[test]
+fn the_old_and_the_new_history_forms_merge() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let config = parse_config(&format!(
+        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\n\
+         keep_days = 90\n[sim.personal.history]\nenabled = false\nkeep_days = 7\n"
+    ));
+    let shown: Vec<_> = config
+        .retention
+        .history
+        .iter()
+        .map(|entry| {
+            (
+                entry.line.as_str(),
+                entry.enabled,
+                entry.keep_days,
+                entry.allowlist.join(" "),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            ("personal", true, 90, "+79990000002".to_owned()),
+            ("personal", false, 7, String::new()),
+        ]
+    );
+    Ok(())
+}
+
+/// Pins that two history rules for one line are refused: the store would
+/// get two rules and nothing would say which wins.
+#[test]
+fn history_line_conflict() {
+    let violations = base_violations(|config| {
+        config
+            .retention
+            .history
+            .push(crate::config::RetentionHistoryConfig {
+                line: line_id(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
+                keep_days: 90,
+            });
+        config
+            .retention
+            .history
+            .push(crate::config::RetentionHistoryConfig {
+                line: line_id(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
+                keep_days: 30,
+            });
+    });
+    assert_eq!(
+        violations,
+        vec![ConfigViolation::HistoryLineConflict {
+            line: LINE_ID.to_owned(),
+        }],
+        "exactly the doubled history line must be reported"
+    );
+}
+
+/// Pins that a sender entry is measured in octets, not characters: 20
+/// Cyrillic letters are 40 octets and do not fit the 21-octet field.
+#[test]
+fn a_history_sender_is_measured_in_octets() {
+    let violations = base_violations(|config| {
+        config
+            .retention
+            .history
+            .push(crate::config::RetentionHistoryConfig {
+                line: line_id(),
+                enabled: true,
+                allowlist: vec!["\u{410}".repeat(20)],
+                denylist: Vec::new(),
+                keep_days: 90,
+            });
+    });
+    assert_eq!(
+        violations,
+        vec![ConfigViolation::BadHistoryEntry {
+            line: LINE_ID.to_owned(),
+            list: "allowlist",
+            position: 1,
+        }],
+        "20 Cyrillic letters are 40 octets, over the 20-octet sender"
     );
 }
 
@@ -2045,7 +2249,9 @@ fn history_line_unknown() {
             .history
             .push(crate::config::RetentionHistoryConfig {
                 line: "ghost".parse::<LineId>().unwrap_or_else(|_| unreachable!()),
-                numbers: Vec::new(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
                 keep_days: 90,
             });
     });

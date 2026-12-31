@@ -41,7 +41,9 @@ fn values_on_the_limit_are_accepted() {
     config.retention.quarantine_ttl = duration("30d");
     config.retention.history = vec![RetentionHistoryConfig {
         line: line_id(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 3650,
     }];
     assert_eq!(violations(&config), Vec::new(), "every value is allowed");
@@ -60,7 +62,9 @@ fn values_over_the_limit_are_refused() {
         base_violations(|config| {
             config.retention.history = vec![RetentionHistoryConfig {
                 line: line_id(),
-                numbers: Vec::new(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
                 keep_days: 3651,
             }];
         }),

@@ -161,14 +161,16 @@ async fn wait_logged(needle: &str) {
     panic!("the log must contain {needle:?}, saw: {}", captured_text());
 }
 
-/// A `ValidConfig` whose `[[retention.history]]` carries one rule for the
+/// A `ValidConfig` whose history has one rule for the
 /// test line.
 fn config_with_history() -> ValidConfig {
     let base = Base::new();
     let mut config = base.config();
     config.retention.history = vec![RetentionHistoryConfig {
         line: LINE_ID.parse().unwrap_or_else(|_| unreachable!()),
-        numbers: vec![],
+        enabled: true,
+        allowlist: vec![],
+        denylist: Vec::new(),
         keep_days: 90,
     }];
     crate::config::validate(&config).unwrap_or_else(|_| unreachable!())
@@ -418,7 +420,9 @@ fn sweep_policy_maps_every_config_field() {
     config.limits.dedup_ttl = "11m".parse().unwrap_or_else(|_| unreachable!());
     config.retention.history = vec![RetentionHistoryConfig {
         line: LINE_ID.parse().unwrap_or_else(|_| unreachable!()),
-        numbers: vec![],
+        enabled: false,
+        allowlist: vec!["+7".to_owned()],
+        denylist: vec!["900".to_owned()],
         keep_days: 90,
     }];
     let valid = crate::config::validate(&config).unwrap_or_else(|_| unreachable!());
@@ -447,9 +451,9 @@ fn sweep_policy_maps_every_config_field() {
         policy.history,
         vec![HistoryPolicy {
             line: LINE_ID.to_owned(),
-            enabled: true,
-            allowlist: vec![],
-            denylist: Vec::new(),
+            enabled: false,
+            allowlist: vec!["+7".to_owned()],
+            denylist: vec!["900".to_owned()],
             keep_days: 90,
         }],
         "the history rules must come from config.retention.history"

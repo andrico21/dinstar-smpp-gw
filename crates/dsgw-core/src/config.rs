@@ -34,6 +34,9 @@ const PORT_MAX: u32 = 31_u32;
 /// The largest routing-prefix digit count (0..=8 digits, §R6.1).
 const ROUTING_PREFIX_MAX: usize = 8_usize;
 
+/// The longest sender address (S5 section 4.2: 21 octets with the NUL).
+const SENDER_MAX: usize = 20;
+
 /// The largest destination-prefix digit count (`+` followed by 0..=15
 /// digits, §R6.2).
 const DEST_PREFIX_MAX: usize = 15_usize;
@@ -981,19 +984,31 @@ pub struct RetentionHistoryConfig {
     /// The line the policy applies to.
     #[serde(rename = "sim")]
     pub line: LineId,
-    /// The numbers kept (empty = all).
-    #[serde(serialize_with = "masked_numbers")]
-    pub numbers: Vec<String>,
+    /// Whether new texts are saved.
+    #[serde(default = "history_enabled_default")]
+    pub enabled: bool,
+    /// The correspondents to save (empty = all).
+    #[serde(default, alias = "numbers", serialize_with = "masked_numbers")]
+    pub allowlist: Vec<String>,
+    /// The correspondents never to save.
+    #[serde(default, serialize_with = "masked_numbers")]
+    pub denylist: Vec<String>,
     /// The keep duration in days (1..=3650).
     pub keep_days: u32,
 }
 
-/// Leaves out `numbers`: private data never reaches a log.
+/// The default of `enabled` in the old form of the section.
+const fn history_enabled_default() -> bool {
+    true
+}
+
+/// Leaves out `allowlist` and `denylist`: private data never reaches a log.
 impl fmt::Debug for RetentionHistoryConfig {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetentionHistoryConfig")
             .field("line", &self.line)
+            .field("enabled", &self.enabled)
             .field("keep_days", &self.keep_days)
             .finish_non_exhaustive()
     }
@@ -1067,6 +1082,22 @@ impl SimTelegramFile {
     }
 }
 
+/// The `[sim.<name>.history]` block: whether the texts of this SIM stay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimHistoryFile {
+    /// Whether new texts are saved.
+    enabled: bool,
+    /// How many days a saved text stays.
+    keep_days: u32,
+    /// The correspondents to save; without it everybody.
+    #[serde(default)]
+    allowlist: Vec<String>,
+    /// The correspondents never to save.
+    #[serde(default)]
+    denylist: Vec<String>,
+}
+
 /// The `[sim.<name>]` block: everything about one SIM in one place.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1095,6 +1126,8 @@ struct SimFile {
     national_prefix_8_to_plus7: bool,
     /// Who gets the SMS.
     telegram: SimTelegramFile,
+    /// The saved texts; without the block none.
+    history: Option<SimHistoryFile>,
 }
 
 /// The default of `can_send`.
@@ -1144,6 +1177,7 @@ impl From<FileConfig> for Config {
             .map(|(_name, sim)| sim.telegram.chat_id())
             .collect();
         let mut telegram = file.telegram;
+        let mut retention = file.retention;
         let mut lines = Vec::new();
         for (id, sim) in sims {
             let chat_id = sim.telegram.chat_id();
@@ -1171,6 +1205,15 @@ impl From<FileConfig> for Config {
                     lines: vec![id.clone()],
                 });
             }
+            if let Some(history) = sim.history {
+                retention.history.push(RetentionHistoryConfig {
+                    line: id.clone(),
+                    enabled: history.enabled,
+                    allowlist: history.allowlist,
+                    denylist: history.denylist,
+                    keep_days: history.keep_days,
+                });
+            }
             lines.push(LineConfig {
                 port: sim.port,
                 label: sim.label.unwrap_or_else(|| id.to_string()),
@@ -1195,7 +1238,7 @@ impl From<FileConfig> for Config {
             lines,
             telegram,
             limits: file.limits,
-            retention: file.retention,
+            retention,
         }
     }
 }
@@ -1544,6 +1587,26 @@ pub enum ConfigViolation {
     /// A retention history line is not configured.
     #[error("retention history sim {line:?} is not configured")]
     HistoryLineUnknown {
+        /// The line id.
+        line: String,
+    },
+    /// An entry of a history list is empty, too long or no valid number.
+    #[error(
+        "sim {line} history {list}: entry {position} is neither + and up to 15 digits \
+         nor a sender of 1 to 20 characters"
+    )]
+    BadHistoryEntry {
+        /// The line id.
+        line: String,
+        /// The name of the list.
+        list: &'static str,
+        /// The place in the list, from 1.
+        position: usize,
+    },
+    /// Two history rules for one line (the store gets both and nothing says
+    /// which wins).
+    #[error("sim {line} has more than one history rule")]
+    HistoryLineConflict {
         /// The line id.
         line: String,
     },
@@ -2590,7 +2653,42 @@ fn validate_retention(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 line: history.line.to_string(),
             });
         }
+        for (list, entries) in [
+            ("allowlist", &history.allowlist),
+            ("denylist", &history.denylist),
+        ] {
+            for (index, entry) in entries.iter().enumerate() {
+                if !history_entry_valid(entry) {
+                    violations.push(ConfigViolation::BadHistoryEntry {
+                        line: history.line.to_string(),
+                        list,
+                        position: index.saturating_add(1),
+                    });
+                }
+            }
+        }
     }
+    let rules = &config.retention.history;
+    for (index, rule) in rules.iter().enumerate() {
+        if rules
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.line == rule.line)
+        {
+            violations.push(ConfigViolation::HistoryLineConflict {
+                line: rule.line.to_string(),
+            });
+        }
+    }
+}
+
+/// Whether an entry of a history list is the start of a number (`+` and up
+/// to 15 digits) or a whole sender of 1 to 20 characters.
+fn history_entry_valid(entry: &str) -> bool {
+    if entry.starts_with('+') {
+        return dest_prefix_valid(entry);
+    }
+    !entry.trim().is_empty() && entry.len() <= SENDER_MAX
 }
 
 /// Validates the cross-section rules (§R12: secret files, password,
