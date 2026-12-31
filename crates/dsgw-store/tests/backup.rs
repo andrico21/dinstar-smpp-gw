@@ -14,7 +14,7 @@ mod tests {
 
     use alloc::sync::Arc;
     use core::error::Error;
-    use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
+    use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf, sync::PoisonError};
 
     use age::{
         pq::{Identity, Recipient},
@@ -22,14 +22,21 @@ mod tests {
     };
     use dsgw_store::{
         BackupError, BackupReader, Command as StoreCommand, CommandResult, ConversationRecord,
-        DeliverOutcome, DeliverRequest, HistoryPolicy, InboundState, IngestAction, IngestOutcome,
-        KeyRing, NewOutboundRequest, OutboundRecord, OutboundState, RateCheckOutcome, RateScope,
-        ReceiptRecord, ReceiptState, SCHEMA_VERSION, Store, StoreHandle, TgOutboxRecord,
-        TransitionOutcome, export_to, import_from,
+        DeliverOutcome, DeliverRequest, HistoryDirection, HistoryFilter, HistoryPolicy,
+        HistoryRecord, InboundState, IngestAction, IngestOutcome, KeyRing, NewOutboundRequest,
+        OutboundRecord, OutboundState, RateCheckOutcome, RateScope, ReceiptRecord, ReceiptState,
+        SCHEMA_VERSION, Store, StoreHandle, TgOutboxRecord, TransitionOutcome, export_to,
+        import_from,
     };
     use jiff::Timestamp;
+    use redb::ReadableTable as _;
     use tempfile::TempDir;
+    use tokio::task::spawn_blocking;
     use uuid::Uuid;
+
+    /// The history table definition (the facade does not export it).
+    const HISTORY_TABLE: redb::TableDefinition<'_, Uuid, &[u8]> =
+        redb::TableDefinition::new("history");
 
     /// Writes a keys file with the given kid/key pairs and returns its path.
     fn keys_file(
@@ -863,6 +870,219 @@ mod tests {
                 .is_some_and(|line| line.contains("\"table\":\"meta\"")),
             "the only line is the meta row"
         );
+        Ok(())
+    }
+
+    /// Writes the three saved texts of the history tests and returns the
+    /// store.
+    async fn store_with_saved_texts() -> Result<(TempDir, Store), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let (_data, store) = open_store(&dir)?;
+        let handle = store.handle();
+        let at = |second: i64| Timestamp::from_second(second);
+        for (second, line, remote, text) in [
+            (300_i64, "port-1", "MyBank", "third"),
+            (100_i64, "port-0", "+79990000001", "first"),
+            (200_i64, "port-0", "+79980000001", "second"),
+        ] {
+            let _done = handle
+                .send(StoreCommand::RecordHistoryIfOptedIn {
+                    record: HistoryRecord {
+                        schema: SCHEMA_VERSION,
+                        id: Uuid::now_v7(),
+                        line: line.to_owned(),
+                        remote: remote.to_owned(),
+                        text: text.to_owned(),
+                        direction: HistoryDirection::Inbound,
+                        created_at: at(second)?,
+                    },
+                    policy: HistoryPolicy {
+                        line: String::new(),
+                        enabled: true,
+                        allowlist: Vec::new(),
+                        denylist: Vec::new(),
+                        keep_days: 90_u32,
+                    },
+                })
+                .await?;
+        }
+        Ok((dir, store))
+    }
+
+    /// Pins that the saved texts can be read from the store and from a
+    /// backup, with the same filters and the same result.
+    #[tokio::test(start_paused = true)]
+    async fn saved_texts_are_read_from_store_and_backup() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let (_data, store) = open_store(&dir)?;
+        let handle = store.handle();
+        let at = |second: i64| Timestamp::from_second(second);
+        for (second, line, remote, text) in [
+            (300_i64, "port-1", "MyBank", "third"),
+            (100_i64, "port-0", "+79990000001", "first"),
+            (200_i64, "port-0", "+79980000001", "second"),
+        ] {
+            let _done = handle
+                .send(StoreCommand::RecordHistoryIfOptedIn {
+                    record: HistoryRecord {
+                        schema: SCHEMA_VERSION,
+                        id: Uuid::now_v7(),
+                        line: line.to_owned(),
+                        remote: remote.to_owned(),
+                        text: text.to_owned(),
+                        direction: HistoryDirection::Inbound,
+                        created_at: at(second)?,
+                    },
+                    policy: HistoryPolicy {
+                        line: String::new(),
+                        enabled: true,
+                        allowlist: Vec::new(),
+                        denylist: Vec::new(),
+                        keep_days: 90_u32,
+                    },
+                })
+                .await?;
+        }
+        let identity = Identity::generate();
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+        let out = dir.path().join("backup.age");
+        let _report = export_to(&store, &[identity.to_public().to_string()], &out)?;
+
+        let all = HistoryFilter::default();
+        for (filter, wanted) in [
+            (all.clone(), vec!["first", "second", "third"]),
+            (
+                HistoryFilter {
+                    line: Some("port-0".to_owned()),
+                    ..all.clone()
+                },
+                vec!["first", "second"],
+            ),
+            (
+                HistoryFilter {
+                    remote: Some("+7999".to_owned()),
+                    ..all.clone()
+                },
+                vec!["first"],
+            ),
+            (
+                HistoryFilter {
+                    remote: Some("mybank".to_owned()),
+                    ..all.clone()
+                },
+                vec!["third"],
+            ),
+            (
+                HistoryFilter {
+                    since: Some(at(200_i64)?),
+                    before: Some(at(300_i64)?),
+                    ..all
+                },
+                vec!["second"],
+            ),
+        ] {
+            let stored = store.history(&filter)?;
+            let texts: Vec<&str> = stored.rows.iter().map(|row| row.text.as_str()).collect();
+            assert_eq!(texts, wanted, "the store with {filter:?}");
+            assert_eq!(stored.unreadable, 0_u64, "every row is readable");
+            let saved = BackupReader::open(&out, &identity_path)?.history(&filter)?;
+            assert_eq!(saved.rows, stored.rows, "the backup with {filter:?}");
+        }
+        Ok(())
+    }
+
+    /// Pins that the `Debug` output of `HistoryFound` holds neither a saved
+    /// text nor a full phone number: only the row count and the unreadable
+    /// count are printed.
+    #[tokio::test(start_paused = true)]
+    async fn the_found_history_debug_hides_the_texts() -> Result<(), Box<dyn Error>> {
+        let (_data, store) = store_with_saved_texts().await?;
+        let found = store.history(&HistoryFilter::default())?;
+        assert_eq!(found.rows.len(), 3_usize, "all three rows are found");
+        let shown = format!("{found:?}");
+        assert!(
+            !shown.contains("first") && !shown.contains("second") && !shown.contains("third"),
+            "no saved text may reach a log: {shown}"
+        );
+        assert!(
+            !shown.contains("79990000001") && !shown.contains("MyBank"),
+            "no full phone number and no sender may reach a log: {shown}"
+        );
+        assert!(
+            shown.contains('3') && shown.contains("unreadable"),
+            "the counts are shown: {shown}"
+        );
+        Ok(())
+    }
+
+    /// Pins that a history row whose sealed value is garbage is counted as
+    /// unreadable and left out, while the readable rows stay.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_history_row_is_counted_and_left_out() -> Result<(), Box<dyn Error>> {
+        let (_data, store) = store_with_saved_texts().await?;
+        let handle = store.handle();
+        let damaged = {
+            let db = Arc::clone(handle.db());
+            let result = spawn_blocking(move || -> Result<Uuid, redb::Error> {
+                let txn = db
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .begin_write()?;
+                let id = {
+                    let history = txn.open_table(HISTORY_TABLE)?;
+                    let Some(entry) = history.iter()?.next() else {
+                        return Err(redb::Error::DatabaseClosed);
+                    };
+                    let (key, _value) = entry?;
+                    key.value()
+                };
+                {
+                    let mut history = txn.open_table(HISTORY_TABLE)?;
+                    drop(history.insert(id, b"garbage".as_slice())?);
+                }
+                txn.commit()?;
+                Ok(id)
+            })
+            .await
+            .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
+            result?
+        };
+        let found = store.history(&HistoryFilter::default())?;
+        let texts: Vec<&str> = found.rows.iter().map(|row| row.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first", "second"],
+            "the damaged row is left out"
+        );
+        assert_eq!(found.unreadable, 1_u64, "the damaged row is counted");
+        assert!(
+            found.rows.iter().all(|row| row.id != damaged),
+            "the damaged row is not among the found rows"
+        );
+        Ok(())
+    }
+
+    /// Pins that a cut backup reports the cut: the last 10 bytes missing
+    /// make `history` fail instead of returning the rows that survived.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_backup_reports_the_cut() -> Result<(), Box<dyn Error>> {
+        let (dir, store) = store_with_saved_texts().await?;
+        let identity = Identity::generate();
+        let identity_path = dir.path().join("identity.txt");
+        fs::write(&identity_path, identity.to_string().expose_secret())?;
+        let out = dir.path().join("backup.age");
+        let _report = export_to(&store, &[identity.to_public().to_string()], &out)?;
+
+        let bytes = fs::read(&out)?;
+        let cut_len = bytes.len().saturating_sub(10);
+        let cut = bytes.get(..cut_len).ok_or("the cut bytes")?;
+        let cut_out = dir.path().join("cut.age");
+        fs::write(&cut_out, cut)?;
+
+        let reader = BackupReader::open(&cut_out, &identity_path)?;
+        let found = reader.history(&HistoryFilter::default());
+        assert!(found.is_err(), "the cut backup must fail");
         Ok(())
     }
 }

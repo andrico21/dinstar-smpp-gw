@@ -20,6 +20,7 @@ use crate::{
     cap_day::CapDay,
     envelope::{Envelope, open_bytes},
     error::StoreError,
+    history::{HistoryFilter, HistoryFound},
     keyring::{
         DOMAIN_CONV, DOMAIN_OUTBOUND_BY_TG, DOMAIN_RATE, DOMAIN_REASSEMBLY, DOMAIN_TGMSG,
         DOMAIN_TGTOPIC, KeyRing,
@@ -201,6 +202,65 @@ pub(crate) fn restore_rows(
     restore_meta(&txn, keyring, &meta_row)?;
     txn.commit()?;
     Ok(report)
+}
+
+/// Reads the saved texts of a dump that `filter` wants. Every other row is
+/// only checked.
+///
+/// # Errors
+///
+/// [`StoreError::Schema`] on a schema version mismatch;
+/// [`StoreError::Dump`] on a bad line; the io errors propagate.
+pub(crate) fn dumped_history(
+    input: &mut dyn BufRead,
+    filter: &HistoryFilter,
+) -> Result<HistoryFound, StoreError> {
+    let meta_row = read_meta_line(input, 1_u64)?;
+    if meta_row.schema_version != SCHEMA_VERSION {
+        return Err(StoreError::Schema {
+            found: meta_row.schema_version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let mut found = HistoryFound::default();
+    for (text, line) in input.lines().zip(2_u64..) {
+        let dump_row: DumpRow = serde_json::from_str(&text.map_err(StoreError::Io)?)
+            .map_err(|_err| StoreError::Dump { line })?;
+        if let DumpRow::History(record) = dump_row {
+            found.offer(*record, filter);
+        }
+    }
+    Ok(found.sorted())
+}
+
+/// Reads the saved texts of the store that `filter` wants. A row that cannot
+/// be opened is counted and left out.
+///
+/// # Errors
+///
+/// The redb errors propagate.
+pub(crate) fn stored_history(
+    db: &Arc<Mutex<Database>>,
+    keyring: &KeyRing,
+    filter: &HistoryFilter,
+) -> Result<HistoryFound, StoreError> {
+    let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+    let txn = guard.begin_read()?;
+    drop(guard);
+    let table = txn.open_table(HISTORY_TABLE)?;
+    let mut found = HistoryFound::default();
+    for entry in table.iter()? {
+        let (key, value) = entry?;
+        let row = open_bytes(keyring, "history", key.value().as_ref(), value.value()).and_then(
+            |plaintext| postcard::from_bytes::<HistoryRecord>(&plaintext).map_err(StoreError::from),
+        );
+        if let Ok(record) = row {
+            found.offer(record, filter);
+        } else {
+            found.unreadable = found.unreadable.saturating_add(1_u64);
+        }
+    }
+    Ok(found.sorted())
 }
 
 /// Reads and parses the meta line of a dump.

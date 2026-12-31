@@ -17,7 +17,8 @@ use age::{
 
 use crate::{
     error::StoreError,
-    export::{DumpReport, RestoreReport},
+    export::{DumpReport, RestoreReport, dumped_history},
+    history::{HistoryFilter, HistoryFound},
     store::Store,
 };
 
@@ -207,6 +208,15 @@ impl BackupReader {
             .decrypt(identities.iter().map(|identity| as_identity(&**identity)))
             .map_err(decrypt_error)?;
         Ok(Self { stream })
+    }
+
+    /// The saved texts of the backup that `filter` wants (§R8.7).
+    ///
+    /// # Errors
+    ///
+    /// The io and store errors propagate.
+    pub fn history(self, filter: &HistoryFilter) -> Result<HistoryFound, BackupError> {
+        Ok(dumped_history(&mut BufReader::new(self.stream), filter)?)
     }
 }
 

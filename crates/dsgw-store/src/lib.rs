@@ -41,6 +41,7 @@ mod envelope;
 mod error;
 mod export;
 mod facade;
+mod history;
 mod keyring;
 mod pdu_decode;
 mod records;
