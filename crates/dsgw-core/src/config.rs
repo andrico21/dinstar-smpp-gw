@@ -1699,14 +1699,6 @@ pub enum ConfigViolation {
         /// The offending value.
         value: String,
     },
-    /// An `allowlist_to` entry is not a `+` digit prefix.
-    #[error("line {line} allowlist_to entry {value:?} is not a + digit prefix")]
-    BadLineAllowlistEntry {
-        /// The line id.
-        line: String,
-        /// The offending value.
-        value: String,
-    },
     /// The `imsi` is not 6 to 15 digits. The value is private and stays out.
     #[error("sim {line} imsi is not 6 to 15 digits")]
     BadLineImsi {
@@ -2213,14 +2205,6 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 line: first.id.to_string(),
                 value: first.daily_send_cap,
             });
-        }
-        for entry in &first.allowlist_to {
-            if !dest_prefix_valid(entry) {
-                violations.push(ConfigViolation::BadLineAllowlistEntry {
-                    line: first.id.to_string(),
-                    value: entry.clone(),
-                });
-            }
         }
         for second in config
             .lines

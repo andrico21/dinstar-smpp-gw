@@ -2862,29 +2862,37 @@ fn bad_line_msisdn() {
     assert_eq!(shown, format!("sim {LINE_ID} msisdn is not E.164"));
 }
 
-/// An `allowlist_to` entry that is not a `+` digit prefix is a violation.
+/// A bad `allowlist_to` entry is reported once, and never with the full
+/// number: a second report of the same entry printed it unmasked.
 #[test]
 fn bad_line_allowlist_entry() {
-    let violations = base_violations(|config| {
-        config.lines[0].allowlist_to = vec!["79991234512".to_owned()];
-    });
-    assert!(
-        violations.contains(&ConfigViolation::BadLineAllowlistEntry {
-            line: LINE_ID.to_owned(),
-            value: "79991234512".to_owned(),
-        }),
-        "must report BadLineAllowlistEntry: {violations:?}"
-    );
-    let empty = base_violations(|config| {
-        config.lines[0].allowlist_to = vec![String::new()];
-    });
-    assert!(
-        empty.contains(&ConfigViolation::BadLineAllowlistEntry {
-            line: LINE_ID.to_owned(),
-            value: String::new(),
-        }),
-        "an empty entry must be reported: {empty:?}"
-    );
+    for (entry, shown) in [
+        (
+            "79991234512",
+            format!("sim {LINE_ID} allowlist_to {DEST_MASKED} is not + and up to 15 digits"),
+        ),
+        (
+            "",
+            format!("sim {LINE_ID} allowlist_to <not a number> is not + and up to 15 digits"),
+        ),
+    ] {
+        let found = base_violations(|config| {
+            config.lines[0].allowlist_to = vec![entry.to_owned()];
+        });
+        assert_eq!(
+            found,
+            vec![ConfigViolation::BadDestPrefix {
+                line: LINE_ID.to_owned(),
+                prefix: entry.to_owned(),
+            }],
+            "exactly one violation"
+        );
+        assert_eq!(
+            found[0].to_string(),
+            shown,
+            "the error text must not show the full number"
+        );
+    }
 }
 
 /// The `dest_plus` flag is inconsistent with `dest_ton`.
