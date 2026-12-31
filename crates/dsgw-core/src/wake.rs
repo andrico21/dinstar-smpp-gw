@@ -33,6 +33,7 @@ impl DlrWake {
     }
 
     /// Waits for one notification.
+    // cancel-safe: `Notify::notified` is cancel-safe.
     #[inline]
     pub async fn notified(&self) {
         self.notify.notified().await;
