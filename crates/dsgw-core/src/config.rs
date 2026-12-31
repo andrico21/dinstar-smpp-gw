@@ -592,7 +592,7 @@ pub enum LongMessageMode {
     Payload,
 }
 
-/// The inbound line resolution method (`gateway.inbound_line_resolution`,
+/// The inbound line resolution method (`gateway.sim_identity`,
 /// decision 0001).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -606,7 +606,7 @@ pub enum InboundLineResolution {
     Port,
     /// `destination_addr` == `line.imsi`, the number of the SIM card.
     Imsi,
-    /// A vendor TLV (`gateway.inbound_line_tlv`).
+    /// A vendor TLV (`gateway.sim_identity_tlv`).
     Tlv,
 }
 
@@ -787,8 +787,10 @@ pub struct GatewayConfig {
     /// Whether delivery receipts are requested.
     pub registered_delivery: bool,
     /// The inbound line resolution method.
+    #[serde(rename = "sim_identity")]
     pub inbound_line_resolution: InboundLineResolution,
-    /// The inbound line TLV tag (when `inbound_line_resolution = "tlv"`).
+    /// The inbound line TLV tag (when `sim_identity = "tlv"`).
+    #[serde(rename = "sim_identity_tlv")]
     pub inbound_line_tlv: Option<u16>,
     /// The TLS settings.
     pub tls: Option<GatewayTlsConfig>,
@@ -913,6 +915,7 @@ where
 #[non_exhaustive]
 pub struct RetentionHistoryConfig {
     /// The line the policy applies to.
+    #[serde(rename = "sim")]
     pub line: LineId,
     /// The numbers kept (empty = all).
     #[serde(serialize_with = "masked_numbers")]
@@ -1003,7 +1006,7 @@ pub enum ConfigViolation {
         key: String,
     },
     /// A line id is not `[a-z0-9-]{1,32}`.
-    #[error("invalid line id {value:?}")]
+    #[error("invalid sim name {value:?}")]
     BadLineId {
         /// The offending value.
         value: String,
@@ -1039,7 +1042,7 @@ pub enum ConfigViolation {
         value: String,
     },
     /// A line has no owner, or its owner is not a configured user.
-    #[error("line {line} owner {owner} is not a configured user")]
+    #[error("sim {line} owner {owner} is not a configured user")]
     LineOwnerUnknown {
         /// The line id.
         line: String,
@@ -1047,7 +1050,7 @@ pub enum ConfigViolation {
         owner: i64,
     },
     /// A line's owner does not list the line.
-    #[error("user {owner} does not list line {line}")]
+    #[error("user {owner} does not own sim {line}")]
     LineNotListed {
         /// The owner id.
         owner: i64,
@@ -1055,7 +1058,7 @@ pub enum ConfigViolation {
         line: String,
     },
     /// A `(user, line)` pair has no destination.
-    #[error("user {owner} has no destination for line {line}")]
+    #[error("user {owner} has no destination for sim {line}")]
     DestinationMissing {
         /// The owner id.
         owner: i64,
@@ -1101,7 +1104,7 @@ pub enum ConfigViolation {
         chat_id: i64,
     },
     /// Two lines with the same id (every lookup finds only the first one).
-    #[error("line id {line} is used more than once")]
+    #[error("sim name {line} is used more than once")]
     LineIdConflict {
         /// The line id.
         line: String,
@@ -1113,7 +1116,7 @@ pub enum ConfigViolation {
         owner: i64,
     },
     /// More than one destination for one `(user, line)` pair (§R6.2).
-    #[error("user {owner} has more than one destination for line {line}")]
+    #[error("user {owner} has more than one destination for sim {line}")]
     DestinationConflict {
         /// The owner id.
         owner: i64,
@@ -1121,7 +1124,7 @@ pub enum ConfigViolation {
         line: String,
     },
     /// Two lines share a port index.
-    #[error("port {port} is used by lines {first} and {second}")]
+    #[error("port {port} is used by sims {first} and {second}")]
     PortConflict {
         /// The port index.
         port: u32,
@@ -1131,7 +1134,7 @@ pub enum ConfigViolation {
         second: String,
     },
     /// Two lines have the same MSISDN.
-    #[error("lines {first} and {second} have the same msisdn")]
+    #[error("sims {first} and {second} have the same msisdn")]
     LineMsisdnConflict {
         /// The first line id.
         first: String,
@@ -1139,7 +1142,7 @@ pub enum ConfigViolation {
         second: String,
     },
     /// Two lines have the same IMSI.
-    #[error("lines {first} and {second} have the same imsi")]
+    #[error("sims {first} and {second} have the same imsi")]
     LineImsiConflict {
         /// The first line id.
         first: String,
@@ -1147,7 +1150,7 @@ pub enum ConfigViolation {
         second: String,
     },
     /// Two routing prefixes are equal.
-    #[error("routing prefix {prefix:?} is used by lines {first} and {second}")]
+    #[error("routing prefix {prefix:?} is used by sims {first} and {second}")]
     RoutingPrefixConflict {
         /// The prefix.
         prefix: String,
@@ -1166,7 +1169,7 @@ pub enum ConfigViolation {
     },
     /// A destination prefix is not `+` followed by 0..=15 digits.
     #[error(
-        "line {line} allowlist_to {:?} is not + and up to 15 digits",
+        "sim {line} allowlist_to {:?} is not + and up to 15 digits",
         MaskedNumber::new(prefix)
     )]
     BadDestPrefix {
@@ -1255,24 +1258,24 @@ pub enum ConfigViolation {
         /// The maximum.
         max: u32,
     },
-    /// The `inbound_line_resolution = "tlv"` but no `inbound_line_tlv`.
-    #[error("inbound_line_resolution = \"tlv\" requires inbound_line_tlv")]
+    /// The `sim_identity = "tlv"` but no `sim_identity_tlv`.
+    #[error("sim_identity = \"tlv\" requires sim_identity_tlv")]
     MissingInboundLineTlv,
-    /// The `inbound_line_resolution = "destination-addr"` but a line has no
+    /// The `sim_identity = "destination-addr"` but a line has no
     /// MSISDN.
-    #[error("inbound_line_resolution = \"destination-addr\" requires line {line} msisdn")]
+    #[error("sim_identity = \"destination-addr\" requires sim {line} msisdn")]
     MissingLineMsisdn {
         /// The line id.
         line: String,
     },
-    /// The `inbound_line_resolution = "imsi"` but a line has no IMSI.
-    #[error("inbound_line_resolution = \"imsi\" requires line {line} imsi")]
+    /// The `sim_identity = "imsi"` but a line has no IMSI.
+    #[error("sim_identity = \"imsi\" requires sim {line} imsi")]
     MissingLineImsi {
         /// The line id.
         line: String,
     },
-    /// The `inbound_line_resolution = "only-line"` but more than one line.
-    #[error("inbound_line_resolution = \"only-line\" requires exactly one line, got {count}")]
+    /// The `sim_identity = "only-line"` but more than one line.
+    #[error("sim_identity = \"only-line\" requires exactly one sim, got {count}")]
     OnlyLineMultiple {
         /// The line count.
         count: usize,
@@ -1284,7 +1287,7 @@ pub enum ConfigViolation {
         days: u32,
     },
     /// A retention history line is not configured.
-    #[error("retention history line {line:?} is not configured")]
+    #[error("retention history sim {line:?} is not configured")]
     HistoryLineUnknown {
         /// The line id.
         line: String,
@@ -1436,7 +1439,7 @@ pub enum ConfigViolation {
         value: u32,
     },
     /// The `daily_send_cap` is 0.
-    #[error("line {line} daily_send_cap {value} is 0")]
+    #[error("sim {line} daily_send_cap {value} is 0")]
     DailyCapZero {
         /// The line id.
         line: String,
@@ -1469,7 +1472,7 @@ pub enum ConfigViolation {
     #[error("instance data_dir is empty")]
     DataDirEmpty,
     /// The `label` is empty.
-    #[error("line {line} label is empty")]
+    #[error("sim {line} label is empty")]
     LabelEmpty {
         /// The line id.
         line: String,
@@ -1523,7 +1526,7 @@ pub enum ConfigViolation {
         value: String,
     },
     /// The `msisdn` is not a valid E.164.
-    #[error("line {line} msisdn is not E.164")]
+    #[error("sim {line} msisdn is not E.164")]
     BadLineMsisdn {
         /// The line id.
         line: String,
@@ -1539,14 +1542,14 @@ pub enum ConfigViolation {
         value: String,
     },
     /// The `imsi` is not 6 to 15 digits. The value is private and stays out.
-    #[error("line {line} imsi is not 6 to 15 digits")]
+    #[error("sim {line} imsi is not 6 to 15 digits")]
     BadLineImsi {
         /// The line id.
         line: String,
     },
     /// The `dest_plus` form has no room for the `routing_prefix` that chooses
     /// the SIM.
-    #[error("line {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
+    #[error("sim {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
     DestPlusWithPrefix {
         /// The line id.
         line: String,
@@ -1893,7 +1896,7 @@ fn validate_gateway_supported(config: &Config, violations: &mut Vec<ConfigViolat
     }
 }
 
-/// Validates that every line has what `inbound_line_resolution` compares.
+/// Validates that every line has what `sim_identity` compares.
 fn validate_line_resolution(config: &Config, violations: &mut Vec<ConfigViolation>) {
     match config.gateway.inbound_line_resolution {
         InboundLineResolution::OnlyLine => {

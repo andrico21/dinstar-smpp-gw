@@ -465,7 +465,7 @@ fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
         "[[lines]]\nmsisdn = \"+79990000001\"\n",
         1,
     );
-    text.push_str("\n[[retention.history]]\nline = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90\n");
+    text.push_str("\n[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90\n");
     fs::write(&config, text)?;
     let report = dir.path().join("report.txt");
     let (code, _out, err) = run_cli_capture(
@@ -804,7 +804,7 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
         (
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback",
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback\napi_base_url = \"http://127.0.0.1:1\"",
-            "is not valid TOML at line 82, column 1",
+            "is not valid TOML at line 84, column 1",
         ),
     ];
     for (old, new, expected) in cases {

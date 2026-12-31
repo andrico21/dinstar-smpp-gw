@@ -342,7 +342,7 @@ dc0_alphabet = "gsm7-unpacked"
 outbound_gsm7 = false
 long_message = "udh8"
 registered_delivery = true
-inbound_line_resolution = "only-line"
+sim_identity = "only-line"
 
 [gateway.tls]
 enabled = false
@@ -1069,7 +1069,7 @@ fn bad_dest_prefix_error_text_masks_the_number() {
     let shown = violation.to_string();
     assert_eq!(
         shown,
-        format!("line {LINE_ID} allowlist_to {DEST_MASKED} is not + and up to 15 digits"),
+        format!("sim {LINE_ID} allowlist_to {DEST_MASKED} is not + and up to 15 digits"),
         "error text mismatch"
     );
     assert!(
@@ -1314,7 +1314,7 @@ fn max_pdu_len_too_large() {
     );
 }
 
-/// `inbound_line_resolution = "tlv"` without `inbound_line_tlv`.
+/// `sim_identity = "tlv"` without `sim_identity_tlv`.
 #[test]
 fn missing_inbound_line_tlv() {
     let violations = base_violations(|config| {
@@ -1327,7 +1327,7 @@ fn missing_inbound_line_tlv() {
     );
 }
 
-/// `inbound_line_resolution = "destination-addr"` but a line has no MSISDN.
+/// `sim_identity = "destination-addr"` but a line has no MSISDN.
 #[test]
 fn missing_line_msisdn() {
     let violations = base_violations(|config| {
@@ -1361,15 +1361,14 @@ fn dest_plus_refuses_a_routing_prefix() {
     assert_eq!(without_plus, Vec::new(), "the prefix is sent");
 }
 
-/// `inbound_line_resolution = "port"` needs neither a phone number nor a TLV,
+/// `sim_identity = "port"` needs neither a phone number nor a TLV,
 /// and two lines are allowed.
 #[test]
 fn port_resolution_is_parsed_and_valid() {
     let base = Base::new();
-    let document = base.document.replace(
-        "inbound_line_resolution = \"only-line\"",
-        "inbound_line_resolution = \"port\"",
-    );
+    let document = base
+        .document
+        .replace("sim_identity = \"only-line\"", "sim_identity = \"port\"");
     let mut config = parse_config(&document);
     assert_eq!(
         config.gateway.inbound_line_resolution,
@@ -1392,7 +1391,7 @@ fn port_resolution_is_parsed_and_valid() {
     assert_eq!(violations(&config), Vec::new());
 }
 
-/// `inbound_line_resolution = "imsi"` needs the IMSI of every line, each of
+/// `sim_identity = "imsi"` needs the IMSI of every line, each of
 /// them once and with 6 to 15 digits, and no message shows one.
 #[test]
 fn imsi_resolution_needs_one_imsi_for_each_line() {
@@ -1424,7 +1423,7 @@ fn imsi_resolution_needs_one_imsi_for_each_line() {
         );
         assert_eq!(
             problems[0].to_string(),
-            "line personal imsi is not 6 to 15 digits"
+            "sim personal imsi is not 6 to 15 digits"
         );
     }
     let doubled = base_violations(|config| {
@@ -1449,10 +1448,9 @@ fn imsi_resolution_needs_one_imsi_for_each_line() {
 #[test]
 fn imsi_resolution_is_parsed_and_valid() {
     let base = Base::new();
-    let document = base.document.replace(
-        "inbound_line_resolution = \"only-line\"",
-        "inbound_line_resolution = \"imsi\"",
-    );
+    let document = base
+        .document
+        .replace("sim_identity = \"only-line\"", "sim_identity = \"imsi\"");
     let mut config = parse_config(&document);
     assert_eq!(
         config.gateway.inbound_line_resolution,
@@ -1496,7 +1494,7 @@ fn bad_line_imsi() {
         line: LINE_ID.to_owned(),
     }
     .to_string();
-    assert_eq!(shown, format!("line {LINE_ID} imsi is not 6 to 15 digits"));
+    assert_eq!(shown, format!("sim {LINE_ID} imsi is not 6 to 15 digits"));
     assert!(
         !shown.contains("12345"),
         "the imsi must not appear in the message: {shown}"
@@ -1627,7 +1625,7 @@ fn lines_without_imsi_do_not_conflict() {
     );
 }
 
-/// `inbound_line_resolution = "only-line"` but more than one line.
+/// `sim_identity = "only-line"` but more than one line.
 #[test]
 fn only_line_multiple() {
     let violations = base_violations(|config| {
@@ -1663,7 +1661,7 @@ fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>>
         "the example keeps no texts"
     );
     let with_rule = format!(
-        "{example}\n[[retention.history]]\nline = \"personal\"\nnumbers = []\nkeep_days = 90\n"
+        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n"
     );
     let history = parse_config(&with_rule).retention.history;
     assert_eq!(history.len(), 1, "an entry turns it on");
@@ -1689,9 +1687,9 @@ fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>>
 #[test]
 fn example_history_block_is_valid_when_uncommented() -> Result<(), Box<dyn core::error::Error>> {
     let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
-    let commented = "# [[retention.history]]\n# line = \"personal\"\n# numbers = [\"+79990000002\"]\n# keep_days = 90";
+    let commented = "# [[retention.history]]\n# sim = \"personal\"\n# numbers = [\"+79990000002\"]\n# keep_days = 90";
     let uncommented =
-        "[[retention.history]]\nline = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90";
+        "[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90";
     let document = example.replace(commented, uncommented);
     assert_ne!(
         document, example,
@@ -2545,7 +2543,7 @@ fn bad_line_msisdn() {
         value: "79991234567x".to_owned(),
     }
     .to_string();
-    assert_eq!(shown, format!("line {LINE_ID} msisdn is not E.164"));
+    assert_eq!(shown, format!("sim {LINE_ID} msisdn is not E.164"));
 }
 
 /// An `allowlist_to` entry that is not a `+` digit prefix is a violation.
@@ -3563,6 +3561,18 @@ fn example_config_has_the_values_of_decision_0001() {
         first_line.routing_prefix.as_str(),
         "00000",
         "routing_prefix"
+    );
+}
+
+/// The `sim_identity` comment in the example config links the accepted
+/// values to decision 0001.
+#[test]
+fn example_config_names_decision_0001_for_sim_identity() {
+    let document = std::fs::read_to_string(EXAMPLE_CONFIG).unwrap_or_else(|_| unreachable!());
+    let needle = "sim_identity = \"port\"               # port | imsi | only-line | destination-addr | tlv  (set by decision 0001)";
+    assert!(
+        document.contains(needle),
+        "the sim_identity comment must say (set by decision 0001): {document}"
     );
 }
 

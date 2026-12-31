@@ -58,8 +58,10 @@ dc0_alphabet = "gsm7-unpacked"      # gsm7-unpacked | gsm7-packed | latin1
 outbound_gsm7 = false
 long_message = "udh8"               # udh8 | udh16 | sar | payload; from probe report: sends[2].status
 registered_delivery = true
-inbound_line_resolution = "port"     # port | imsi | only-line | destination-addr | tlv  (set by decision 0001)
-# inbound_line_tlv = 0x1401          # when inbound_line_resolution = "tlv"
+# How the gateway names the SIM of an inbound SMS. It must say the same as
+# "Destination Address in Deliver_sm" on the page of the gateway.
+sim_identity = "port"               # port | imsi | only-line | destination-addr | tlv  (set by decision 0001)
+# sim_identity_tlv = 0x1401          # when sim_identity = "tlv"
 [gateway.tls]
 enabled = false
 
@@ -68,7 +70,7 @@ id = "personal"
 port = 0
 label = "Personal SIM"
 # msisdn = "+79990000001"
-# imsi = "001010123456789"           # when inbound_line_resolution = "imsi"
+# imsi = "001010123456789"           # when sim_identity = "imsi"
 routing_prefix = "00000"            # chooses the SIM: 000 and the port in two digits, see docs/device-runbook.md G3
 owner = 111111111
 send_enabled = true
@@ -120,8 +122,8 @@ conversation_ttl = "30d"
 quarantine_ttl = "7d"
 
 # The texts of delivered SMS are deleted. This keeps them, encrypted, for the
-# named numbers of a line; an empty list means every number.
+# named numbers of a SIM; an empty list means every number.
 # [[retention.history]]
-# line = "personal"
+# sim = "personal"
 # numbers = ["+79990000002"]
 # keep_days = 90

@@ -917,7 +917,7 @@ dc0_alphabet = "gsm7-unpacked"
 outbound_gsm7 = false
 long_message = "udh8"
 registered_delivery = true
-inbound_line_resolution = "only-line"
+sim_identity = "only-line"
 
 [gateway.tls]
 enabled = false

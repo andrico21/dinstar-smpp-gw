@@ -470,7 +470,7 @@ mod tests {
         let retention: RetentionConfig = toml::from_str(
             "metadata_ttl = \"7d\"\nunknown_body_ttl = \"7d\"\n\
              conversation_ttl = \"30d\"\nquarantine_ttl = \"7d\"\n\n\
-             [[history]]\nline = \"personal\"\nnumbers = []\nkeep_days = 90\n",
+             [[history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n",
         )?;
         config.retention = retention;
         let data_dir = config.instance.data_dir.clone();

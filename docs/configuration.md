@@ -99,8 +99,8 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `outbound_gsm7` | true/false | `false` | no | `true` sends short alphabets as GSM 7-bit; otherwise everything is UCS-2 |
 | `long_message` | `udh8`, `udh16`, `sar`, `payload` | `"udh8"` | no | how a long SMS is split. `sar` and `payload` need a gateway that allows TLVs; ours did not |
 | `registered_delivery` | true/false | `true` | no | asks for receipts |
-| `inbound_line_resolution` | `port`, `imsi`, `only-line`, `destination-addr`, `tlv` | `"port"` | no | how an SMS finds its line. `port`: the gateway names the port of the SIM, see [G3](device-runbook.md#g3---one-rule-per-sim); an unknown port goes to quarantine. `imsi`: the gateway names the SIM card, and every line needs `imsi`; **never tried on a real gateway**. After a swap of two SIM cards the inbound SMS follow the card, but the outbound ones still follow `routing_prefix`; so `port` is safer. `only-line` needs exactly one line **and** one SIM in the gateway; `destination-addr` needs `msisdn` on every line; `tlv` needs `inbound_line_tlv` |
-| `inbound_line_tlv` | number | `5121` | no | optional; the tag that carries the line |
+| `sim_identity` | `port`, `imsi`, `only-line`, `destination-addr`, `tlv` | `"port"` | no | how the gateway names the SIM of an inbound SMS; it must say the same as `Destination Address in Deliver_sm` on the page of the gateway. `port`: the port of the SIM, see [G3](device-runbook.md#g3---one-rule-per-sim); an unknown port goes to quarantine. `imsi`: the number of the SIM card, and every line needs `imsi`; **never tried on a real gateway**. After a swap of two SIM cards the inbound SMS follow the card, but the outbound ones still follow `routing_prefix`; so `port` is safer. `only-line` needs exactly one line **and** one SIM in the gateway; `destination-addr` needs `msisdn` on every line; `tlv` needs `sim_identity_tlv` |
+| `sim_identity_tlv` | number | `5121` | no | optional; the tag that carries the line |
 
 ## `[gateway.tls]`
 
@@ -116,7 +116,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `port` | number | `0` | no | 0 to 31; unique |
 | `label` | text | `"Personal SIM"` | no | not empty; shown in Telegram |
 | `msisdn` | phone number | `"+79990000001"` | no | optional; `+` and digits; unique |
-| `imsi` | digits | `"001010123456789"` | no | optional; 6 to 15 digits; unique; needed with `inbound_line_resolution = "imsi"` |
+| `imsi` | digits | `"001010123456789"` | no | optional; 6 to 15 digits; unique; needed with `sim_identity = "imsi"` |
 | `routing_prefix` | digits | `"00000"` | no | 0 to 8 digits; no prefix may be the start of another one; chooses the SIM together with a rule on the gateway, see [G3](device-runbook.md#g3---one-rule-per-sim); not with `dest_plus` |
 | `owner` | Telegram user id | `111111111` | no | a configured user who lists this line |
 | `send_enabled` | true/false | `true` | no |  |
@@ -201,6 +201,6 @@ zone rules are part of the program, so a new rule needs a new version.
 
 | Key | Type or values | Example | Reload | Rules and meaning |
 | --- | --- | --- | --- | --- |
-| `line` | line id | `"personal"` | yes | optional section. **Without it no text is kept after the delivery** |
+| `sim` | line id | `"personal"` | yes | optional section. **Without it no text is kept after the delivery** |
 | `numbers` | list of phone numbers | `["+79990000002"]` | yes | an empty list means every number |
 | `keep_days` | number | `90` | yes | 1 to 3650 |
