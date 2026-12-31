@@ -2440,7 +2440,7 @@ fn authorize_outbound_line_send_disabled() {
 #[test]
 fn authorize_outbound_sending_disabled() {
     let mut valid = base_valid();
-    valid.users[0].allowed_destination_prefixes.clear();
+    valid.lines[0].allowlist_to.clear();
     let context = sms_context("hello");
     let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
     assert_eq!(
@@ -2454,7 +2454,7 @@ fn authorize_outbound_sending_disabled() {
 #[test]
 fn authorize_outbound_prefix_not_allowed() {
     let mut valid = base_valid();
-    valid.users[0].allowed_destination_prefixes = vec!["+380".to_owned()];
+    valid.lines[0].allowlist_to = vec!["+380".to_owned()];
     let context = sms_context("hello");
     let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
     match result.err() {
@@ -2465,6 +2465,28 @@ fn authorize_outbound_prefix_not_allowed() {
             panic!("must deny PrefixNotAllowed, got {other:?}");
         }
     }
+}
+
+/// The allowlist belongs to the line: what another line of the same user may
+/// send to does not count.
+#[test]
+fn authorize_outbound_reads_the_allowlist_of_the_line() {
+    let mut valid = base_valid();
+    let mut second = valid.lines[0].clone();
+    second.id = "work".parse().unwrap_or_else(|_| unreachable!());
+    second.allowlist_to = vec!["+".to_owned()];
+    valid.users[0].lines.push(second.id.clone());
+    valid.lines.push(second);
+    valid.lines[0].allowlist_to = vec!["+380".to_owned()];
+    let context = sms_context("hello");
+    let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
+    assert_eq!(
+        result.err(),
+        Some(Denial::PrefixNotAllowed {
+            prefix: DEST_MASKED.to_owned(),
+        }),
+        "the line personal may only send to +380"
+    );
 }
 
 /// The per-minute rate limit is reached.

@@ -2,9 +2,8 @@
 //!
 //! [`reload`] re-reads the config file, applies only the reloadable parts
 //! (`logging.filter`, `logging.pii`, `[retention]`, the per-user
-//! `allowed_destination_prefixes` / `per_minute` / `per_day` and the
-//! per-line `daily_send_cap`, in both `users` and `telegram.users`), swaps
-//! the result through the [`Shared`] `ArcSwap`, reloads the log filter and
+//! `per_minute` / `per_day`, in both `users` and `telegram.users`, and the
+//! per-line `daily_send_cap` / `allowlist_to`), swaps the result through the [`Shared`] `ArcSwap`, reloads the log filter and
 //! the PII mode, and logs a WARN listing the non-reloadable sections that
 //! changed ("restart required").
 //!
@@ -38,9 +37,8 @@ const RESTART_SECTIONS: [&str; 9] = [
 ///
 /// The result is a clone of `old` with only the reloadable parts of `new`:
 /// `logging.filter`, `logging.pii`, `retention`; for every user that exists
-/// in both: `allowed_destination_prefixes`, `per_minute`, `per_day`; for
-/// every line that exists in both: `daily_send_cap`; the same values inside
-/// `telegram.users`. A new or removed user or line is NOT applied.
+/// in both: `per_minute`, `per_day`, also inside `telegram.users`; for every
+/// line that exists in both: `daily_send_cap`, `allowlist_to`. A new or removed user or line is NOT applied.
 ///
 /// The returned list names all other sections that differ, each once, in
 /// the order of [`RESTART_SECTIONS`]. A difference is found by comparing
@@ -55,6 +53,7 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
     for line in &mut merged.lines {
         if let Some(new_line) = new.lines.iter().find(|candidate| candidate.id == line.id) {
             line.daily_send_cap = new_line.daily_send_cap;
+            line.allowlist_to.clone_from(&new_line.allowlist_to);
         }
     }
     for user in &mut merged.users {
@@ -262,27 +261,20 @@ mod tests {
         Ok(load_valid(&path)?)
     }
 
-    /// Pins the reloadable parts: a changed prefix, `per_minute`,
+    /// Pins the reloadable parts: a changed `allowlist_to`, `per_minute`,
     /// `daily_send_cap`, retention and filter are applied; the list is empty.
     #[test]
     fn merge_applies_reloadable_parts() -> Result<(), Box<dyn Error>> {
         let old = base_config()?;
         let mut new = old.clone();
-        new.users
-            .first_mut()
-            .ok_or("no user")?
-            .allowed_destination_prefixes = vec!["+7999".to_owned()];
+        new.lines.first_mut().ok_or("no line")?.allowlist_to = vec!["+7999".to_owned()];
         new.users.first_mut().ok_or("no user")?.per_minute = 9;
         new.lines.first_mut().ok_or("no line")?.daily_send_cap = 500;
         new.retention.metadata_ttl = "9d".parse::<dsgw_core::DurationStr>()?;
         new.logging.filter = "debug".to_owned();
         let (merged, restart) = merge(&old, &new);
         assert_eq!(
-            merged
-                .users
-                .first()
-                .ok_or("no user")?
-                .allowed_destination_prefixes,
+            merged.lines.first().ok_or("no line")?.allowlist_to,
             vec!["+7999".to_owned()],
             "prefix not applied"
         );
@@ -376,6 +368,37 @@ mod tests {
                 .per_minute,
             5,
             "second user per_minute not applied"
+        );
+        assert!(restart.is_empty(), "restart list not empty: {restart:?}");
+        Ok(())
+    }
+
+    /// Pins that the per-user `allowed_destination_prefixes` is copied by
+    /// `merge` (the code copies it, the docs say only `per_minute`/`per_day`
+    /// are reloadable) and that it does NOT put `telegram` on the restart
+    /// list.
+    #[test]
+    fn merge_copies_allowed_destination_prefixes() -> Result<(), Box<dyn Error>> {
+        let old = base_config()?;
+        let mut new = old.clone();
+        new.users
+            .first_mut()
+            .ok_or("no user")?
+            .allowed_destination_prefixes = vec!["+56".to_owned()];
+        new.telegram
+            .users
+            .first_mut()
+            .ok_or("no tg user")?
+            .allowed_destination_prefixes = vec!["+56".to_owned()];
+        let (merged, restart) = merge(&old, &new);
+        assert_eq!(
+            merged
+                .users
+                .first()
+                .ok_or("no user")?
+                .allowed_destination_prefixes,
+            vec!["+56".to_owned()],
+            "allowed_destination_prefixes not applied"
         );
         assert!(restart.is_empty(), "restart list not empty: {restart:?}");
         Ok(())

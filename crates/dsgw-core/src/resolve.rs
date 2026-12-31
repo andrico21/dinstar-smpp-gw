@@ -89,7 +89,7 @@ pub enum Denial {
         /// The line id.
         line: String,
     },
-    /// The user has no allowed destination prefixes.
+    /// The `allowlist_to` of the line is empty.
     #[error("Sending is disabled for you")]
     SendingDisabled,
     /// The destination does not match an allowed prefix.

@@ -260,10 +260,10 @@ fn method_count(api: &FakeBotApi, method: &str) -> usize {
         .count()
 }
 
-/// Sets every user's allowed destination prefixes to `+7` and `+56`.
+/// Lets every line send to `+7` and `+56`.
 fn direct(config: &mut ValidConfig) {
-    for user in &mut config.users {
-        user.allowed_destination_prefixes = vec!["+7".to_owned(), "+56".to_owned()];
+    for line in &mut config.lines {
+        line.allowlist_to = vec!["+7".to_owned(), "+56".to_owned()];
     }
 }
 

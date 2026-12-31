@@ -359,7 +359,7 @@ impl UpdateIngest {
             let (_, rest) = take_word(text);
             match command {
                 "start" | "help" => Ok(answer(config, origin, USAGE)),
-                "whoami" => Ok(answer(config, origin, &whoami_text(user))),
+                "whoami" => Ok(answer(config, origin, &whoami_text(config, user))),
                 "lines" => Ok(answer(
                     config,
                     origin,
@@ -1239,25 +1239,26 @@ fn command_word(text: &str) -> &str {
     bare.split('@').next().unwrap_or_default()
 }
 
-/// The `/whoami` text (plan §R6.6).
+/// The `/whoami` text (plan §R6.6): one row per line with the starts of the
+/// numbers it may send to.
 #[must_use]
-fn whoami_text(user: &TelegramUser) -> String {
-    let lines = user
-        .lines
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let prefixes = if user.allowed_destination_prefixes.is_empty() {
-        "none".to_owned()
-    } else {
-        user.allowed_destination_prefixes.join(", ")
-    };
-    format!(
-        "User id: {}\nLines: {lines}\nMay select a line: {}\nAllowed prefixes: {prefixes}",
-        user.id,
-        if user.may_select_line { "yes" } else { "no" },
-    )
+fn whoami_text(config: &ValidConfig, user: &TelegramUser) -> String {
+    let mut rows = vec![
+        format!("User id: {}", user.id),
+        format!(
+            "May select a line: {}",
+            if user.may_select_line { "yes" } else { "no" }
+        ),
+    ];
+    for line in user.lines.iter().filter_map(|id| config.line(id)) {
+        let allowed = if line.allowlist_to.is_empty() {
+            "nobody".to_owned()
+        } else {
+            line.allowlist_to.join(", ")
+        };
+        rows.push(format!("Line {} may send to: {allowed}", line.id));
+    }
+    rows.join("\n")
 }
 
 /// The `/lines` text: one row per destination of the user in this chat

@@ -1217,7 +1217,7 @@ async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
     let row = rows.first().ok_or("the whoami reply is missing")?;
     assert_eq!(
         row.text,
-        "User id: 111111111\nLines: personal\nMay select a line: no\nAllowed prefixes: +7"
+        "User id: 111111111\nMay select a line: no\nLine personal may send to: +7"
     );
     assert_eq!(row.reply_to, Some(100));
     assert_eq!(row.chat, OWNER);
@@ -1726,7 +1726,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
     assert_eq!(outcome, IngestOutcome::Inserted);
 
     let mut denied_config = fixture.config.clone();
-    denied_config.users[0].allowed_destination_prefixes = vec!["+56".to_owned()];
+    denied_config.lines[0].allowlist_to = vec!["+56".to_owned()];
     let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
         state: TransportState::Bound { tlvs_allowed: true },
         bound: None,
@@ -2396,7 +2396,7 @@ async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error
     to_unknown(&fixture, id).await;
     let button = RetryButton::for_outbound(id);
     let mut denied_config: ValidConfig = fixture.config.clone();
-    denied_config.users[0].allowed_destination_prefixes = vec!["+56".to_owned()];
+    denied_config.lines[0].allowlist_to = vec!["+56".to_owned()];
     let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
         state: TransportState::Bound { tlvs_allowed: true },
         bound: None,

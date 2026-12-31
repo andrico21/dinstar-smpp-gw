@@ -4,7 +4,7 @@
 //! configured, chat is a destination of that user, the target
 //! conversation/line is resolved, the line is in `user.lines` and
 //! `send_enabled`, the destination matches one of
-//! `allowed_destination_prefixes`, the rate limits hold, and the text is
+//! `allowlist_to` of the line, the rate limits hold, and the text is
 //! non-empty and segments within `max_segments`. Each failure produces a
 //! specific [`Denial`] with a user-facing message. Pure: no I/O.
 
@@ -74,7 +74,7 @@ pub fn authorize_outbound(
 ///
 /// Holds every check behind `resolve_target`: the user is configured, the
 /// line is in `user.lines` and `send_enabled`, the destination matches one
-/// of `allowed_destination_prefixes`, the rate limits hold, and the text is
+/// of `allowlist_to` of the line, the rate limits hold, and the text is
 /// non-empty and segments within `max_segments`.
 ///
 /// # Errors
@@ -106,13 +106,10 @@ pub(crate) fn authorize_target(
             line: line.to_string(),
         });
     }
-    if user_config.allowed_destination_prefixes.is_empty() {
+    if line_config.allowlist_to.is_empty() {
         return Err(Denial::SendingDisabled);
     }
-    if !destination_matches_prefixes(
-        target.destination.digits(),
-        &user_config.allowed_destination_prefixes,
-    ) {
+    if !destination_matches_prefixes(target.destination.digits(), &line_config.allowlist_to) {
         return Err(Denial::PrefixNotAllowed {
             prefix: target.destination.masked(),
         });
