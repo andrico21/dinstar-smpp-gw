@@ -30,7 +30,7 @@ use crate::{
     telegram_ui::TelegramMessenger,
 };
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The chat id of the forum every destination uses in the forum tests.
@@ -269,7 +269,7 @@ fn direct(config: &mut ValidConfig) {
 
 /// Pins that two SMS from different numbers are delivered to their own
 /// numbers, and that replies to each reach the right destination.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_direct_replies_reach_their_numbers() -> Result<(), Box<dyn Error>> {
     let mut bridge = Bridge::start(direct).await?;
     bridge.sms(1, "56982337484", "first sms").await?;
@@ -313,7 +313,7 @@ async fn bridge_direct_replies_reach_their_numbers() -> Result<(), Box<dyn Error
 /// Pins that a reply by a user whose destination is a different chat is
 /// denied with `ChatNotDestination`, the denial reaches the replying user's
 /// own chat, and no outbound row is created.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_reply_by_a_user_without_this_chat_is_denied() -> Result<(), Box<dyn Error>> {
     let second_user = SECOND
         .to_string()
@@ -395,7 +395,7 @@ async fn bridge_reply_by_a_user_without_this_chat_is_denied() -> Result<(), Box<
 /// Pins that forum topics are created once per number, that topic replies
 /// find their number, and that the topics survive a restart: the third sms
 /// reuses the first number's topic instead of creating a new one.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_forum_topics_survive_a_restart() -> Result<(), Box<dyn Error>> {
     let mut bridge = Bridge::start(|config| {
         direct(config);
@@ -475,7 +475,7 @@ async fn bridge_forum_topics_survive_a_restart() -> Result<(), Box<dyn Error>> {
 /// Pins that a long SMS is split into chunks, every chunk gets its own
 /// Telegram message id stored on the row, and a reply to the second chunk
 /// finds the sender's number.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn bridge_reply_to_the_second_chunk_finds_the_number() -> Result<(), Box<dyn Error>> {
     let mut bridge = Bridge::start(direct).await?;
     let text = "x".repeat(9_000);

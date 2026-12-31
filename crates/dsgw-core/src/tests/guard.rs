@@ -47,7 +47,7 @@ const FORUM2: i64 = -1_001_234_567_891;
 /// The stranger user id of the tests.
 const STRANGER: i64 = 333_333_333;
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Builds a `ChatMemberUpdated` for `user` in `chat` with the given status.
@@ -229,7 +229,7 @@ fn direct_key(chat: i64) -> DestinationKey {
 /// (a) A forum chat with member count 3 and no extra ids: the start is Ok,
 /// the destination is paused, the gauge is 1 and exactly one paused notice
 /// is posted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_forum_count_three_without_extras_pauses() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -263,7 +263,7 @@ async fn guard_forum_count_three_without_extras_pauses() -> Result<(), Box<dyn E
 
 /// (a) A forum chat with member count 3 and one extra id: the destination
 /// is not paused and the gauge is 0.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_forum_count_three_with_extra_id_is_not_paused() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -301,7 +301,7 @@ async fn guard_forum_count_three_with_extra_id_is_not_paused() -> Result<(), Box
 
 /// (b) The bot lacks `can_restrict_members`: the start fails with
 /// `MissingBotRight("can_restrict_members", chat)`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_missing_can_restrict_members_is_a_named_error() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -337,7 +337,7 @@ async fn guard_missing_can_restrict_members_is_a_named_error() -> Result<(), Box
 /// (not `administrator`, not `creator`): the start fails with exactly
 /// `NotAnAdministrator(chat)`, the destination is not paused and the gauge
 /// stays 0.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_bot_not_administrator_is_a_named_error() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -376,7 +376,7 @@ async fn guard_bot_not_administrator_is_a_named_error() -> Result<(), Box<dyn Er
 /// Pins the accepted `creator` status: the bot is the `creator` of the
 /// forum with both rights and the member count is 2: the start succeeds,
 /// the destination is not paused and the gauge is 0.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_bot_creator_is_not_a_violation() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -420,7 +420,7 @@ async fn guard_bot_creator_is_not_a_violation() -> Result<(), Box<dyn Error>> {
 /// (d) A direct chat whose `getChat` answers 403 "bot was blocked by the
 /// user": the destination is paused and no notice is posted (a direct chat
 /// never posts one).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_direct_chat_blocked_is_paused_without_notice() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.private_fixture(OWNER);
@@ -458,7 +458,7 @@ async fn guard_direct_chat_blocked_is_paused_without_notice() -> Result<(), Box<
 
 /// (e) A forum destination whose `getChat` is not a forum supergroup: the
 /// start fails with `NotAForum(chat)`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_not_a_forum_is_a_named_error() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.set_chat(
@@ -503,7 +503,7 @@ async fn guard_not_a_forum_is_a_named_error() -> Result<(), Box<dyn Error>> {
 
 /// (f) The member count is 2 again: `check_all` resumes the destination and
 /// an SMS the real `DeliveryWorker` holds is delivered exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_resume_delivers_a_held_sms_once() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let fixture = &tg.fixture;
@@ -579,7 +579,7 @@ async fn guard_resume_delivers_a_held_sms_once() -> Result<(), Box<dyn Error>> {
 
 /// (g) `getChatMemberCount` answers 500: a paused destination stays paused
 /// and a running one keeps running (an unclear answer changes nothing).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_unclear_count_changes_nothing() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -633,7 +633,7 @@ async fn guard_unclear_count_changes_nothing() -> Result<(), Box<dyn Error>> {
 }
 
 /// (h) Ten checks with the same violation: exactly one paused notice.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_ten_checks_post_one_notice() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -662,7 +662,7 @@ async fn guard_ten_checks_post_one_notice() -> Result<(), Box<dyn Error>> {
 /// Pins the per-line gauge: two forum destinations on one line, one
 /// violated at the start: the gauge is 1 while any destination of the line
 /// is paused; after the violation is fixed and `check_all` runs, it is 0.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_gauge_is_one_while_any_destination_of_the_line_is_paused()
 -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
@@ -702,7 +702,7 @@ async fn guard_gauge_is_one_while_any_destination_of_the_line_is_paused()
 /// Pins the second notice: a forum chat violated at the start posts one
 /// notice; after the chat is good again and violated once more, the next
 /// `check_all` posts a second notice.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_second_incident_posts_a_second_notice() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -746,7 +746,7 @@ async fn guard_second_incident_posts_a_second_notice() -> Result<(), Box<dyn Err
 /// Pins the shared chat: two destinations of one chat, one owned by the
 /// second user; when the second user leaves, only the key of the second
 /// user is paused (the first user's key stays running).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_shared_chat_checks_every_owner() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -792,7 +792,7 @@ async fn guard_shared_chat_checks_every_owner() -> Result<(), Box<dyn Error>> {
 }
 
 /// (i) Two forum chats, one violated: only the violated one is paused.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_two_forum_chats_only_the_violated_is_paused() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -826,7 +826,7 @@ async fn guard_two_forum_chats_only_the_violated_is_paused() -> Result<(), Box<d
 
 /// (i) The owner has left the chat: the destination is paused with
 /// `OwnerNotInChat`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_owner_left_pauses() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -865,7 +865,7 @@ async fn guard_owner_left_pauses() -> Result<(), Box<dyn Error>> {
 /// `banChatMember`, then `unbanChatMember` with `only_if_banned` true,
 /// then `getChat` again, in this order; the destination is running
 /// afterwards and no notice is posted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_stranger_join_is_banned_and_unbanned() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -937,7 +937,7 @@ async fn guard_stranger_join_is_banned_and_unbanned() -> Result<(), Box<dyn Erro
 
 /// (c) The ban answers 400: no unban, the destination stays paused and
 /// exactly one notice is posted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_stranger_join_ban_fails_stays_paused() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -989,7 +989,7 @@ async fn guard_stranger_join_ban_fails_stays_paused() -> Result<(), Box<dyn Erro
 /// destination running at the start; a stranger join with a failing ban
 /// pauses it with one notice; the next `check_all` retries the ban (a second
 /// `banChatMember` plus one `unbanChatMember`) and resumes the destination.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_stranger_in_an_unused_extra_slot_keeps_the_pause() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -1063,7 +1063,7 @@ async fn guard_stranger_in_an_unused_extra_slot_keeps_the_pause() -> Result<(), 
 /// Pins the stranger who left: after a failed ban the `left` update removes
 /// the pair, so `check_chat` resumes the destination and no further
 /// `banChatMember` is requested (exactly 1).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_stranger_who_left_ends_the_pause() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -1122,7 +1122,7 @@ async fn guard_stranger_who_left_ends_the_pause() -> Result<(), Box<dyn Error>> 
 /// (j) Joins of the owner, of the bot and of an allowed extra id are not
 /// banned; a member who LEAVES is not banned; an update from a chat that
 /// is no destination makes no request at all.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_allowed_and_leaving_joins_are_not_banned() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -1178,7 +1178,7 @@ async fn guard_allowed_and_leaving_joins_are_not_banned() -> Result<(), Box<dyn 
 /// (j) Through `UpdateIngest` with `FakeBotApi`: a `chat_member` update
 /// moves the offset and reaches the guard; `polled` counts up with every
 /// successful `getUpdates` and does not change when it answers 500.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_ingest_chat_member_reaches_the_guard() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
@@ -1276,7 +1276,7 @@ async fn guard_ingest_chat_member_reaches_the_guard() -> Result<(), Box<dyn Erro
 /// The loop re-checks on its own timer: after the change to count 2 the
 /// destination resumes and after the change back to count 3 it pauses
 /// again, and cancel ends the loop at once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_loop_checks_again_by_itself() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -1322,7 +1322,7 @@ async fn guard_loop_checks_again_by_itself() -> Result<(), Box<dyn Error>> {
 
 /// The loop handles a membership change that arrives while the timer is
 /// far away: the stranger is banned and unbanned without any tick.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_loop_handles_a_join() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);
@@ -1375,7 +1375,7 @@ async fn guard_loop_handles_a_join() -> Result<(), Box<dyn Error>> {
 /// A stream of membership changes of an unconfigured chat does not
 /// postpone the periodic check: the configured destination still resumes
 /// on its own tick.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn guard_loop_check_is_not_postponed_by_changes() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     tg.api.forum_fixture(FORUM, BOT_ID, OWNER);

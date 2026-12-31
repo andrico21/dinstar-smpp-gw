@@ -288,7 +288,7 @@ async fn wait_logged(needle: &str) -> String {
 
 /// Advances the fake clock by `secs` and waits until the row reaches
 /// `state` (5 s limit), then panics with the last state. The outbound
-/// pipeline ticks on real time but reads `self.time.now()` from the injected
+/// pipeline ticks on the tokio clock but reads `self.time.now()` from the injected
 /// clock, so a throttle pause only ends once the clock is advanced; the
 /// clock is advanced again when the row is still not there, so a resume that
 /// needs a fresh pass still fires.
@@ -411,7 +411,7 @@ impl Connector for QueueConnector {
 /// (g) Disconnected, `advance(1799)`, 3 passes: still Pending;
 /// `advance(2)`: Expired, 0 calls, one `ThumbsDown` and "Not sent: gateway
 /// unavailable".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expired_row_replies_and_stops() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -563,7 +563,7 @@ fn calls_udh(transport: &FakeTransport) -> Vec<Option<u16>> {
 /// (h) An Unknown row set to Pending with `IngestAction::RetryCas`: all 3
 /// segments are sent again, `udh_ref` is Some and differs from the first
 /// attempt.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_cas_resends_with_a_new_reference() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -702,7 +702,7 @@ async fn retry_cas_resends_with_a_new_reference() -> Result<(), Box<dyn std::err
 /// (c) A Submitting row in the store becomes Unknown with one React Thinking
 /// and one Reply with the Unknown notice and a Retry button for this id;
 /// 3 passes later still exactly one Reply and no transport call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut record = outbound_row("hello", LINE_ID);
@@ -788,7 +788,7 @@ async fn startup_scan_finishes_submitting_as_unknown() -> Result<(), Box<dyn std
 /// exactly 2 calls; release step by step until both are Submitted: at no
 /// time `in_flight()` holds one id twice, 6 calls in total, segments of each
 /// message in the order 1, 2, 3.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn window_two_keeps_two_rows_in_flight() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new().with_window(2_u32);
     let first = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -886,7 +886,7 @@ async fn window_two_keeps_two_rows_in_flight() -> Result<(), Box<dyn std::error:
 /// the first submit (line personal) is Deferred, the SMS of the line work is
 /// Submitted meanwhile; a second SMS of the line personal is not submitted
 /// before the release.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = PipelineFixture::new().with_window(1_u32);
     let second_id = SECOND
@@ -917,7 +917,6 @@ async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::e
     let mut work = outbound_row("work sms", "work");
     work.tg_message = 23;
     let work_id = work.id;
-    let _inserted_work = insert(&fixture, work).await;
     let transport = Arc::new(FakeTransport::new());
     transport.set_state(TransportState::Bound { tlvs_allowed: true });
     transport.script(vec![
@@ -930,6 +929,9 @@ async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::e
     let port: Arc<dyn StorePort> = shared;
     let cancel = CancellationToken::new();
     let pipeline = start(&fixture, port, Arc::clone(&transport), cancel.clone());
+    counting.wait_passes(3).await;
+    assert_eq!(transport.calls().len(), 1, "the first personal SMS is held");
+    let _inserted_work = insert(&fixture, work).await;
     wait_state(&fixture, work_id, OutboundState::Submitted).await;
     let calls = transport.calls();
     assert_eq!(calls.len(), 2, "the work line is submitted meanwhile");
@@ -954,7 +956,7 @@ async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::e
 
 /// (c2) Two Submitting rows, one with `next_segment = Some(2)`: both become
 /// Unknown with one Reply each, no transport call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_scan_finishes_every_submitting_row() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut first = outbound_row("first", LINE_ID);
@@ -999,7 +1001,7 @@ async fn startup_scan_finishes_every_submitting_row() -> Result<(), Box<dyn std:
 }
 
 /// A Pending row stays Pending for 3 passes and no transport call is made.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("pending", LINE_ID);
@@ -1030,7 +1032,7 @@ async fn pending_row_is_not_submitted() -> Result<(), Box<dyn std::error::Error>
 /// `udh_ref` None (one transmission needs no reference), one `ThumbsUp`
 /// reaction and no Reply; the DLR wake fires once and 3 more passes still
 /// leave exactly one call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_segment_is_submitted_once() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -1110,7 +1112,7 @@ async fn one_segment_is_submitted_once() -> Result<(), Box<dyn std::error::Error
 
 /// (a4) A row with the line "gone": Rejected, 0 calls and one Reply
 /// "Not sent: this line is not configured any more".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn missing_line_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", "gone");
@@ -1279,7 +1281,7 @@ fn outbound_row_with_tg(text: &str, tg_message: i64) -> OutboundRecord {
 /// (t) `ListOutbound` fails twice and succeeds on the third pass: the error
 /// is logged exactly once (the 60 s throttle suppresses the second), the row
 /// is Submitted and exactly one call is made.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn list_outbound_failure_is_logged_at_most_once_per_minute()
 -> Result<(), Box<dyn std::error::Error>> {
     let capture = LogCapture::start();
@@ -1329,7 +1331,7 @@ async fn list_outbound_failure_is_logged_at_most_once_per_minute()
 /// (u) A row whose `tg_message` does not fit an `i32` (`0x1_0000_0000`): the
 /// row is Submitted with one call, but the error "the Telegram message id
 /// does not fit" is logged and no reaction is made.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn finish_with_an_unmappable_tg_message_logs_and_does_not_react()
 -> Result<(), Box<dyn std::error::Error>> {
     let capture = LogCapture::start();
@@ -1391,7 +1393,7 @@ async fn finish_with_an_unmappable_tg_message_logs_and_does_not_react()
 /// Pins that a line pause ends exactly at `until`: a row throttled at
 /// segment 1 (pause +10 s) is claimed and submitted again once the clock
 /// reaches exactly `until` (advance 10, not 11).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn claim_resumes_at_exactly_the_pause_end() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -1431,7 +1433,7 @@ async fn claim_resumes_at_exactly_the_pause_end() -> Result<(), Box<dyn std::err
 /// that segment instead of finishing the row as Unknown: a 2-segment message
 /// throttled at segment 2 resumes at segment 2, ends Submitted with the
 /// calls 1, 2, 2 and `message_ids` `["a", "b"]`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_at_the_last_segment_sends_it() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(100), LINE_ID);
@@ -1475,7 +1477,7 @@ async fn resume_at_the_last_segment_sends_it() -> Result<(), Box<dyn std::error:
 /// Pins that `finish` treats a `tg_message` of exactly 0 as "does not fit":
 /// the row is Submitted with one call, the error is logged and no reaction
 /// is made (the `message_id == 0` arm of the condition).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn finish_with_a_zero_tg_message_logs_and_does_not_react()
 -> Result<(), Box<dyn std::error::Error>> {
     let capture = LogCapture::start();
@@ -1528,7 +1530,7 @@ async fn finish_with_a_zero_tg_message_logs_and_does_not_react()
 /// with no transport call: the row is inserted as Submitting AFTER the first
 /// pass (the startup scan must not finish it), so `resume_message` sees
 /// `start == 0`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn resume_with_segment_zero_finishes_as_unknown() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let transport = Arc::new(FakeTransport::new());
@@ -1581,7 +1583,7 @@ fn transition_to_submitted(command: &StoreCommand) -> bool {
 
 /// (n) `BeginSubmit` fails once: 0 calls after 3 passes, the row is still
 /// Pending; after `advance(6)`: exactly 1 call, Submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn begin_submit_fails_once_then_submits() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -1623,7 +1625,7 @@ async fn begin_submit_fails_once_then_submits() -> Result<(), Box<dyn std::error
 /// (n2) `NextUdh8Ref` fails once with 3 segments: 0 calls after 3 passes,
 /// the row is still Pending; after `advance(6)`: exactly 3 calls, all with
 /// one reference, Submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn next_udh8_ref_fails_once_then_submits_all_segments()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -1684,7 +1686,7 @@ async fn next_udh8_ref_fails_once_then_submits_all_segments()
 /// Submitting; `advance(7200)` and 3 passes: still 1 call, still Submitting.
 /// Then cancel, wait for the task, start a new pipeline over the same store:
 /// Unknown, still 1 call in total.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn record_message_ids_failure_leaves_the_row_submitting()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -1756,7 +1758,7 @@ async fn record_message_ids_failure_leaves_the_row_submitting()
 /// row is Submitting; `advance(7200)` and 3 passes: still 1 call, still
 /// Submitting. Then cancel, wait for the task, start a new pipeline over the
 /// same store: Unknown, still 1 call in total.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transition_to_submitted_failure_leaves_the_row_submitting()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -1826,7 +1828,7 @@ async fn transition_to_submitted_failure_leaves_the_row_submitting()
 
 /// (o3) script [Throttled], `PendingBackoff` fails: still 1 call after
 /// `advance(7200)`, after a restart Unknown.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_backoff_failure_leaves_the_row_submitting()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -1889,7 +1891,7 @@ async fn pending_backoff_failure_leaves_the_row_submitting()
 /// (p2) the same, but the deferred submit is never released and
 /// `gateway.shutdown_grace` is "1s": the pipeline task ends anyway (a 5 s
 /// timeout around the `JoinHandle`), after a restart Unknown.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unreleased_deferred_submit_ends_the_pipeline_at_shutdown()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut fixture = PipelineFixture::new();
@@ -1937,7 +1939,7 @@ async fn unreleased_deferred_submit_ends_the_pipeline_at_shutdown()
 /// (q) two pipelines run at the same time over the same store and the same
 /// transport, started when no row is Submitting; insert 5 rows with one
 /// segment: every id occurs exactly once in the calls, all rows Submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_pipelines_submit_every_row_exactly_once() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut ids: Vec<Uuid> = Vec::new();
@@ -1986,7 +1988,7 @@ async fn two_pipelines_submit_every_row_exactly_once() -> Result<(), Box<dyn std
 /// (p) 3 segments, script [Ok("a"), Deferred]: wait for 2 calls, cancel,
 /// release the deferred one with Ok("b"): the task ends, exactly 2 calls;
 /// after a restart: Unknown, still 2 calls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deferred_submit_is_released_after_cancel() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2039,7 +2041,7 @@ async fn deferred_submit_is_released_after_cancel() -> Result<(), Box<dyn std::e
 /// (s) startup: `ListSubmitting` fails twice while a Submitting row and a
 /// Pending row exist: 0 calls as long as it fails; then the first row is
 /// Unknown and only the second one is submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_scan_retries_until_list_submitting_succeeds()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -2093,7 +2095,7 @@ async fn startup_scan_retries_until_list_submitting_succeeds()
 /// carrying the Unknown notice and a Retry button for this id;
 /// `advance(3600)` and 3 passes later there is still exactly one transport
 /// call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ambiguous_answer_ends_as_unknown_with_retry() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -2180,7 +2182,7 @@ async fn ambiguous_answer_ends_as_unknown_with_retry() -> Result<(), Box<dyn std
 /// state-only `Transition` (which succeeds) and then the `QueueTgOutbox`
 /// (which fails): the row ends Unknown but `tg_outbox` stays empty and
 /// this test fails.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn result_and_reply_are_one_write() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -2243,7 +2245,7 @@ async fn result_and_reply_are_one_write() -> Result<(), Box<dyn std::error::Erro
 /// `Transition` plus a standalone `QueueTgOutbox`) never fails: its state
 /// write succeeds, the reply command lands, and the test fails on the
 /// `Submitting` and empty-outbox assertions.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failed_result_write_leaves_no_reply() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -2308,7 +2310,7 @@ async fn a_failed_result_write_leaves_no_reply() -> Result<(), Box<dyn std::erro
 
 /// Pins that a sent SMS has no reply row: the transport accepts, the row
 /// ends Submitted and `tg_outbox` is empty.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_sent_sms_has_no_reply_row() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -2332,7 +2334,7 @@ async fn a_sent_sms_has_no_reply_row() -> Result<(), Box<dyn std::error::Error>>
 /// (a3) A script `Rejected(0x0b)` answer: the row ends Rejected with one
 /// transport call, one `ThumbsDown` reaction and one Reply
 /// "Not sent: rejected by the gateway (0x0000000b)" without a Retry button.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rejected_answer_ends_as_rejected_without_retry() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -2411,7 +2413,7 @@ async fn rejected_answer_ends_as_rejected_without_retry() -> Result<(), Box<dyn 
 
 /// (a5) A destination that is not valid ("12ab"): the row ends Rejected
 /// with 0 transport calls and one Reply "Not sent: the number is not valid".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn invalid_destination_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let mut record = outbound_row("hello", LINE_ID);
@@ -2477,7 +2479,7 @@ async fn invalid_destination_is_rejected() -> Result<(), Box<dyn std::error::Err
 /// the injected failure was used (`failures_left()` is 0); `advance(6)`
 /// ends the 5 s line pause and the row becomes Submitted with exactly one
 /// call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn begin_submit_failure_pauses_the_line_and_retries() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -2520,7 +2522,7 @@ async fn begin_submit_failure_pauses_the_line_and_retries() -> Result<(), Box<dy
 /// (a7) Cancel before the first pass with a Pending row and Bound: the
 /// pipeline task ends (within a 5 s timeout around the `JoinHandle`), there
 /// are 0 transport calls and the row is Pending.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_before_the_first_pass_submits_nothing() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row("hello", LINE_ID);
@@ -2550,7 +2552,7 @@ async fn cancel_before_the_first_pass_submits_nothing() -> Result<(), Box<dyn st
 /// 3 calls with segments 1, 2, 3 and the same `udh_ref` (Some) in all, the
 /// row ends Unknown with one Reply carrying a Retry button; `advance(3600)`
 /// and 3 passes later the call count is unchanged.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_segments_stop_at_the_ambiguous_answer() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2655,7 +2657,7 @@ async fn three_segments_stop_at_the_ambiguous_answer() -> Result<(), Box<dyn std
 
 /// (b) 3 segments (150 x U+043F), script [Ok("a"), Ambiguous]: exactly 2
 /// calls; `advance(3600)` and 3 passes later still exactly 2 calls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_segments_stop_after_two_accepted() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2682,7 +2684,7 @@ async fn three_segments_stop_after_two_accepted() -> Result<(), Box<dyn std::err
 
 /// (b2) 3 segments, all Ok: Submitted, `message_ids` `["a", "b", "c"]`, one
 /// `ThumbsUp` reaction.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_segments_all_accepted_are_submitted() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2757,7 +2759,7 @@ async fn three_segments_all_accepted_are_submitted() -> Result<(), Box<dyn std::
 /// (b3) `long_message = Payload`, 150 x U+043F, script [Ok("p")]: exactly
 /// 1 call with segment 1 of 1, Submitted, `message_ids` `["p"]`; 3 passes
 /// later still 1 call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn payload_long_message_is_one_call() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new().with_long_message(LongMessageMode::Payload);
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2794,7 +2796,7 @@ async fn payload_long_message_is_one_call() -> Result<(), Box<dyn std::error::Er
 
 /// (e) 3 segments, script [Rejected(0x0b)]: Rejected, 1 call, one Reply
 /// "Not sent: rejected by the gateway (0x0000000b)" without a Retry button.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_segments_rejected_are_reported() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2859,7 +2861,7 @@ async fn three_segments_rejected_are_reported() -> Result<(), Box<dyn std::error
 /// (e) 3 segments, script [Ok, Rejected(0x0b)]: 2 calls, Rejected, one
 /// Reply "Partially sent: 1/3 segments accepted, then rejected
 /// (0x0000000b)".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
     let record = outbound_row(&"\u{043F}".repeat(150), LINE_ID);
@@ -2948,7 +2950,7 @@ async fn three_segments_partially_sent_are_reported() -> Result<(), Box<dyn std:
 /// passes the row is still Pending with exactly 1 call; `advance(9)` (the
 /// throttle pause is 10 s) still 1 call; `advance(2)` submits it: Submitted,
 /// exactly 2 calls, one `ThumbsUp`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -3028,7 +3030,7 @@ async fn throttled_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
 /// pause exactly 4 calls with the segments 1, 2, 2, 3, all with the same
 /// `udh_ref`, `message_ids` `["a", "b", "c"]`, Submitted; segment 1 is there
 /// exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn throttled_multi_segment_resumes_at_the_same_segment()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -3090,7 +3092,7 @@ async fn throttled_multi_segment_resumes_at_the_same_segment()
 /// (j) A Submitting row with `next_segment` 2, `concat_ref` 7, accepted
 /// `["a"]`, `not_before` in the past, transport Bound: the startup scan makes
 /// it Unknown with 0 calls and one Reply with the Retry button.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_scan_finishes_a_throttle_resume_row_as_unknown()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -3166,7 +3168,7 @@ async fn startup_scan_finishes_a_throttle_resume_row_as_unknown()
 /// `advance(1801)` (the outbound TTL is 30 m): the row is Unknown with one
 /// Reply carrying the Retry button, not Expired; `set_state(Bound)`,
 /// `advance(60)`, 3 passes: still 2 calls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn throttle_watchdog_finishes_a_paused_row_as_unknown()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -3267,7 +3269,7 @@ async fn throttle_watchdog_finishes_a_paused_row_as_unknown()
 
 /// Not bound while sending, one segment, script [`NotBound`, Ok("x")]: the row
 /// is Pending again, after the pause Submitted, exactly 2 calls.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn std::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -3312,7 +3314,7 @@ async fn not_bound_single_segment_backs_off_and_resumes() -> Result<(), Box<dyn 
 
 /// Not bound while sending, 3 segments, script [Ok("a"), `NotBound`, Ok("b"),
 /// Ok("c")]: the segments 1, 2, 2, 3 with one reference, Submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn not_bound_multi_segment_resumes_at_the_same_segment()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -3359,7 +3361,7 @@ async fn not_bound_multi_segment_resumes_at_the_same_segment()
 
 /// The order in one line: two rows, script [Throttled, Ok("1"), Ok("2")],
 /// window 1: the calls belong to the rows first, first, second.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn throttle_order_in_one_line_is_preserved() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new().with_window(1_u32);
     let first = outbound_row("first", LINE_ID);
@@ -3399,7 +3401,7 @@ async fn throttle_order_in_one_line_is_preserved() -> Result<(), Box<dyn std::er
 /// A pause that is interrupted twice, script [Ok("a"), Throttled, Throttled,
 /// Ok("b"), Ok("c")]: the segments 1, 2, 2, 2, 3 and `message_ids`
 /// `["a", "b", "c"]`, Submitted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn throttle_paused_twice_resumes_at_the_same_segment()
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PipelineFixture::new();
@@ -3489,7 +3491,7 @@ async fn finished_as(
 /// Pins that every terminal outcome logs exactly one `sms_submit_result`
 /// audit line with the masked destination and without the full number and
 /// the message text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn audit_events_cover_every_terminal_outcome() -> Result<(), Box<dyn core::error::Error>> {
     let capture = LogCapture::start();
     let runs: [(Vec<SubmitScript>, TransportState, OutboundState, u64); 6] = [
@@ -3649,7 +3651,7 @@ fn submits(fake: &FakeSmsc) -> Vec<SubmitSm> {
 /// `[5, 0, 3, R, 2, seq]` with one shared reference, the UTF-16BE text after
 /// the 6-octet header (140 octets in the first segment) — and both message
 /// ids are recorded on the row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbound_reaches_the_smsc() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = wire_fixture();
     let text = "\u{043F}".repeat(71);
@@ -3737,7 +3739,7 @@ async fn outbound_reaches_the_smsc() -> Result<(), Box<dyn core::error::Error>> 
 /// and `message_ids` `["m-1"]`; the second connection binds and waits, and
 /// `advance(3600)` with 3 passes records 0 `submit_sm` there — nothing is
 /// sent again.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbound_connection_lost() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = wire_fixture();
     let text = "\u{043F}".repeat(71);

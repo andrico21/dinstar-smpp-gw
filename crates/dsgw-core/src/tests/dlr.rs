@@ -544,7 +544,7 @@ async fn record_message_id(fixture: &PipelineFixture, id: Uuid, segment: u16, me
 
 /// (a) One segment, DELIVRD -> Delivered, exactly one React `ThumbsUpDouble`,
 /// no Reply, and `tg_outbox` stays empty.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_delivered_reacts_once() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -607,7 +607,7 @@ async fn dlr_delivered_reacts_once() {
 
 /// (b) ACCEPTD -> no messenger call, the row is not final; then DELIVRD ->
 /// Delivered.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_intermediate_then_delivered() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -654,7 +654,7 @@ async fn dlr_intermediate_then_delivered() {
 /// network error 0x2D for the second -> Failed, one `ThumbsDown`, one Reply
 /// "Not delivered (error 69, network error 45)", `retry` is None, and
 /// `tg_outbox` has exactly one row with that text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_two_segments_failed_replies() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -720,7 +720,7 @@ async fn dlr_two_segments_failed_replies() {
 
 /// (d) The receipt first; the row is Submitting without an id: nothing; then
 /// `RecordMessageIds`, the Transition to Submitted and a wake -> Delivered.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_receipt_before_ids() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -763,7 +763,7 @@ async fn dlr_receipt_before_ids() {
 }
 
 /// (e) The stored id "ab-cd", the receipt "AB-CD" -> matched.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_case_insensitive_match() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -800,7 +800,7 @@ async fn dlr_case_insensitive_match() {
 /// (f) Submitted, `advance` 48 h minus 10 s and a wake: still Submitted;
 /// `advance(20)` and a wake: `NoReport`, no messenger call at all, and the
 /// pass logs exactly one INFO line counting the expired row (`count=1`).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_no_report_after_dlr_wait() {
     let capture = LogCapture::start();
     let harness = DlrFixture::new();
@@ -861,7 +861,7 @@ async fn dlr_no_report_after_dlr_wait() {
 
 /// (g) An unknown id: after 59 min still in the store; after 61 min gone,
 /// `dsgw_dlr_unmatched_total` is 1 in `metrics.encode_text()`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_unknown_id_expires_after_one_hour() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -917,7 +917,7 @@ async fn dlr_unknown_id_expires_after_one_hour() {
 /// (i) `ScriptedStore` fails the first `ApplyReceipt`: no call, the receipt
 /// is still pending, and the pass logs exactly one ERROR line counting the
 /// failure (`count=1`); next wake: Delivered, exactly one React.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_apply_receipt_failure_retries() {
     let capture = LogCapture::start();
     let harness = DlrFixture::new();
@@ -992,7 +992,7 @@ async fn dlr_apply_receipt_failure_retries() {
 
 /// (l) Delivered, then cancel, a new processor on the same store and a wake:
 /// still exactly one React in total.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_restart_reacts_once() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -1040,7 +1040,7 @@ async fn dlr_restart_reacts_once() {
 /// Pins the contract the "nothing more" sites rely on: `full_pass` wakes
 /// the processor twice and waits for TWO more FINISHED passes, so the
 /// second pass started after the test changed something.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_full_pass_waits_for_two_finished_passes() {
     let harness = DlrFixture::new();
     let counting = Arc::new(ListCounter::new(harness.port()));
@@ -1062,7 +1062,7 @@ async fn dlr_full_pass_waits_for_two_finished_passes() {
 }
 
 /// (j) Unknown: the receipt is gone, the state stays Unknown, no call.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_unknown_state_ignores_receipt() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -1108,7 +1108,7 @@ async fn dlr_unknown_state_ignores_receipt() {
 
 /// (m) In (c) `tg_outbox` has exactly one row with the text of the Reply;
 /// in (a) it is empty.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_tg_outbox_rows() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -1158,7 +1158,7 @@ async fn dlr_tg_outbox_rows() {
 /// submitted id reaches the processor and the row ends Delivered with one
 /// `ThumbsUpDouble`. The test never calls `RecordMessageIds` or `Transition`
 /// itself.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_receipt_reaches_the_sent_message() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;
@@ -1192,7 +1192,7 @@ async fn dlr_receipt_reaches_the_sent_message() {
 /// for the first segment and a finished pass the row is still Submitted
 /// with no `ThumbsUpDouble`; after the receipt for the second segment it is
 /// Delivered.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_two_sent_segments_need_two_receipts() {
     let harness = DlrFixture::new();
     let text = "\u{043F}".repeat(71);
@@ -1246,7 +1246,7 @@ async fn dlr_two_sent_segments_need_two_receipts() {
 /// commands returned `Ok`) BEFORE the processor makes its first pass, then
 /// exactly the first `ApplyReceipt` fails; after that ONE pass the second
 /// message is final, without another wake and without a second pass.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_failed_apply_does_not_block_the_others() {
     let harness = DlrFixture::new();
     let first = harness.insert(outbound_row("one")).await;
@@ -1356,7 +1356,7 @@ async fn dlr_failed_apply_does_not_block_the_others() {
 /// Pins that a message id stored as a UUID and a receipt carrying the same
 /// id in UPPER case with one trailing NUL still find the row (todo 36,
 /// decision 0001): the row becomes Delivered.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn receipt_with_a_uuid_id_finds_its_sms() {
     let harness = DlrFixture::new();
     let id = harness.insert(outbound_row("hello")).await;

@@ -48,7 +48,7 @@ const CHAT: i64 = 500;
 /// The topic id of the tests.
 const THREAD: i32 = 500;
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A fake clock with its own `Instant`: `sleep` advances `now` to the
@@ -379,7 +379,7 @@ impl StorePort for LateWakeStore {
 /// Some(callback_data) }) }` writes a row whose sendMessage carries
 /// `reply_markup.inline_keyboard[0][0].text` = "Retry" and
 /// `.callback_data` = exactly the stored callback data.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transition_status_reply_sends_the_retry_button() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -485,9 +485,9 @@ async fn transition_status_reply_sends_the_retry_button() -> Result<(), Box<dyn 
 
 /// Pins that a wake that arrives while a round is running is not lost:
 /// the second `ListTgOutbox` queues one more row and wakes, then returns
-/// the old list; the row is sent within 3 s of real time (the 5 s round
+/// the old list; the row is sent within 3 s (the 5 s round
 /// must not be the reason).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     // The row queued on the second list.
@@ -534,7 +534,7 @@ async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>>
     // The second list happens in the next round: the wrapper queues the
     // extra row and wakes, then returns the old list. The wake must wake
     // the next iteration (a stored permit), not be lost.
-    let started = Instant::now();
+    let started = tokio::time::Instant::now();
     let deadline = started
         .checked_add(Duration::from_secs(3))
         .unwrap_or_else(|| unreachable!());
@@ -552,7 +552,7 @@ async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>>
             break;
         }
         assert!(
-            Instant::now() < deadline,
+            tokio::time::Instant::now() < deadline,
             "the late wake must send the row within 3 s, sends: {:?}",
             sends
                 .iter()
@@ -570,7 +570,7 @@ async fn lost_wake_during_a_round_wakes_the_next() -> Result<(), Box<dyn Error>>
 /// Pins that two rows with the first sendMessage answered 500: exactly
 /// one request in this round, and after the next wake both texts arrive
 /// in the order of the rows, each successful once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -669,7 +669,7 @@ async fn two_rows_first_send_500_retries_in_order() -> Result<(), Box<dyn Error>
 /// (a) A text of 9000 characters -> 3 sendMessage calls, 3 ids, no
 /// `parse_mode`, `is_disabled` true, `message_thread_id` 500 in all of
 /// them.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deliver_splits_long_text_into_chunks() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -716,7 +716,7 @@ async fn deliver_splits_long_text_into_chunks() -> Result<(), Box<dyn Error>> {
 
 /// (b) (400 "message thread not found") -> `TopicGone`; 403 -> Permanent;
 /// 500 -> Retryable.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deliver_maps_errors() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -776,7 +776,7 @@ async fn deliver_maps_errors() -> Result<(), Box<dyn Error>> {
 /// (c) `reply` with a Retry button -> the JSON has `callback_data` "r:.."
 /// and `reply_parameters.message_id`; after 400 it is sent again without
 /// `reply_parameters`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_with_retry_button_sends_keyboard_and_reply_params() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -838,7 +838,7 @@ async fn reply_with_retry_button_sends_keyboard_and_reply_params() -> Result<(),
 
 /// (d) `reply` while the server answers 500: a new messenger on the same
 /// store sends it, once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_survives_a_restart() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -894,7 +894,7 @@ async fn reply_survives_a_restart() -> Result<(), Box<dyn Error>> {
 /// exactly one sendMessage with that text; without the call of
 /// `reply_queued` (the process died) a new messenger on the same store
 /// sends it at its start, exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -988,7 +988,7 @@ async fn transition_status_reply_is_sent_once() -> Result<(), Box<dyn Error>> {
 
 /// (f) `react` `ThumbsUp` answered with 400 -> one sendMessage "Sent";
 /// `ThumbsDown` with 400 -> none.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn react_bad_request_sends_status_reply() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1042,7 +1042,7 @@ async fn react_bad_request_sends_status_reply() -> Result<(), Box<dyn Error>> {
 
 /// (r) Capture the logs of all this plus one call to a closed port: the
 /// bot token does not occur.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
     let _capture = LogCapture::start();
     let fixture = TgFixture::new().await?;
@@ -1126,7 +1126,7 @@ fn deliver_error_maps_every_variant() {
 }
 
 /// Pins that `ensure_topic` cuts the name to 128 characters.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ensure_topic_cuts_the_name() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1159,7 +1159,7 @@ async fn ensure_topic_cuts_the_name() -> Result<(), Box<dyn Error>> {
 
 /// Pins that `notify_paused` sends the paused notice to the chat without a
 /// topic.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn notify_paused_sends_the_notice() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1190,7 +1190,7 @@ async fn notify_paused_sends_the_notice() -> Result<(), Box<dyn Error>> {
 /// Pins that `reply_queued` only wakes the sender and never writes or
 /// sends the text a second time: the row saved in `tg_outbox` is sent
 /// exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_queued_only_wakes_the_sender() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1286,7 +1286,7 @@ impl StorePort for ListCountingStore {
 /// Pins that `reply_queued` wakes the sender: a row queued after the
 /// sender's first (empty) round is sent within 3 s, before the 5 s round
 /// interval could explain it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_queued_wakes_the_sender_within_three_seconds() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let lists = Arc::new(AtomicUsize::new(0));
@@ -1335,7 +1335,7 @@ async fn reply_queued_wakes_the_sender_within_three_seconds() -> Result<(), Box<
 
     // The row must be sent within 3 s: the next scheduled round is 5 s
     // away, so only the wake can explain it.
-    let deadline = Instant::now()
+    let deadline = tokio::time::Instant::now()
         .checked_add(Duration::from_secs(3))
         .unwrap_or_else(|| unreachable!());
     loop {
@@ -1346,7 +1346,7 @@ async fn reply_queued_wakes_the_sender_within_three_seconds() -> Result<(), Box<
             break;
         }
         assert!(
-            Instant::now() < deadline,
+            tokio::time::Instant::now() < deadline,
             "reply_queued must wake the sender within 3 s"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1360,7 +1360,7 @@ async fn reply_queued_wakes_the_sender_within_three_seconds() -> Result<(), Box<
 /// Pins that a failing reaction is retried exactly 3 times
 /// (`REACTION_TRIES`) and then only warns: exactly 3
 /// `setMessageReaction` calls and no `sendMessage`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reaction_fails_after_three_tries() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1411,7 +1411,7 @@ async fn reaction_fails_after_three_tries() -> Result<(), Box<dyn Error>> {
 /// Pins that the retry without `reply_to` happens only for a
 /// `BadRequest`: a row with `reply_to` answered 500 is sent once per
 /// round, so the second recorded send still carries `reply_parameters`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn server_error_does_not_retry_without_reply_to() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1467,7 +1467,7 @@ async fn server_error_does_not_retry_without_reply_to() -> Result<(), Box<dyn Er
 /// Pins that a second `BadRequest` acks the row: after the retry without
 /// `reply_to` also fails with 400, the row leaves `tg_outbox` and no
 /// third send follows.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn second_bad_request_acks_the_row() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
@@ -1537,7 +1537,7 @@ async fn second_bad_request_acks_the_row() -> Result<(), Box<dyn Error>> {
 
 /// Pins that a permanent error acks the row even without `reply_to`: a
 /// `Forbidden` send leaves no row in `tg_outbox`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn permanent_error_acks_the_row_without_reply_to() -> Result<(), Box<dyn Error>> {
     let fixture = TgFixture::new().await?;
     let (messenger, sender) = fixture.messenger();
