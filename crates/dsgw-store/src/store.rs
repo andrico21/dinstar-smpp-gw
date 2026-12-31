@@ -67,7 +67,6 @@ pub struct WriterCommand {
 }
 
 /// A store command (the writer actor's input).
-#[derive(Debug)]
 pub enum Command {
     /// Looks up a conversation by line and remote number, read-only.
     LookupConversation {
@@ -365,8 +364,16 @@ pub enum Command {
     Shutdown,
 }
 
+/// Shows no content: some variants hold a number.
+impl Debug for Command {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Command").finish_non_exhaustive()
+    }
+}
+
 /// One reassembly group of the timeout ticker (§R5.5).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ReassemblyGroup {
     /// The SIM line.
     pub line: String,
@@ -380,6 +387,20 @@ pub struct ReassemblyGroup {
     pub parts: Vec<ReassemblyPart>,
     /// When the oldest part arrived.
     pub oldest: jiff::Timestamp,
+}
+
+/// Leaves out `source`: private data never reaches a log.
+impl Debug for ReassemblyGroup {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReassemblyGroup")
+            .field("line", &self.line)
+            .field("reference", &self.reference)
+            .field("total", &self.total)
+            .field("parts", &self.parts)
+            .field("oldest", &self.oldest)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A rate counter scope (§R6.4).
@@ -404,7 +425,7 @@ fn digits(number: &str) -> &str {
 }
 
 /// The history retention policy (§R8.7).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct HistoryPolicy {
     /// The line to match.
     pub line: String,
@@ -412,6 +433,17 @@ pub struct HistoryPolicy {
     pub numbers: Vec<String>,
     /// The keep duration in days.
     pub keep_days: u32,
+}
+
+/// Leaves out `numbers`: private data never reaches a log.
+impl Debug for HistoryPolicy {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoryPolicy")
+            .field("line", &self.line)
+            .field("keep_days", &self.keep_days)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HistoryPolicy {
@@ -527,7 +559,7 @@ pub struct NewOutboundRequest {
 }
 
 /// The deliver request (§R4.13, §R4.14).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DeliverRequest {
     /// The line id.
     pub line: String,
@@ -565,6 +597,27 @@ pub struct DeliverRequest {
     /// The missing-segment count and the declared total of a partial
     /// reassembly (§R5.5).
     pub segments_missing: Option<(u32, u32)>,
+}
+
+/// Leaves out `source`, `destination`, `user_data`, `text` and `raw_pdu`: private data never reaches a log.
+impl Debug for DeliverRequest {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeliverRequest")
+            .field("line", &self.line)
+            .field("data_coding", &self.data_coding)
+            .field("esm_class", &self.esm_class)
+            .field("udh_ref", &self.udh_ref)
+            .field("udh_total", &self.udh_total)
+            .field("udh_seq", &self.udh_seq)
+            .field("receipt", &self.receipt)
+            .field("quarantine_reason", &self.quarantine_reason)
+            .field("backlog_max", &self.backlog_max)
+            .field("dedup_ttl_secs", &self.dedup_ttl_secs)
+            .field("received_at", &self.received_at)
+            .field("segments_missing", &self.segments_missing)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The deliver outcome (§R4.13, §R4.14).

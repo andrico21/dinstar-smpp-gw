@@ -5,7 +5,7 @@
 //! isolation unit (D4): every inbound SMS is delivered to exactly one
 //! destination, and a paused destination stops deliveries for one line only.
 
-use core::fmt::{Debug, Formatter, Result as FmtResult};
+use core::fmt::{self, Debug, Formatter, Result as FmtResult};
 
 use bytes::Bytes;
 use dsgw_smpp_codec::{CommandStatus, DeliverSm};
@@ -21,7 +21,7 @@ use crate::config::{DigitString, LineId, PortIndex, TgUserId};
 /// Serialized, the MSISDN and the IMSI are masked (§R11.3) and `None` stays
 /// `null`, so a line without a number is not confused with an empty list of
 /// numbers.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Line {
     /// The line identifier.
@@ -48,6 +48,26 @@ pub struct Line {
     /// The starts of the numbers this line may send to (`+` digits; empty =
     /// may not send).
     pub allowlist_to: Vec<String>,
+}
+
+/// Leaves out `msisdn`, `imsi` and `allowlist_to`: private data never reaches a log.
+impl Debug for Line {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line")
+            .field("id", &self.id)
+            .field("port", &self.port)
+            .field("label", &self.label)
+            .field("routing_prefix", &self.routing_prefix)
+            .field("owner", &self.owner)
+            .field("send_enabled", &self.send_enabled)
+            .field("daily_send_cap", &self.daily_send_cap)
+            .field(
+                "national_prefix_8_to_plus7",
+                &self.national_prefix_8_to_plus7,
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Serialize for Line {
@@ -87,7 +107,7 @@ impl Serialize for Line {
 }
 
 /// A configured Telegram user (`[sim.<name>.telegram]`, plan §R6.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TelegramUser {
     /// The Telegram user id.
@@ -100,6 +120,19 @@ pub struct TelegramUser {
     pub per_minute: u32,
     /// The per-day send cap.
     pub per_day: u32,
+}
+
+/// Leaves out `name`: private data never reaches a log.
+impl Debug for TelegramUser {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramUser")
+            .field("id", &self.id)
+            .field("lines", &self.lines)
+            .field("per_minute", &self.per_minute)
+            .field("per_day", &self.per_day)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a destination chat is used (plan §R6.1).
@@ -177,7 +210,7 @@ pub struct Conversation {
 }
 
 /// A rendered inbound SMS ready for Telegram (plan §R6.6).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct InboundRender {
     /// The rendered text (plain, no parse mode).
@@ -188,6 +221,18 @@ pub struct InboundRender {
     pub topic_id: Option<i32>,
     /// The number of missing segments, when the message is partial.
     pub segments_missing: Option<(u32, u32)>,
+}
+
+/// Leaves out `topic_name`: private data never reaches a log.
+impl Debug for InboundRender {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundRender")
+            .field("text", &self.text)
+            .field("topic_id", &self.topic_id)
+            .field("segments_missing", &self.segments_missing)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The Telegram message ids returned for a delivered inbound SMS.

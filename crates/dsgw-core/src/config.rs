@@ -729,7 +729,7 @@ pub struct GatewayTlsConfig {
 /// The forbidden web-UI keys (`web_*`, `http_api*`, `admin*`, `ui_*`) are
 /// rejected by [`validate`] with [`ConfigViolation::ForbiddenKey`]: the
 /// struct itself carries `deny_unknown_fields` for the unknown keys.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GatewayConfig {
@@ -797,8 +797,46 @@ pub struct GatewayConfig {
     pub tls: Option<GatewayTlsConfig>,
 }
 
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for GatewayConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayConfig")
+            .field("transport", &self.transport)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("system_id", &self.system_id)
+            .field("password_file", &self.password_file)
+            .field("system_type", &self.system_type)
+            .field("interface_version", &self.interface_version)
+            .field("bind", &self.bind)
+            .field("window", &self.window)
+            .field("bind_timeout", &self.bind_timeout)
+            .field("response_timeout", &self.response_timeout)
+            .field("enquire_link_interval", &self.enquire_link_interval)
+            .field("reconnect_min", &self.reconnect_min)
+            .field("reconnect_max", &self.reconnect_max)
+            .field("throttle_pause", &self.throttle_pause)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("max_pdu_len", &self.max_pdu_len)
+            .field("dest_ton", &self.dest_ton)
+            .field("dest_npi", &self.dest_npi)
+            .field("dest_plus", &self.dest_plus)
+            .field("source_ton", &self.source_ton)
+            .field("source_npi", &self.source_npi)
+            .field("dc0_alphabet", &self.dc0_alphabet)
+            .field("outbound_gsm7", &self.outbound_gsm7)
+            .field("long_message", &self.long_message)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("inbound_line_resolution", &self.inbound_line_resolution)
+            .field("inbound_line_tlv", &self.inbound_line_tlv)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One SIM, from its `[sim.<name>]` block (§R12).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LineConfig {
     /// The line identifier.
@@ -825,9 +863,29 @@ pub struct LineConfig {
     pub allowlist_to: Vec<String>,
 }
 
+/// Leaves out `msisdn`, `imsi` and `allowlist_to`: private data never reaches a log.
+impl fmt::Debug for LineConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LineConfig")
+            .field("id", &self.id)
+            .field("port", &self.port)
+            .field("label", &self.label)
+            .field("routing_prefix", &self.routing_prefix)
+            .field("owner", &self.owner)
+            .field("send_enabled", &self.send_enabled)
+            .field("daily_send_cap", &self.daily_send_cap)
+            .field(
+                "national_prefix_8_to_plus7",
+                &self.national_prefix_8_to_plus7,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// One Telegram user, collected from the `[sim.<name>.telegram]` blocks
 /// (§R12).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TelegramUserConfig {
     /// The Telegram user id.
@@ -836,6 +894,17 @@ pub struct TelegramUserConfig {
     pub name: String,
     /// The lines bound to this user.
     pub lines: Vec<LineId>,
+}
+
+/// Leaves out `name`: private data never reaches a log.
+impl fmt::Debug for TelegramUserConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramUserConfig")
+            .field("id", &self.id)
+            .field("lines", &self.lines)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The chat of one SIM, from its `[sim.<name>.telegram]` block (§R12).
@@ -905,7 +974,7 @@ where
 }
 
 /// The `[[retention.history]]` entry (§R8.7).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RetentionHistoryConfig {
@@ -917,6 +986,17 @@ pub struct RetentionHistoryConfig {
     pub numbers: Vec<String>,
     /// The keep duration in days (1..=3650).
     pub keep_days: u32,
+}
+
+/// Leaves out `numbers`: private data never reaches a log.
+impl fmt::Debug for RetentionHistoryConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetentionHistoryConfig")
+            .field("line", &self.line)
+            .field("keep_days", &self.keep_days)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `[retention]` section (§R8.7).
@@ -1121,7 +1201,7 @@ impl From<FileConfig> for Config {
 }
 
 /// The full configuration (§R12), read through `FileConfig`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq)]
 #[serde(from = "FileConfig")]
 #[non_exhaustive]
 pub struct Config {
@@ -1148,6 +1228,24 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// The `[retention]` section.
     pub retention: RetentionConfig,
+}
+
+/// Leaves out `raw`: private data never reaches a log.
+impl fmt::Debug for Config {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("instance", &self.instance)
+            .field("logging", &self.logging)
+            .field("health", &self.health)
+            .field("crypto", &self.crypto)
+            .field("gateway", &self.gateway)
+            .field("lines", &self.lines)
+            .field("telegram", &self.telegram)
+            .field("limits", &self.limits)
+            .field("retention", &self.retention)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configuration violation (§R6.2, §R12).

@@ -6,6 +6,8 @@
 //! `default_for_chat` destination when the chat is shared); `/sms @<line-id>`
 //! needs a line of the user that is bound to the chat. Pure: no I/O.
 
+use core::fmt;
+
 use dsgw_sms::SmsText;
 
 use crate::{
@@ -14,7 +16,7 @@ use crate::{
 };
 
 /// One inbound message context (plan §R6.5).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MessageContext {
     /// The requesting user.
@@ -34,6 +36,21 @@ pub struct MessageContext {
     pub text: SmsText,
 }
 
+/// Leaves out `args`: private data never reaches a log.
+impl fmt::Debug for MessageContext {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageContext")
+            .field("user", &self.user)
+            .field("chat", &self.chat)
+            .field("topic_id", &self.topic_id)
+            .field("reply_to", &self.reply_to)
+            .field("conversation", &self.conversation)
+            .field("text", &self.text)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The resolved target of a message (plan §R6.5).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -47,7 +64,7 @@ pub struct ResolvedTarget {
 }
 
 /// A reference to an existing conversation (plan §R6.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ConversationRef {
     /// The conversation line.
@@ -58,11 +75,22 @@ pub struct ConversationRef {
     pub owner: TgUserId,
 }
 
+/// Leaves out `remote`: private data never reaches a log.
+impl fmt::Debug for ConversationRef {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConversationRef")
+            .field("line", &self.line)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A denial of an outbound request (plan §R6.4, §R6.5).
 ///
 /// Every variant carries a user-facing message (plan §R6.4: "Each failure
 /// produces a specific plain-text reply").
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Denial {
     /// The user is not configured.
@@ -155,6 +183,14 @@ pub enum Denial {
         /// The line id.
         line: String,
     },
+}
+
+/// Shows the variant only: a wrong number is still a private number.
+impl fmt::Debug for Denial {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.variant_name())
+    }
 }
 
 impl Denial {

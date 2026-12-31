@@ -6,7 +6,10 @@
 //! outbound row; the replies to a conversation follow in the next steps.
 
 use alloc::sync::Arc;
-use core::{fmt::Debug, time::Duration};
+use core::{
+    fmt::{self, Debug},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dsgw_sms::SmsText;
@@ -111,7 +114,7 @@ struct Planned {
 }
 
 /// The planned callback answer of one update (plan §R6.7).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct PlannedAnswer {
     /// The callback-query id.
     id: String,
@@ -122,8 +125,19 @@ struct PlannedAnswer {
     remove_button: Option<(i64, i64)>,
 }
 
+/// Leaves out `text`: private data never reaches a log.
+impl Debug for PlannedAnswer {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlannedAnswer")
+            .field("id", &self.id)
+            .field("remove_button", &self.remove_button)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The audit event of one planned update (plan §R11.6).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Audit {
     /// One send attempt was committed.
     Attempt {
@@ -153,6 +167,14 @@ enum Audit {
     },
 }
 
+/// Shows no content: some variants hold a number.
+impl Debug for Audit {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Audit").finish_non_exhaustive()
+    }
+}
+
 /// The result of one processed update (plan §R6.4, §R6.7).
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -164,7 +186,7 @@ pub struct Processed {
 }
 
 /// The callback answer of one update (plan §R6.7).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct CallbackAnswer {
     /// The callback-query id.
@@ -174,6 +196,17 @@ pub struct CallbackAnswer {
     /// The chat and message id of the message with the button, when the
     /// button is removed.
     pub remove_button: Option<(i64, i64)>,
+}
+
+/// Leaves out `text`: private data never reaches a log.
+impl Debug for CallbackAnswer {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackAnswer")
+            .field("id", &self.id)
+            .field("remove_button", &self.remove_button)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The wait durations of the polling loop (plan todo 31).

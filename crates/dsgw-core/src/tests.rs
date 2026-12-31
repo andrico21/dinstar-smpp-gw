@@ -3295,6 +3295,15 @@ fn denial_message_matches_variant() {
     );
 }
 
+/// The debug output of a denial shows the variant, not the number.
+#[test]
+fn denial_debug_hides_the_number() {
+    let denial = Denial::BadNumber {
+        number: "79991234512".to_owned(),
+    };
+    assert_eq!(format!("{denial:?}"), "BadNumber");
+}
+
 // ---------------------------------------------------------------------------
 // §R6.5 resolution.
 // ---------------------------------------------------------------------------

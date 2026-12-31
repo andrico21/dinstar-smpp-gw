@@ -2377,7 +2377,7 @@ fn dedup_key_bytes(delivery: &DeliverRequest) -> Vec<u8> {
 }
 
 /// The reassembly group key (§R5.5).
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct GroupKey {
     /// The SIM line.
     line: String,
@@ -2387,4 +2387,16 @@ struct GroupKey {
     reference: u16,
     /// The declared total.
     total: u16,
+}
+
+/// Leaves out `source`: private data never reaches a log.
+impl Debug for GroupKey {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupKey")
+            .field("line", &self.line)
+            .field("reference", &self.reference)
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
 }
