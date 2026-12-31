@@ -83,7 +83,7 @@ const STATUS_CODES: [(u32, KnownStatus); 67] = [
 ];
 
 /// Every TLV tag that the standard names.
-const TAGS: [(u16, KnownTag); 64] = [
+pub(super) const TAGS: [(u16, KnownTag); 64] = [
     (0x001D, KnownTag::AdditionalStatusInfoText),
     (0x130C, KnownTag::AlertOnMessageDelivery),
     (0x060B, KnownTag::BillingIdentification),

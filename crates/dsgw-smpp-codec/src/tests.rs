@@ -30,6 +30,7 @@ use crate::{
     tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlv, tlv_to_bytes},
 };
 
+mod samples;
 mod tables;
 
 /// Pins `Pdu::deliver`: it returns the exact `deliver_sm` body of a
