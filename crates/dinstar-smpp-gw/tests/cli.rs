@@ -1063,10 +1063,6 @@ WHO GETS WHAT
     personal  0     111111111      private chat          +7
     listen    2     333333333      private chat          nobody (can_send = false)
     work      11    222222222      group -1001234567890  +7, +971
-    Telegram user  Sims
-    111111111      personal
-    333333333      listen
-    222222222      work
 ";
     let screen = String::from_utf8(out)?;
     assert!(screen.ends_with(expected), "{screen}");

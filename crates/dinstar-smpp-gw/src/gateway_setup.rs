@@ -42,12 +42,6 @@ pub(crate) fn gateway_setup(valid: &ValidConfig) -> Vec<String> {
     ];
     sims.extend(valid.lines.iter().map(|line| binding(valid, line)));
     text.extend(table(&sims));
-    let mut users = vec![["Telegram user", "Sims"].map(str::to_owned).to_vec()];
-    users.extend(valid.users.iter().map(|user| {
-        let lines: Vec<String> = user.lines.iter().map(ToString::to_string).collect();
-        vec![user.id.to_string(), lines.join(", ")]
-    }));
-    text.extend(table(&users));
     text
 }
 
