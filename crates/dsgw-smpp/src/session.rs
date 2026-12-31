@@ -155,7 +155,7 @@ impl Default for SessionTimers {
 }
 
 /// The session configuration (plan §R4.8).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct SessionConfig {
     /// `system_id` of the ESME bind (at most 15 characters, §R4.6).
@@ -181,6 +181,24 @@ pub struct SessionConfig {
     pub metrics: Option<Arc<Metrics>>,
     /// The line id used as the metrics label.
     pub line: String,
+}
+
+/// Leaves out `password`: private data never reaches a log.
+impl fmt::Debug for SessionConfig {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionConfig")
+            .field("system_id", &self.system_id)
+            .field("system_type", &self.system_type)
+            .field("interface_version", &self.interface_version)
+            .field("auto_version", &self.auto_version)
+            .field("max_pdu_len", &self.max_pdu_len)
+            .field("window", &self.window)
+            .field("timers", &self.timers)
+            .field("metrics", &self.metrics)
+            .field("line", &self.line)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SessionConfig {

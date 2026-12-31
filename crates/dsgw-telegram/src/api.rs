@@ -1,5 +1,7 @@
 //! The typed Bot API method requests (plan todo 20: only these methods).
 
+use core::fmt;
+
 use serde::Serialize;
 
 use crate::types::{InlineKeyboardMarkup, LinkPreviewOptions, ReactionType, ReplyParameters};
@@ -74,7 +76,7 @@ impl GetUpdates {
 ///
 /// Every send omits `parse_mode` (plain text only, D3, §R6.6) and
 /// disables link previews.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SendMessage {
     /// The target chat.
@@ -89,6 +91,20 @@ pub struct SendMessage {
     pub link_preview_options: Option<LinkPreviewOptions>,
     /// The inline keyboard (the Retry button, §R6.7).
     pub reply_markup: Option<InlineKeyboardMarkup>,
+}
+
+/// Leaves out `text`: private data never reaches a log.
+impl fmt::Debug for SendMessage {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendMessage")
+            .field("chat_id", &self.chat_id)
+            .field("message_thread_id", &self.message_thread_id)
+            .field("reply_parameters", &self.reply_parameters)
+            .field("link_preview_options", &self.link_preview_options)
+            .field("reply_markup", &self.reply_markup)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SendMessage {
@@ -168,7 +184,7 @@ impl SetMessageReaction {
 }
 
 /// The `answerCallbackQuery` request (§R6.7).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct AnswerCallbackQuery {
     /// The callback-query identifier.
@@ -177,6 +193,17 @@ pub struct AnswerCallbackQuery {
     pub text: Option<String>,
     /// Whether the notification is shown as an alert.
     pub show_alert: Option<bool>,
+}
+
+/// Leaves out `text`: private data never reaches a log.
+impl fmt::Debug for AnswerCallbackQuery {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnswerCallbackQuery")
+            .field("callback_query_id", &self.callback_query_id)
+            .field("show_alert", &self.show_alert)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AnswerCallbackQuery {
@@ -226,7 +253,7 @@ impl EditMessageReplyMarkup {
 }
 
 /// The `createForumTopic` request (§R6.6).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct CreateForumTopic {
     /// The supergroup chat.
@@ -235,6 +262,17 @@ pub struct CreateForumTopic {
     pub name: String,
     /// The topic icon colour.
     pub icon_color: Option<u32>,
+}
+
+/// Leaves out `name`: private data never reaches a log.
+impl fmt::Debug for CreateForumTopic {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateForumTopic")
+            .field("chat_id", &self.chat_id)
+            .field("icon_color", &self.icon_color)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CreateForumTopic {

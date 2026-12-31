@@ -2044,3 +2044,19 @@ async fn http_needs_a_real_loopback_host() -> Result<(), Box<dyn Error>> {
     let _bare = build_client("http://::1/base", None, &system_clock, None)?;
     Ok(())
 }
+
+/// The debug output of a send shows neither the text nor a user's name.
+#[test]
+fn debug_output_hides_text_and_names() {
+    let send = SendMessage::new(7, "secret text".to_owned());
+    let shown = format!("{send:?}");
+    assert!(shown.starts_with("SendMessage { chat_id: 7, "), "{shown}");
+    assert!(!shown.contains("secret"), "{shown}");
+    let user = User {
+        first_name: "Alice".to_owned(),
+        ..User::default()
+    };
+    let user_shown = format!("{user:?}");
+    assert!(user_shown.starts_with("User { id: 0, "), "{user_shown}");
+    assert!(!user_shown.contains("Alice"), "{user_shown}");
+}

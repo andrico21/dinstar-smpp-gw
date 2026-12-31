@@ -4,6 +4,8 @@
 //! `#[serde(default)]`, so a Bot API that grows fields never breaks the
 //! client.
 
+use core::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// One Telegram update (`getUpdates` element).
@@ -30,7 +32,7 @@ pub struct Update {
 }
 
 /// A Telegram message.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 #[expect(
@@ -56,8 +58,24 @@ pub struct Message {
     pub is_topic_message: Option<bool>,
 }
 
+/// Leaves out `text`: private data never reaches a log.
+impl fmt::Debug for Message {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Message")
+            .field("message_id", &self.message_id)
+            .field("chat", &self.chat)
+            .field("from", &self.from)
+            .field("message_thread_id", &self.message_thread_id)
+            .field("entities", &self.entities)
+            .field("reply_to_message", &self.reply_to_message)
+            .field("is_topic_message", &self.is_topic_message)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A Telegram chat.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Chat {
@@ -74,8 +92,20 @@ pub struct Chat {
     pub is_forum: Option<bool>,
 }
 
+/// Leaves out `title` and `username`: private data never reaches a log.
+impl fmt::Debug for Chat {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Chat")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("is_forum", &self.is_forum)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A Telegram user.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct User {
@@ -87,6 +117,17 @@ pub struct User {
     pub username: Option<String>,
     /// Whether the user is a bot.
     pub is_bot: Option<bool>,
+}
+
+/// Leaves out `first_name` and `username`: private data never reaches a log.
+impl fmt::Debug for User {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("id", &self.id)
+            .field("is_bot", &self.is_bot)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A message entity (a link, a bot command, ...).
@@ -104,7 +145,7 @@ pub struct MessageEntity {
 }
 
 /// A callback query (an inline-button press, §R6.7).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct CallbackQuery {
@@ -116,6 +157,18 @@ pub struct CallbackQuery {
     pub message: Option<Message>,
     /// The `callback_data` of the pressed button.
     pub data: Option<String>,
+}
+
+/// Leaves out `data`: private data never reaches a log.
+impl fmt::Debug for CallbackQuery {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CallbackQuery")
+            .field("id", &self.id)
+            .field("from", &self.from)
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A chat-member change update (§R6.8).
@@ -134,7 +187,7 @@ pub struct ChatMemberUpdated {
 }
 
 /// A chat member (the union of the Bot API member states).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ChatMember {
@@ -156,6 +209,21 @@ pub struct ChatMember {
     pub is_member: Option<bool>,
 }
 
+/// Leaves out `custom_title`: private data never reaches a log.
+impl fmt::Debug for ChatMember {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatMember")
+            .field("status", &self.status)
+            .field("user", &self.user)
+            .field("is_anonymous", &self.is_anonymous)
+            .field("can_manage_topics", &self.can_manage_topics)
+            .field("can_restrict_members", &self.can_restrict_members)
+            .field("is_member", &self.is_member)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ChatMember {
     /// Whether the member is in the chat: `creator`, `administrator` and
     /// `member` always are, `restricted` only when `is_member` is
@@ -172,7 +240,7 @@ impl ChatMember {
 }
 
 /// A forum topic (§R6.6).
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct ForumTopic {
@@ -182,6 +250,17 @@ pub struct ForumTopic {
     pub name: String,
     /// The topic icon colour.
     pub icon_color: Option<u32>,
+}
+
+/// Leaves out `name`: private data never reaches a log.
+impl fmt::Debug for ForumTopic {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ForumTopic")
+            .field("message_thread_id", &self.message_thread_id)
+            .field("icon_color", &self.icon_color)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A reaction type (emoji or custom-emoji id).
@@ -237,7 +316,7 @@ impl InlineKeyboardMarkup {
 }
 
 /// One inline-button.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct InlineKeyboardButton {
@@ -247,6 +326,15 @@ pub struct InlineKeyboardButton {
     pub callback_data: Option<String>,
     /// The URL (for link buttons).
     pub url: Option<String>,
+}
+
+/// Leaves out `text`, `callback_data` and `url`: private data never reaches a log.
+impl fmt::Debug for InlineKeyboardButton {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InlineKeyboardButton")
+            .finish_non_exhaustive()
+    }
 }
 
 impl InlineKeyboardButton {
