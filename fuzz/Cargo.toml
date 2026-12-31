@@ -25,6 +25,7 @@ workspace = true
 [dependencies]
 libfuzzer-sys = "0.4"
 dsgw-smpp-codec = { path = "../crates/dsgw-smpp-codec" }
+dsgw-sms = { path = "../crates/dsgw-sms" }
 
 [workspace]
 
@@ -38,6 +39,20 @@ bench = false
 [[bin]]
 name = "decode-tlvs"
 path = "fuzz_targets/decode_tlvs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse-udh"
+path = "fuzz_targets/parse_udh.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse-receipt"
+path = "fuzz_targets/parse_receipt.rs"
 test = false
 doc = false
 bench = false
