@@ -1,0 +1,13 @@
+$ git -C /home/andrico/rust-guidelines cat-file -e 96f21355dcb71de39a830c360865962a26a75831:overlays/projects/dinstar-smpp-gw.md; echo $?
+0
+
+$ git -C /home/andrico/rust-guidelines cat-file -e 65dd1ab8e040995bbc55c60617e524dcacb50d28:overlays/projects/dinstar-smpp-gw.md; echo $?
+128
+
+$ cargo xtask lint-policy   (last lines)
+PASS (a: root lint tables == guideline profile)
+PASS (b: every member inherits the profile)
+PASS (c: fuzz tables == root tables)
+PASS (d: no allow attributes in crates/ fuzz/)
+PASS (e: profile completeness == 29 exclusion names)
+PASS (f: expect gate (276 occurrences))
