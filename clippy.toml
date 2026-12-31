@@ -22,25 +22,11 @@ cognitive-complexity-threshold = 25   # drives `cognitive_complexity`
 too-many-lines-threshold = 100        # drives `too_many_lines`
 max-fn-params-bools = 3               # drives `fn_params_excessive_bools`
 enum-variant-size-threshold = 200     # drives `large_enum_variant`
-allowed-duplicate-crates = [          # owner rulings OR-7..OR-24 (docs/exceptions.toml), 2026-12-16
-  "block-buffer",
-  "crypto-common",
-  "digest",
-  "hybrid-array",
-  "i18n-embed",
-  "libc",
-  "serde",
-  "serde_core",
-  "sha2",
-  "smallvec",
+allowed-duplicate-crates = [          # owner rulings OR-17, OR-18, OR-20, OR-24 (docs/exceptions.toml), 2026-12-16
   "syn",
   "thiserror",
   "thiserror-impl",
-  "tinystr",
   "toml",
-  "tower-http",
-  "unic-langid",
-  "unic-langid-impl",
 ]
 doc-valid-idents = ["..", "SMPP", "ESME", "SMSC", "Dinstar", "UCS-2", "UTF-16", "GSM", "TLV", "PDU", "DLR", "MSISDN", "IMSI", "USSD", "Telegram", "Quadlet", "Podman", "Landlock", "OpenTelemetry", "WhatsApp", "BLAKE3", "ML-KEM", "X25519MLKEM768", "XChaCha20-Poly1305"]
 disallowed-methods = [

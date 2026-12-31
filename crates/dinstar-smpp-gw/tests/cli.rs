@@ -924,14 +924,18 @@ fn the_data_dir_is_created_after_the_floor() -> Result<(), Box<dyn Error>> {
             &config.display().to_string(),
             "--input",
             &dir.path().join("none.age").display().to_string(),
-            "--identity-file",
+            "--private-key-file",
             &dir.path().join("none.key").display().to_string(),
         ]
         .into_iter()
         .map(OsString::from),
         &env,
     );
-    assert_eq!(code, ExitCode::from(3_u8), "the identity file is missing");
+    assert_eq!(
+        code,
+        ExitCode::from(3_u8),
+        "the private key file is missing"
+    );
     let seen = env.seen.lock().unwrap_or_else(PoisonError::into_inner);
     let at = |name: &str| {
         seen.iter()
@@ -951,6 +955,24 @@ fn the_data_dir_is_created_after_the_floor() -> Result<(), Box<dyn Error>> {
     let mode = fs::metadata(&data_dir)?.permissions().mode() & 0o777_u32;
     assert_eq!(mode, 0o700_u32, "only the owner opens the data folder");
     Ok(())
+}
+
+/// Pins the name of the option: `import` knows only `--private-key-file`.
+#[test]
+fn import_refuses_the_old_option_name() {
+    for (name, code) in [("--identity-file", 64_u8), ("--private-key-file", 2_u8)] {
+        let args = [
+            "import",
+            "--config",
+            "/nonexistent.toml",
+            "--input",
+            "a",
+            name,
+            "b",
+        ];
+        let (exit, _out, _err) = run_cli_capture(BARE_HOST, &args);
+        assert_eq!(exit, ExitCode::from(code), "{name}");
+    }
 }
 
 /// The healthcheck goes through the privilege floor like every other
@@ -1520,11 +1542,15 @@ fn a_new_data_dir_has_mode_700() -> Result<(), Box<dyn Error>> {
             &config.display().to_string(),
             "--input",
             &dir.path().join("none.age").display().to_string(),
-            "--identity-file",
+            "--private-key-file",
             &dir.path().join("none.key").display().to_string(),
         ],
     );
-    assert_eq!(code, ExitCode::from(3_u8), "the identity file is missing");
+    assert_eq!(
+        code,
+        ExitCode::from(3_u8),
+        "the private key file is missing"
+    );
     // Control: `fs::create_dir_all` (the pre-change call) creates with
     // 0o777 & ~umask. If the umask masks those bits away (e.g. 0o077), the
     // assertion below could hold without the fix, so fail loudly here.

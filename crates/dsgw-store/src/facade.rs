@@ -6,6 +6,7 @@ pub use crate::{
     envelope::{Envelope, open_bytes as open_envelope_for_test},
     error::StoreError,
     export::{DumpReport, RestoreReport},
+    history::{HistoryFilter, HistoryFound},
     keyring::{DOMAIN_TGMSG, DOMAIN_TGTOPIC, KeyRing},
     pdu_decode::{
         MAX_PDU_LEN, decode_deliver_sm, decode_frame, decode_receipt, ucs2_text, udh_reference,

@@ -26,7 +26,7 @@ To change the token or the password: `podman secret rm <name>`, `podman secret c
 
 ## Backup and restore
 
-Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the secret half there. With `age` 1.3 or newer this should be `age-keygen -pq -o identity.txt` (unverified: `age` was not installed where this was written). The public half begins with `age1pq1`.
+Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the private key there. With `age` 1.3 or newer this should be `age-keygen -pq -o backup.key` (unverified: `age` was not installed where this was written). The public key begins with `age1pq1`.
 
 A backup needs the data directory for itself, so the daemon stops for a moment:
 
@@ -57,18 +57,45 @@ systemctl --user start dinstar-smpp-gw
 A restore works only into an empty data directory:
 
 ```sh
-podman secret create dsgw_identity identity.txt
+podman secret create dsgw_backup_key backup.key
 chmod 0644 "$name"   # it is encrypted; the user in the container has to read it
 dsgw dinstar-smpp-gw-new dsgw_storage_keys \
   -v "$PWD/$name:/backup.age:ro,Z" \
-  --secret dsgw_identity,target=/run/secrets/identity,uid=65532,gid=65532,mode=0400 \
-  "$IMAGE" import --input /backup.age --identity-file /run/secrets/identity
-podman secret rm dsgw_identity
+  --secret dsgw_backup_key,target=/run/secrets/backup_key,uid=65532,gid=65532,mode=0400 \
+  "$IMAGE" import --input /backup.age --private-key-file /run/secrets/backup_key
+podman secret rm dsgw_backup_key
 ```
 
 Then set `VolumeName=dinstar-smpp-gw-new` in `dinstar-smpp-gw-data.volume`, run `systemctl --user daemon-reload` and start the unit.
 
 **A restored store is older than the world.** SMS that were waiting to be sent are not sent: you get "Outcome unknown" with a Retry button. A `/sms` that Telegram still offers can be handled a second time if it was handled after the backup. Look at what was sent since the backup before you press Retry.
+
+## Reading the saved texts
+
+`history` shows the texts that `[sim.<name>.history]` keeps, one SMS in a line, with the time in UTC. It writes them to the screen and never to the log.
+
+From a backup, on any machine, with the private key of the pair above. No configuration is needed and the daemon keeps running:
+
+```sh
+dinstar-smpp-gw history --input backup.age --private-key-file backup.key
+```
+
+From the stored data, with the storage key. The daemon has the store for itself, so it stops for a moment; `dsgw` is the function from [Backup and restore](#backup-and-restore):
+
+```sh
+systemctl --user stop dinstar-smpp-gw
+dsgw dinstar-smpp-gw-data dsgw_storage_keys "$IMAGE" history --sim port-0
+systemctl --user start dinstar-smpp-gw
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--sim port-0` | only this SIM |
+| `--number +7999` | only this other side: `+` and the start of a number, or the whole sender such as `900` or `MyBank` |
+| `--since 2026-12-01` | from this day on |
+| `--until 2026-12-31` | up to and with this day |
+
+Control characters in a text are shown as escapes such as `\n`: a stranger wrote it.
 
 ## Changing the storage key
 

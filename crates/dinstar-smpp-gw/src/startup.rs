@@ -34,11 +34,12 @@ use dsgw_harden::{
 
 use crate::{
     check_config::{print_invalid, run_check_config},
-    cli::{Command, ProbeKind, parse_args},
+    cli::{Command, HistoryArgs, ProbeKind, parse_args},
     config_load::{EXIT_INVALID_CONFIG, LoadError, LoadedConfig, load_config},
     env::{Env, HardenError, HardenLandlock},
     export::run_export,
     healthcheck::run_healthcheck,
+    history::{run_backup_history, run_history},
     import::run_import,
     probe::run_probe_dispatch,
     start::{StartFacts, start_run},
@@ -106,7 +107,8 @@ where
                     probe_kind: Some(kind),
                     out: Some(out),
                     input: None,
-                    identity_file: None,
+                    private_key_file: None,
+                    history: None,
                 },
                 env,
                 HardenSubcommand::Probe,
@@ -122,7 +124,8 @@ where
                     probe_kind: Some(kind),
                     out: Some(out),
                     input: None,
-                    identity_file: None,
+                    private_key_file: None,
+                    history: None,
                 },
                 env,
                 HardenSubcommand::Probe,
@@ -135,7 +138,8 @@ where
                 probe_kind: None,
                 out: Some(out),
                 input: None,
-                identity_file: None,
+                private_key_file: None,
+                history: None,
             },
             env,
             HardenSubcommand::Export,
@@ -143,7 +147,7 @@ where
         Command::Import {
             config,
             input,
-            identity_file,
+            private_key_file,
         } => run_subcommand(
             config,
             ExtraPaths {
@@ -151,11 +155,13 @@ where
                 probe_kind: None,
                 out: None,
                 input: Some(input),
-                identity_file: Some(identity_file),
+                private_key_file: Some(private_key_file),
+                history: None,
             },
             env,
             HardenSubcommand::Import,
         ),
+        Command::History(wanted) => run_history_subcommand(wanted, env),
     };
     env.flush();
     code
@@ -203,8 +209,10 @@ struct ExtraPaths<'paths> {
     out: Option<&'paths Path>,
     /// The `--input` file of import.
     input: Option<&'paths Path>,
-    /// The `--identity-file` of import.
-    identity_file: Option<&'paths Path>,
+    /// The `--private-key-file` of import.
+    private_key_file: Option<&'paths Path>,
+    /// The arguments of history.
+    history: Option<&'paths HistoryArgs>,
 }
 
 /// Runs a config-taking subcommand through steps 3-7 (§R10.1).
@@ -255,8 +263,11 @@ fn run_subcommand(
         }
     }
 
-    // Export reads an existing data_dir and never creates it.
-    if matches!(harden_subcommand, HardenSubcommand::Export) {
+    // Export and history read an existing data_dir and never create it.
+    if matches!(
+        harden_subcommand,
+        HardenSubcommand::Export | HardenSubcommand::History
+    ) {
         let data_dir = &loaded.valid().instance.data_dir;
         if !data_dir.exists() {
             let _write = env
@@ -277,7 +288,7 @@ fn run_subcommand(
         extra.probe_config,
         extra.out,
         extra.input,
-        extra.identity_file,
+        extra.private_key_file,
     );
     let landlock = match enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         Ok(outcome) => outcome,
@@ -341,11 +352,15 @@ fn run_body(
             let Some(input) = extra.input else {
                 return ExitCode::from(1_u8);
             };
-            let Some(identity_file) = extra.identity_file else {
+            let Some(private_key_file) = extra.private_key_file else {
                 return ExitCode::from(1_u8);
             };
-            run_import(&loaded, input, identity_file, env)
+            run_import(&loaded, input, private_key_file, env)
         }
+        HardenSubcommand::History => extra.history.map_or_else(
+            || ExitCode::from(1_u8),
+            |args| run_history(&loaded, args, env),
+        ),
         HardenSubcommand::CheckConfig | HardenSubcommand::Healthcheck | _ => ExitCode::SUCCESS,
     }
 }
@@ -394,6 +409,39 @@ fn run_check_config_subcommand(
     run_check_config(&loaded, out_path, env)
 }
 
+/// Runs the `history` subcommand. A backup needs no config, so its Landlock
+/// plan has only the two given files.
+fn run_history_subcommand(args: &HistoryArgs, env: &dyn Env) -> ExitCode {
+    let (Some(input), Some(private_key_file)) = (&args.input, &args.private_key_file) else {
+        return run_subcommand(
+            &args.config,
+            ExtraPaths {
+                history: Some(args),
+                ..ExtraPaths::default()
+            },
+            env,
+            HardenSubcommand::History,
+        );
+    };
+    let plan = LandlockPlan::build(
+        HardenSubcommand::History,
+        [input.clone(), private_key_file.clone()],
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    if let Err(error) = env
+        .harden()
+        .apply_landlock(&plan, HardenLandlockMode::BestEffort)
+    {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+    run_backup_history(input, private_key_file, args, env)
+}
+
 /// Runs the `healthcheck` subcommand through step 4 (§R10.1).
 fn run_healthcheck_subcommand(port: u16, env: &dyn Env) -> ExitCode {
     // Step 4: apply Landlock (empty ruleset for healthcheck).
@@ -418,7 +466,7 @@ fn build_landlock_plan(
     probe_config: Option<&Path>,
     out: Option<&Path>,
     input: Option<&Path>,
-    identity_file: Option<&Path>,
+    private_key_file: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
     if harden_subcommand == HardenSubcommand::Run {
@@ -437,7 +485,7 @@ fn build_landlock_plan(
         probe_config.map(PathBuf::from),
         out.map(PathBuf::from),
         input.map(PathBuf::from),
-        identity_file.map(PathBuf::from),
+        private_key_file.map(PathBuf::from),
     )
 }
 
@@ -669,6 +717,7 @@ mod tests {
             HardenSubcommand::Probe,
             HardenSubcommand::Export,
             HardenSubcommand::Import,
+            HardenSubcommand::History,
             HardenSubcommand::CheckConfig,
             HardenSubcommand::Healthcheck,
         ] {

@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::{
     envelope::open_bytes,
     error::StoreError,
-    export::{DumpReport, RestoreReport, dump_rows, restore_rows},
+    export::{DumpReport, RestoreReport, dump_rows, restore_rows, stored_history},
+    history::{HistoryFilter, HistoryFound},
     keyring::KeyRing,
     records::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
@@ -433,7 +434,7 @@ const FULL_NUMBER_DIGITS: usize = 7;
 /// An entry with `+` or `00` is the start of a phone number. Every other
 /// entry is the whole sender: a service number or a name, upper and lower
 /// case alike.
-fn names_sender(entry: &str, remote: &str) -> bool {
+pub(crate) fn names_sender(entry: &str, remote: &str) -> bool {
     let wanted = entry.trim();
     let number = digits(remote);
     let start = digits(wanted);
@@ -994,6 +995,16 @@ impl Store {
     /// propagate otherwise.
     pub fn dump_rows(&self, out: &mut dyn Write) -> Result<DumpReport, StoreError> {
         dump_rows(&self.db, &self.keyring, out)
+    }
+
+    /// The saved texts that `filter` wants (§R8.7). A row that cannot be
+    /// opened is counted and left out.
+    ///
+    /// # Errors
+    ///
+    /// The redb errors propagate.
+    pub fn history(&self, filter: &HistoryFilter) -> Result<HistoryFound, StoreError> {
+        stored_history(&self.db, &self.keyring, filter)
     }
 
     /// Restores every row of a dump into the store (§R8.6): one write

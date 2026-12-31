@@ -17,7 +17,8 @@ use age::{
 
 use crate::{
     error::StoreError,
-    export::{DumpReport, RestoreReport},
+    export::{DumpReport, RestoreReport, dumped_history},
+    history::{HistoryFilter, HistoryFound},
     store::Store,
 };
 
@@ -37,11 +38,11 @@ pub enum BackupError {
     /// The output file exists already.
     #[error("the output file exists already")]
     OutputExists,
-    /// The identity file is missing, holds no identity, or a line is none.
-    #[error("the identity file is not readable")]
+    /// The private key file is missing, holds no key, or a line is none.
+    #[error("the private key file is not readable or holds no private key")]
     Identity,
     /// No identity fits this backup.
-    #[error("no identity fits this backup")]
+    #[error("this private key does not open this backup")]
     NoMatchingIdentity,
     /// The backup file is damaged or no age file.
     #[error("the backup file is damaged or no age file")]
@@ -167,7 +168,7 @@ pub fn export_to(
         }
     }
 }
-/// An opened backup: the identity file is read and the backup decrypted.
+/// An opened backup: the private key file is read and the backup decrypted.
 ///
 /// The `Debug` output shows nothing of the content.
 pub struct BackupReader {
@@ -182,18 +183,17 @@ impl Debug for BackupReader {
 }
 
 impl BackupReader {
-    /// Opens `input` and decrypts it with the identities of `identity_file`.
+    /// Opens `input` and decrypts it with the identities of `private_key_file`.
     ///
     /// # Errors
     ///
-    /// [`BackupError::Identity`] when the identity file is unreadable or
+    /// [`BackupError::Identity`] when the private key file is unreadable or
     /// holds no identity; [`BackupError::NoMatchingIdentity`] when no
     /// identity fits; [`BackupError::Damaged`] when the file is damaged or
     /// no age file; the io errors otherwise.
-    pub fn open(input: &Path, identity_file: &Path) -> Result<Self, BackupError> {
-        let identity_file_handle =
-            File::open(identity_file).map_err(|_err| BackupError::Identity)?;
-        let file_identities = IdentityFile::from_buffer(BufReader::new(identity_file_handle))
+    pub fn open(input: &Path, private_key_file: &Path) -> Result<Self, BackupError> {
+        let key_file_handle = File::open(private_key_file).map_err(|_err| BackupError::Identity)?;
+        let file_identities = IdentityFile::from_buffer(BufReader::new(key_file_handle))
             .map_err(|_err| BackupError::Identity)?;
         let identities = file_identities
             .into_identities()
@@ -207,6 +207,15 @@ impl BackupReader {
             .decrypt(identities.iter().map(|identity| as_identity(&**identity)))
             .map_err(decrypt_error)?;
         Ok(Self { stream })
+    }
+
+    /// The saved texts of the backup that `filter` wants (§R8.7).
+    ///
+    /// # Errors
+    ///
+    /// The io and store errors propagate.
+    pub fn history(self, filter: &HistoryFilter) -> Result<HistoryFound, BackupError> {
+        Ok(dumped_history(&mut BufReader::new(self.stream), filter)?)
     }
 }
 

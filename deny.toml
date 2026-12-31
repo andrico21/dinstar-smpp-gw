@@ -66,36 +66,17 @@ deny = [
     { name = "aws-lc-fips-sys", reason = "no FIPS build (plan §R2)" },
 ]
 skip = [
-    # Owner rulings OR-7..OR-24 (docs/exceptions.toml), 2026-12-16: the §R2
+    # Owner rulings OR-17, OR-18, OR-20, OR-24 (docs/exceptions.toml), 2026-12-16: the §R2
     # dependency set (measured with cargo tree -d over both musl targets in
     # todo 4) forces these duplicates; most come from age's legacy i18n stack.
-    { name = "block-buffer", version = "=0.12.2", reason = "age legacy i18n stack (OR-7)" },
-    { name = "crypto-common", version = "=0.2.2", reason = "age legacy i18n stack (OR-8)" },
-    { name = "digest", version = "=0.11.3", reason = "age legacy i18n stack (OR-9)" },
-    { name = "hybrid-array", version = "=0.4.16", reason = "age legacy i18n stack (OR-10)" },
-    { name = "i18n-embed", version = "=0.16.0", reason = "age legacy i18n stack (OR-11)" },
-    { name = "libc", version = "=0.2.191", reason = "normal graph + aws-lc-sys build chain (OR-12)" },
-    { name = "serde", version = "=1.0.230", reason = "normal graph + age i18n stack (OR-13)" },
-    { name = "serde_core", version = "=1.0.230", reason = "serde split crate (OR-14)" },
-    { name = "sha2", version = "=0.11.3", reason = "age legacy i18n stack (OR-15)" },
-    { name = "smallvec", version = "=1.16.6", reason = "age i18n stack + hyper/idna (OR-16)" },
     { name = "syn", version = "=2.0.119", reason = "proc-macro majors 2 vs 3 (OR-17)" },
     { name = "syn", version = "=3.0.10", reason = "proc-macro majors 2 vs 3 (OR-17)" },
     { name = "thiserror", version = "=1.0.69", reason = "age i18n stack vs first-party major 2 (OR-18)" },
     { name = "thiserror", version = "=2.0.21", reason = "age i18n stack vs first-party major 2 (OR-18)" },
     { name = "thiserror-impl", version = "=1.0.69", reason = "tracks thiserror 1 (OR-24)" },
     { name = "thiserror-impl", version = "=2.0.21", reason = "tracks thiserror 2 (OR-24)" },
-    { name = "tinystr", version = "=0.8.5", reason = "age i18n stack + icu (OR-19)" },
     { name = "toml", version = "=0.5.11", reason = "find-crate/age i18n stack vs config major 1 (OR-20)" },
     { name = "toml", version = "=1.2.3", reason = "find-crate/age i18n stack vs config major 1 (OR-20)" },
-    { name = "tower-http", version = "=0.6.11", reason = "reqwest pin vs first-party 0.7 (OR-21)" },
-    { name = "tower-http", version = "=0.7.1", reason = "reqwest pin vs first-party 0.7 (OR-21)" },
-    { name = "unic-langid", version = "=0.9.6", reason = "age legacy i18n stack (OR-22)" },
-    { name = "unic-langid-impl", version = "=0.9.6", reason = "age legacy i18n stack (OR-23)" },
-    # OR-28: the §R2 crypto set (OR-5) forces these; ring is lock-only via
-    # the dsgw-tls dev-dependency chain.
-    { name = "untrusted", version = "=0.7.1", reason = "aws-lc-rs pins untrusted 0.7 (OR-28)" },
-    { name = "windows-sys", version = "=0.52.0", reason = "ring (lock-only) pins windows-sys 0.52 (OR-28)" },
 ]
 skip-tree = []
 

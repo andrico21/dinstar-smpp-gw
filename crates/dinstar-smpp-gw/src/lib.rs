@@ -29,6 +29,7 @@ mod export;
 mod gateway_setup;
 mod health;
 mod healthcheck;
+mod history;
 mod import;
 mod probe;
 mod reload;

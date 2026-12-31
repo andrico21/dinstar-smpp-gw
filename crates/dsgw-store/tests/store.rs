@@ -5198,6 +5198,8 @@ async fn saved_history_stays_when_the_rule_saves_no_more() -> Result<(), Box<dyn
         1_usize,
         "the allowed row must be saved: {rows:?} denied={denied_id:?}"
     );
+    // Now the denylist names the sender of the saved row too.
+    rule.denylist.push("+7998".to_owned());
     let later = written
         .as_second()
         .saturating_add(89_i64.saturating_mul(86_400_i64));

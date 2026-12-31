@@ -745,6 +745,96 @@ fn check_gid_refuses_gid_zero() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `history` reads the files it was given and writes only to the `data_dir`,
+/// like `run`: the rules are real filesystem rules, not the empty
+/// `no_filesystem` ruleset of `healthcheck`.
+#[test]
+fn history_reads_only_the_given_files() {
+    let input = Path::new("/in/store.age").to_path_buf();
+    let data = Path::new("/data").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [input.clone()],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(history.read_only, vec![input], "only the given files");
+    assert_eq!(
+        history.read_write,
+        vec![data],
+        "history writes only the data dir"
+    );
+    assert!(
+        !history.no_filesystem,
+        "history has real filesystem rules, not the empty ruleset"
+    );
+}
+
+/// `history` of a backup has no `data_dir` and may write nowhere: not even
+/// into the working directory, which may be `/`.
+#[test]
+fn history_without_a_data_dir_writes_nothing() {
+    let input = Path::new("/in/store.age").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [input.clone()],
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(history.read_only, vec![input], "only the given files");
+    assert!(
+        history.read_write.is_empty(),
+        "a backup needs no write access: {:?}",
+        history.read_write
+    );
+    assert!(
+        !history.no_filesystem,
+        "history has real filesystem rules, not the empty ruleset"
+    );
+}
+
+/// Pins that the `history` write paths come from the same source as every
+/// other subcommand's: with a `data_dir` the history of the live store writes
+/// exactly what `run` writes for the same `data_dir`, and without one it
+/// writes nothing at all.
+#[test]
+fn history_writes_what_run_writes_for_the_same_data_dir() {
+    let data = Path::new("/data").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    let run = LandlockPlan::build(
+        Subcommand::Run,
+        [],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        history.read_write, run.read_write,
+        "history of the live store writes the same paths as run"
+    );
+    assert_eq!(
+        history.read_write,
+        vec![data],
+        "history writes the data dir, not the working directory"
+    );
+}
+
 /// Pins the per-subcommand Landlock plan builders (plan §R10.2).
 #[test]
 fn landlock_plans_match_the_subcommand_table() {
@@ -809,7 +899,7 @@ fn landlock_plans_match_the_subcommand_table() {
         None,
         None,
         Some(Path::new("/in/store.age").to_path_buf()),
-        Some(Path::new("/run/secrets/identity").to_path_buf()),
+        Some(Path::new("/run/secrets/private-key").to_path_buf()),
     );
     assert!(
         import
@@ -820,8 +910,8 @@ fn landlock_plans_match_the_subcommand_table() {
     assert!(
         import
             .read_only
-            .contains(&Path::new("/run/secrets/identity").to_path_buf()),
-        "import reads the identity file"
+            .contains(&Path::new("/run/secrets/private-key").to_path_buf()),
+        "import reads the private key file"
     );
 
     let check_config = LandlockPlan::build(

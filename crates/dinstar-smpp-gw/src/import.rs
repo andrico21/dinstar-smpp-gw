@@ -4,7 +4,7 @@
 //! [`run_import`] is steps 8-10 of the startup order: `ensure_unused` first
 //! refuses a `data_dir` whose instance lock is held (exit 5, the files of the
 //! running daemon are kept) or that is not empty (exit 2, nothing is touched),
-//! then the backup is opened with the identity file and `restore_into` opens
+//! then the backup is opened with the private key file and `restore_into` opens
 //! the store and runs `import_from`. When the store or the restore fails, the
 //! files of the `data_dir` are removed while the lock is still held, unless
 //! they belong to a foreign store (`is_foreign_store`), and the first error is
@@ -29,7 +29,7 @@ use crate::{config_load::LoadedConfig, env::Env, export::fail};
 pub(crate) fn run_import(
     loaded: &LoadedConfig,
     input: &Path,
-    identity_file: &Path,
+    private_key_file: &Path,
     env: &dyn Env,
 ) -> ExitCode {
     let valid = loaded.valid();
@@ -41,7 +41,7 @@ pub(crate) fn run_import(
     }
 
     // 2. Open the backup first: nothing is written yet.
-    let backup = match BackupReader::open(input, identity_file) {
+    let backup = match BackupReader::open(input, private_key_file) {
         Ok(backup) => backup,
         Err(error) => return fail(env, &error),
     };
@@ -242,7 +242,7 @@ mod tests {
         let out = dir.path().join("backup.age");
         let _dump = export_to(&store, &[recipient], &out)?;
         drop(store);
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
         Ok(BackupReader::open(&out, &identity_path)?)
     }
@@ -339,7 +339,7 @@ mod tests {
     }
 
     /// Exports a store in `dir/source` with a fresh identity into `dir` and
-    /// returns the backup path and the identity file path.
+    /// returns the backup path and the private key file path.
     fn export_for(dir: &TempDir) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
         let source_dir = dir.path().join("source");
         fs::create_dir_all(&source_dir)?;
@@ -350,7 +350,7 @@ mod tests {
         let out = dir.path().join("backup.age");
         let _dump = export_to(&store, &[recipient], &out)?;
         drop(store);
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
         Ok((out, identity_path))
     }
@@ -371,7 +371,7 @@ mod tests {
         // exit 1 when it were read before `ensure_unused`.
         let damaged = dir.path().join("damaged.age");
         fs::write(&damaged, b"not an age file at all")?;
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, "identity\n")?;
         let env = TestEnv::new("");
         let code = run_import(&loaded, &damaged, &identity_path, &env);

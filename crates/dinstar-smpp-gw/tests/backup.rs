@@ -93,17 +93,17 @@ NoNewPrivs:\t1
         ]
     }
 
-    /// The `import` arguments for `config`, `input` and `identity_file`, as
+    /// The `import` arguments for `config`, `input` and `private_key_file`, as
     /// owned `OsString`s.
-    fn import_args(config: &Path, input: &Path, identity_file: &Path) -> Vec<OsString> {
+    fn import_args(config: &Path, input: &Path, private_key_file: &Path) -> Vec<OsString> {
         vec![
             OsString::from("import"),
             OsString::from("--config"),
             OsString::from(config.display().to_string()),
             OsString::from("--input"),
             OsString::from(input.display().to_string()),
-            OsString::from("--identity-file"),
-            OsString::from(identity_file.display().to_string()),
+            OsString::from("--private-key-file"),
+            OsString::from(private_key_file.display().to_string()),
         ]
     }
 
@@ -322,7 +322,7 @@ NoNewPrivs:\t1
         // are gone does the redb file lock release.
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         // The CLI export writes to a second output file: the first one is
@@ -425,7 +425,7 @@ NoNewPrivs:\t1
         assert!(report.rows > 0_u64, "the dump must have rows");
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         // The second data_dir is made with ANOTHER storage key: the import
@@ -492,7 +492,7 @@ NoNewPrivs:\t1
         let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         // A used data_dir: one file in it.
@@ -540,7 +540,7 @@ NoNewPrivs:\t1
 
         // A wrong identity: a different generated identity.
         let wrong_identity = Identity::generate();
-        let wrong_path = dir.path().join("wrong-identity.txt");
+        let wrong_path = dir.path().join("wrong.key");
         fs::write(&wrong_path, wrong_identity.to_string().expose_secret())?;
 
         let import_dir = dir.path().join("import");
@@ -579,7 +579,7 @@ NoNewPrivs:\t1
         let out = dir.path().join("backup.age");
         let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         let args = import_args(&config, &out, &identity_path);
@@ -627,7 +627,7 @@ NoNewPrivs:\t1
         let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         // The backup without its last 10 bytes: the age stream is cut.
@@ -702,7 +702,7 @@ NoNewPrivs:\t1
         let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         // A damaged backup: valid age header, damaged body.
@@ -727,7 +727,7 @@ NoNewPrivs:\t1
     }
 
     /// Pins that the recorded Landlock rules of the fake Harden contain
-    /// `--input` and `--identity-file` as read-only rules (todo 34 test
+    /// `--input` and `--private-key-file` as read-only rules (todo 34 test
     /// (e), §R10.2).
     #[tokio::test]
     async fn landlock_rules_name_the_input() -> Result<(), Box<dyn Error>> {
@@ -746,7 +746,7 @@ NoNewPrivs:\t1
         let _dump = export_to(&store, slice::from_ref(&recipient), &out)?;
         drop((store, handle));
 
-        let identity_path = dir.path().join("identity.txt");
+        let identity_path = dir.path().join("backup.key");
         fs::write(&identity_path, identity.to_string().expose_secret())?;
 
         let import_dir = dir.path().join("import");
@@ -763,11 +763,11 @@ NoNewPrivs:\t1
         assert!(!input_rule.read_write, "the --input rule must be read-only");
         let identity_rule = rules
             .iter()
-            .find(|rule| rule.path == identity_path && !rule.read_write)
-            .ok_or("the --identity-file must be a read-only rule")?;
+            .find(|rule| rule.path == identity_path)
+            .ok_or("the --private-key-file must be a read-only rule")?;
         assert!(
             !identity_rule.read_write,
-            "the --identity-file rule must be read-only"
+            "the --private-key-file rule must be read-only"
         );
         Ok(())
     }

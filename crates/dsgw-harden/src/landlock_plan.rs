@@ -44,6 +44,8 @@ pub enum Subcommand {
     Export,
     /// Import an `age` file into the store.
     Import,
+    /// Show the saved texts of the store or of a backup.
+    History,
     /// Validate the configuration and exit.
     CheckConfig,
     /// The container health check: no filesystem access at all.
@@ -151,21 +153,21 @@ impl LandlockPlan {
     }
 
     /// `import`: as [`LandlockPlan::for_run`], plus read on `--in` and
-    /// `--identity-file`.
+    /// `--private-key-file`.
     #[inline]
     #[must_use]
     pub fn for_import<I>(
         read_only: I,
         data_dir: PathBuf,
         input: PathBuf,
-        identity_file: PathBuf,
+        private_key_file: PathBuf,
     ) -> Self
     where
         I: IntoIterator<Item = PathBuf>,
     {
         let mut plan = Self::for_run(read_only, data_dir);
         plan.read_only.push(input);
-        plan.read_only.push(identity_file);
+        plan.read_only.push(private_key_file);
         plan
     }
 
@@ -186,6 +188,23 @@ impl LandlockPlan {
             plan.read_write.push(parent_of(&out_path));
         }
         plan
+    }
+
+    /// `history`: read-only on the store or backup files it was given,
+    /// read-write on `data_dir` when the history reads the live store. A
+    /// backup has no `data_dir` and writes nowhere, not even into the working
+    /// directory, which may be `/`.
+    #[inline]
+    #[must_use]
+    pub fn for_history<I>(read_only: I, data_dir: Option<PathBuf>) -> Self
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        Self {
+            read_only: read_only.into_iter().collect(),
+            read_write: data_dir.into_iter().collect(),
+            no_filesystem: false,
+        }
     }
 
     /// `healthcheck`: no filesystem access at all.
@@ -214,13 +233,17 @@ impl LandlockPlan {
         probe_config: Option<PathBuf>,
         out: Option<PathBuf>,
         input: Option<PathBuf>,
-        identity_file: Option<PathBuf>,
+        private_key_file: Option<PathBuf>,
     ) -> Self
     where
         I: IntoIterator<Item = PathBuf>,
     {
         let paths = read_only.into_iter().collect::<Vec<PathBuf>>();
-        let dir = data_dir.unwrap_or_else(|| PathBuf::from("."));
+        let dir = data_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        // The `History` arm is the only consumer of the un-cloned `data_dir`:
+        // it is the one subcommand that writes nothing when no `data_dir` was
+        // given, so it cannot use the `"."` fallback the other arms take.
+        let history_dir = data_dir;
         match subcommand {
             Subcommand::Healthcheck => Self::healthcheck(),
             Subcommand::Run => Self::for_run(paths, dir),
@@ -237,9 +260,14 @@ impl LandlockPlan {
                 paths,
                 dir,
                 input.unwrap_or_default(),
-                identity_file.unwrap_or_default(),
+                private_key_file.unwrap_or_default(),
             ),
             Subcommand::CheckConfig => Self::for_check_config(paths, out),
+            // A backup has no `data_dir`: nothing is writable then, and least
+            // of all the working directory, which may be `/`. The write paths
+            // come from the same `data_dir` every other arm derives `dir`
+            // from, so a new arm cannot make the two diverge.
+            Subcommand::History => Self::for_history(paths, history_dir),
         }
     }
 
