@@ -474,7 +474,7 @@ fn is_char_boundary_exact_values() {
 
 /// A full channel drops the message, increments the counter, and the call
 /// returns immediately.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn full_channel_drops_and_counts() -> Result<(), Box<dyn Error>> {
     let sender: SyslogSender = SyslogSender::with_capacity(2_usize);
     let rx: mpsc::Receiver<Vec<u8>> = sender.receiver();
@@ -499,7 +499,7 @@ async fn full_channel_drops_and_counts() -> Result<(), Box<dyn Error>> {
 
 /// The TCP sender frames every message with octet counting and reconnects
 /// when the listener closes (a second accepted connection).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tcp_sender_frames_and_reconnects() -> Result<(), Box<dyn Error>> {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let address: String = listener.local_addr()?.to_string();
@@ -547,7 +547,7 @@ async fn tcp_sender_frames_and_reconnects() -> Result<(), Box<dyn Error>> {
 }
 
 /// The TLS sender completes a real handshake and frames with octet counting.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tls_sender_handshakes_and_frames() -> Result<(), Box<dyn Error>> {
     let ca: TestCa = TestCa::generate();
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1108,7 +1108,7 @@ fn next_backoff_restarts_after_a_stood_connection() {
 
 /// Pins that the TCP sender connects to a host name, not only to an IP
 /// literal.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tcp_sender_connects_to_a_host_name() -> Result<(), Box<dyn Error>> {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let port: u16 = listener.local_addr()?.port();
@@ -1144,7 +1144,7 @@ async fn tcp_sender_connects_to_a_host_name() -> Result<(), Box<dyn Error>> {
 /// Pins that the TLS sender checks the certificate against `server_name`
 /// while the address is an IP literal (the test certificate is issued for
 /// `localhost` only).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tls_sender_checks_server_name_against_the_certificate() -> Result<(), Box<dyn Error>> {
     let ca: TestCa = TestCa::generate();
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1228,7 +1228,7 @@ async fn tls_sender_checks_server_name_against_the_certificate() -> Result<(), B
 }
 
 /// Pins that a closed channel ends the sender task instead of looping.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn closed_channel_ends_the_sender_task() -> Result<(), Box<dyn Error>> {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let config: SyslogConfig = SyslogConfig {
@@ -1254,7 +1254,7 @@ async fn closed_channel_ends_the_sender_task() -> Result<(), Box<dyn Error>> {
 
 /// Pins that a cancel during the reconnect backoff ends the task: the port
 /// has no listener, so every connect is refused and the task backs off.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_during_the_backoff_ends_the_task() -> Result<(), Box<dyn Error>> {
     let probe: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let address: String = probe.local_addr()?.to_string();
@@ -1345,14 +1345,14 @@ async fn flush_round() -> Result<(), Box<dyn Error>> {
 
 /// Pins that the frames already queued are written when the task is
 /// cancelled: three frames in, three frames at the server.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_flushes_the_queued_frames() -> Result<(), Box<dyn Error>> {
     flush_round().await
 }
 
 /// Pins that a frame waiting in the channel is never dropped at the stop:
 /// 20 rounds, each with its own listener, sender and token.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_never_drops_a_waiting_frame() -> Result<(), Box<dyn Error>> {
     for round in 0_usize..20_usize {
         flush_round()
@@ -1365,7 +1365,7 @@ async fn cancel_never_drops_a_waiting_frame() -> Result<(), Box<dyn Error>> {
 /// Pins that a cancel ends the task while the peer accepts the TCP
 /// connection and reads the `ClientHello` but never answers the TLS handshake:
 /// the task ends within 5 s of the cancel.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_ends_a_silent_tls_handshake() -> Result<(), Box<dyn Error>> {
     let ca: TestCa = TestCa::generate();
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1424,7 +1424,7 @@ async fn cancel_ends_a_silent_tls_handshake() -> Result<(), Box<dyn Error>> {
 /// The peer reads one byte of the first frame and never reads again, the
 /// sender queues 32 MiB (more than the loopback socket buffers hold), and
 /// the task ends within 5 s of the cancel.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cancel_ends_a_blocked_write() -> Result<(), Box<dyn Error>> {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").await?;
     let config: SyslogConfig = SyslogConfig {

@@ -83,7 +83,7 @@ impl<'writer> MakeWriter<'writer> for SharedWriter {
     }
 }
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Builds a `bind_transmitter` command with the given sequence number.
@@ -304,7 +304,7 @@ fn parse_status(line: &[u8]) -> Result<u16, Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakesmsc_bind_and_enquire_link() -> Result<(), Box<dyn Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -417,7 +417,7 @@ async fn fakesmsc_bind_and_enquire_link() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakesmsc_expect_deliver_resp() -> Result<(), Box<dyn Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -485,7 +485,7 @@ async fn fakesmsc_expect_deliver_resp() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakesmsc_expect_deliver_resp_wrong_status() -> Result<(), Box<dyn Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -546,7 +546,7 @@ async fn fakesmsc_expect_deliver_resp_wrong_status() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakesmsc_ignore_enquire_link() -> Result<(), Box<dyn Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -628,7 +628,7 @@ async fn fakesmsc_ignore_enquire_link() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakesmsc_script_mismatch() -> Result<(), Box<dyn Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -669,7 +669,7 @@ async fn fakesmsc_script_mismatch() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_returns_queued_update_and_logs() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.push_update(json!({
@@ -725,7 +725,7 @@ async fn fakebotapi_returns_queued_update_and_logs() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_scripted_error() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -777,7 +777,7 @@ async fn fakebotapi_scripted_error() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_send_message_ids_count_up() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
 
@@ -865,7 +865,7 @@ async fn fakebotapi_send_message_ids_count_up() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_sticky_update_until_confirmed() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.push_sticky_update(json!({
@@ -940,7 +940,7 @@ async fn fakebotapi_sticky_update_until_confirmed() -> Result<(), Box<dyn Error>
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_script_sequence_then_default() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_sequence(
@@ -1254,7 +1254,7 @@ fn response_builders_encode() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_forum_fixture_answers_chat_methods() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.forum_fixture(100_i64, 42_i64, 7_i64);
@@ -1338,7 +1338,7 @@ async fn fakebotapi_forum_fixture_answers_chat_methods() -> Result<(), Box<dyn E
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_ban_kicks_member_and_lowers_count() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.forum_fixture(100_i64, 42_i64, 7_i64);
@@ -1402,7 +1402,7 @@ async fn fakebotapi_ban_kicks_member_and_lowers_count() -> Result<(), Box<dyn Er
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_chat_member_left_and_chat_not_found() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_chat(100_i64, json!({"id": 100_i64, "type": "private"}));
@@ -1471,7 +1471,7 @@ async fn fakebotapi_chat_member_left_and_chat_not_found() -> Result<(), Box<dyn 
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fakebotapi_real_result_true_for_ack_methods() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     for method in [
@@ -1525,7 +1525,7 @@ async fn fakebotapi_real_result_true_for_ack_methods() -> Result<(), Box<dyn Err
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_fake_refuses_what_telegram_refuses() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
 
@@ -1618,7 +1618,7 @@ async fn the_fake_refuses_what_telegram_refuses() -> Result<(), Box<dyn Error>> 
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_request_does_not_use_up_a_script() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -1682,7 +1682,7 @@ async fn a_refused_request_does_not_use_up_a_script() -> Result<(), Box<dyn Erro
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_fake_refuses_nested_nulls_and_non_object_bodies() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
 
@@ -1734,7 +1734,7 @@ async fn the_fake_refuses_nested_nulls_and_non_object_bodies() -> Result<(), Box
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smscserver_bind_answered_ok_and_counted() -> Result<(), Box<dyn Error>> {
     let server = SmscServer::spawn().await?;
     let mut client = TcpStream::connect(server.addr()).await?;
@@ -1782,7 +1782,7 @@ async fn smscserver_bind_answered_ok_and_counted() -> Result<(), Box<dyn Error>>
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smscserver_submit_answers_walk_the_script() -> Result<(), Box<dyn Error>> {
     let server = SmscServer::spawn().await?;
     server.queue_submit_answer(SubmitAnswer::Reject(KnownStatus::EsmeRthrottled));
@@ -1834,7 +1834,7 @@ async fn smscserver_submit_answers_walk_the_script() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smscserver_drop_answer_closes_the_connection() -> Result<(), Box<dyn Error>> {
     let server = SmscServer::spawn().await?;
     server.queue_submit_answer(SubmitAnswer::Drop);
@@ -1866,7 +1866,7 @@ async fn smscserver_drop_answer_closes_the_connection() -> Result<(), Box<dyn Er
 /// # Errors
 ///
 /// Propagates the I/O and codec errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smscserver_deliver_reaches_the_second_client() -> Result<(), Box<dyn Error>> {
     let server = SmscServer::spawn().await?;
     assert!(
@@ -1933,7 +1933,7 @@ async fn send_plain(server: &SyslogServer, octets: &[u8]) -> Result<(), Box<dyn 
 
 /// Pins that the collector splits a TCP stream by the octet counts, also
 /// when a message contains spaces and digits.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_splits_counted_frames() -> Result<(), Box<dyn Error>> {
     let mut server = SyslogServer::spawn_tcp().await?;
     send_plain(&server, b"5 <31>a11 <30>1 2 x y").await?;
@@ -1957,7 +1957,7 @@ async fn syslog_server_splits_counted_frames() -> Result<(), Box<dyn Error>> {
 
 /// Pins that a stream without octet counts, with a length of 0 or above the
 /// limit, or cut inside a message is broken and gives no frame.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_counts_broken_streams() -> Result<(), Box<dyn Error>> {
     let server = SyslogServer::spawn_tcp().await?;
     let streams: [&[u8]; 6] = [
@@ -1990,7 +1990,7 @@ async fn syslog_server_counts_broken_streams() -> Result<(), Box<dyn Error>> {
 /// `!is_ascii_digit && len >= MAX`, so a six-digit run is never cut off;
 /// `"000002 ab"` would parse as length 2 and deliver a frame instead of
 /// being counted broken.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_read_length_rejects_non_digit_and_long_run() -> Result<(), Box<dyn Error>> {
     let server = SyslogServer::spawn_tcp().await?;
     // A non-digit first octet: `!is_ascii_digit` is true, so both `||` and
@@ -2024,7 +2024,7 @@ async fn syslog_server_read_length_rejects_non_digit_and_long_run() -> Result<()
 /// Pins that the TLS collector takes no plain TCP, and that it refuses a
 /// text that is no certificate. The real TLS sender is tested by the
 /// container smoke.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_with_tls_refuses_plain_frames() -> Result<(), Box<dyn Error>> {
     let CertifiedKey { cert, signing_key } =
         generate_simple_self_signed(vec!["localhost".to_owned()])?;
@@ -2049,7 +2049,7 @@ async fn syslog_server_with_tls_refuses_plain_frames() -> Result<(), Box<dyn Err
 /// Pins that an accept error is counted and the loop keeps accepting: the
 /// counter starts at 0, two errors count 2, a frame sent after them still
 /// arrives, so the loop did not end with the errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_accept_errors_are_counted_and_recovered() -> Result<(), Box<dyn Error>> {
     let mut server = SyslogServer::spawn_tcp().await?;
     assert_eq!(server.accept_errors(), 0, "no accept error before any");
@@ -2078,7 +2078,7 @@ async fn syslog_server_accept_errors_are_counted_and_recovered() -> Result<(), B
 /// worker loop from logging the same error on every tick. Replacing `==`
 /// with `!=` logs on every call after the first, so the second call would
 /// log a second event.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn note_accept_error_logs_only_the_first_error() -> Result<(), Box<dyn Error>> {
     let writer = SharedWriter::new();
     let subscriber = tracing_fmt()
@@ -2118,7 +2118,7 @@ async fn note_accept_error_logs_only_the_first_error() -> Result<(), Box<dyn Err
 ///
 /// The mutation `accept_errors -> 0` would make this return 0 even after
 /// the loop has seen errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn syslog_server_accept_errors_returns_the_real_count() -> Result<(), Box<dyn Error>> {
     let mut server = SyslogServer::spawn_tcp().await?;
     // Drive the counter through the shared `Seen` the accept loop uses.
@@ -2146,7 +2146,7 @@ async fn syslog_server_accept_errors_returns_the_real_count() -> Result<(), Box<
 
 /// Pins the start of the smoke scenario: `ports.json` holds the three ports,
 /// and without a daemon the scenario fails at the first bind.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_without_a_daemon_fails_at_the_first_bind() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let result = run_smoke(dir.path(), SmokeSyslog::Tcp, Duration::from_millis(50)).await;
@@ -2201,7 +2201,7 @@ async fn post_owner_message(api: &FakeBotApi, chat: i64, text: &str) -> Result<(
 /// Pins that `Fakes::api_shows` needs the method, the owner's chat id and
 /// the text part in ONE recorded request: a request that misses any of the
 /// three is not enough.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_api_shows_needs_method_chat_and_text() -> Result<(), Box<dyn Error>> {
     let full = smoke_fakes().await?;
     post_owner_message(full.api(), SMOKE_OWNER, "Smoke inbound sentence").await?;
@@ -2252,7 +2252,7 @@ async fn smoke_api_shows_needs_method_chat_and_text() -> Result<(), Box<dyn Erro
 
 /// Pins that `Fakes::line` needs ONE frame with both parts: a frame with
 /// only one of them, or with neither, is not enough.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_line_needs_both_parts() -> Result<(), Box<dyn Error>> {
     let first_only = smoke_fakes().await?;
     send_plain(first_only.syslog(), &counted("alpha-one only")).await?;
@@ -2301,7 +2301,7 @@ async fn smoke_line_needs_both_parts() -> Result<(), Box<dyn Error>> {
 ///
 /// A frame with a text of the scenario is refused, a stream without an info
 /// line is refused and a clean stream is accepted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_check_syslog_refuses_and_accepts() -> Result<(), Box<dyn Error>> {
     let broken = smoke_fakes().await?;
     send_plain(broken.syslog(), b"9 short").await?;
@@ -2403,7 +2403,7 @@ async fn wait_frames(server: &SyslogServer, count: usize) -> Result<(), Box<dyn 
 /// Pins that `Fakes::receipt` delivers a `deliver_sm` with the receipt
 /// `esm_class` 0x04 and the exact receipt text, and then waits for the
 /// delivered reaction.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_receipt_delivers_the_receipt() -> Result<(), Box<dyn Error>> {
     let fakes = smoke_fakes().await?;
     let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
@@ -2477,7 +2477,7 @@ const SMOKE_RECEIPT_COMMAND_LENGTH: u32 = 142_u32;
 
 /// Pins that `Fakes::check_syslog` refuses a stream whose only broken frame
 /// was deleted: the broken check stays in the function.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_check_syslog_notices_a_deleted_broken_check() -> Result<(), Box<dyn Error>> {
     let broken = smoke_fakes().await?;
     send_plain(broken.syslog(), b"9 short").await?;
@@ -2505,7 +2505,7 @@ async fn smoke_check_syslog_notices_a_deleted_broken_check() -> Result<(), Box<d
 
 /// Pins that `Fakes::check_syslog` refuses a stream with no info line: the
 /// info check stays in the function.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_check_syslog_notices_a_deleted_info_check() -> Result<(), Box<dyn Error>> {
     let debug_only = smoke_fakes().await?;
     send_plain(
@@ -2526,7 +2526,7 @@ async fn smoke_check_syslog_notices_a_deleted_info_check() -> Result<(), Box<dyn
 
 /// Pins that `Fakes::unbind` waits for a recorded `unbind` PDU: an empty
 /// record is not enough, a recorded `unbind` is.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_unbind_needs_a_recorded_unbind() -> Result<(), Box<dyn Error>> {
     let empty = smoke_fakes().await?;
     assert!(
@@ -2575,7 +2575,7 @@ async fn smoke_unbind_needs_a_recorded_unbind() -> Result<(), Box<dyn Error>> {
 ///
 /// `esm_class` 0, `data_coding` 8 (UCS-2), the exact UCS-2 text, the peer
 /// and the line addresses, the zeroed header fields and the empty TLV list.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_deliver_sm_inbound_fields() -> Result<(), Box<dyn Error>> {
     let fakes = smoke_fakes().await?;
     let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
@@ -2652,7 +2652,7 @@ async fn smoke_deliver_sm_inbound_fields() -> Result<(), Box<dyn Error>> {
 /// Pins the `deliver_sm` the smoke scenario builds for a receipt:
 /// `esm_class` 0x04, `data_coding` 1 (the default alphabet), the exact
 /// receipt text and the zeroed header fields.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_deliver_sm_receipt_fields() -> Result<(), Box<dyn Error>> {
     let fakes = smoke_fakes().await?;
     let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
@@ -2724,7 +2724,7 @@ async fn smoke_deliver_sm_receipt_fields() -> Result<(), Box<dyn Error>> {
 
 /// Pins the `deliver_sm` the smoke scenario builds for a text longer than
 /// one SMS: the length check refuses it with the exact step.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_deliver_sm_refuses_a_text_that_does_not_fit() -> Result<(), Box<dyn Error>> {
     let fakes = smoke_fakes().await?;
     let mut client = TcpStream::connect(fakes.smsc().addr()).await?;
@@ -2755,7 +2755,7 @@ async fn smoke_deliver_sm_refuses_a_text_that_does_not_fit() -> Result<(), Box<d
 /// The reload line alone is not enough: a file-only mount reloads the stale
 /// inode, logs the reload line and keeps `filter = "info"`, so the debug
 /// line never arrives and the step fails.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn smoke_run_after_want_debug_needs_the_debug_line() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
     let fakes = smoke_fakes().await?;

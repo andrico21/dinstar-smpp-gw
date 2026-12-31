@@ -46,7 +46,7 @@ use crate::{
     UnbanChatMember, User, limiter::RateLimiter,
 };
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The fixture bot token (never appears in a logged URL).
@@ -239,7 +239,7 @@ fn client_for(fake: &FakeBotApi) -> Result<BotClient, TelegramError> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn get_updates_parses_typed_updates() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.push_update(json!({
@@ -314,7 +314,7 @@ async fn get_updates_parses_typed_updates() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_body_has_no_parse_mode() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_default_response(json!({
@@ -363,7 +363,7 @@ async fn send_message_body_has_no_parse_mode() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_after_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -412,7 +412,7 @@ async fn retry_after_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn conflict_409_is_not_retried() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response("getUpdates", ScriptedResponse::Conflict);
@@ -449,7 +449,7 @@ async fn conflict_409_is_not_retried() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn closed_port_network_error_hides_the_token() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -492,7 +492,7 @@ async fn closed_port_network_error_hides_the_token() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn hung_server_times_out() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -517,7 +517,7 @@ async fn hung_server_times_out() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn truncated_body_network_error_hides_the_token() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -564,7 +564,7 @@ async fn truncated_body_network_error_hides_the_token() -> Result<(), Box<dyn Er
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn broken_update_does_not_stop_the_others() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -645,7 +645,7 @@ async fn broken_update_does_not_stop_the_others() -> Result<(), Box<dyn Error>> 
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_to_message_is_parsed() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_default_response(json!({
@@ -687,7 +687,7 @@ async fn reply_to_message_is_parsed() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_new_disables_link_preview() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_default_response(json!({
@@ -736,7 +736,7 @@ async fn send_message_new_disables_link_preview() -> Result<(), Box<dyn Error>> 
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_and_body_read_share_one_limit() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -768,7 +768,7 @@ async fn send_and_body_read_share_one_limit() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reply_to_builder_takes_a_message_id() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_default_response(json!({
@@ -806,7 +806,7 @@ async fn reply_to_builder_takes_a_message_id() -> Result<(), Box<dyn Error>> {
 }
 
 /// The compile-time check: the future of `send_message` is `Send`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn send_message_future_is_send() -> Result<(), Box<dyn Error>> {
     fn assert_send<T>(_: &T)
     where
@@ -827,7 +827,7 @@ async fn send_message_future_is_send() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn proxy_config_records_the_connect_line() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = listener.local_addr()?;
@@ -867,7 +867,7 @@ async fn proxy_config_records_the_connect_line() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn thread_not_found_is_typed() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -937,7 +937,7 @@ async fn thread_not_found_is_typed() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rate_limiter_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
     let clock: Arc<dyn Clock> = Arc::new(FakeClock::new(Instant::now()));
     let limiter = RateLimiter::new(Arc::clone(&clock));
@@ -964,7 +964,7 @@ async fn rate_limiter_waits_on_the_clock() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the clock deadline arithmetic.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
     let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
@@ -995,7 +995,7 @@ async fn group_bucket_refills_at_twenty_per_minute() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the clock deadline arithmetic.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
     let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
@@ -1027,7 +1027,7 @@ async fn record_global_drains_the_global_bucket() -> Result<(), Box<dyn Error>> 
 /// # Errors
 ///
 /// Propagates the clock deadline arithmetic.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_global_burst_is_thirty_calls() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
     let limiter = RateLimiter::new(Arc::<FakeClock>::clone(&clock));
@@ -1054,7 +1054,7 @@ async fn the_global_burst_is_thirty_calls() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the clock deadline arithmetic.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_bucket_at_the_instant_max_still_moves_on_take() -> Result<(), Box<dyn Error>> {
     let clock = Arc::new(FakeClock::new(Instant::now()));
     let now = clock.now();
@@ -1094,7 +1094,7 @@ async fn a_bucket_at_the_instant_max_still_moves_on_take() -> Result<(), Box<dyn
 /// `chat_buckets` reports the exact per-chat state: after one private and
 /// one group send each bucket needs one refill period to be full again,
 /// keyed by the chat id.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn chat_buckets_reports_the_exact_token_state() {
     let limiter = RateLimiter::new(Arc::new(FakeClock::new(Instant::now())));
     limiter.record_send(100_i64, false);
@@ -1120,7 +1120,7 @@ async fn chat_buckets_reports_the_exact_token_state() {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn membership_calls_skip_the_message_limit() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.forum_fixture(-100_i64, 42_i64, 7_i64);
@@ -1182,7 +1182,7 @@ async fn membership_calls_skip_the_message_limit() -> Result<(), Box<dyn Error>>
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn metrics_record_the_request() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_default_response(json!({
@@ -1223,7 +1223,7 @@ async fn metrics_record_the_request() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_method_maps_to_its_own_metric_label() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.set_chat(
@@ -1333,7 +1333,7 @@ async fn every_method_maps_to_its_own_metric_label() -> Result<(), Box<dyn Error
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_membership_and_command_methods_map_to_their_own_metric_label()
 -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
@@ -1408,7 +1408,7 @@ async fn the_membership_and_command_methods_map_to_their_own_metric_label()
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_conflict_is_counted() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response("getUpdates", ScriptedResponse::Conflict);
@@ -1439,7 +1439,7 @@ async fn a_conflict_is_counted() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreachable_server_is_counted() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1474,7 +1474,7 @@ async fn an_unreachable_server_is_counted() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unreadable_answer_is_counted() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -1518,7 +1518,7 @@ async fn an_unreadable_answer_is_counted() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_timeout_is_counted() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1590,7 +1590,7 @@ fn _imports_guard() {
 /// [`ChatMember::is_in_chat`]: `creator`, `administrator` and `member`
 /// are in the chat; `restricted` follows `is_member` (`true`, `false`
 /// and `None`); `left` and `kicked` are not.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn is_in_chat_maps_every_status() -> Result<(), Box<dyn Error>> {
     let creator = ChatMember {
         status: "creator".to_owned(),
@@ -1652,7 +1652,7 @@ async fn is_in_chat_maps_every_status() -> Result<(), Box<dyn Error>> {
 /// reaction and `custom_emoji_id` for a custom-emoji reaction, and
 /// that `setMessageReaction` carries the same object at
 /// `/reaction/0`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_reaction_has_the_format_of_the_bot_api() -> Result<(), Box<dyn Error>> {
     let emoji = serde_json::to_value(ReactionType::emoji("\u{1f44d}".to_owned()))?;
     assert_eq!(emoji, json!({"type": "emoji", "emoji": "\u{1f44d}"}));
@@ -1679,7 +1679,7 @@ async fn a_reaction_has_the_format_of_the_bot_api() -> Result<(), Box<dyn Error>
 /// # Errors
 ///
 /// Propagates the I/O and JSON errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_request_carries_no_null() -> Result<(), Box<dyn Error>> {
     let fake = FakeBotApi::spawn().await?;
     fake.script_response(
@@ -1852,7 +1852,7 @@ fn one_fallback(metrics: &Metrics) -> Result<bool, Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and client errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn three_resets_in_a_row_fall_back() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1880,7 +1880,7 @@ async fn three_resets_in_a_row_fall_back() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and client errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn require_never_falls_back() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -1901,7 +1901,7 @@ async fn require_never_falls_back() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the client errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn refused_connections_never_fall_back() -> Result<(), Box<dyn Error>> {
     let refused = SocketAddr::from(([127_u8, 0_u8, 0_u8, 1_u8], 1_u16));
     let metrics = Arc::new(Metrics::new("0.1.0"));
@@ -1922,7 +1922,7 @@ async fn refused_connections_never_fall_back() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the I/O and client errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn require_builds_only_the_prefer_client() -> Result<(), Box<dyn Error>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let proxy_addr = listener.local_addr()?;
@@ -2004,7 +2004,7 @@ async fn redirecting_server(
 /// # Errors
 ///
 /// Propagates the I/O and client errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
     let other = TcpListener::bind("127.0.0.1:0").await?;
     let target = format!("http://{}", other.local_addr()?);
@@ -2028,7 +2028,7 @@ async fn a_redirect_is_not_followed() -> Result<(), Box<dyn Error>> {
 /// # Errors
 ///
 /// Propagates the TLS-config errors.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn http_needs_a_real_loopback_host() -> Result<(), Box<dyn Error>> {
     let system_clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let _client = build_client("http://127.0.0.1:8080/base", None, &system_clock, None)?;
