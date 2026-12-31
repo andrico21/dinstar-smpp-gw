@@ -1,0 +1,17 @@
+Task 17: dsgw-observe: logs as JSON or text, syslog RFC 5424 over UDP, TCP and TLS, filters that change without a restart
+
+This file was written afterwards, on 2026-12-31. The todo itself was finished
+without one. Its code was checked again later, requirement by requirement
+(run "verify17"); the report of that check is below.
+Tests: golden_rfc5424_line_is_exact_bytes, filter_decides_for_stdout_and_syslog, tls_sender_handshakes_and_frames, tcp_sender_frames_and_reconnects, syslog_lines_leave_the_daemon
+
+# .git/qrun/tasks/verify17.md: DONE
+
+model: omp default
+steps: 3 done of 3, attempts: 4, minutes: 16, sessions cut by loop-breaker: 0
+mutants: 20 noticed by tests, 3 not noticed before the extra tests
+
+1. [done] Tests pin the quoting of log values and the size of the syslog queue b5ac91b (1 attempts)
+2. [done] Tests that notice broken code in logging.rs d09d1f1 (2 attempts)
+   - reviewer said: crates/dsgw-observe/src/logging.rs:424: The second listed change is not done. The diff adds only `hides_target_matches_the_filter` (tests.rs:900), which covers the `!` at 387:5. Nothing in the suite constructs a `SinkWriter`: `filter_decides_for_stdout_and_syslog` and the other logging tests inject their own `SharedWriter` (tests.rs:788), so replacing the body of `impl MakeWrit
+3. [done] Tests that notice broken code in syslog.rs 216a9be (1 attempts)

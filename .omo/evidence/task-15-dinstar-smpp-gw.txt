@@ -1,0 +1,14 @@
+Task 15: dsgw-tls: one TLS policy, TLS 1.3, the hybrid key exchange preferred, the group in the metrics
+
+This file was written afterwards, on 2026-12-31. The todo itself was finished
+without one. Its code was checked again later, requirement by requirement
+(run "verify15"); the report of that check is below.
+Tests: prefer_client_with_mlkem_server_negotiates_hybrid, require_client_with_hybrid_server_completes, kx_observer_records_group, client_config_default_offers_tls13_suites_only, tls_builder_guard
+
+# .git/qrun/tasks/verify15.md: DONE
+
+model: omp default
+steps: 0 done of 0, attempts: 2, minutes: 9, sessions cut by loop-breaker: 0
+mutants: 16 noticed by tests, 1 not noticed (the step that was to add the extra tests was skipped)
+
+1. [skipped] Tests that notice broken code in policy.rs  (2 attempts)

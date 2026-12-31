@@ -1,0 +1,32 @@
+Task 9: dsgw-smpp-codec message PDUs (submit_sm, submit_multi, deliver_sm, data_sm + resps)
+Date: 2026-12-16
+Branch: main
+
+Changes:
+- crates/dsgw-smpp-codec/src/pdu/message.rs (new): typed bodies MessageFields,
+  SubmitSmSpecific, SubmitSm, DeliverSm, DataSm, SubmitMulti, DestAddress,
+  UnsuccessSme, MessageResponse, DeliverSmResponse, SubmitMultiResponse;
+  esm_class_udhi()/esm_message_type() helpers; PayloadConflict checks (R4.6).
+- crates/dsgw-smpp-codec/src/pdu.rs: Pdu variants + decode/encode dispatch.
+- crates/dsgw-smpp-codec/src/facade.rs: re-exports.
+- crates/dsgw-smpp-codec/src/error.rs: DecodeError::PayloadConflict.
+- crates/dsgw-smpp-codec/src/tests.rs: todo 9 unit tests + proptests; fixed
+  payload_conflict_on_decode hand-built frame (extra u8(1) in the sm_length
+  region removed, TLV length 14 correct); data_sm_round_trips now filters
+  message_payload TLVs against non-empty short_message; submit_multi_resp
+  seed uses Known(EsmeRunKnownErr) (0x0000_00FF maps to the known status);
+  submit_multi_body_len counts the dest_flag byte for distribution-list
+  entries; DL destinations normalise TON/NPI to 0 on the wire; shadowed
+  short_message bindings renamed arb_short_message; payload_conflict_on_decode
+  drops its unnecessary Result wrap (clippy::unnecessary_wraps).
+
+Gates (all run in /home/andrico/dinstar-smpp-gw):
+- cargo nextest run -p dsgw-smpp-codec --no-fail-fast        -> exit 0 (39/39 pass)
+- cargo clippy -p dsgw-smpp-codec --all-targets -- -D warnings -> exit 0
+- RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-smpp-codec --no-deps -> exit 0
+- cargo fmt --all --check                                    -> exit 1 (pre-existing
+  diffs in crates/dsgw-sms/src/facade.rs + reassembly.rs from peer T13Seg3 and
+  the dsgw-observe tests.rs mod-resolution error; zero diffs in dsgw-smpp-codec)
+- cargo +nightly-2026-12-01 fmt -p dsgw-smpp-codec --check   -> exit 0
+
+Added to the repository on 2026-12-31; the text above is unchanged.
