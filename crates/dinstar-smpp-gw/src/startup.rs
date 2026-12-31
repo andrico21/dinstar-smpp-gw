@@ -22,7 +22,7 @@ use std::{
     fs::{self, DirBuilder},
     io::{self, Write as _},
     os::unix::fs::{DirBuilderExt as _, MetadataExt as _},
-    path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf, absolute},
+    path::{Path, PathBuf, absolute},
     process::ExitCode,
 };
 
@@ -446,32 +446,14 @@ fn build_landlock_plan(
 /// A reload then also reads a file that replaced the one of the start. `None`
 /// for `/`, also behind a link: that rule would open the whole disk. The root
 /// is known by its device and inode, because `canonicalize` needs `readlink`,
-/// which `deploy/seccomp.json` refuses. `.` and `..` components are dropped,
-/// so the folder is the one the config file really lives in.
+/// which `deploy/seccomp.json` refuses. `..` and links stay in the path: the
+/// kernel resolves them for the rule exactly as it does for the file.
 fn config_folder(config_path: &Path) -> Option<PathBuf> {
     let file = absolute(config_path).ok()?;
-    let mut folder = PathBuf::new();
-    let mut components = file.components();
-    if components.next_back().is_some() {
-        // The last component is the file name, never a folder.
-    }
-    for component in components {
-        match component {
-            Component::Normal(part) => folder.push(part),
-            Component::RootDir => {
-                folder.push(MAIN_SEPARATOR_STR);
-            }
-            Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => {
-                if folder.pop() {
-                    // The `..` steps out of the last folder.
-                }
-            }
-        }
-    }
-    let found = fs::metadata(&folder).ok()?;
+    let folder = file.parent()?;
+    let found = fs::metadata(folder).ok()?;
     let root = fs::metadata("/").ok()?;
-    ((found.dev(), found.ino()) != (root.dev(), root.ino())).then_some(folder)
+    ((found.dev(), found.ino()) != (root.dev(), root.ino())).then(|| folder.to_path_buf())
 }
 
 /// Every file the config names that the process must read (§R10.2): the
@@ -628,34 +610,25 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that the folder is the one the config file really lives in, also
-    /// when the path holds `..` or a trailing slash: the rule must land on
-    /// the real folder, not on the textual parent.
+    /// Pins that `..` behind a link means the folder next to the target of the
+    /// link, as for the kernel, and not the one next to the link.
     ///
     /// # Errors
     ///
-    /// When the temp dir or the inner folder cannot be made, the config file
-    /// cannot be written, or another folder is returned.
+    /// When the folders cannot be made, or another folder is returned.
     #[test]
-    fn the_config_folder_is_the_real_folder_also_behind_dot_components()
-    -> Result<(), Box<dyn Error>> {
+    fn dots_behind_a_link_follow_the_link() -> io::Result<()> {
         let temp = TempDir::new()?;
-        let folder = fs::canonicalize(temp.path())?;
-        let inner = folder.join("inner");
-        fs::create_dir_all(&inner)?;
-        let config = inner.join("config.toml");
-        fs::write(&config, "")?;
-        let dotdot = config_folder(&inner.join("..").join("config.toml"));
-        if dotdot.as_deref() != Some(folder.as_path()) {
-            return Err(Box::new(io::Error::other(format!(
-                "a `..` component must resolve to the real folder, got {dotdot:?}"
-            ))));
-        }
-        let slash = config_folder(Path::new(&format!("{}/", inner.display())));
-        if slash.as_deref() != Some(folder.as_path()) {
-            return Err(Box::new(io::Error::other(format!(
-                "a trailing slash must resolve to the real folder, got {slash:?}"
-            ))));
+        let real = temp.path().join("real");
+        fs::create_dir_all(real.join("inner"))?;
+        let link = temp.path().join("link");
+        symlink(real.join("inner"), &link)?;
+        let found = config_folder(&link.join("..").join("config.toml"));
+        let resolved = found.map(fs::canonicalize).transpose()?;
+        if resolved != Some(fs::canonicalize(&real)?) {
+            return Err(io::Error::other(format!(
+                "expected the folder of the target, got {resolved:?}"
+            )));
         }
         Ok(())
     }
