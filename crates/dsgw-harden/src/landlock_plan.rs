@@ -111,9 +111,7 @@ pub struct LandlockPlan {
 impl LandlockPlan {
     /// `run`: read-only on the config file, the secret files, the CA files,
     /// `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` (where they
-    /// exist); read-write on `instance.data_dir`. `history` uses the same
-    /// plan: it reads the store or the backup files it was given and writes
-    /// only to the data directory.
+    /// exist); read-write on `instance.data_dir`.
     #[inline]
     #[must_use]
     pub fn for_run<I>(read_only: I, data_dir: PathBuf) -> Self
@@ -192,6 +190,23 @@ impl LandlockPlan {
         plan
     }
 
+    /// `history`: read-only on the store or backup files it was given,
+    /// read-write on `data_dir` when the history reads the live store. A
+    /// backup has no `data_dir` and writes nowhere, not even into the working
+    /// directory, which may be `/`.
+    #[inline]
+    #[must_use]
+    pub fn for_history<I>(read_only: I, data_dir: Option<PathBuf>) -> Self
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        Self {
+            read_only: read_only.into_iter().collect(),
+            read_write: data_dir.into_iter().collect(),
+            no_filesystem: false,
+        }
+    }
+
     /// `healthcheck`: no filesystem access at all.
     #[inline]
     #[must_use]
@@ -224,10 +239,14 @@ impl LandlockPlan {
         I: IntoIterator<Item = PathBuf>,
     {
         let paths = read_only.into_iter().collect::<Vec<PathBuf>>();
-        let dir = data_dir.unwrap_or_else(|| PathBuf::from("."));
+        let dir = data_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+        // The `History` arm is the only consumer of the un-cloned `data_dir`:
+        // it is the one subcommand that writes nothing when no `data_dir` was
+        // given, so it cannot use the `"."` fallback the other arms take.
+        let history_dir = data_dir;
         match subcommand {
             Subcommand::Healthcheck => Self::healthcheck(),
-            Subcommand::Run | Subcommand::History => Self::for_run(paths, dir),
+            Subcommand::Run => Self::for_run(paths, dir),
             Subcommand::Probe => Self::for_probe(
                 paths,
                 dir,
@@ -244,6 +263,11 @@ impl LandlockPlan {
                 private_key_file.unwrap_or_default(),
             ),
             Subcommand::CheckConfig => Self::for_check_config(paths, out),
+            // A backup has no `data_dir`: nothing is writable then, and least
+            // of all the working directory, which may be `/`. The write paths
+            // come from the same `data_dir` every other arm derives `dir`
+            // from, so a new arm cannot make the two diverge.
+            Subcommand::History => Self::for_history(paths, history_dir),
         }
     }
 

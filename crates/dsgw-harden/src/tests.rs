@@ -773,19 +773,65 @@ fn history_reads_only_the_given_files() {
     );
 }
 
-/// `history` without a `data_dir` falls back to the working directory, like
-/// every other filesystem subcommand.
+/// `history` of a backup has no `data_dir` and may write nowhere: not even
+/// into the working directory, which may be `/`.
 #[test]
-fn history_without_a_data_dir_writes_the_working_directory() {
-    let history = LandlockPlan::build(Subcommand::History, [], None, None, None, None, None);
-    assert_eq!(
-        history.read_write,
-        vec![Path::new(".").to_path_buf()],
-        "history falls back to the working directory"
+fn history_without_a_data_dir_writes_nothing() {
+    let input = Path::new("/in/store.age").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [input.clone()],
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(history.read_only, vec![input], "only the given files");
+    assert!(
+        history.read_write.is_empty(),
+        "a backup needs no write access: {:?}",
+        history.read_write
     );
     assert!(
         !history.no_filesystem,
         "history has real filesystem rules, not the empty ruleset"
+    );
+}
+
+/// Pins that the `history` write paths come from the same source as every
+/// other subcommand's: with a `data_dir` the history of the live store writes
+/// exactly what `run` writes for the same `data_dir`, and without one it
+/// writes nothing at all.
+#[test]
+fn history_writes_what_run_writes_for_the_same_data_dir() {
+    let data = Path::new("/data").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    let run = LandlockPlan::build(
+        Subcommand::Run,
+        [],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        history.read_write, run.read_write,
+        "history of the live store writes the same paths as run"
+    );
+    assert_eq!(
+        history.read_write,
+        vec![data],
+        "history writes the data dir, not the working directory"
     );
 }
 
