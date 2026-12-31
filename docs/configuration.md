@@ -158,6 +158,24 @@ user = 222222222
 The SMS of port 0 go to the first user and those of port 1 to the second one,
 and each of them sends from their own SIM.
 
+## `[sim.personal.history]`
+
+The text of an SMS is deleted after the delivery. This optional block keeps the
+texts of one SIM, encrypted; a SIM without it keeps none.
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `enabled` | true/false | `true` | yes | `false` saves no new texts; those already saved stay until `keep_days` |
+| `keep_days` | number | `90` | yes | 1 to 3650; older texts are deleted |
+| `allowlist` | list | `["+7999"]` | yes | optional; save only these; without it or with an empty list everybody |
+| `denylist` | list | `["+79990000002", "900", "MyBank"]` | yes | optional; never save these, even when `allowlist` names them |
+
+An entry with `+` is the start of a phone number, as in `allowlist_to`. Every
+other entry is the whole sender, a service number or a name; upper and lower
+case are the same. A new entry in `denylist` does not delete what is already
+saved. **Without the whole block, or after a new name for the SIM, the saved
+texts are deleted within 15 minutes.**
+
 ## `[telegram]`
 
 | Key | Type or values | Example | Reload | Rules and meaning |
@@ -209,11 +227,3 @@ zone rules are part of the program, so a new rule needs a new version.
 | `unknown_body_ttl` | duration | `"7d"` | yes | not longer than `metadata_ttl`; how long the text of an "Outcome unknown" stays for a Retry |
 | `conversation_ttl` | duration | `"30d"` | yes | after the last message |
 | `quarantine_ttl` | duration | `"7d"` | yes | not longer than `conversation_ttl` |
-
-## `[[retention.history]]`
-
-| Key | Type or values | Example | Reload | Rules and meaning |
-| --- | --- | --- | --- | --- |
-| `sim` | line id | `"personal"` | yes | optional section. **Without it no text is kept after the delivery** |
-| `numbers` | list of phone numbers | `["+79990000002"]` | yes | an empty list means every number |
-| `keep_days` | number | `90` | yes | 1 to 3650 |

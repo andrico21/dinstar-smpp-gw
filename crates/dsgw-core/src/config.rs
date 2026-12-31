@@ -976,30 +976,23 @@ where
     )
 }
 
-/// The `[[retention.history]]` entry (§R8.7).
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The saved texts of one SIM, from its `[sim.<name>.history]` block (§R8.7).
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct RetentionHistoryConfig {
     /// The line the policy applies to.
     #[serde(rename = "sim")]
     pub line: LineId,
     /// Whether new texts are saved.
-    #[serde(default = "history_enabled_default")]
     pub enabled: bool,
     /// The correspondents to save (empty = all).
-    #[serde(default, alias = "numbers", serialize_with = "masked_numbers")]
+    #[serde(serialize_with = "masked_numbers")]
     pub allowlist: Vec<String>,
     /// The correspondents never to save.
-    #[serde(default, serialize_with = "masked_numbers")]
+    #[serde(serialize_with = "masked_numbers")]
     pub denylist: Vec<String>,
     /// The keep duration in days (1..=3650).
     pub keep_days: u32,
-}
-
-/// The default of `enabled` in the old form of the section.
-const fn history_enabled_default() -> bool {
-    true
 }
 
 /// Leaves out `allowlist` and `denylist`: private data never reaches a log.
@@ -1027,8 +1020,8 @@ pub struct RetentionConfig {
     pub conversation_ttl: DurationStr,
     /// The quarantine TTL.
     pub quarantine_ttl: DurationStr,
-    /// The opt-in history policies; without an entry no text is kept.
-    #[serde(default)]
+    /// The `[sim.<name>.history]` blocks; without one no text is kept.
+    #[serde(skip_deserializing)]
     pub history: Vec<RetentionHistoryConfig>,
 }
 

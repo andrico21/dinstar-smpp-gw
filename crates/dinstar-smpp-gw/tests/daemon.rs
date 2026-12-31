@@ -30,7 +30,7 @@ mod tests {
     };
     use dsgw_core::{
         ChatMode, Config, GuardError, InboundLineResolution, InterfaceVersion, LineId,
-        RetentionConfig, SyslogTransport, TgUserId, ValidConfig, validate,
+        SyslogTransport, TgUserId, ValidConfig, validate,
     };
     use dsgw_observe::{LogFormat, LoggingConfig, SyslogSender, build_logging, init_logging};
     use dsgw_smpp_codec::{
@@ -467,12 +467,9 @@ mod tests {
     async fn history_is_kept_by_the_daemon() -> Result<(), Box<dyn Error>> {
         let dir = TempDir::new()?;
         let mut config = config_in(&dir)?;
-        let retention: RetentionConfig = toml::from_str(
-            "metadata_ttl = \"7d\"\nunknown_body_ttl = \"7d\"\n\
-             conversation_ttl = \"30d\"\nquarantine_ttl = \"7d\"\n\n\
-             [[history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n",
-        )?;
-        config.retention = retention;
+        let mut document = fs::read_to_string(dir.path().join("config.toml"))?;
+        document.push_str("\n[sim.personal.history]\nenabled = true\nkeep_days = 90\n");
+        config.retention = toml::from_str::<Config>(&document)?.retention;
         let data_dir = config.instance.data_dir.clone();
         let middle = vec![
             ScriptStep::InjectDeliver(deliver_cmd(101_u32, "hello-history")),

@@ -66,7 +66,9 @@ sim_identity = "port"               # port | imsi | only-line | destination-addr
 enabled = false
 
 # One block for each SIM: its port, its rule in the gateway, whom it may write
-# to and who gets its SMS. "personal" is a name of your choice. Then run
+# to, who gets its SMS and which texts are kept. "personal" is only an example
+# of a name: choose one for each SIM, such as [sim.port-0], with a-z, 0-9 and
+# "-", before the first start; the stored data uses it. Then run
 # "check-config": it prints what to enter on the pages of the gateway.
 [sim.personal]
 port = 0                            # the port of the SIM in the gateway
@@ -83,6 +85,12 @@ user = 111111111                    # who gets the SMS and may answer
 # chat = -1001234567890              # a group with topics; without it the private chat with the bot
 # default = true                     # when several SIMs share the chat: /sms uses this one
 # extra_members = [222222222]        # who else may be in the group
+# The text of a delivered SMS is deleted. This block keeps it, encrypted.
+# [sim.personal.history]
+# enabled = true                     # false: save no new texts; saved ones stay until keep_days
+# keep_days = 90
+# allowlist = ["+7999"]              # save only these; without it everybody
+# denylist = ["+79990000002", "900", "MyBank"]   # never save these
 
 [telegram]
 bot_token_file = "/run/secrets/dsgw_telegram_bot_token"
@@ -112,10 +120,3 @@ metadata_ttl = "7d"
 unknown_body_ttl = "7d"
 conversation_ttl = "30d"
 quarantine_ttl = "7d"
-
-# The texts of delivered SMS are deleted. This keeps them, encrypted, for the
-# named numbers of a SIM; an empty list means every number.
-# [[retention.history]]
-# sim = "personal"
-# numbers = ["+79990000002"]
-# keep_days = 90

@@ -465,7 +465,7 @@ fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
         "[sim.personal]\nmsisdn = \"+79990000001\"\n",
         1,
     );
-    text.push_str("\n[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90\n");
+    text.push_str("\n[sim.personal.history]\nenabled = true\nkeep_days = 90\nallowlist = [\"+79990000002\"]\ndenylist = [\"+79990000003\"]\n");
     fs::write(&config, text)?;
     let report = dir.path().join("report.txt");
     let (code, _out, err) = run_cli_capture(
@@ -506,6 +506,11 @@ fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
         shown.pointer("/retention/history/0/allowlist/0"),
         Some(&"+7********02".into()),
         "the other numbers are masked"
+    );
+    assert_eq!(
+        shown.pointer("/retention/history/0/denylist/0"),
+        Some(&"+7********03".into()),
+        "the numbers of the denylist too"
     );
     assert_eq!(
         shown.pointer("/gateway/response_timeout"),
@@ -804,7 +809,7 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
         (
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback",
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback\napi_base_url = \"http://127.0.0.1:1\"",
-            "is not valid TOML at line 90, column 1",
+            "is not valid TOML at line 98, column 1",
         ),
     ];
     for (old, new, expected) in cases {

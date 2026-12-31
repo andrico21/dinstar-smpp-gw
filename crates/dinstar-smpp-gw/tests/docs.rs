@@ -338,12 +338,12 @@ mod tests {
         let (example, page) = example_and_page()?;
         let wanted = example_keys(&example);
         assert!(
-            wanted.contains("[[retention.history]] keep_days"),
+            wanted.contains("[sim.personal.history] keep_days"),
             "a commented key counts: {wanted:?}"
         );
         assert_eq!(
             wanted.len(),
-            89,
+            90,
             "the example has this many keys: {wanted:?}"
         );
         assert_eq!(page_keys(&page), wanted, "docs/configuration.md");

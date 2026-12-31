@@ -384,7 +384,6 @@ metadata_ttl = "7d"
 unknown_body_ttl = "7d"
 conversation_ttl = "30d"
 quarantine_ttl = "7d"
-history = []
 "#,
             secrets.dir.path().display(),
             secrets.storage_keys.display(),
@@ -1932,9 +1931,7 @@ fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>>
         parse_config(&example).retention.history.is_empty(),
         "the example keeps no texts"
     );
-    let with_rule = format!(
-        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n"
-    );
+    let with_rule = format!("{example}\n[sim.personal.history]\nenabled = true\nkeep_days = 90\n");
     let history = parse_config(&with_rule).retention.history;
     assert_eq!(history.len(), 1, "an entry turns it on");
     let entry = &history[0];
@@ -1952,20 +1949,24 @@ fn history_is_off_unless_configured() -> Result<(), Box<dyn core::error::Error>>
     Ok(())
 }
 
-/// Pins that the commented `[[retention.history]]` block of the example
+/// Pins that the commented `[sim.personal.history]` block of the example
 /// deserializes and validates when an operator uncomments it, and carries
 /// the exact values the comment advertises (a `+` number, a known line, a
 /// `keep_days` inside 1..=3650).
 #[test]
 fn example_history_block_is_valid_when_uncommented() -> Result<(), Box<dyn core::error::Error>> {
     let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
-    let commented = "# [[retention.history]]\n# sim = \"personal\"\n# numbers = [\"+79990000002\"]\n# keep_days = 90";
-    let uncommented =
-        "[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90";
-    let document = example.replace(commented, uncommented);
-    assert_ne!(
-        document, example,
-        "the example must carry the commented history block"
+    let (head, tail) = example
+        .split_once("# [sim.personal.history]\n")
+        .ok_or("the example must carry the commented history block")?;
+    let (block, rest) = tail.split_once("\n\n").ok_or("the block must end")?;
+    let document = format!(
+        "{head}[sim.personal.history]\n{}\n\n{rest}",
+        block
+            .replace("# enabled", "enabled")
+            .replace("# keep_days", "keep_days")
+            .replace("# allowlist", "allowlist")
+            .replace("# denylist", "denylist")
     );
 
     let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
@@ -2004,9 +2005,21 @@ fn example_history_block_is_valid_when_uncommented() -> Result<(), Box<dyn core:
         "the line reaches the policy"
     );
     assert_eq!(
-        entry.allowlist,
-        vec!["+79990000002".to_owned()],
-        "the named number reaches the policy"
+        (
+            entry.enabled,
+            entry.allowlist.clone(),
+            entry.denylist.clone()
+        ),
+        (
+            true,
+            vec!["+7999".to_owned()],
+            vec![
+                "+79990000002".to_owned(),
+                "900".to_owned(),
+                "MyBank".to_owned()
+            ]
+        ),
+        "the lists reach the policy"
     );
     assert_eq!(entry.keep_days, 90, "keep_days reaches the policy");
     assert!(
@@ -2036,6 +2049,23 @@ fn keep_days_out_of_range() {
         violations.contains(&ConfigViolation::KeepDaysOutOfRange { days: 0 }),
         "must report KeepDaysOutOfRange: {violations:?}"
     );
+}
+
+/// Pins that the old section is refused instead of being ignored.
+#[test]
+fn the_old_history_section_is_refused() -> Result<(), Box<dyn core::error::Error>> {
+    let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let old = format!(
+        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n"
+    );
+    let error = toml::from_str::<Config>(&old)
+        .err()
+        .ok_or("the old section must be refused")?;
+    assert!(
+        error.to_string().contains("unknown field `history`"),
+        "{error}"
+    );
+    Ok(())
 }
 
 /// Pins that every SIM has its own history block, and that a SIM without
@@ -2126,54 +2156,40 @@ fn bad_history_entry() {
     );
 }
 
-/// Pins that the old `[[retention.history]]` form keeps history on: it has
-/// no `enabled` key, and the default of `history_enabled_default` replaces
-/// the `enabled: true` that `history_rules` used to hardcode.
+/// Pins that a `[sim.<name>.history]` block needs `enabled`: the old
+/// `[[retention.history]]` form defaulted it to true through
+/// `history_enabled_default`, and that default went away with the old
+/// section, so the key is now required.
 #[test]
-fn the_old_history_form_defaults_to_enabled() -> Result<(), Box<dyn core::error::Error>> {
+fn a_history_block_without_enabled_is_refused() -> Result<(), Box<dyn core::error::Error>> {
     let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
-    let with_rule = format!(
-        "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = []\nkeep_days = 90\n"
-    );
-    let history = parse_config(&with_rule).retention.history;
-    assert_eq!(history.len(), 1, "an entry turns it on");
+    let document = format!("{example}\n[sim.personal.history]\nkeep_days = 90\n");
+    let error = toml::from_str::<Config>(&document)
+        .err()
+        .ok_or("a history block without enabled must be refused")?;
     assert!(
-        history[0].enabled,
-        "the old form must keep history on without an enabled key"
+        error.to_string().contains("missing field `enabled`"),
+        "{error}"
     );
     Ok(())
 }
 
-/// Pins that the old `[[retention.history]]` section and the new
-/// `[sim.<name>.history]` block merge into one list: the file entries come
-/// first, the per-SIM entries after, and the `numbers` alias feeds the
-/// allowlist of the old entry.
+/// Pins that the old `[[retention.history]]` section is refused even when a
+/// new `[sim.<name>.history]` block is present: the old section is an
+/// unknown key under `[retention]`, so the whole config is refused.
 #[test]
-fn the_old_and_the_new_history_forms_merge() -> Result<(), Box<dyn core::error::Error>> {
+fn the_old_section_is_refused_even_with_a_new_block() -> Result<(), Box<dyn core::error::Error>> {
     let example = std::fs::read_to_string(EXAMPLE_CONFIG)?;
-    let config = parse_config(&format!(
+    let document = format!(
         "{example}\n[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\n\
          keep_days = 90\n[sim.personal.history]\nenabled = false\nkeep_days = 7\n"
-    ));
-    let shown: Vec<_> = config
-        .retention
-        .history
-        .iter()
-        .map(|entry| {
-            (
-                entry.line.as_str(),
-                entry.enabled,
-                entry.keep_days,
-                entry.allowlist.join(" "),
-            )
-        })
-        .collect();
-    assert_eq!(
-        shown,
-        vec![
-            ("personal", true, 90, "+79990000002".to_owned()),
-            ("personal", false, 7, String::new()),
-        ]
+    );
+    let error = toml::from_str::<Config>(&document)
+        .err()
+        .ok_or("the old section must be refused")?;
+    assert!(
+        error.to_string().contains("unknown field `history`"),
+        "{error}"
     );
     Ok(())
 }
