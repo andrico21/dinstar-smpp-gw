@@ -262,7 +262,7 @@ fn assign(receipt: &mut Receipt, key: &'static str, value: String) {
 ///
 /// Used to close an open token at the start of an unknown key.
 fn last_segment_start(candidate: &str, base: usize) -> usize {
-    let trimmed = candidate.trim();
+    let trimmed = candidate.trim_end();
     let mut last_seg_start: Option<usize> = None;
     for (index, ch) in trimmed.char_indices() {
         if ch.is_whitespace() {
@@ -329,6 +329,8 @@ const KNOWN_KEYS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+
+    use proptest::prelude::*;
 
     use super::{MessageState, Receipt, ReceiptState, parse_receipt_text};
 
@@ -599,5 +601,74 @@ mod tests {
             ReceiptState::ReportUnknown,
             "empty must be ReportUnknown"
         );
+    }
+
+    /// Pins that spaces in front of a value do not cut its end when an
+    /// unknown key follows: a shorter id would match no SMS.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a value is cut.
+    #[test]
+    fn spaces_before_a_value_do_not_cut_it() {
+        for text in ["id:ABC foo:1", "id: ABC foo:1", "id:   ABC foo:1"] {
+            assert_eq!(
+                parse_receipt_text(text).id.as_deref(),
+                Some("ABC"),
+                "{text}"
+            );
+        }
+    }
+
+    proptest! {
+        /// Pins that every text is read without a panic, also one made of
+        /// keys, colons, spaces and letters of several octets.
+        #[test]
+        fn any_text_is_read(
+            text in ".{0,200}",
+            parts in prop::collection::vec(
+                prop::sample::select(vec![
+                    "id", "sub", "submit date", "stat", "text", "foo", ":", " ", "\u{a0}",
+                    "\u{436}", "DELIVRD", "1",
+                ]),
+                0..40,
+            ),
+        ) {
+            for input in [text, parts.concat()] {
+                let receipt = parse_receipt_text(&input);
+                let expected = receipt
+                    .stat
+                    .as_deref()
+                    .map_or(ReceiptState::ReportUnknown, Receipt::state_from_stat);
+                prop_assert_eq!(receipt.state, expected);
+            }
+        }
+
+        /// Pins that every value of a complete receipt is found, whatever
+        /// stands in the text of the user and however many spaces there are.
+        #[test]
+        fn every_value_is_found(
+            id in "[0-9a-zA-Z-]{1,36}",
+            sub in "[0-9]{3}",
+            date in "[0-9]{10}",
+            stat in prop::sample::select(vec!["DELIVRD", "ACCEPTD", "UNDELIV"]),
+            lead in " {0,4}",
+            gap in " {1,3}",
+            vendor in prop::sample::select(vec!["", "foo:1 ", "smsc:x y "]),
+            text in "[a-z:]{1,20}",
+        ) {
+            let receipt = parse_receipt_text(&format!(
+                "id:{lead}{id}{gap}{vendor}sub:{sub}{gap}dlvrd:{sub}{gap}submit date:{lead}{date} \
+                 done date:{date}{gap}{vendor}stat:{lead}{stat}{gap}{vendor}err:{sub} text:{text}"
+            ));
+            prop_assert_eq!(receipt.id, Some(id));
+            prop_assert_eq!(receipt.sub, Some(sub.clone()));
+            prop_assert_eq!(receipt.dlvrd, Some(sub.clone()));
+            prop_assert_eq!(receipt.submit_date, Some(date.clone()));
+            prop_assert_eq!(receipt.done_date, Some(date));
+            prop_assert_eq!(receipt.stat.as_deref(), Some(stat));
+            prop_assert_eq!(receipt.err, Some(sub));
+            prop_assert_eq!(receipt.text, Some(text));
+        }
     }
 }
