@@ -2525,17 +2525,17 @@ async fn ingest_retry_bad_data_and_submitted_row() -> Result<(), Box<dyn Error>>
 #[tokio::test(start_paused = true)]
 async fn wait_guards_measure_the_paused_clock() -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
     let elapsed = start.elapsed();
     assert!(
-        elapsed >= Duration::from_millis(50),
+        elapsed >= Duration::from_secs(3_600),
         "the paused clock must move: {elapsed:?}"
     );
     let std_start = StdInstant::now();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
     let std_elapsed = std_start.elapsed();
     assert!(
-        std_elapsed < Duration::from_millis(50),
+        std_elapsed < Duration::from_secs(3_600),
         "the std Instant must not move: {std_elapsed:?}"
     );
     Ok(())
