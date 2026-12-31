@@ -3,7 +3,7 @@
 This project follows the universal Rust guidelines at
 https://github.com/andrico21/rust-guidelines.
 Read, in this order, before writing or reviewing Rust code here. All files are pinned at
-commit `96f21355dcb71de39a830c360865962a26a75831`:
+commit `4b02a79b59ec4956f1abbd85055214a8280607a5`:
 
 1. `RUST_GUIDELINES.md` (universal core)
 2. `overlays/domains/binary-wire-protocols.md`
