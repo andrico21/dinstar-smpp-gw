@@ -51,31 +51,21 @@ impl MsisdnE164 {
     #[inline]
     pub fn parse(input: &str) -> Result<Self, AddressError> {
         let Some(body) = input.strip_prefix('+') else {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         };
         let digit_count = body.chars().count();
         if digit_count == 0 || digit_count > MAX_E164_DIGITS {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         let first = body.chars().next();
         let Some(first_ch) = first else {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         };
         if !first_ch.is_ascii_digit() || first_ch == '0' {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         if !body.chars().all(|ch| ch.is_ascii_digit()) {
-            return Err(AddressError::NotE164 {
-                input: input.to_owned(),
-            });
+            return Err(AddressError::NotE164);
         }
         Ok(Self {
             digits: input.to_owned(),
@@ -214,28 +204,31 @@ impl Debug for MaskedNumber<'_> {
 pub enum AddressError {
     /// The input is not a `+` followed by 1..=15 digits, the first digit
     /// 1-9.
-    #[error("not an E.164 MSISDN: {input:?}")]
-    NotE164 {
-        /// The offending input.
-        input: String,
-    },
+    #[error("not an E.164 number")]
+    NotE164,
 }
 
 /// Applies the `national_prefix_8_to_plus7` knob (§R5.6): an 11-digit
 /// number starting with `8` becomes `+7` followed by the remaining 10
 /// digits; every other input is returned unchanged.
+///
+/// A value with a `+` is international and stays as it is: `+84912345678` is
+/// a number in Vietnam, not one in Russia. The `+` check is explicit, so an
+/// 11-character value that merely carries a `+` is unchanged by the same rule.
 #[must_use]
 #[inline]
 pub fn normalize_national_8(value: &str) -> String {
-    let digits = value.strip_prefix('+').unwrap_or(value);
-    let digit_count = digits.chars().count();
-    if digit_count != NATIONAL_8_LEN || !digits.starts_with(NATIONAL_8_LEADING) {
+    if value.starts_with('+') {
+        return value.to_owned();
+    }
+    let digit_count = value.chars().count();
+    if digit_count != NATIONAL_8_LEN || !value.starts_with(NATIONAL_8_LEADING) {
         return value.to_owned();
     }
     let mut out = String::with_capacity(digit_count.checked_add(1).unwrap_or(0));
     out.push('+');
     out.push(NATIONAL_8_COUNTRY);
-    out.push_str(&digits.chars().skip(1).collect::<String>());
+    out.push_str(&value.chars().skip(1).collect::<String>());
     out
 }
 
@@ -265,6 +258,8 @@ fn mask_digits(digits: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    use core::error::Error;
 
     use super::{Address, AddressError, MaskedNumber, MsisdnE164, normalize_national_8};
 
@@ -378,9 +373,30 @@ mod tests {
         let result = MsisdnE164::parse("+0123");
         assert!(result.is_err(), "+0123 must be invalid");
         assert!(
-            matches!(result, Err(AddressError::NotE164 { input: _ })),
+            matches!(result, Err(AddressError::NotE164)),
             "must be NotE164"
         );
+    }
+    /// Pins the digit-count bounds of `MsisdnE164::parse`: exactly 15
+    /// digits parse and keep the exact input, 16 digits are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the parse error when 15 digits are rejected.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the bounds change.
+    #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
+    #[test]
+    fn parse_enforces_digit_count_bounds() -> Result<(), Box<dyn Error>> {
+        let max = MsisdnE164::parse("+123456789012345");
+        assert!(max.is_ok());
+        let max_number = max.map_err(|err| err.to_string())?;
+        assert_eq!(max_number.as_str(), "+123456789012345");
+        let too_long = MsisdnE164::parse("+1234567890123456");
+        assert!(too_long.is_err(), "16 digits must be rejected");
+        Ok(())
     }
 
     /// Pins the E.164 validation: a valid number parses.
@@ -429,6 +445,16 @@ mod tests {
     fn national_8_knob_leaves_others() {
         let normalized = normalize_national_8("79991234567");
         assert_eq!(normalized, "79991234567", "non-8 must be unchanged");
+        let vietnam = normalize_national_8("+84912345678");
+        assert_eq!(
+            vietnam, "+84912345678",
+            "an international number must be unchanged"
+        );
+        let plus_11 = normalize_national_8("+8999123456");
+        assert_eq!(
+            plus_11, "+8999123456",
+            "an 11-character value with a plus is unchanged by the plus rule"
+        );
     }
 
     /// Pins `Address::is_reply_target`: an E.164 value is a reply target,
@@ -504,10 +530,10 @@ mod tests {
     ///
     /// # Panics
     ///
-    /// Fails if the error loses the input.
+    /// Pins that the parse error shows no number (privacy, §R11.3).
     #[test]
     fn address_error_carries_input() {
-        let Err(AddressError::NotE164 { input }) = MsisdnE164::parse("+0123") else {
+        let Err(error) = MsisdnE164::parse("+0123") else {
             #[expect(
                 clippy::assertions_on_constants,
                 reason = "the else-arm of a let-else always fails; the constant assert! is the failure message"
@@ -520,6 +546,10 @@ mod tests {
                 unreachable!()
             }
         };
-        assert_eq!(input, "+0123", "error must carry the input");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert_eq!(display, "not an E.164 number", "display mismatch");
+        assert!(!display.contains("0123"), "display leaks the number");
+        assert!(!debug.contains("0123"), "debug leaks the number");
     }
 }

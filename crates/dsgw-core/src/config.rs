@@ -1,9 +1,9 @@
 //! Configuration model and validation (plan §R6.2, §R12).
 //!
 //! The TOML schema (`deploy/config.example.toml` is the canonical example):
-//! every struct carries `#[serde(deny_unknown_fields)]`, and
-//! [`validate`] implements §R6.2 plus the §R12 checks (forbidden keys
-//! included). Pure: no I/O, no env vars.
+//! every struct the file is read through carries
+//! `#[serde(deny_unknown_fields)]`, and [`validate`] implements §R6.2 plus
+//! the §R12 checks (forbidden keys included). Pure: no I/O, no env vars.
 //!
 //! # Forbidden keys (Must NOT have)
 //!
@@ -11,14 +11,17 @@
 //! `http_api*`, `admin*` or `ui_*`: the Dinstar web-UI credentials never
 //! enter the configuration (owner constraint, brief section 3).
 
+use alloc::collections::BTreeMap;
 use core::{fmt, net::IpAddr, str::FromStr};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
+use dsgw_observe::MaskedNumber;
 use dsgw_tls::{ClientAuth, PqMode, Roots, Tls12, TlsPolicy};
-use serde::{Deserialize, Deserializer, Serialize, de::Error as DeError};
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 
 use crate::model::{ChatMode, Destination, Line, TelegramUser};
 
@@ -30,6 +33,9 @@ const PORT_MAX: u32 = 31_u32;
 
 /// The largest routing-prefix digit count (0..=8 digits, §R6.1).
 const ROUTING_PREFIX_MAX: usize = 8_usize;
+
+/// The longest sender address (S5 section 4.2: 21 octets with the NUL).
+const SENDER_MAX: usize = 20;
 
 /// The largest destination-prefix digit count (`+` followed by 0..=15
 /// digits, §R6.2).
@@ -47,6 +53,12 @@ const HEALTH_PORT_MIN: u16 = 1024_u16;
 /// The largest `max_pdu_len` (SMPP v5.0: 16 MiB - 1).
 const MAX_PDU_LEN_LIMIT: u32 = 0x00FF_FFFF_u32;
 
+/// The largest `gateway.window` (§R4.1).
+const WINDOW_MAX: u32 = 16_u32;
+
+/// The smallest `gateway.max_pdu_len` (§R4.1).
+const MAX_PDU_LEN_MIN: u32 = 1024_u32;
+
 /// The loopback hosts allowed an `http` `api_base_url` (§R12).
 const LOOPBACK_HOSTS: [&str; 3] = ["127.0.0.1", "::1", "localhost"];
 
@@ -57,7 +69,7 @@ const HTTPS_SCHEME: &str = "https";
 const HTTP_SCHEME: &str = "http";
 
 /// The port index of a SIM line (0..=31, §R6.1).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct PortIndex(u32);
 
@@ -111,7 +123,7 @@ impl<'de> Deserialize<'de> for PortIndex {
 }
 
 /// A SIM line id (`[a-z0-9-]{1,32}`, §R6.1).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct LineId(String);
 
@@ -165,7 +177,7 @@ impl<'de> Deserialize<'de> for LineId {
 }
 
 /// A Telegram user id (`i64 > 0`, §R6.1).
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct TgUserId(i64);
 
@@ -219,7 +231,7 @@ impl<'de> Deserialize<'de> for TgUserId {
 }
 
 /// A digit string (0..=8 digits, §R6.1).
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[non_exhaustive]
 pub struct DigitString(String);
 
@@ -342,7 +354,83 @@ impl FromStr for DurationStr {
     }
 }
 
+impl Serialize for DurationStr {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
 impl<'de> Deserialize<'de> for DurationStr {
+    #[inline]
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse::<Self>().map_err(DeError::custom)
+    }
+}
+
+/// The time zone in which the daily caps start again
+/// (`limits.daily_cap_time_zone`, §R12), an IANA name. The names and rules
+/// are part of the program: the container image has no time zone files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct CapTimeZone(TimeZone);
+
+impl CapTimeZone {
+    /// The time zone.
+    #[must_use]
+    #[inline]
+    pub const fn zone(&self) -> &TimeZone {
+        &self.0
+    }
+}
+
+impl Default for CapTimeZone {
+    #[inline]
+    fn default() -> Self {
+        Self(TimeZone::UTC)
+    }
+}
+
+impl fmt::Display for CapTimeZone {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.iana_name().unwrap_or("UTC"))
+    }
+}
+
+impl FromStr for CapTimeZone {
+    type Err = ConfigViolation;
+
+    #[inline]
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        TimeZone::get(input)
+            .ok()
+            .filter(|zone| !zone.is_unknown())
+            .map(Self)
+            .ok_or_else(|| ConfigViolation::BadCapTimeZone {
+                value: input.to_owned(),
+            })
+    }
+}
+
+impl Serialize for CapTimeZone {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapTimeZone {
     #[inline]
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -508,7 +596,7 @@ pub enum LongMessageMode {
     Payload,
 }
 
-/// The inbound line resolution method (`gateway.inbound_line_resolution`,
+/// The inbound line resolution method (`gateway.sim_identity`,
 /// decision 0001).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -518,7 +606,11 @@ pub enum InboundLineResolution {
     OnlyLine,
     /// `destination_addr` == `line.msisdn`.
     DestinationAddr,
-    /// A vendor TLV (`gateway.inbound_line_tlv`).
+    /// `destination_addr` == `line.port`, in decimal digits.
+    Port,
+    /// `destination_addr` == `line.imsi`, the number of the SIM card.
+    Imsi,
+    /// A vendor TLV (`gateway.sim_identity_tlv`).
     Tlv,
 }
 
@@ -530,14 +622,14 @@ pub enum RootsMode {
     /// The bundled `webpki-roots` anchors.
     Webpki,
     /// A PEM file that replaces the bundled anchors.
-    File(PathBuf),
+    File,
     /// The bundled anchors plus a PEM file.
     #[serde(rename = "webpki+file")]
-    WebpkiPlusFile(PathBuf),
+    WebpkiPlusFile,
 }
 
 /// The `[instance]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct InstanceConfig {
@@ -545,14 +637,12 @@ pub struct InstanceConfig {
     pub data_dir: PathBuf,
     /// The tokio worker threads (default 2).
     pub worker_threads: u32,
-    /// Whether GID 0 is allowed.
-    pub allow_gid_zero: bool,
     /// The Landlock mode.
     pub landlock: LandlockMode,
 }
 
 /// The `[logging.syslog.tls]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SyslogTlsConfig {
@@ -573,7 +663,7 @@ pub struct SyslogTlsConfig {
 }
 
 /// The `[logging.syslog]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SyslogConfig {
@@ -594,7 +684,7 @@ pub struct SyslogConfig {
 }
 
 /// The `[logging]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LoggingConfig {
@@ -609,7 +699,7 @@ pub struct LoggingConfig {
 }
 
 /// The `[health]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct HealthConfig {
@@ -618,7 +708,7 @@ pub struct HealthConfig {
 }
 
 /// The `[crypto]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct CryptoConfig {
@@ -629,7 +719,7 @@ pub struct CryptoConfig {
 }
 
 /// The `[gateway.tls]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GatewayTlsConfig {
@@ -642,7 +732,7 @@ pub struct GatewayTlsConfig {
 /// The forbidden web-UI keys (`web_*`, `http_api*`, `admin*`, `ui_*`) are
 /// rejected by [`validate`] with [`ConfigViolation::ForbiddenKey`]: the
 /// struct itself carries `deny_unknown_fields` for the unknown keys.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct GatewayConfig {
@@ -701,16 +791,55 @@ pub struct GatewayConfig {
     /// Whether delivery receipts are requested.
     pub registered_delivery: bool,
     /// The inbound line resolution method.
+    #[serde(rename = "sim_identity")]
     pub inbound_line_resolution: InboundLineResolution,
-    /// The inbound line TLV tag (when `inbound_line_resolution = "tlv"`).
+    /// The inbound line TLV tag (when `sim_identity = "tlv"`).
+    #[serde(rename = "sim_identity_tlv")]
     pub inbound_line_tlv: Option<u16>,
     /// The TLS settings.
     pub tls: Option<GatewayTlsConfig>,
 }
 
-/// The `[[lines]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for GatewayConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayConfig")
+            .field("transport", &self.transport)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("system_id", &self.system_id)
+            .field("password_file", &self.password_file)
+            .field("system_type", &self.system_type)
+            .field("interface_version", &self.interface_version)
+            .field("bind", &self.bind)
+            .field("window", &self.window)
+            .field("bind_timeout", &self.bind_timeout)
+            .field("response_timeout", &self.response_timeout)
+            .field("enquire_link_interval", &self.enquire_link_interval)
+            .field("reconnect_min", &self.reconnect_min)
+            .field("reconnect_max", &self.reconnect_max)
+            .field("throttle_pause", &self.throttle_pause)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("max_pdu_len", &self.max_pdu_len)
+            .field("dest_ton", &self.dest_ton)
+            .field("dest_npi", &self.dest_npi)
+            .field("dest_plus", &self.dest_plus)
+            .field("source_ton", &self.source_ton)
+            .field("source_npi", &self.source_npi)
+            .field("dc0_alphabet", &self.dc0_alphabet)
+            .field("outbound_gsm7", &self.outbound_gsm7)
+            .field("long_message", &self.long_message)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("inbound_line_resolution", &self.inbound_line_resolution)
+            .field("inbound_line_tlv", &self.inbound_line_tlv)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One SIM, from its `[sim.<name>]` block (§R12).
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LineConfig {
     /// The line identifier.
@@ -721,6 +850,8 @@ pub struct LineConfig {
     pub label: String,
     /// The line MSISDN.
     pub msisdn: Option<String>,
+    /// The IMSI of the SIM card.
+    pub imsi: Option<String>,
     /// The routing prefix.
     pub routing_prefix: DigitString,
     /// The owning Telegram user.
@@ -731,11 +862,33 @@ pub struct LineConfig {
     pub daily_send_cap: u32,
     /// The national-8 to `+7` knob.
     pub national_prefix_8_to_plus7: bool,
+    /// The starts of the numbers this line may send to.
+    pub allowlist_to: Vec<String>,
 }
 
-/// The `[[telegram.users]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// Leaves out `msisdn`, `imsi` and `allowlist_to`: private data never reaches a log.
+impl fmt::Debug for LineConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LineConfig")
+            .field("id", &self.id)
+            .field("port", &self.port)
+            .field("label", &self.label)
+            .field("routing_prefix", &self.routing_prefix)
+            .field("owner", &self.owner)
+            .field("send_enabled", &self.send_enabled)
+            .field("daily_send_cap", &self.daily_send_cap)
+            .field(
+                "national_prefix_8_to_plus7",
+                &self.national_prefix_8_to_plus7,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// One Telegram user, collected from the `[sim.<name>.telegram]` blocks
+/// (§R12).
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TelegramUserConfig {
     /// The Telegram user id.
@@ -744,19 +897,21 @@ pub struct TelegramUserConfig {
     pub name: String,
     /// The lines bound to this user.
     pub lines: Vec<LineId>,
-    /// Whether the user may select a line.
-    pub may_select_line: bool,
-    /// The allowed destination prefixes.
-    pub allowed_destination_prefixes: Vec<String>,
-    /// The per-minute limit.
-    pub per_minute: u32,
-    /// The per-day cap.
-    pub per_day: u32,
 }
 
-/// The `[[telegram.destinations]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// Leaves out `name`: private data never reaches a log.
+impl fmt::Debug for TelegramUserConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramUserConfig")
+            .field("id", &self.id)
+            .field("lines", &self.lines)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The chat of one SIM, from its `[sim.<name>.telegram]` block (§R12).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DestinationConfig {
     /// The owning Telegram user.
@@ -776,7 +931,7 @@ pub struct DestinationConfig {
 }
 
 /// The `[telegram]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct TelegramConfig {
@@ -796,27 +951,64 @@ pub struct TelegramConfig {
     pub pq_fallback_cooldown: DurationStr,
     /// The minimum TLS version.
     pub min_tls: Tls12,
-    /// The configured users.
+    /// The users of all `[sim.<name>.telegram]` blocks.
+    #[serde(skip_deserializing)]
     pub users: Vec<TelegramUserConfig>,
-    /// The configured destinations.
+    /// The chats of all `[sim.<name>.telegram]` blocks.
+    #[serde(skip_deserializing)]
     pub destinations: Vec<DestinationConfig>,
 }
 
-/// The `[[retention.history]]` entry (§R8.7).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// Serializes a list of phone numbers as a list of masked numbers, as the
+/// logs show them (§R11.3).
+///
+/// # Errors
+///
+/// Propagates the errors of the serializer.
+pub(crate) fn masked_numbers<S>(numbers: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.collect_seq(
+        numbers
+            .iter()
+            .map(|number| format!("{:?}", MaskedNumber::new(number))),
+    )
+}
+
+/// The saved texts of one SIM, from its `[sim.<name>.history]` block (§R8.7).
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct RetentionHistoryConfig {
     /// The line the policy applies to.
+    #[serde(rename = "sim")]
     pub line: LineId,
-    /// The numbers kept (empty = all).
-    pub numbers: Vec<String>,
+    /// Whether new texts are saved.
+    pub enabled: bool,
+    /// The correspondents to save (empty = all).
+    #[serde(serialize_with = "masked_numbers")]
+    pub allowlist: Vec<String>,
+    /// The correspondents never to save.
+    #[serde(serialize_with = "masked_numbers")]
+    pub denylist: Vec<String>,
     /// The keep duration in days (1..=3650).
     pub keep_days: u32,
 }
 
+/// Leaves out `allowlist` and `denylist`: private data never reaches a log.
+impl fmt::Debug for RetentionHistoryConfig {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetentionHistoryConfig")
+            .field("line", &self.line)
+            .field("enabled", &self.enabled)
+            .field("keep_days", &self.keep_days)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The `[retention]` section (§R8.7).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct RetentionConfig {
@@ -828,12 +1020,13 @@ pub struct RetentionConfig {
     pub conversation_ttl: DurationStr,
     /// The quarantine TTL.
     pub quarantine_ttl: DurationStr,
-    /// The opt-in history policies.
+    /// The `[sim.<name>.history]` blocks; without one no text is kept.
+    #[serde(skip_deserializing)]
     pub history: Vec<RetentionHistoryConfig>,
 }
 
 /// The `[limits]` section (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct LimitsConfig {
@@ -849,18 +1042,209 @@ pub struct LimitsConfig {
     pub reassembly_timeout: DurationStr,
     /// The dedup TTL.
     pub dedup_ttl: DurationStr,
+    /// The SMS each Telegram user may send in one minute.
+    pub sms_per_minute: u32,
+    /// The SMS each Telegram user may send in one day, from all SIMs.
+    pub sms_per_day: u32,
+    /// The time zone in which the daily caps start again.
+    #[serde(default)]
+    pub daily_cap_time_zone: CapTimeZone,
 }
 
-/// The full configuration (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+/// The `[sim.<name>.telegram]` block: who gets the SMS of this SIM.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SimTelegramFile {
+    /// The Telegram user who owns the SIM.
+    user: TgUserId,
+    /// The group with topics; without it the private chat with the bot.
+    chat: Option<i64>,
+    /// Whether `/sms` without a SIM name uses this SIM, when several SIMs
+    /// share one chat.
+    #[serde(default)]
+    default: bool,
+    /// Who else may be a member of the group.
+    #[serde(default)]
+    extra_members: Vec<TgUserId>,
+}
+
+impl SimTelegramFile {
+    /// The chat of the SIM: the group, or the private chat with the user.
+    fn chat_id(&self) -> i64 {
+        self.chat.unwrap_or_else(|| self.user.get())
+    }
+}
+
+/// The `[sim.<name>.history]` block: whether the texts of this SIM stay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimHistoryFile {
+    /// Whether new texts are saved.
+    enabled: bool,
+    /// How many days a saved text stays.
+    keep_days: u32,
+    /// The correspondents to save; without it everybody.
+    #[serde(default)]
+    allowlist: Vec<String>,
+    /// The correspondents never to save.
+    #[serde(default)]
+    denylist: Vec<String>,
+}
+
+/// The `[sim.<name>]` block: everything about one SIM in one place.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimFile {
+    /// The port of the SIM in the gateway.
+    port: PortIndex,
+    /// The prefix of the SMS Routing rule of this port. It has no default:
+    /// it depends on the rules in the gateway.
+    routing_prefix: DigitString,
+    /// The starts of the numbers this SIM may send to.
+    allowlist_to: Vec<String>,
+    /// The name in Telegram; without it the name of the block.
+    label: Option<String>,
+    /// The phone number of the SIM.
+    msisdn: Option<String>,
+    /// The IMSI of the SIM.
+    imsi: Option<String>,
+    /// Whether the SIM may send.
+    #[serde(default = "can_send_default")]
+    can_send: bool,
+    /// The SMS this SIM may send in one day.
+    #[serde(default = "daily_sms_default")]
+    daily_sms: u32,
+    /// The national-8 to `+7` knob.
+    #[serde(default)]
+    national_prefix_8_to_plus7: bool,
+    /// Who gets the SMS.
+    telegram: SimTelegramFile,
+    /// The saved texts; without the block none.
+    history: Option<SimHistoryFile>,
+}
+
+/// The default of `can_send`.
+const fn can_send_default() -> bool {
+    true
+}
+
+/// The default of `daily_sms`.
+const fn daily_sms_default() -> u32 {
+    200_u32
+}
+
+/// The configuration as it is written in the file: one block for each SIM.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    /// The `[instance]` section.
+    instance: InstanceConfig,
+    /// The `[logging]` section.
+    logging: LoggingConfig,
+    /// The `[health]` section.
+    health: HealthConfig,
+    /// The `[crypto]` section.
+    crypto: CryptoConfig,
+    /// The `[gateway]` section.
+    gateway: GatewayConfig,
+    /// The `[sim.<name>]` blocks.
+    sim: BTreeMap<LineId, SimFile>,
+    /// The `[telegram]` section.
+    telegram: TelegramConfig,
+    /// The `[limits]` section.
+    limits: LimitsConfig,
+    /// The `[retention]` section.
+    retention: RetentionConfig,
+}
+
+impl From<FileConfig> for Config {
+    /// Splits the SIM blocks into lines, users and chats, in the order of the
+    /// ports. A user of several SIMs becomes one user with several lines, and
+    /// the only SIM of a chat is its default.
+    #[inline]
+    fn from(file: FileConfig) -> Self {
+        let mut sims: Vec<(LineId, SimFile)> = file.sim.into_iter().collect();
+        sims.sort_by_key(|(_name, sim)| sim.port.get());
+        let chats: Vec<i64> = sims
+            .iter()
+            .map(|(_name, sim)| sim.telegram.chat_id())
+            .collect();
+        let mut telegram = file.telegram;
+        let mut retention = file.retention;
+        let mut lines = Vec::new();
+        for (id, sim) in sims {
+            let chat_id = sim.telegram.chat_id();
+            let owner = sim.telegram.user;
+            let shared = chats.iter().filter(|chat| **chat == chat_id).count() > 1_usize;
+            telegram.destinations.push(DestinationConfig {
+                user: owner,
+                line: id.clone(),
+                chat_id,
+                mode: if sim.telegram.chat.is_some() {
+                    ChatMode::Forum
+                } else {
+                    ChatMode::Direct
+                },
+                default_for_chat: sim.telegram.default || !shared,
+                allow_shared_chat: true,
+                allowed_extra_member_ids: sim.telegram.extra_members,
+            });
+            if let Some(user) = telegram.users.iter_mut().find(|user| user.id == owner) {
+                user.lines.push(id.clone());
+            } else {
+                telegram.users.push(TelegramUserConfig {
+                    id: owner,
+                    name: id.to_string(),
+                    lines: vec![id.clone()],
+                });
+            }
+            if let Some(history) = sim.history {
+                retention.history.push(RetentionHistoryConfig {
+                    line: id.clone(),
+                    enabled: history.enabled,
+                    allowlist: history.allowlist,
+                    denylist: history.denylist,
+                    keep_days: history.keep_days,
+                });
+            }
+            lines.push(LineConfig {
+                port: sim.port,
+                label: sim.label.unwrap_or_else(|| id.to_string()),
+                msisdn: sim.msisdn,
+                imsi: sim.imsi,
+                routing_prefix: sim.routing_prefix,
+                owner,
+                send_enabled: sim.can_send,
+                daily_send_cap: sim.daily_sms,
+                national_prefix_8_to_plus7: sim.national_prefix_8_to_plus7,
+                allowlist_to: sim.allowlist_to,
+                id,
+            });
+        }
+        Self {
+            raw: String::new(),
+            instance: file.instance,
+            logging: file.logging,
+            health: file.health,
+            crypto: file.crypto,
+            gateway: file.gateway,
+            lines,
+            telegram,
+            limits: file.limits,
+            retention,
+        }
+    }
+}
+
+/// The full configuration (§R12), read through `FileConfig`.
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[serde(from = "FileConfig")]
 #[non_exhaustive]
 pub struct Config {
     /// The raw TOML document the config was parsed from (set by the
     /// loader, todo 24; empty when built programmatically). Used for the
     /// forbidden-key scan (Must NOT have), which `deny_unknown_fields`
     /// cannot express.
-    #[serde(skip, default)]
     pub raw: String,
     /// The `[instance]` section.
     pub instance: InstanceConfig,
@@ -872,7 +1256,7 @@ pub struct Config {
     pub crypto: CryptoConfig,
     /// The `[gateway]` section.
     pub gateway: GatewayConfig,
-    /// The `[[lines]]` entries.
+    /// The `[sim.<name>]` entries.
     pub lines: Vec<LineConfig>,
     /// The `[telegram]` section.
     pub telegram: TelegramConfig,
@@ -880,6 +1264,24 @@ pub struct Config {
     pub limits: LimitsConfig,
     /// The `[retention]` section.
     pub retention: RetentionConfig,
+}
+
+/// Leaves out `raw`: private data never reaches a log.
+impl fmt::Debug for Config {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("instance", &self.instance)
+            .field("logging", &self.logging)
+            .field("health", &self.health)
+            .field("crypto", &self.crypto)
+            .field("gateway", &self.gateway)
+            .field("lines", &self.lines)
+            .field("telegram", &self.telegram)
+            .field("limits", &self.limits)
+            .field("retention", &self.retention)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One configuration violation (§R6.2, §R12).
@@ -893,7 +1295,7 @@ pub enum ConfigViolation {
         key: String,
     },
     /// A line id is not `[a-z0-9-]{1,32}`.
-    #[error("invalid line id {value:?}")]
+    #[error("invalid sim name {value:?}")]
     BadLineId {
         /// The offending value.
         value: String,
@@ -916,6 +1318,12 @@ pub enum ConfigViolation {
         /// The offending value.
         value: String,
     },
+    /// The `daily_cap_time_zone` is no IANA name.
+    #[error("limits daily_cap_time_zone {value:?} is not a known time zone")]
+    BadCapTimeZone {
+        /// The offending value.
+        value: String,
+    },
     /// A Telegram user id is not > 0.
     #[error("invalid telegram user id {value:?}")]
     BadUserId {
@@ -923,7 +1331,7 @@ pub enum ConfigViolation {
         value: String,
     },
     /// A line has no owner, or its owner is not a configured user.
-    #[error("line {line} owner {owner} is not a configured user")]
+    #[error("sim {line} owner {owner} is not a configured user")]
     LineOwnerUnknown {
         /// The line id.
         line: String,
@@ -931,7 +1339,7 @@ pub enum ConfigViolation {
         owner: i64,
     },
     /// A line's owner does not list the line.
-    #[error("user {owner} does not list line {line}")]
+    #[error("user {owner} does not own sim {line}")]
     LineNotListed {
         /// The owner id.
         owner: i64,
@@ -939,7 +1347,7 @@ pub enum ConfigViolation {
         line: String,
     },
     /// A `(user, line)` pair has no destination.
-    #[error("user {owner} has no destination for line {line}")]
+    #[error("user {owner} has no destination for sim {line}")]
     DestinationMissing {
         /// The owner id.
         owner: i64,
@@ -947,7 +1355,7 @@ pub enum ConfigViolation {
         line: String,
     },
     /// A chat is shared by different users.
-    #[error("chat {chat_id} is shared by different users")]
+    #[error("chat {chat_id} is used by sims of different users")]
     SharedChatDifferentUsers {
         /// The chat id.
         chat_id: i64,
@@ -959,13 +1367,13 @@ pub enum ConfigViolation {
         chat_id: i64,
     },
     /// A shared chat has no `default_for_chat` destination.
-    #[error("shared chat {chat_id} has no default_for_chat destination")]
+    #[error("chat {chat_id} has several sims, one of them needs default = true")]
     SharedChatNoDefault {
         /// The chat id.
         chat_id: i64,
     },
     /// A shared chat has more than one `default_for_chat` destination.
-    #[error("shared chat {chat_id} has more than one default_for_chat destination")]
+    #[error("chat {chat_id} has more than one sim with default = true")]
     SharedChatMultipleDefaults {
         /// The chat id.
         chat_id: i64,
@@ -979,13 +1387,35 @@ pub enum ConfigViolation {
         chat_id: i64,
     },
     /// A Forum destination has `chat_id >= 0`.
-    #[error("forum destination has chat {chat_id} >= 0")]
+    #[error(
+        "chat {chat_id} is not the id of a group, which is negative; without chat the private chat is used"
+    )]
     ForumChatNotNegative {
         /// The chat id.
         chat_id: i64,
     },
+    /// Two lines with the same id (every lookup finds only the first one).
+    #[error("sim name {line} is used more than once")]
+    LineIdConflict {
+        /// The line id.
+        line: String,
+    },
+    /// Two users with the same Telegram user id.
+    #[error("user {owner} is configured more than once")]
+    UserIdConflict {
+        /// The user id.
+        owner: i64,
+    },
+    /// More than one destination for one `(user, line)` pair (§R6.2).
+    #[error("user {owner} has more than one destination for sim {line}")]
+    DestinationConflict {
+        /// The owner id.
+        owner: i64,
+        /// The line id.
+        line: String,
+    },
     /// Two lines share a port index.
-    #[error("port {port} is used by lines {first} and {second}")]
+    #[error("port {port} is used by sims {first} and {second}")]
     PortConflict {
         /// The port index.
         port: u32,
@@ -994,8 +1424,24 @@ pub enum ConfigViolation {
         /// The second line id.
         second: String,
     },
+    /// Two lines have the same MSISDN.
+    #[error("sims {first} and {second} have the same msisdn")]
+    LineMsisdnConflict {
+        /// The first line id.
+        first: String,
+        /// The second line id.
+        second: String,
+    },
+    /// Two lines have the same IMSI.
+    #[error("sims {first} and {second} have the same imsi")]
+    LineImsiConflict {
+        /// The first line id.
+        first: String,
+        /// The second line id.
+        second: String,
+    },
     /// Two routing prefixes are equal.
-    #[error("routing prefix {prefix:?} is used by lines {first} and {second}")]
+    #[error("routing prefix {prefix:?} is used by sims {first} and {second}")]
     RoutingPrefixConflict {
         /// The prefix.
         prefix: String,
@@ -1013,8 +1459,13 @@ pub enum ConfigViolation {
         other: String,
     },
     /// A destination prefix is not `+` followed by 0..=15 digits.
-    #[error("invalid destination prefix {prefix:?}")]
+    #[error(
+        "sim {line} allowlist_to {:?} is not + and up to 15 digits",
+        MaskedNumber::new(prefix)
+    )]
     BadDestPrefix {
+        /// The line id.
+        line: String,
         /// The offending prefix.
         prefix: String,
     },
@@ -1098,18 +1549,24 @@ pub enum ConfigViolation {
         /// The maximum.
         max: u32,
     },
-    /// The `inbound_line_resolution = "tlv"` but no `inbound_line_tlv`.
-    #[error("inbound_line_resolution = \"tlv\" requires inbound_line_tlv")]
+    /// The `sim_identity = "tlv"` but no `sim_identity_tlv`.
+    #[error("sim_identity = \"tlv\" requires sim_identity_tlv")]
     MissingInboundLineTlv,
-    /// The `inbound_line_resolution = "destination-addr"` but a line has no
+    /// The `sim_identity = "destination-addr"` but a line has no
     /// MSISDN.
-    #[error("inbound_line_resolution = \"destination-addr\" requires line {line} msisdn")]
+    #[error("sim_identity = \"destination-addr\" requires sim {line} msisdn")]
     MissingLineMsisdn {
         /// The line id.
         line: String,
     },
-    /// The `inbound_line_resolution = "only-line"` but more than one line.
-    #[error("inbound_line_resolution = \"only-line\" requires exactly one line, got {count}")]
+    /// The `sim_identity = "imsi"` but a line has no IMSI.
+    #[error("sim_identity = \"imsi\" requires sim {line} imsi")]
+    MissingLineImsi {
+        /// The line id.
+        line: String,
+    },
+    /// The `sim_identity = "only-line"` but more than one line.
+    #[error("sim_identity = \"only-line\" requires exactly one sim, got {count}")]
     OnlyLineMultiple {
         /// The line count.
         count: usize,
@@ -1121,8 +1578,28 @@ pub enum ConfigViolation {
         days: u32,
     },
     /// A retention history line is not configured.
-    #[error("retention history line {line:?} is not configured")]
+    #[error("retention history sim {line:?} is not configured")]
     HistoryLineUnknown {
+        /// The line id.
+        line: String,
+    },
+    /// An entry of a history list is empty, too long or no valid number.
+    #[error(
+        "sim {line} history {list}: entry {position} is neither + and up to 15 digits \
+         nor a sender of 1 to 20 characters"
+    )]
+    BadHistoryEntry {
+        /// The line id.
+        line: String,
+        /// The name of the list.
+        list: &'static str,
+        /// The place in the list, from 1.
+        position: usize,
+    },
+    /// Two history rules for one line (the store gets both and nothing says
+    /// which wins).
+    #[error("sim {line} has more than one history rule")]
+    HistoryLineConflict {
         /// The line id.
         line: String,
     },
@@ -1149,6 +1626,28 @@ pub enum ConfigViolation {
     WindowZero {
         /// The value.
         value: u32,
+    },
+    /// The `gateway.transport` is not built (§R4.1).
+    #[error("gateway transport \"legacy\" is not built")]
+    TransportNotBuilt,
+    /// The `gateway.bind` is not built (§R4.1).
+    #[error("gateway bind other than \"transceiver\" is not built")]
+    BindNotBuilt,
+    /// The `gateway.window` is over the maximum (§R4.1).
+    #[error("gateway window {value} is over {max}")]
+    WindowTooLarge {
+        /// The value.
+        value: u32,
+        /// The maximum.
+        max: u32,
+    },
+    /// The `gateway.max_pdu_len` is under the minimum (§R4.1).
+    #[error("max_pdu_len {value} is under {min}")]
+    MaxPduLenTooSmall {
+        /// The value.
+        value: u32,
+        /// The minimum.
+        min: u32,
     },
     /// The `reconnect_min` is over `reconnect_max`.
     #[error("reconnect_min {min} is over reconnect_max {max}")]
@@ -1251,18 +1750,16 @@ pub enum ConfigViolation {
         value: u32,
     },
     /// The `daily_send_cap` is 0.
-    #[error("line {line} daily_send_cap {value} is 0")]
+    #[error("sim {line} daily_sms {value} is 0")]
     DailyCapZero {
         /// The line id.
         line: String,
         /// The value.
         value: u32,
     },
-    /// The `per_minute` or `per_day` is 0.
-    #[error("user {owner} per_minute {per_minute} or per_day {per_day} is 0")]
+    /// The `sms_per_minute` or `sms_per_day` is 0.
+    #[error("limits sms_per_minute {per_minute} or sms_per_day {per_day} is 0")]
     UserRateZero {
-        /// The owner id.
-        owner: i64,
         /// The per-minute limit.
         per_minute: u32,
         /// The per-day cap.
@@ -1278,13 +1775,13 @@ pub enum ConfigViolation {
     #[error("crypto export_recipients is empty")]
     ExportRecipientsEmpty,
     /// No `age1pq` recipient exists (warning only).
-    #[error("no age1pq export recipient (warning)")]
+    #[error("no age1pq export recipient")]
     NoPqRecipient,
     /// The `data_dir` is empty.
     #[error("instance data_dir is empty")]
     DataDirEmpty,
     /// The `label` is empty.
-    #[error("line {line} label is empty")]
+    #[error("sim {line} label is empty")]
     LabelEmpty {
         /// The line id.
         line: String,
@@ -1338,12 +1835,25 @@ pub enum ConfigViolation {
         value: String,
     },
     /// The `msisdn` is not a valid E.164.
-    #[error("line {line} msisdn {value:?} is not E.164")]
+    #[error("sim {line} msisdn is not E.164")]
     BadLineMsisdn {
         /// The line id.
         line: String,
         /// The offending value.
         value: String,
+    },
+    /// The `imsi` is not 6 to 15 digits. The value is private and stays out.
+    #[error("sim {line} imsi is not 6 to 15 digits")]
+    BadLineImsi {
+        /// The line id.
+        line: String,
+    },
+    /// The `dest_plus` form has no room for the `routing_prefix` that chooses
+    /// the SIM.
+    #[error("sim {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
+    DestPlusWithPrefix {
+        /// The line id.
+        line: String,
     },
     /// The `destination_addr` prefix does not match `dest_ton`/`dest_npi`.
     #[error("gateway dest_plus {plus} with dest_ton {ton} is inconsistent")]
@@ -1356,7 +1866,11 @@ pub enum ConfigViolation {
 }
 
 /// The validated configuration (§R6.2, §R12).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Serialized, it is the effective config for a report: phone numbers are
+/// masked, secrets are only named by their files, and what appears twice
+/// here is written once.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ValidConfig {
     /// The instance settings.
@@ -1369,16 +1883,24 @@ pub struct ValidConfig {
     pub crypto: CryptoConfig,
     /// The gateway settings.
     pub gateway: GatewayConfig,
+    /// The telegram settings.
+    pub telegram: TelegramConfig,
     /// The configured lines.
     pub lines: Vec<Line>,
     /// The configured users.
+    #[serde(skip)]
     pub users: Vec<TelegramUser>,
     /// The configured destinations.
+    #[serde(skip)]
     pub destinations: Vec<Destination>,
     /// The limits.
     pub limits: LimitsConfig,
     /// The retention settings.
     pub retention: RetentionConfig,
+    /// The display time zone, copied from `telegram.display_time_zone`
+    /// (§R6.6).
+    #[serde(skip)]
+    pub display_time_zone: String,
 }
 
 impl ValidConfig {
@@ -1440,10 +1962,11 @@ impl ValidConfig {
     pub fn syslog_tls_policy(&self) -> Option<TlsPolicy> {
         let syslog = self.logging.syslog.as_ref()?;
         let tls = syslog.tls.as_ref()?;
-        let roots = match &tls.roots {
-            RootsMode::Webpki => Roots::Webpki,
-            RootsMode::File(path) => Roots::File(path.clone()),
-            RootsMode::WebpkiPlusFile(path) => Roots::WebpkiPlusFile(path.clone()),
+        let roots = match (&tls.roots, tls.ca_file.as_ref()) {
+            (RootsMode::Webpki, _) => Roots::Webpki,
+            (RootsMode::File, Some(path)) => Roots::File(path.clone()),
+            (RootsMode::WebpkiPlusFile, Some(path)) => Roots::WebpkiPlusFile(path.clone()),
+            (RootsMode::File | RootsMode::WebpkiPlusFile, None) => return None,
         };
         let mut policy = TlsPolicy::new()
             .with_min_tls(tls.min_tls)
@@ -1472,6 +1995,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
     validate_gateway(config, &mut violations);
     validate_lines(config, &mut violations);
     validate_telegram(config, &mut violations);
+    validate_unique_keys(config, &mut violations);
     validate_limits(config, &mut violations);
     validate_retention(config, &mut violations);
     validate_cross_section(config, &mut violations);
@@ -1482,6 +2006,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
             health: config.health.clone(),
             crypto: config.crypto.clone(),
             gateway: config.gateway.clone(),
+            telegram: config.telegram.clone(),
             lines: config
                 .lines
                 .iter()
@@ -1490,11 +2015,13 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     port: line.port,
                     label: line.label.clone(),
                     msisdn: line.msisdn.clone(),
+                    imsi: line.imsi.clone(),
                     routing_prefix: line.routing_prefix.clone(),
                     owner: line.owner,
                     send_enabled: line.send_enabled,
                     daily_send_cap: line.daily_send_cap,
                     national_prefix_8_to_plus7: line.national_prefix_8_to_plus7,
+                    allowlist_to: line.allowlist_to.clone(),
                 })
                 .collect(),
             users: config
@@ -1505,10 +2032,8 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     id: user.id,
                     name: user.name.clone(),
                     lines: user.lines.clone(),
-                    may_select_line: user.may_select_line,
-                    allowed_destination_prefixes: user.allowed_destination_prefixes.clone(),
-                    per_minute: user.per_minute,
-                    per_day: user.per_day,
+                    per_minute: config.limits.sms_per_minute,
+                    per_day: config.limits.sms_per_day,
                 })
                 .collect(),
             destinations: config
@@ -1527,6 +2052,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                 .collect(),
             limits: config.limits.clone(),
             retention: config.retention.clone(),
+            display_time_zone: config.telegram.display_time_zone.clone(),
         })
     } else {
         Err(violations)
@@ -1569,12 +2095,12 @@ fn validate_logging(config: &Config, violations: &mut Vec<ConfigViolation>) {
         if tls.server_name.is_empty() {
             violations.push(ConfigViolation::SyslogServerNameEmpty);
         }
-        let needs_ca = matches!(tls.roots, RootsMode::File(_) | RootsMode::WebpkiPlusFile(_));
+        let needs_ca = matches!(tls.roots, RootsMode::File | RootsMode::WebpkiPlusFile);
         if needs_ca && tls.ca_file.is_none() {
             let roots = match &tls.roots {
                 RootsMode::Webpki => "webpki".to_owned(),
-                RootsMode::File(_) => "file".to_owned(),
-                RootsMode::WebpkiPlusFile(_) => "webpki+file".to_owned(),
+                RootsMode::File => "file".to_owned(),
+                RootsMode::WebpkiPlusFile => "webpki+file".to_owned(),
             };
             violations.push(ConfigViolation::SyslogTlsCaMissing { roots });
         }
@@ -1648,8 +2174,68 @@ fn validate_gateway_system_id(config: &Config, violations: &mut Vec<ConfigViolat
     }
 }
 
+/// Rejects the settings that pass validation but are not built (§R4.1).
+fn validate_gateway_supported(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    if config.gateway.transport != GatewayTransport::Smpp {
+        violations.push(ConfigViolation::TransportNotBuilt);
+    }
+    if config.gateway.bind != BindMode::Transceiver {
+        violations.push(ConfigViolation::BindNotBuilt);
+    }
+    if config.gateway.window > WINDOW_MAX {
+        violations.push(ConfigViolation::WindowTooLarge {
+            value: config.gateway.window,
+            max: WINDOW_MAX,
+        });
+    }
+    if config.gateway.max_pdu_len < MAX_PDU_LEN_MIN {
+        violations.push(ConfigViolation::MaxPduLenTooSmall {
+            value: config.gateway.max_pdu_len,
+            min: MAX_PDU_LEN_MIN,
+        });
+    }
+}
+
+/// Validates that every line has what `sim_identity` compares.
+fn validate_line_resolution(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    match config.gateway.inbound_line_resolution {
+        InboundLineResolution::OnlyLine => {
+            if config.lines.len() != 1 {
+                violations.push(ConfigViolation::OnlyLineMultiple {
+                    count: config.lines.len(),
+                });
+            }
+        }
+        InboundLineResolution::DestinationAddr => {
+            for line in &config.lines {
+                if line.msisdn.is_none() {
+                    violations.push(ConfigViolation::MissingLineMsisdn {
+                        line: line.id.to_string(),
+                    });
+                }
+            }
+        }
+        InboundLineResolution::Imsi => {
+            for line in &config.lines {
+                if line.imsi.is_none() {
+                    violations.push(ConfigViolation::MissingLineImsi {
+                        line: line.id.to_string(),
+                    });
+                }
+            }
+        }
+        InboundLineResolution::Port => {}
+        InboundLineResolution::Tlv => {
+            if config.gateway.inbound_line_tlv.is_none() {
+                violations.push(ConfigViolation::MissingInboundLineTlv);
+            }
+        }
+    }
+}
+
 /// Validates the `[gateway]` section, including the forbidden keys.
 fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    validate_gateway_supported(config, violations);
     validate_gateway_host(config, violations);
     if config.gateway.port == 0_u16 {
         violations.push(ConfigViolation::BadGatewayPort {
@@ -1711,32 +2297,24 @@ fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
             response: config.gateway.response_timeout.as_secs(),
         });
     }
-    match config.gateway.inbound_line_resolution {
-        InboundLineResolution::OnlyLine => {
-            if config.lines.len() != 1 {
-                violations.push(ConfigViolation::OnlyLineMultiple {
-                    count: config.lines.len(),
+    validate_line_resolution(config, violations);
+    if config.gateway.dest_plus {
+        for line in &config.lines {
+            if !line.routing_prefix.as_str().is_empty() {
+                violations.push(ConfigViolation::DestPlusWithPrefix {
+                    line: line.id.to_string(),
                 });
-            }
-        }
-        InboundLineResolution::DestinationAddr => {
-            for line in &config.lines {
-                if line.msisdn.is_none() {
-                    violations.push(ConfigViolation::MissingLineMsisdn {
-                        line: line.id.to_string(),
-                    });
-                }
-            }
-        }
-        InboundLineResolution::Tlv => {
-            if config.gateway.inbound_line_tlv.is_none() {
-                violations.push(ConfigViolation::MissingInboundLineTlv);
             }
         }
     }
 }
 
-/// Validates the `[[lines]]` entries (§R6.2).
+/// Whether `imsi` is 6 to 15 digits (ITU-T E.212 allows at most 15).
+fn imsi_valid(imsi: &str) -> bool {
+    (6_usize..=15_usize).contains(&imsi.len()) && imsi.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Validates the `[sim.<name>]` blocks (§R6.2).
 fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
     for (first_index, first) in config.lines.iter().enumerate() {
         if first.label.is_empty() {
@@ -1752,6 +2330,19 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 value: msisdn.to_owned(),
             });
         }
+        if first.imsi.as_deref().is_some_and(|imsi| !imsi_valid(imsi)) {
+            violations.push(ConfigViolation::BadLineImsi {
+                line: first.id.to_string(),
+            });
+        }
+        for prefix in &first.allowlist_to {
+            if !dest_prefix_valid(prefix) {
+                violations.push(ConfigViolation::BadDestPrefix {
+                    line: first.id.to_string(),
+                    prefix: prefix.clone(),
+                });
+            }
+        }
         if first.daily_send_cap == 0_u32 {
             violations.push(ConfigViolation::DailyCapZero {
                 line: first.id.to_string(),
@@ -1766,6 +2357,18 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
             if first.port == second.port {
                 violations.push(ConfigViolation::PortConflict {
                     port: first.port.get(),
+                    first: first.id.to_string(),
+                    second: second.id.to_string(),
+                });
+            }
+            if first.msisdn.is_some() && first.msisdn == second.msisdn {
+                violations.push(ConfigViolation::LineMsisdnConflict {
+                    first: first.id.to_string(),
+                    second: second.id.to_string(),
+                });
+            }
+            if first.imsi.is_some() && first.imsi == second.imsi {
+                violations.push(ConfigViolation::LineImsiConflict {
                     first: first.id.to_string(),
                     second: second.id.to_string(),
                 });
@@ -1826,20 +2429,6 @@ fn validate_telegram(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 owner: user.id.get(),
             });
         }
-        if user.per_minute == 0_u32 || user.per_day == 0_u32 {
-            violations.push(ConfigViolation::UserRateZero {
-                owner: user.id.get(),
-                per_minute: user.per_minute,
-                per_day: user.per_day,
-            });
-        }
-        for prefix in &user.allowed_destination_prefixes {
-            if !dest_prefix_valid(prefix) {
-                violations.push(ConfigViolation::BadDestPrefix {
-                    prefix: prefix.clone(),
-                });
-            }
-        }
         for line_id in &user.lines {
             let Some(line) = config.lines.iter().find(|line| line.id == *line_id) else {
                 violations.push(ConfigViolation::LineOwnerUnknown {
@@ -1890,7 +2479,50 @@ fn validate_telegram(config: &Config, violations: &mut Vec<ConfigViolation>) {
     validate_destinations(config, violations);
 }
 
-/// Validates the `[[telegram.destinations]]` entries (§R6.2).
+/// Validates that line ids, user ids and `(user, line)` destinations are
+/// unique (§R6.2): every lookup returns the first match, so a second entry
+/// would send from the wrong line or be ignored.
+fn validate_unique_keys(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    for (index, line) in config.lines.iter().enumerate() {
+        if config
+            .lines
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.id == line.id)
+        {
+            violations.push(ConfigViolation::LineIdConflict {
+                line: line.id.to_string(),
+            });
+        }
+    }
+    let users = &config.telegram.users;
+    for (index, user) in users.iter().enumerate() {
+        if users
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.id == user.id)
+        {
+            violations.push(ConfigViolation::UserIdConflict {
+                owner: user.id.get(),
+            });
+        }
+    }
+    let destinations = &config.telegram.destinations;
+    for (index, dest) in destinations.iter().enumerate() {
+        if destinations
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.user == dest.user && earlier.line == dest.line)
+        {
+            violations.push(ConfigViolation::DestinationConflict {
+                owner: dest.user.get(),
+                line: dest.line.to_string(),
+            });
+        }
+    }
+}
+
+/// Validates the chats of the `[sim.<name>.telegram]` blocks (§R6.2).
 fn validate_destinations(config: &Config, violations: &mut Vec<ConfigViolation>) {
     for dest in &config.telegram.destinations {
         match dest.mode {
@@ -1963,6 +2595,12 @@ fn validate_limits(config: &Config, violations: &mut Vec<ConfigViolation>) {
             value: config.limits.inbound_backlog_max,
         });
     }
+    if config.limits.sms_per_minute == 0_u32 || config.limits.sms_per_day == 0_u32 {
+        violations.push(ConfigViolation::UserRateZero {
+            per_minute: config.limits.sms_per_minute,
+            per_day: config.limits.sms_per_day,
+        });
+    }
     if config.limits.outbound_pending_ttl.as_secs() > config.limits.dlr_wait.as_secs() {
         violations.push(ConfigViolation::PendingTtlRange {
             pending: config.limits.outbound_pending_ttl.as_secs(),
@@ -2008,7 +2646,42 @@ fn validate_retention(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 line: history.line.to_string(),
             });
         }
+        for (list, entries) in [
+            ("allowlist", &history.allowlist),
+            ("denylist", &history.denylist),
+        ] {
+            for (index, entry) in entries.iter().enumerate() {
+                if !history_entry_valid(entry) {
+                    violations.push(ConfigViolation::BadHistoryEntry {
+                        line: history.line.to_string(),
+                        list,
+                        position: index.saturating_add(1),
+                    });
+                }
+            }
+        }
     }
+    let rules = &config.retention.history;
+    for (index, rule) in rules.iter().enumerate() {
+        if rules
+            .iter()
+            .take(index)
+            .any(|earlier| earlier.line == rule.line)
+        {
+            violations.push(ConfigViolation::HistoryLineConflict {
+                line: rule.line.to_string(),
+            });
+        }
+    }
+}
+
+/// Whether an entry of a history list is the start of a number (`+` and up
+/// to 15 digits) or a whole sender of 1 to 20 characters.
+fn history_entry_valid(entry: &str) -> bool {
+    if entry.starts_with('+') {
+        return dest_prefix_valid(entry);
+    }
+    !entry.trim().is_empty() && entry.len() <= SENDER_MAX
 }
 
 /// Validates the cross-section rules (§R12: secret files, password,
@@ -2120,14 +2793,26 @@ pub fn api_base_url_is_https(url: &str) -> bool {
     let Some(rest) = url.strip_prefix(HTTP_SCHEME) else {
         return false;
     };
-    let Some(authority) = rest.strip_prefix("://") else {
+    let Some(address) = rest.strip_prefix("://") else {
         return false;
     };
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(host, _)| host)
-        .trim_start_matches('/');
-    LOOPBACK_HOSTS.contains(&host)
+    let authority = address
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // An IPv6 literal is bracketed (`[::1]:8080`); a bare `::1` has no port.
+    let host = match authority.chars().next() {
+        Some('[') => authority
+            .strip_prefix('[')
+            .unwrap_or_default()
+            .split(']')
+            .next()
+            .unwrap_or_default(),
+        Some(':') => authority,
+        _ => authority.split(':').next().unwrap_or_default(),
+    };
+    // `localhost:x@other.example` is a request to `other.example`.
+    !authority.contains('@') && LOOPBACK_HOSTS.contains(&host)
 }
 
 /// Parses the port of a `host:port` listen address.

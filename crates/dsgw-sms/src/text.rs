@@ -46,18 +46,7 @@ impl Debug for SmsText {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::missing_errors_doc,
-    reason = "test code is not rendered API documentation"
-)]
-#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "test code returns Result for the ? operator pattern"
-)]
 mod tests {
-
-    use core::error::Error;
 
     use super::SmsText;
 
@@ -129,7 +118,7 @@ mod tests {
     ///
     /// Fails if the constructor rejects a `&str`.
     #[test]
-    fn sms_text_new_accepts_str() -> Result<(), Box<dyn Error>> {
+    fn sms_text_new_accepts_str() {
         let text = SmsText::new("owned");
         assert_eq!(text.expose_for_delivery(), "owned", "owned mismatch");
         let borrowed = SmsText::new("borrowed");
@@ -138,6 +127,5 @@ mod tests {
             "borrowed",
             "borrowed mismatch"
         );
-        Ok(())
     }
 }

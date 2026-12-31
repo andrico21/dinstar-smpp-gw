@@ -13,6 +13,39 @@ the resulting config values and the conditional-todo activation.
   close-tolerance fix; the probe survives a device that closes the
   connection before a response).
 
+## Amendment of 2026-12-30: several SIMs
+
+The first record chose `only-line` because the probe config had one line. That
+was wrong: the gateway holds two SIMs and may hold 16. Four more probe runs,
+together with the owner, gave these facts:
+
+| Fact | Value |
+|---|---|
+| Without routing rules | the gateway spread our SMS over both SIMs |
+| One rule per SIM (prefix `00000` / `00001`, delete 5, add `+`) | each SMS left from the SIM of its rule, both were delivered |
+| A number without `+` | failed every time, also from the web page of the gateway |
+| `ESME_ROK` for a `submit_sm` | accepted, **not** delivered: SMS answered with it failed later |
+| `Destination Address in Deliver_sm` = `Address of SME` (default) | `destination_addr` empty on both ports, no TLV: the SIM is unknown |
+| `Destination Address in Deliver_sm` = `Port` | `destination_addr` is the port, TON 2 NPI 1; four of four SMS right |
+| `data_coding` | 0 (one octet per character) and 8 (UCS-2) |
+| Long inbound SMS | UDH with 8-bit reference, the parts in any order |
+| Receipts | `esm_class` 4, the id of the `submit_sm_resp`, within seconds |
+
+**Selected: SMPP, `inbound_line_resolution = "port"`, one `routing_prefix` per
+line, `dest_plus = false`.** The gateway needs the settings of gate G3 in
+`docs/device-runbook.md`. The legacy transport (todos 42-43) stays inactive.
+
+Since 2026-12-31 the config has one `[sim.<name>]` block per SIM instead of
+`[[lines]]`, `[[telegram.users]]` and `[[telegram.destinations]]`.
+`inbound_line_resolution` is now `sim_identity`, `inbound_line_tlv` is
+`sim_identity_tlv`. This record keeps the old names.
+
+Open: `SMPP States Config` of the gateway reports a *sent* message as
+`DELIVRD` and one *received by peer* as `ACCEPTD`. Until a real receipt shows
+the order, `Delivered` may mean only that the network took the SMS.
+
+Where the sections below differ, this amendment counts.
+
 ## Facts (from the report)
 
 | Fact | Value | Report field |
@@ -59,7 +92,8 @@ Notes:
 | (c) otherwise → Legacy | — | no |
 | TRX accepted? | yes (first attempt) | todo 44 inactive |
 
-**Selected outcome: SMPP**, `inbound_line_resolution = "only-line"`.
+**Selected outcome: SMPP**, `inbound_line_resolution = "only-line"` (replaced
+by `"port"`, see the amendment).
 
 ## Resulting config values
 
@@ -67,7 +101,7 @@ Notes:
 |---|---|---|
 | `interface_version` | `auto` | bind 0x50 accepted; `auto` negotiates 5.0 → 3.4 and the device answered 0x50 first |
 | `bind` | `transceiver` | TRX accepted on the first attempt |
-| `inbound_line_resolution` | `only-line` | decision (b): one line configured |
+| `inbound_line_resolution` | `port` | amendment of 2026-12-30 |
 | `inbound_line_tlv` | unset | not `tlv` |
 | `dc0_alphabet` | `gsm7-unpacked` | default; no inbound `data_coding` observed (`dc0_seen = false`) |
 | `outbound_gsm7` | `false` | default; GSM-7 outbound needs `dc0_alphabet` probe-confirmed, which it is not |
@@ -75,7 +109,7 @@ Notes:
 | `dest_ton` | `0` | default; steering not determined (G3 pending) |
 | `dest_npi` | `1` | default |
 | `dest_plus` | `false` | default |
-| `routing_prefix` (per line) | `""` | default; G3 pending |
+| `routing_prefix` (per line) | `000` and the port in two digits | amendment of 2026-12-30 |
 
 ## Conditional todos
 
@@ -102,3 +136,11 @@ fixtures come from `0001-probe-report.json` structural data.
 ## Approval
 
 Approved by owner on 2026-12-24.
+
+## Todo 36
+
+SMPP defaults unchanged: every value of the table above was already the
+default. Golden PDUs: `crates/dsgw-smpp-codec/tests/fixtures/dinstar-*.hex`.
+The probe saw no inbound PDU (`inbound[]` is empty), so there are no
+inbound fixtures from the device; a second probe run (open item above)
+would provide them.

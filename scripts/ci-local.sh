@@ -6,6 +6,9 @@
 #   --ci         all legs; a missing optional tool is FAIL, not SKIP
 #   --container  all legs plus leg 16 (scripts/container-smoke.sh)
 #
+# --ci and --container can be combined: all legs, leg 16 and no SKIP for a
+# missing tool.
+#
 # Each leg writes target/ci-local/<leg>.log. The script prints at most one
 # screen: one PASS|FAIL|SKIP <leg> (<secs>s) line per leg plus the failing
 # log's tail (20 lines) for the first failure, and exits non-zero on any
@@ -17,12 +20,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
 MODE="quick"
-case "${1:-}" in
-    "" | --quick) MODE="quick" ;;
-    --ci) MODE="ci" ;;
-    --container) MODE="container" ;;
-    *) echo "usage: $0 [--quick|--ci|--container]" >&2; exit 2 ;;
-esac
+CONTAINER=0
+for arg in "$@"; do
+    case "${arg}" in
+        --quick) ;;
+        --ci) MODE="ci" ;;
+        --container) CONTAINER=1 ;;
+        *) echo "usage: $0 [--quick] [--ci] [--container]" >&2; exit 2 ;;
+    esac
+done
+if [ "${CONTAINER}" = "1" ] && [ "${MODE}" = "quick" ]; then
+    MODE="container"
+fi
 
 # shellcheck source=scripts/toolchains.env
 source "${ROOT}/scripts/toolchains.env"
@@ -74,7 +83,7 @@ add_leg "fmt" 'cargo fmt --all --check && {
 }'
 
 # Leg 4: lint policy
-add_leg "lint-policy" 'python3 scripts/check-lint-policy.py'
+add_leg "lint-policy" 'cargo xtask lint-policy'
 
 # Leg 5: cargo check with warnings denied
 add_leg "check" 'CARGO_BUILD_WARNINGS=deny cargo check --workspace --all-targets --all-features --keep-going'
@@ -129,7 +138,7 @@ tool_or_fail cargo-fuzz
 cargo +"${FUZZ_NIGHTLY}" fuzz build'
 fi
 
-if [ "${MODE}" = "container" ]; then
+if [ "${CONTAINER}" = "1" ]; then
     # Leg 16: container smoke
     add_leg "container" 'scripts/container-smoke.sh'
 fi

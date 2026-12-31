@@ -4,17 +4,19 @@
 //! conversation it targets: forum topics and direct replies are sticky to
 //! their conversation; `/sms` uses the chat's line (or the
 //! `default_for_chat` destination when the chat is shared); `/sms @<line-id>`
-//! needs `may_select_line` and a line bound to the chat. Pure: no I/O.
+//! needs a line of the user that is bound to the chat. Pure: no I/O.
+
+use core::fmt;
 
 use dsgw_sms::SmsText;
 
 use crate::{
     config::{LineId, TgUserId, ValidConfig},
-    model::MsisdnE164,
+    model::{Destination, MsisdnE164},
 };
 
 /// One inbound message context (plan §R6.5).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MessageContext {
     /// The requesting user.
@@ -25,11 +27,28 @@ pub struct MessageContext {
     pub topic_id: Option<i32>,
     /// The replied-to Telegram message id, when the message is a reply.
     pub reply_to: Option<i32>,
+    /// The topic or the replied-to message resolved by the caller.
+    pub conversation: Option<ConversationRef>,
     /// The `/sms` command arguments: `[<number> <text>]` or
     /// `[@<line-id> <number> <text>]`.
     pub args: Vec<String>,
     /// The message text (the SMS body for `/sms`).
     pub text: SmsText,
+}
+
+/// Leaves out `args`: private data never reaches a log.
+impl fmt::Debug for MessageContext {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageContext")
+            .field("user", &self.user)
+            .field("chat", &self.chat)
+            .field("topic_id", &self.topic_id)
+            .field("reply_to", &self.reply_to)
+            .field("conversation", &self.conversation)
+            .field("text", &self.text)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The resolved target of a message (plan §R6.5).
@@ -45,7 +64,7 @@ pub struct ResolvedTarget {
 }
 
 /// A reference to an existing conversation (plan §R6.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ConversationRef {
     /// The conversation line.
@@ -56,11 +75,22 @@ pub struct ConversationRef {
     pub owner: TgUserId,
 }
 
+/// Leaves out `remote`: private data never reaches a log.
+impl fmt::Debug for ConversationRef {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConversationRef")
+            .field("line", &self.line)
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A denial of an outbound request (plan §R6.4, §R6.5).
 ///
 /// Every variant carries a user-facing message (plan §R6.4: "Each failure
 /// produces a specific plain-text reply").
-#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Denial {
     /// The user is not configured.
@@ -87,7 +117,7 @@ pub enum Denial {
         /// The line id.
         line: String,
     },
-    /// The user has no allowed destination prefixes.
+    /// The `allowlist_to` of the line is empty.
     #[error("Sending is disabled for you")]
     SendingDisabled,
     /// The destination does not match an allowed prefix.
@@ -114,9 +144,9 @@ pub enum Denial {
         /// The configured maximum.
         max: u32,
     },
-    /// `/sms @<line-id>` but `may_select_line = false`.
-    #[error("Line selection is not enabled for you")]
-    LineSelectionDisabled,
+    /// The text has characters this gateway cannot send (GSM 7-bit).
+    #[error("Not sent: the text has characters that this gateway cannot send")]
+    NotEncodable,
     /// `/sms @<line-id>` but the line is not bound to this chat.
     #[error("Line {line} is not available in this chat")]
     LineNotAvailableInChat {
@@ -127,7 +157,7 @@ pub enum Denial {
     #[error("This conversation belongs to another user")]
     ConversationOwnerMismatch,
     /// The reply targets an alphanumeric sender.
-    #[error("Not sent: only text messages are supported")]
+    #[error("This sender cannot receive replies")]
     NotReplyable,
     /// The message is an edited message.
     #[error("Edits are not sent; send a new message")]
@@ -155,6 +185,14 @@ pub enum Denial {
     },
 }
 
+/// Shows the variant only: a wrong number is still a private number.
+impl fmt::Debug for Denial {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.variant_name())
+    }
+}
+
 impl Denial {
     /// The variant name (the audit field value, plan §R11.6).
     #[must_use]
@@ -173,7 +211,7 @@ impl Denial {
             Self::RateLimitPerDayLine => "RateLimitPerDayLine",
             Self::EmptyText => "EmptyText",
             Self::TooManySegments { max: _ } => "TooManySegments",
-            Self::LineSelectionDisabled => "LineSelectionDisabled",
+            Self::NotEncodable => "NotEncodable",
             Self::LineNotAvailableInChat { line: _ } => "LineNotAvailableInChat",
             Self::ConversationOwnerMismatch => "ConversationOwnerMismatch",
             Self::NotReplyable => "NotReplyable",
@@ -206,25 +244,59 @@ pub fn resolve_target(
 ) -> Result<ResolvedTarget, Denial> {
     let user_config = config.user(context.user).ok_or(Denial::UserNotConfigured)?;
     let destinations = config.destinations_for_chat(context.chat);
-    let Some(destination) = destinations.first() else {
+    let mine: Vec<&Destination> = destinations
+        .iter()
+        .copied()
+        .filter(|destination| {
+            let same_user = destination.user == context.user;
+            let same_chat = destination.chat_id == context.chat;
+            same_user && same_chat
+        })
+        .collect();
+    let Some(destination) = mine.first() else {
         return Err(Denial::ChatNotDestination);
     };
-    if destinations.len() > 1 && !destination.default_for_chat {
-        return Err(Denial::ChatNotDestination);
+    if let Some(conversation) = context.conversation.as_ref() {
+        if conversation.owner != context.user {
+            return Err(Denial::ConversationOwnerMismatch);
+        }
+        if !mine.iter().any(|dest| dest.line == conversation.line) {
+            return Err(Denial::ChatNotDestination);
+        }
+        let destination_number =
+            MsisdnE164::parse(&conversation.remote).map_err(|_parse_error| Denial::NotReplyable)?;
+        let text = context.text.clone();
+        if text.expose_for_delivery().trim().is_empty() {
+            return Err(Denial::MissingText);
+        }
+        return Ok(ResolvedTarget {
+            line: conversation.line.clone(),
+            conversation: Some(conversation.clone()),
+            destination: destination_number,
+        });
     }
-    let mut line = destination.line.clone();
+    let mut line = if mine.len() > 1 {
+        mine.iter()
+            .find(|dest| dest.default_for_chat)
+            .map(|dest| dest.line.clone())
+            .ok_or(Denial::ChatNotDestination)?
+    } else {
+        destination.line.clone()
+    };
     let arg_index = if let Some(first) = context.args.first()
         && let Some(line_id) = first.strip_prefix('@')
     {
-        if !user_config.may_select_line {
-            return Err(Denial::LineSelectionDisabled);
-        }
         let requested: LineId = line_id
             .parse()
             .map_err(|_parse_error| Denial::UnknownLine {
                 line: line_id.to_owned(),
             })?;
         if !user_config.lines.contains(&requested) {
+            return Err(Denial::LineNotAvailableInChat {
+                line: line_id.to_owned(),
+            });
+        }
+        if !mine.iter().any(|dest| dest.line == requested) {
             return Err(Denial::LineNotAvailableInChat {
                 line: line_id.to_owned(),
             });
@@ -239,6 +311,11 @@ pub fn resolve_target(
         MsisdnE164::parse(number).map_err(|_parse_error| Denial::BadNumber {
             number: number.clone(),
         })?;
+    if destination_number.digits().len() < 7 {
+        return Err(Denial::BadNumber {
+            number: number.clone(),
+        });
+    }
     let text = context.text.clone();
     if text.expose_for_delivery().trim().is_empty() {
         return Err(Denial::MissingText);

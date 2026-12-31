@@ -35,13 +35,6 @@
 //! Telegram client combines it with "no `KxObserver::completed` was recorded
 //! for the attempt" to decide when to downgrade to [`PqMode::Off`].
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 #![expect(
     clippy::multiple_crate_versions,
@@ -58,5 +51,5 @@ mod tests;
 
 pub use facade::{
     ClientAuth, KxObserver, ObservedKxGroup, PqMode, Roots, Tls12, TlsError, TlsPolicy,
-    client_config, is_handshake_reset, observed_provider, server_verifier,
+    client_config, is_handshake_reset, observed_provider, server_config, server_verifier,
 };

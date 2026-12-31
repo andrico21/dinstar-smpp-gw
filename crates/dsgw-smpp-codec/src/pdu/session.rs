@@ -9,21 +9,21 @@
 //! `password` max 9, `system_type` max 13, `address_range` max 41,
 //! `source_addr`/`esme_addr` max 65 (all including the NUL, §R4.6).
 
+use core::fmt;
+
 use bytes::Bytes;
 
 use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{Tlv, decode_tlvs, encode_tlvs},
+    tlv::{Tlv, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `system_id` field maximum, including the NUL (S5 section 4.7.30).
 const SYSTEM_ID_MAX: usize = 16;
 /// The `password` field maximum, including the NUL (S5 section 4.7.18).
 const PASSWORD_MAX: usize = 9;
-/// The `password` character limit: at most 8 characters (§R4.6).
-const PASSWORD_MAX_CHARS: usize = 8;
 /// The `system_type` field maximum, including the NUL (S5 section 4.7.31).
 const SYSTEM_TYPE_MAX: usize = 13;
 /// The `address_range` field maximum, including the NUL (S5 section 4.7.3).
@@ -37,7 +37,7 @@ const SC_INTERFACE_VERSION_TLV_THRESHOLD: u8 = 0x34;
 
 /// A decoded `bind_transmitter` / `bind_receiver` / `bind_transceiver` body
 /// (S5 sections 4.1.1.1, 4.1.1.3 and 4.1.1.5).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BindRequest {
     /// `system_id`: identifies the ESME system requesting the bind
@@ -57,6 +57,20 @@ pub struct BindRequest {
     pub addr_npi: u8,
     /// `address_range`: the ESME address range (S5 section 4.7.3).
     pub address_range: Bytes,
+}
+
+/// Leaves out `password` and `address_range`: private data never reaches a log.
+impl fmt::Debug for BindRequest {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BindRequest")
+            .field("system_id", &self.system_id)
+            .field("system_type", &self.system_type)
+            .field("interface_version", &self.interface_version)
+            .field("addr_ton", &self.addr_ton)
+            .field("addr_npi", &self.addr_npi)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BindRequest {
@@ -167,11 +181,10 @@ impl BindResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let system_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(SYSTEM_ID_MAX, "system_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let system_id = reader.c_octet_string(SYSTEM_ID_MAX, "system_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { system_id, tlvs })
     }
@@ -206,7 +219,7 @@ impl BindResponse {
 }
 
 /// A decoded `outbind` body (S5 section 4.1.1.7).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Outbind {
     /// `system_id`: identifies the MC to the ESME (S5 section 4.7.30).
@@ -214,6 +227,16 @@ pub struct Outbind {
     /// `password`: authenticates the MC originating the outbind
     /// (S5 section 4.7.18).
     pub password: Bytes,
+}
+
+/// Leaves out `password`: private data never reaches a log.
+impl fmt::Debug for Outbind {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Outbind")
+            .field("system_id", &self.system_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Outbind {
@@ -254,7 +277,7 @@ impl Outbind {
 }
 
 /// A decoded `alert_notification` body (S5 section 4.1.3.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AlertNotification {
     /// `source_addr_ton`: type of number for the alert SME
@@ -277,6 +300,20 @@ pub struct AlertNotification {
     /// The optional TLV parameters (`ms_availability_status`), in wire order
     /// (S5 section 4.1.3.1).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr` and `esme_addr`: private data never reaches a log.
+impl fmt::Debug for AlertNotification {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertNotification")
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("esme_addr_ton", &self.esme_addr_ton)
+            .field("esme_addr_npi", &self.esme_addr_npi)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AlertNotification {
@@ -368,15 +405,15 @@ fn encode_c_octet(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::FieldTooLong`] with `max: 8` when the password
+/// Returns [`EncodeError::FieldTooLong`] with `max: 9` when the password
 /// exceeds 8 characters; nothing is written in that case.
 #[inline]
 fn encode_password(writer: &mut Writer<'_>, value: &[u8]) -> Result<(), EncodeError> {
-    if value.len() > PASSWORD_MAX_CHARS {
+    if value.len() > PASSWORD_MAX.saturating_sub(1) {
         return Err(EncodeError::FieldTooLong {
             field: "password",
             have: value.len(),
-            max: PASSWORD_MAX_CHARS,
+            max: PASSWORD_MAX,
         });
     }
     writer.c_octet_string(value);

@@ -5,12 +5,15 @@
 
 use core::fmt::{self, Debug, Formatter};
 
-use chacha20poly1305::aead::Aead as _;
+use chacha20poly1305::{
+    XNonce,
+    aead::{Aead as _, Payload},
+};
 use zeroize::Zeroize;
 
 use crate::{
     error::StoreError,
-    keyring::{ENVELOPE_VERSION, NONCE_LEN, aad},
+    keyring::{ENVELOPE_VERSION, KeyRing, NONCE_LEN, aad},
 };
 
 /// A sealed row value: envelope bytes plus the kid that sealed them.
@@ -30,28 +33,32 @@ impl Envelope {
     /// [`StoreError::Envelope`] when the cipher fails (nonce exhaustion is
     /// impossible: a fresh nonce per seal).
     pub fn seal(
-        keyring: &crate::keyring::KeyRing,
+        keyring: &KeyRing,
         table: &str,
         row_key: &[u8],
         plaintext: &[u8],
     ) -> Result<Self, StoreError> {
         let kid = keyring.active_kid();
-        let cipher = keyring.cipher(kid);
+        let cipher = keyring.active_cipher();
         let mut nonce = [0_u8; NONCE_LEN];
         getrandom::fill(&mut nonce)
             .map_err(|err| StoreError::envelope(format!("getrandom: {err}")))?;
-        let nonce =
-            chacha20poly1305::XNonce::try_from(&nonce[..]).unwrap_or_else(|_| unreachable!());
+        let nonce_bytes = XNonce::from(nonce);
         let ciphertext = cipher
             .encrypt(
-                &nonce,
-                chacha20poly1305::aead::Payload {
+                &nonce_bytes,
+                Payload {
                     msg: plaintext,
                     aad: aad(table, row_key).as_slice(),
                 },
             )
             .map_err(|err| StoreError::envelope(format!("seal: {err}")))?;
-        let mut bytes = Vec::with_capacity(1 + 1 + NONCE_LEN + ciphertext.len());
+        let mut bytes = Vec::with_capacity(
+            1_usize
+                .saturating_add(1)
+                .saturating_add(NONCE_LEN)
+                .saturating_add(ciphertext.len()),
+        );
         bytes.push(ENVELOPE_VERSION);
         bytes.push(kid);
         bytes.extend_from_slice(&nonce);
@@ -61,7 +68,7 @@ impl Envelope {
 
     /// The kid recorded in the envelope header.
     #[must_use]
-    pub fn kid(&self) -> u8 {
+    pub const fn kid(&self) -> u8 {
         self.kid
     }
 
@@ -96,7 +103,7 @@ impl Drop for Envelope {
 ///
 /// See [`Envelope::seal`].
 pub fn open_bytes(
-    keyring: &crate::keyring::KeyRing,
+    keyring: &KeyRing,
     table: &str,
     row_key: &[u8],
     bytes: &[u8],
@@ -109,23 +116,22 @@ pub fn open_bytes(
             "envelope version {version}, expected {ENVELOPE_VERSION}"
         )));
     }
-    if !keyring.has_kid(kid) {
+    let Some(cipher) = keyring.cipher(kid) else {
         return Err(StoreError::envelope(format!(
             "envelope kid {kid} not in keys file"
         )));
-    }
-    let Some(nonce_slice) = bytes.get(2_usize..2_usize + NONCE_LEN) else {
+    };
+    let Some((nonce_bytes, ciphertext)) = bytes
+        .get(2_usize..)
+        .and_then(<[u8]>::split_first_chunk::<NONCE_LEN>)
+    else {
         return Err(StoreError::envelope("envelope truncated"));
     };
-    let Some(ciphertext) = bytes.get(2_usize + NONCE_LEN..) else {
-        return Err(StoreError::envelope("envelope truncated"));
-    };
-    let cipher = keyring.cipher(kid);
-    let nonce = chacha20poly1305::XNonce::try_from(nonce_slice).unwrap_or_else(|_| unreachable!());
+    let nonce = XNonce::from(*nonce_bytes);
     cipher
         .decrypt(
             &nonce,
-            chacha20poly1305::aead::Payload {
+            Payload {
                 msg: ciphertext,
                 aad: aad(table, row_key).as_slice(),
             },

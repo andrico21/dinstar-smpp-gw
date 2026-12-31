@@ -140,6 +140,23 @@ pub fn encode(udh: &Udh) -> Vec<u8> {
     out
 }
 
+/// Encodes a User Data Header in the form that stands in front of the text
+/// in the user data: one octet UDHL holding the length of [`encode`]
+/// (TS 23.040 section 9.2.3.24), followed by the encoded header.
+///
+/// # Panics
+///
+/// Never: the output length is bounded by the inputs.
+#[must_use]
+#[inline]
+pub fn encode_with_length(udh: &Udh) -> Vec<u8> {
+    let encoded = encode(udh);
+    let mut out: Vec<u8> = Vec::with_capacity(encoded.len().saturating_add(1));
+    out.push(u8::try_from(encoded.len()).unwrap_or(u8::MAX));
+    out.extend_from_slice(&encoded);
+    out
+}
+
 /// Parses a User Data Header. The first element must be a concatenation
 /// element (IEI `0x00` or `0x08`); every element after it is kept verbatim.
 ///
@@ -284,7 +301,12 @@ mod tests {
 
     use core::error::Error;
 
-    use super::{ConcatElement, ConcatRef, IEI_CONCAT_8BIT, UdhError, build, encode, parse};
+    use proptest::prelude::*;
+
+    use super::{
+        ConcatElement, ConcatRef, IEI_CONCAT_8BIT, UdhError, build, encode, encode_with_length,
+        parse,
+    };
 
     /// Pins the wire form of the 8-bit reference element (TS 23.040
     /// section 9.2.3.24.1).
@@ -316,6 +338,48 @@ mod tests {
             vec![0x08, 0x04, 0x01, 0x02, 0x03, 0x02],
             "IEI 0x08 element must be 08 04 ref-be total seq"
         );
+    }
+
+    /// Pins the UDHL-prefixed wire form of the 8-bit reference element
+    /// (TS 23.040 section 9.2.3.24): the length octet precedes the header.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the UDHL form changes.
+    #[test]
+    fn encode_with_length_8bit() -> Result<(), Box<dyn Error>> {
+        let udh = build(ConcatRef::Eight(0x2A), 2, 1, &[]);
+        let encoded = encode_with_length(&udh);
+        assert_eq!(
+            encoded,
+            vec![0x05, 0x00, 0x03, 0x2A, 0x02, 0x01],
+            "UDHL octet must precede the encoded header"
+        );
+        let (udhl, body) = encoded.split_first_chunk::<1>().ok_or("empty encoding")?;
+        assert_eq!(udhl, &[0x05], "UDHL must be the header length");
+        assert_eq!(parse(body)?.concat, udh.concat, "body must parse back");
+        Ok(())
+    }
+
+    /// Pins the UDHL-prefixed wire form of the 16-bit reference element
+    /// (TS 23.040 section 9.2.3.24): the length octet precedes the header.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the UDHL form changes.
+    #[test]
+    fn encode_with_length_16bit() -> Result<(), Box<dyn Error>> {
+        let udh = build(ConcatRef::Sixteen(0x1234), 3, 2, &[]);
+        let encoded = encode_with_length(&udh);
+        assert_eq!(
+            encoded,
+            vec![0x06, 0x08, 0x04, 0x12, 0x34, 0x03, 0x02],
+            "UDHL octet must precede the encoded header"
+        );
+        let (udhl, body) = encoded.split_first_chunk::<1>().ok_or("empty encoding")?;
+        assert_eq!(udhl, &[0x06], "UDHL must be the header length");
+        assert_eq!(parse(body)?.concat, udh.concat, "body must parse back");
+        Ok(())
     }
 
     /// Pins that unknown IEIs are preserved verbatim on parse and survive a
@@ -441,5 +505,77 @@ mod tests {
             parse(&[IEI_CONCAT_8BIT, 0x02, 0x01, 0x02]).is_err(),
             "wrong element length must be an error"
         );
+    }
+
+    /// Pins that the real header starts parse and read back byte-identical:
+    /// the "read completely" half of `a_header_is_refused_or_read_completely`
+    /// must not pass on a parser that refuses everything.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a valid header stops parsing or re-encodes differently.
+    #[test]
+    fn parse_accepts_real_header_starts() -> Result<(), Box<dyn Error>> {
+        for wire in [
+            vec![0x00, 0x03, 0x0A, 0x02, 0x01],
+            vec![0x08, 0x04, 0x01, 0x0A, 0x02, 0x01],
+        ] {
+            let udh = parse(&wire)?;
+            assert_eq!(
+                encode(&udh),
+                wire,
+                "a real header must read back byte-identical"
+            );
+        }
+        Ok(())
+    }
+
+    /// Any octets, four times out of five behind the start of a real header.
+    fn header_like() -> impl Strategy<Value = Vec<u8>> {
+        let start = prop::sample::select(vec![
+            Vec::new(),
+            vec![0x00, 0x03, 0x0A, 0x02, 0x01],
+            vec![0x08, 0x04, 0x01, 0x0A, 0x02, 0x01],
+            vec![0x00, 0x03],
+            vec![0x08],
+        ]);
+        (start, prop::collection::vec(any::<u8>(), 0..140)).prop_map(|(mut bytes, tail)| {
+            bytes.extend(tail);
+            bytes
+        })
+    }
+
+    proptest! {
+        /// Pins that a header is either refused or read completely: written
+        /// again it has the same octets.
+        #[test]
+        fn a_header_is_refused_or_read_completely(bytes in header_like()) {
+            if let Ok(udh) = parse(&bytes) {
+                prop_assert_eq!(encode(&udh), bytes);
+            }
+        }
+
+        /// Pins that a header with any elements behind the first one is read
+        /// back unchanged.
+        #[test]
+        fn a_written_header_is_read_back(
+            wide in any::<bool>(),
+            reference in any::<u16>(),
+            total in any::<u8>(),
+            sequence in any::<u8>(),
+            trailing in prop::collection::vec(
+                (any::<u8>(), prop::collection::vec(any::<u8>(), 0..20)),
+                1..5,
+            ),
+        ) {
+            let [_, low] = reference.to_be_bytes();
+            let number = if wide {
+                ConcatRef::Sixteen(reference)
+            } else {
+                ConcatRef::Eight(low)
+            };
+            let udh = build(number, total, sequence, &trailing);
+            prop_assert_eq!(parse(&encode(&udh)), Ok(udh));
+        }
     }
 }

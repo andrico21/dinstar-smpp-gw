@@ -22,10 +22,6 @@
     reason = "a golden test fails by panicking with the fixture name"
 )]
 #![expect(
-    clippy::arithmetic_side_effects,
-    reason = "the fixture hex decoder walks two chars at a time"
-)]
-#![expect(
     clippy::ref_patterns,
     reason = "the golden tests borrow Pdu fields with ref patterns"
 )]
@@ -33,18 +29,14 @@
     clippy::missing_panics_doc,
     reason = "test code is not rendered API documentation"
 )]
-#![expect(
-    clippy::string_add,
-    reason = "the fixture path is built by concatenation"
-)]
 
 use core::error::Error;
 use std::fs;
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use dsgw_smpp_codec::{
-    Command, CommandId, DestFlag, EncodeOptions, KnownCommand, KnownStatus, Pdu, decode_pdu,
-    encode_pdu,
+    Command, CommandId, DestFlag, EncodeOptions, KnownCommand, KnownStatus, KnownTag, Pdu, Tlv,
+    TlvTag, decode_pdu, encode_pdu,
 };
 
 /// The `max_pdu_len` used across the workspace tests (config default, §R4.5).
@@ -52,7 +44,10 @@ const MAX_PDU_LEN: u32 = 66_560;
 
 /// Reads one fixture file: skips `#` comment lines, decodes the hex body.
 fn fixture(name: &str) -> BytesMut {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/").to_owned() + name + ".hex";
+    let path = format!(
+        "{dir}/{name}.hex",
+        dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")
+    );
     let text = fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {name}: {error}"));
     let mut hex = String::new();
     for line in text.lines() {
@@ -63,10 +58,10 @@ fn fixture(name: &str) -> BytesMut {
     let mut out = BytesMut::new();
     let mut index = 0_usize;
     while index < hex.len() {
-        let byte = u8::from_str_radix(hex.get(index..index + 2).unwrap_or("00"), 16)
+        let byte = u8::from_str_radix(hex.get(index..index.saturating_add(2)).unwrap_or("00"), 16)
             .unwrap_or_else(|error| panic!("fixture {name}: {error}"));
         out.put_u8(byte);
-        index += 2;
+        index = index.saturating_add(2_usize);
     }
     out
 }
@@ -305,6 +300,169 @@ fn golden_alert_notification() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the dinstar `bind_transceiver` golden frame (todo 36): the device
+/// layout from the probe report with fixture numbers and ids.
+#[test]
+fn golden_dinstar_bind_transceiver() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-bind_transceiver");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    match decoded.pdu {
+        Pdu::BindTransceiver(ref request) => {
+            assert_eq!(request.interface_version, 0x50_u8, "interface_version");
+            assert_eq!(
+                request.system_id,
+                Bytes::from_static(b"fixture"),
+                "system_id"
+            );
+        }
+        other => panic!("expected BindTransceiver, got {other:?}"),
+    }
+    round_trip(&decoded);
+    Ok(())
+}
+
+/// Pins the dinstar `bind_transceiver_resp` golden frame (todo 36): status
+/// 0, `system_id` "DWG" and no TLV at all (no `sc_interface_version`).
+#[test]
+fn golden_dinstar_bind_transceiver_resp() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-bind_transceiver_resp");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    assert_eq!(
+        decoded.header.command_status,
+        dsgw_smpp_codec::CommandStatus::Known(KnownStatus::EsmeRok),
+        "command_status"
+    );
+    match decoded.pdu {
+        Pdu::BindTransceiverResp(ref response) => {
+            assert_eq!(response.system_id, Bytes::from_static(b"DWG"), "system_id");
+            assert!(response.tlvs.is_empty(), "no TLV at all");
+            assert!(!response.tlvs_allowed(), "sc_interface_version absent");
+        }
+        other => panic!("expected BindTransceiverResp, got {other:?}"),
+    }
+    round_trip(&decoded);
+    Ok(())
+}
+
+/// Pins how the real device names the SIM of an inbound SMS: the port is the
+/// whole `destination_addr`, with TON 2 and NPI 1 (decision 0001).
+#[test]
+fn golden_dinstar_deliver_sm_port() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-deliver_sm_port");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    let Pdu::DeliverSm(ref deliver) = decoded.pdu else {
+        return Err("no deliver_sm".into());
+    };
+    assert_eq!(
+        deliver.fields.source_addr,
+        Bytes::from_static(b"79990000001")
+    );
+    assert_eq!(deliver.fields.dest_addr_ton, 2_u8, "dest_addr_ton");
+    assert_eq!(deliver.fields.dest_addr_npi, 1_u8, "dest_addr_npi");
+    assert_eq!(deliver.fields.destination_addr, Bytes::from_static(b"1"));
+    assert_eq!(deliver.fields.protocol_id, 0x34_u8, "protocol_id");
+    assert_eq!(deliver.fields.data_coding, 0_u8, "data_coding");
+    assert_eq!(
+        deliver.fields.short_message,
+        Bytes::from_static(b"probe-port-1")
+    );
+    assert_eq!(deliver.tlvs, Vec::new(), "the device sends no TLV");
+    round_trip(&decoded);
+    Ok(())
+}
+
+/// Pins the dinstar `submit_sm` UCS-2 short golden frame (todo 36): TON 1,
+/// NPI 1, destination "+79990000001" (12 octets), `data_coding` 8,
+/// `esm_class` 0, `registered_delivery` 1, 12-octet `short_message`.
+#[test]
+fn golden_dinstar_submit_sm_ucs2_short() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-submit_sm_ucs2_short");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    match decoded.pdu {
+        Pdu::SubmitSm(ref submit) => {
+            assert_eq!(submit.fields.dest_addr_ton, 1_u8, "dest_addr_ton");
+            assert_eq!(submit.fields.dest_addr_npi, 1_u8, "dest_addr_npi");
+            assert_eq!(
+                submit.fields.destination_addr,
+                Bytes::from_static(b"+79990000001"),
+                "destination_addr"
+            );
+            assert_eq!(submit.fields.data_coding, 8_u8, "data_coding");
+            assert_eq!(submit.fields.esm_class, 0_u8, "esm_class");
+            assert_eq!(
+                submit.fields.registered_delivery, 1_u8,
+                "registered_delivery"
+            );
+            assert_eq!(
+                submit.fields.short_message,
+                Bytes::from_static(&[
+                    0x04, 0x1f, 0x04, 0x40, 0x04, 0x38, 0x04, 0x32, 0x04, 0x35, 0x04, 0x42,
+                ]),
+                "short_message"
+            );
+            assert_eq!(submit.fields.sm_length, 12_u8, "sm_length");
+        }
+        other => panic!("expected SubmitSm, got {other:?}"),
+    }
+    round_trip(&decoded);
+    Ok(())
+}
+
+/// Pins the dinstar `submit_sm` UCS-2 long UDH golden frame (todo 36): the
+/// short frame's fields with `esm_class` 0x40 and a `short_message` that
+/// starts with the UDH header `05 00 03 2A 02 01`.
+#[test]
+fn golden_dinstar_submit_sm_ucs2_udh8() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-submit_sm_ucs2_udh8");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    match decoded.pdu {
+        Pdu::SubmitSm(ref submit) => {
+            assert_eq!(submit.fields.dest_addr_ton, 1_u8, "dest_addr_ton");
+            assert_eq!(submit.fields.dest_addr_npi, 1_u8, "dest_addr_npi");
+            assert_eq!(
+                submit.fields.destination_addr,
+                Bytes::from_static(b"+79990000001"),
+                "destination_addr"
+            );
+            assert_eq!(submit.fields.data_coding, 8_u8, "data_coding");
+            assert_eq!(submit.fields.esm_class, 0x40_u8, "esm_class");
+            assert_eq!(
+                submit.fields.registered_delivery, 1_u8,
+                "registered_delivery"
+            );
+            assert_eq!(
+                submit.fields.short_message.get(..6),
+                Some(&[0x05_u8, 0x00, 0x03, 0x2A, 0x02, 0x01][..]),
+                "short_message UDH prefix"
+            );
+        }
+        other => panic!("expected SubmitSm, got {other:?}"),
+    }
+    round_trip(&decoded);
+    Ok(())
+}
+
+/// Pins the dinstar `submit_sm_resp` golden frame (todo 36): the
+/// `message_id` is a 36-character UUID.
+#[test]
+fn golden_dinstar_submit_sm_resp() -> Result<(), Box<dyn Error>> {
+    let frame = fixture("dinstar-submit_sm_resp");
+    let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
+    match decoded.pdu {
+        Pdu::SubmitSmResp(ref response) => {
+            assert_eq!(
+                response.message_id,
+                Bytes::from_static(b"01234567-89ab-cdef-0123-456789abcdef"),
+                "message_id"
+            );
+            assert_eq!(response.message_id.len(), 36_usize, "36 characters");
+        }
+        other => panic!("expected SubmitSmResp, got {other:?}"),
+    }
+    round_trip(&decoded);
+    Ok(())
+}
+
 /// Pins the `submit_sm` golden frame (S5 section 4.2.1.1).
 #[test]
 fn golden_submit_sm() -> Result<(), Box<dyn Error>> {
@@ -468,10 +626,12 @@ fn golden_deliver_sm() -> Result<(), Box<dyn Error>> {
 #[test]
 fn golden_deliver_sm_resp() -> Result<(), Box<dyn Error>> {
     let frame = fixture("deliver_sm_resp");
+    let expected: &[u8] = b"\x00\x00\x00\x11\x80\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x13\x00";
+    assert_eq!(frame.as_ref(), expected, "the unused message_id is one NUL");
     let decoded = decode_pdu(&frame, MAX_PDU_LEN)?;
     match decoded.pdu {
         Pdu::DeliverSmResp(ref response) => {
-            assert!(response.tlvs.is_empty(), "deliver_sm_resp: empty body");
+            assert!(response.tlvs.is_empty(), "deliver_sm_resp: no TLVs");
         }
         other => panic!("expected DeliverSmResp, got {other:?}"),
     }
@@ -487,11 +647,15 @@ fn golden_data_sm() -> Result<(), Box<dyn Error>> {
     match decoded.pdu {
         Pdu::DataSm(ref data_sm) => {
             assert_eq!(
-                data_sm.fields.short_message,
-                Bytes::from_static(b"ABC"),
-                "short_message"
+                data_sm.tlvs,
+                vec![Tlv::new(
+                    TlvTag::Known(KnownTag::MessagePayload),
+                    Bytes::from_static(b"ABC")
+                )],
+                "the text is in the message_payload TLV"
             );
-            assert_eq!(data_sm.fields.sm_length, 3_u8, "sm_length");
+            assert!(data_sm.fields.short_message.is_empty(), "short_message");
+            assert_eq!(data_sm.fields.data_coding, 0_u8, "data_coding");
         }
         other => panic!("expected got {other:?}"),
     }

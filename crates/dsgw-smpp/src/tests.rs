@@ -6,8 +6,8 @@
     clippy::missing_panics_doc,
     reason = "test code is not rendered API documentation"
 )]
+#![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
-    clippy::panic_in_result_fn,
     clippy::panic,
     clippy::absolute_paths,
     reason = "a test fails by panicking"
@@ -19,35 +19,20 @@
 )]
 #![expect(
     clippy::indexing_slicing,
-    clippy::clone_on_ref_ptr,
     reason = "test code indexes fixed tables by position"
 )]
 #![expect(
-    clippy::single_match_else,
-    clippy::significant_drop_tightening,
-    reason = "test helpers keep the async shape for uniformity"
-)]
-#![expect(
-    clippy::unwrap_used,
     clippy::rest_pattern_accessible_field,
-    reason = "test code iterates over collected vectors"
+    reason = "test code builds structs with rest patterns"
 )]
 #![expect(
-    clippy::single_call_fn,
     clippy::too_long_first_doc_paragraph,
-    reason = "test helpers keep the named shape"
+    reason = "test helpers document their scenario in full"
 )]
 #![expect(
-    clippy::question_mark_used,
-    clippy::pattern_type_mismatch,
     clippy::shadow_reuse,
     clippy::shadow_unrelated,
-    reason = "test code spells abs explicitly"
-)]
-#![expect(
-    clippy::unnecessary_lazy_evaluations,
-    clippy::unused_trait_names,
-    reason = "test code uses strings as bytes"
+    reason = "test code rebinds names for clarity"
 )]
 
 use core::{
@@ -55,30 +40,44 @@ use core::{
     fmt,
     fmt::Formatter,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
-use std::{io, sync::Arc};
+use std::{collections::VecDeque, io, sync::Arc};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
+use dsgw_observe::Metrics;
 use dsgw_smpp_codec::{
-    Command, CommandId, CommandStatus, Header, KnownCommand, KnownStatus, MessageFields, Pdu,
-    SubmitSm, SubmitSmSpecific, decode_pdu,
+    BindResponse, Command, CommandId, CommandStatus, DeliverSmResponse, EncodeOptions, Header,
+    KnownCommand, KnownStatus, KnownTag, MessageFields, MessageResponse, Pdu, SubmitSm,
+    SubmitSmSpecific, Tlv, TlvTag, decode_pdu, encode_pdu_with_length,
 };
 use dsgw_testkit::{FakeSmsc, FakeSmscError, ScriptStep, sc_interface_version_tlv};
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt, DuplexStream, duplex},
+    io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, duplex},
     sync::{Mutex, OwnedMutexGuard, mpsc},
-    time::timeout,
+    time::{Instant, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing_subscriber::fmt as tracing_fmt;
 
-use crate::{Connector, Session, SessionConfig, SessionHandle, SessionState, types::SessionEvent};
+use crate::{
+    Connector, HostConnector, Session, SessionConfig, SessionHandle, SessionState, SmppFrameCodec,
+    jitter::{JitterSource as _, SystemJitter},
+    session::{Written, write_command},
+    session_state_gauge,
+    types::{Outbound, SessionEvent},
+};
 
 /// The hang guard of every real-time test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The hang guard of the `enquire_link` tests: the paused time advances
+/// past 90 s (the interval plus the response timeout), so the real-time
+/// budget must outlast it.
+const ENQUIRE_TEST_TIMEOUT: Duration = Duration::from_secs(200);
 
 /// Installs a DEBUG tracing subscriber for the scenario runs (the first
 /// `try_init` wins; the rest are no-ops).
@@ -132,6 +131,12 @@ impl crate::jitter::JitterSource for RecordingJitter {
 /// Builds a `submit_sm` command.
 #[must_use]
 fn submit_sm() -> SubmitSm {
+    submit_sm_to(b"00000000000")
+}
+
+/// Builds a `submit_sm` command with `destination_addr` `destination`.
+#[must_use]
+fn submit_sm_to(destination: &'static [u8]) -> SubmitSm {
     let fields = MessageFields::new(
         Bytes::new(),
         1_u8,
@@ -139,7 +144,7 @@ fn submit_sm() -> SubmitSm {
         Bytes::from_static(b"56982337484"),
         1_u8,
         1_u8,
-        Bytes::from_static(b"00000000000"),
+        Bytes::from_static(destination),
         0_u8,
         0_u8,
         0_u8,
@@ -419,6 +424,7 @@ impl tokio::io::AsyncWrite for FakeSmscStream {
             // sees EOF.
             let mut shutdown = Box::pin(server.shutdown());
             let _polled = shutdown.as_mut().poll(cx);
+            drop(shutdown);
         }
         Poll::Ready(Ok(()))
     }
@@ -488,11 +494,12 @@ impl SharedDuplexStreamRef {
             self.lock_fut = Some(fut);
             return Poll::Pending;
         }
-        match self.client.clone().try_lock_owned() {
-            Ok(guard) => Poll::Ready(guard),
-            Err(_) => {
+        if let Ok(guard) = Arc::clone(&self.client).try_lock_owned() {
+            Poll::Ready(guard)
+        } else {
+            {
                 let mut fut: Pin<Box<dyn Future<Output = OwnedMutexGuard<DuplexStream>> + Send>> =
-                    Box::pin(self.client.clone().lock_owned());
+                    Box::pin(Arc::clone(&self.client).lock_owned());
                 let polled = fut.as_mut().poll(cx);
                 if let Poll::Ready(guard) = polled {
                     Poll::Ready(guard)
@@ -593,6 +600,145 @@ impl Connector for SharedDuplexConnector {
     }
 }
 
+/// A connector that counts every `connect` call and hands out the streams
+/// in order: when none is left, the call fails with `io::Error::other`.
+struct CountingConnector {
+    /// The streams the connector hands out, first one first.
+    streams: Arc<Mutex<VecDeque<DuplexStream>>>,
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+}
+
+impl CountingConnector {
+    /// Builds a connector over `streams`.
+    #[must_use]
+    fn new(streams: Vec<DuplexStream>) -> Self {
+        Self {
+            streams: Arc::new(Mutex::new(streams.into())),
+            connects: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl fmt::Debug for CountingConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CountingConnector")
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for CountingConnector {
+    /// Hands out the first stream; when none is left, the call fails.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
+        let streams = Arc::clone(&self.streams);
+        Box::pin(async move {
+            let taken = {
+                let mut streams = streams.lock().await;
+                streams.pop_front()
+            };
+            let Some(stream) = taken else {
+                return Err(io::Error::other("no stream was left"));
+            };
+            let boxed: crate::BoxedStream = Box::new(stream);
+            Ok(boxed)
+        })
+    }
+}
+
+/// A connector that refuses the first `failures` connects and then hands
+/// out the inner connector's streams (plan §R4.8 tests).
+struct FlakyConnector {
+    /// The number of connects still refused.
+    failures: AtomicUsize,
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+    /// The connector behind the refusals.
+    inner: CountingConnector,
+}
+
+impl FlakyConnector {
+    /// Builds a connector that refuses `failures` connects, then delegates
+    /// to `inner`.
+    #[must_use]
+    fn new(failures: usize, inner: CountingConnector) -> Self {
+        Self {
+            failures: AtomicUsize::new(failures),
+            connects: AtomicUsize::new(0),
+            inner,
+        }
+    }
+}
+
+impl fmt::Debug for FlakyConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlakyConnector")
+            .field("failures", &self.failures.load(Ordering::Relaxed))
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for FlakyConnector {
+    /// Refuses the first `failures` connects, then delegates to the inner
+    /// connector.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let _counted = self.connects.fetch_add(1, Ordering::Relaxed);
+        let refused = self
+            .failures
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            return Box::pin(async { Err(io::Error::other("refused")) });
+        }
+        self.inner.connect()
+    }
+}
+
+/// A connector whose first connect never completes and then delegates to
+/// the inner connector (plan §R4.8 tests).
+struct HangingConnector {
+    /// The number of `connect` calls.
+    connects: AtomicUsize,
+    /// The connector behind the hang.
+    inner: CountingConnector,
+}
+
+impl HangingConnector {
+    /// Builds a connector that hangs the first connect, then delegates to
+    /// `inner`.
+    #[must_use]
+    fn new(inner: CountingConnector) -> Self {
+        Self {
+            connects: AtomicUsize::new(0),
+            inner,
+        }
+    }
+}
+
+impl fmt::Debug for HangingConnector {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HangingConnector")
+            .field("connects", &self.connects.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Connector for HangingConnector {
+    /// Hangs the first connect forever; later calls delegate to the inner
+    /// connector.
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<crate::BoxedStream>> + Send>> {
+        let call = self.connects.fetch_add(1, Ordering::Relaxed);
+        if call == 0_usize {
+            return Box::pin(core::future::pending());
+        }
+        self.inner.connect()
+    }
+}
+
 /// Spawns a session over a duplex pair and returns the handle and the fake.
 ///
 /// The client end of the duplex pair is held by the
@@ -650,9 +796,7 @@ fn spawn_session_bound(
 ///
 /// Propagates the `watch` receive errors.
 async fn bind_and_wait(handle: &SessionHandle) -> Result<(), Box<dyn Error>> {
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     Ok(())
 }
@@ -684,6 +828,7 @@ async fn wait_bound_event(events: &mut mpsc::Receiver<SessionEvent>) -> Result<(
     let SessionEvent::Bound {
         version,
         tlvs_allowed,
+        connection: _,
     } = event
     else {
         panic!("the event is Bound: {event:?}");
@@ -702,9 +847,12 @@ async fn write_frame(
     stream: &Arc<Mutex<DuplexStream>>,
     frame: &[u8],
 ) -> Result<(), Box<dyn Error>> {
-    let mut client = stream.lock().await;
-    client.write_all(frame).await?;
-    client.flush().await?;
+    {
+        let mut client = stream.lock().await;
+        client.write_all(frame).await?;
+        client.flush().await?;
+        drop(client);
+    }
     Ok(())
 }
 
@@ -719,37 +867,152 @@ async fn write_frame(
 )]
 async fn read_one_frame(stream: &Arc<Mutex<DuplexStream>>) -> Result<Bytes, Box<dyn Error>> {
     let mut buffer = BytesMut::new();
-    let mut client = stream.lock().await;
-    // The read is bounded: the writer task's frames land within the test's
-    // real-time budget, and a frame that never arrives must fail the test
-    // instead of hanging it (the test harness has no wall-clock guard).
-    let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
-    if read == 0 {
-        return Err("the stream closed before the frame arrived".into());
-    }
-    while buffer.len() < 16 {
+    let frame = {
+        let mut client = stream.lock().await;
+        // The read is bounded: the writer task's frames land within the test's
+        // real-time budget, and a frame that never arrives must fail the test
+        // instead of hanging it (the test harness has no wall-clock guard).
         let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
         if read == 0 {
-            break;
+            return Err("the stream closed before the frame arrived".into());
         }
-    }
-    let declared = u32::from_be_bytes(
-        buffer
-            .get(..4)
-            .ok_or("the frame carries its header")?
-            .try_into()?,
-    );
-    let declared_usize: usize = usize::try_from(declared)?;
-    while buffer.len() < declared_usize {
-        let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
-        if read == 0 {
-            break;
+        while buffer.len() < 16 {
+            let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+            if read == 0 {
+                break;
+            }
         }
+        let declared = u32::from_be_bytes(
+            buffer
+                .get(..4)
+                .ok_or("the frame carries its header")?
+                .try_into()?,
+        );
+        let declared_usize: usize = usize::try_from(declared)?;
+        while buffer.len() < declared_usize {
+            let read = timeout(TEST_TIMEOUT, client.read_buf(&mut buffer)).await??;
+            if read == 0 {
+                break;
+            }
+        }
+        let frame = buffer
+            .get(..declared_usize)
+            .ok_or("the frame carries its declared length")?
+            .to_vec();
+        drop(client);
+        frame
+    };
+    Ok(Bytes::from(frame))
+}
+
+/// A hand-driven SMSC server: the test plays the gateway itself over the
+/// server end of a duplex stream, so it can prove when the session writes
+/// a second submit (the window) and when it never writes one (the
+/// abandoned submit).
+struct HandServer {
+    /// The server end of the duplex stream.
+    stream: DuplexStream,
+}
+
+impl HandServer {
+    /// Reads one PDU frame: the 4-byte length, then the body.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O and decode errors.
+    async fn read(&mut self) -> Result<Command, Box<dyn Error>> {
+        let mut length = [0_u8; 4];
+        let _read: usize = self.stream.read_exact(&mut length).await?;
+        let declared = u32::from_be_bytes(length);
+        let total: usize = usize::try_from(declared)?;
+        let rest_len = total
+            .checked_sub(4_usize)
+            .ok_or("the frame carries its length")?;
+        let mut rest = vec![0_u8; rest_len];
+        let _read: usize = self.stream.read_exact(&mut rest).await?;
+        let mut frame = BytesMut::with_capacity(total);
+        frame.put_slice(&length);
+        frame.put_slice(&rest);
+        decode_frame(&frame)
     }
-    let frame = buffer
-        .get(..declared_usize)
-        .ok_or("the frame carries its declared length")?;
-    Ok(Bytes::copy_from_slice(frame))
+
+    /// Writes one PDU frame, encoded as the session does.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O errors.
+    async fn write(&mut self, command: &Command) -> Result<(), Box<dyn Error>> {
+        let mut frame = BytesMut::new();
+        encode_pdu_with_length(command, &mut frame, EncodeOptions::no_tlvs())?;
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Answers `request` with `status` and `pdu`: the response command id
+    /// is the request's with bit 31 set, the sequence number is echoed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O errors.
+    async fn answer(
+        &mut self,
+        request: &Command,
+        status: KnownStatus,
+        pdu: Pdu,
+    ) -> Result<(), Box<dyn Error>> {
+        let command_id = CommandId::from_raw(request.header.command_id.raw() | 0x8000_0000);
+        let response = Command::new(
+            Header::new(
+                0_u32,
+                command_id,
+                CommandStatus::Known(status),
+                request.header.sequence_number,
+            ),
+            pdu,
+        );
+        self.write(&response).await
+    }
+
+    /// Reads the bind request and answers it with `ESME_ROK`; returns the
+    /// request.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the I/O and decode errors.
+    async fn accept_bind(&mut self) -> Result<Command, Box<dyn Error>> {
+        let request = self.read().await?;
+        self.answer(
+            &request,
+            KnownStatus::EsmeRok,
+            Pdu::BindTransceiverResp(BindResponse::new(Bytes::from_static(b"mc"), Vec::new())),
+        )
+        .await?;
+        Ok(request)
+    }
+}
+
+/// Spawns a session over a hand-driven server: the test holds the server
+/// end and reads and writes the session's bytes itself.
+#[must_use]
+fn spawn_hand_session(config: SessionConfig) -> (SessionHandle, HandServer, CancellationToken) {
+    let (client, server) = duplex(0x1_0000_usize);
+    let connector: Arc<dyn Connector> = Arc::new(CountingConnector::new(vec![client]));
+    let cancel = CancellationToken::new();
+    let handle =
+        Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel.clone());
+    (handle, HandServer { stream: server }, cancel)
+}
+
+/// Builds a session config for the hand-driven tests: window 1, response
+/// timeout 5 s, `enquire_link` interval 60 s.
+#[must_use]
+fn hand_config() -> SessionConfig {
+    let mut config = config();
+    config.window = 1_u32;
+    config.timers.response_timeout = Duration::from_secs(5);
+    config.timers.enquire_link_interval = Duration::from_secs(60);
+    config
 }
 
 /// Spawns a session with an injected jitter source (plan §R4.8 tests).
@@ -788,9 +1051,7 @@ async fn wait_bound_event_assert(
     version: u8,
     tlvs_allowed: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     let event = timeout(TEST_TIMEOUT, async {
         loop {
             let Some(event) = events.recv().await else {
@@ -806,6 +1067,7 @@ async fn wait_bound_event_assert(
     let SessionEvent::Bound {
         version: event_version,
         tlvs_allowed: event_tlvs_allowed,
+        connection: _,
     } = event
     else {
         panic!("the event is Bound: {event:?}");
@@ -970,10 +1232,128 @@ async fn scenario_2_bind_ok_negotiates_version() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins the device case of decision 0001 (todo 36): the fake answers the
+/// bind 0x50 with status 0, `system_id` "DWG" and no TLV; the session is
+/// `Bound` with `tlvs_allowed = false` (no `sc_interface_version` means
+/// the peer is v3.4 and sends no TLVs).
+#[tokio::test(start_paused = true)]
+async fn device_bind_without_the_version_tlv_means_no_tlvs() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"DWG"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    assert!(!tlvs_allowed, "the negotiated tlvs_allowed is false");
+    drop(handle);
+    timeout(TEST_TIMEOUT, fake.serve()).await??;
+    Ok(())
+}
+
+/// Pins that a `submit_sm` carrying a TLV on a connection whose bind did
+/// not negotiate TLVs is refused with `ESME_RINVTLVSTREAM` (0xC0) without
+/// closing the connection, and that the next submit on the same connection
+/// succeeds (the refused PDU was never written: exactly one `submit_sm`
+/// reaches the MC).
+#[tokio::test(start_paused = true)]
+async fn submit_with_tlv_without_negotiation_is_refused() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    wait_bound_event_assert(&handle, 0x50_u8, false).await?;
+    let mut with_tlv = submit_sm();
+    with_tlv.tlvs.push(Tlv::new(
+        TlvTag::Known(KnownTag::MessagePayload),
+        Bytes::from_static(b"payload"),
+    ));
+    let first = handle.submit(with_tlv);
+    let first_result = timeout(TEST_TIMEOUT, first).await?;
+    assert!(
+        matches!(
+            first_result,
+            Err(crate::error::SubmitError::Rejected(0x0000_00C0_u32))
+        ),
+        "the submit with a TLV is refused with 0xC0: {first_result:?}"
+    );
+    let second = handle.submit(submit_sm());
+    let second_result = timeout(TEST_TIMEOUT, second).await?;
+    assert!(
+        matches!(
+            &second_result,
+            Ok(ok) if ok.message_id == b"msg-2".to_vec()
+        ),
+        "the second submit succeeds with message_id msg-2: {second_result:?}"
+    );
+    wait_received(&fake, 2).await?;
+    let submits = fake
+        .received()
+        .iter()
+        .filter(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+            })
+        })
+        .count();
+    assert_eq!(
+        submits, 1,
+        "exactly one submit_sm was recorded: the refused PDU was never written"
+    );
+    drop(handle);
+    Ok(())
+}
+
 /// Scenario 3: idle 30 s -> `enquire_link` sent; the connection drops ->
-/// reconnect with the equal-jitter backoff: with a `JitterSource` fixed at
-/// its maximum the first reconnect happens exactly 500 ms later and the
-/// second exactly 1 s later (paused time, `reconnect_min` 500 ms,
+/// reconnect with the equal-jitter backoff (§R4.8): the backoff counter
+/// resets after a successful bind, so the first reconnect after a bound
+/// connection waits `reconnect_min` (500 ms, half 250 ms), a second
+/// consecutive bind failure waits twice that (1 s, half 500 ms), a third
+/// waits 2 s (half 1000 ms), and a fourth reconnect after another bound
+/// connection waits `reconnect_min` again (half 250 ms). With a
+/// `JitterSource` fixed at its maximum the recorded halves are exactly
+/// [250, 500, 1000, 250] (paused time, `reconnect_min` 500 ms,
 /// `reconnect_max` 10 s).
 #[tokio::test(start_paused = true)]
 async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>> {
@@ -991,13 +1371,27 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
             ScriptStep::DropConnection,
             ScriptStep::ExpectBind {
                 version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x34_u8,
                 respond_status: KnownStatus::EsmeRok,
                 system_id: Bytes::from_static(b"mc"),
                 tlvs: Vec::new(),
             },
             ScriptStep::DropConnection,
             ScriptStep::ExpectBind {
-                version: 0x50_u8,
+                version: 0x34_u8,
                 respond_status: KnownStatus::EsmeRok,
                 system_id: Bytes::from_static(b"mc"),
                 tlvs: Vec::new(),
@@ -1009,19 +1403,19 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
     );
     // The jitter assertion runs BEFORE `serve()`: serving advances the
     // paused time, the session keeps reconnecting and more jitter calls
-    // land. The first two reconnects wait 500 ms (half 250 ms) and 1 s
-    // (half 500 ms) (plan §R4.8, equal jitter). The 3rd connection's bind
-    // is the 4th PDU; waiting for it makes the jitter assertion
-    // deterministic: the 3rd reconnect's jitter call (1000) lands before
-    // the 3rd bind, so the recorded calls are exactly [250, 500, 1000].
-    wait_received(&fake, 4).await?;
+    // land. The 5th connection's bind is the 6th PDU; waiting for it
+    // makes the jitter assertion deterministic: the 4th reconnect's
+    // jitter call (250) lands before the 5th bind, so the recorded calls
+    // START with [250, 500, 1000, 250] (plan §R4.8, equal jitter, the
+    // counter resets after a successful bind). A later reconnect of the
+    // 5th connection may append more calls.
+    wait_received(&fake, 6).await?;
     let calls = jitter.calls.try_lock().unwrap_or_else(|_poison| {
         panic!("the jitter calls are readable");
     });
-    assert_eq!(
-        calls.as_slice(),
-        &[250_u64, 500_u64, 1000_u64],
-        "the backoff halves are 250 ms, 500 ms then 1000 ms: {calls:?}"
+    assert!(
+        calls.starts_with(&[250_u64, 500_u64, 1000_u64, 250_u64]),
+        "the backoff halves start with 250 ms, 500 ms, 1000 ms then 250 ms: {calls:?}"
     );
     drop(calls);
     // Drop the handle so the fake's task terminates: the connector's
@@ -1042,58 +1436,614 @@ async fn scenario_3_idle_enquire_link_and_backoff() -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// Pins the bind timeout (plan §R4.8): the server half of the first
+/// connection stays alive and never answers the bind; the session's
+/// `bind_timeout` (2 s) drops the connection and the reconnect binds on
+/// the second stream, whose `Bound` event arrives exactly 2500 ms after
+/// the spawn (paused time, `reconnect_min` 500 ms, `MaxJitter`).
+#[tokio::test(start_paused = true)]
+async fn bind_timeout_reconnects() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = fast_config();
+    config.timers.bind_timeout = Duration::from_secs(2);
+    config.timers.reconnect_min = Duration::from_millis(500);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The first server half stays alive and never serves the bind: the
+    // session's `bind_timeout` (2 s) drops the connection.
+    let mut server1 = HandServer { stream: server1 };
+    // The second connection binds: the `Bound` event arrives exactly 2500
+    // ms after the spawn (2 s bind timeout + 500 ms reconnect backoff).
+    let spawned = Instant::now();
+    // The first server reads the bind and never answers it: the session's
+    // `bind_timeout` (2 s) drops the connection.
+    let bind = server1.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the second bind carries 0x50"
+    );
+    // The first server half stays alive and never answers: the session's
+    // `bind_timeout` (2 s) drops the connection and the reconnect binds on
+    // the second stream. The `Bound` event arrives exactly 2500 ms after
+    // the spawn (2 s bind timeout + 500 ms reconnect backoff).
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let elapsed = Instant::now()
+        .checked_duration_since(spawned)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        elapsed,
+        Duration::from_millis(2500),
+        "the Bound event arrives exactly 2500 ms after the spawn: {elapsed:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that failed connects are retried with growing backoff (plan
+/// §R4.8): the flaky connector refuses the first three connects, so the
+/// session reconnects with backoffs of 0 + 500 + 1000 + 2000 ms (paused
+/// time, `reconnect_min` 500 ms, `MaxJitter`) and the `Bound` event
+/// arrives exactly 3500 ms after the spawn.
+#[tokio::test(start_paused = true)]
+async fn failed_connects_are_retried_with_growing_backoff() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let flaky = Arc::new(FlakyConnector::new(
+        3_usize,
+        CountingConnector::new(vec![client]),
+    ));
+    let shared_connector: Arc<FlakyConnector> = Arc::clone(&flaky);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let config = fast_config();
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let spawned = Instant::now();
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let _bind = server.accept_bind().await?;
+    let mut disconnected = 0_usize;
+    timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break;
+            };
+            match event {
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::IoError,
+                } => disconnected += 1,
+                SessionEvent::Disconnected { reason: _ } | SessionEvent::Deliver { .. } => {}
+                SessionEvent::Bound { .. } => break,
+            }
+        }
+    })
+    .await?;
+    assert_eq!(disconnected, 3_usize, "three failed connects are counted");
+    let elapsed = Instant::now()
+        .checked_duration_since(spawned)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        elapsed,
+        Duration::from_millis(3500),
+        "the Bound event arrives exactly 3500 ms after the spawn: {elapsed:?}"
+    );
+    assert_eq!(
+        flaky.connects.load(Ordering::Relaxed),
+        4_usize,
+        "the connector is called four times"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a hanging connect is retried (plan §R4.8): the first connect
+/// never completes, the 2 s `bind_timeout` expires, the session reconnects
+/// after the 500 ms `reconnect_min` backoff (`MaxJitter`) and the second
+/// connect binds: `Bound` arrives exactly 2500 ms after the spawn and the
+/// connector is called exactly twice.
+#[tokio::test(start_paused = true)]
+async fn connect_timeout_is_retried() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let hanging = Arc::new(HangingConnector::new(CountingConnector::new(vec![client])));
+    let shared_connector: Arc<HangingConnector> = Arc::clone(&hanging);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let config = fast_config();
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let spawned = Instant::now();
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let _bind = server.accept_bind().await?;
+    let (bound_at, _bound) = wait_bound_at(&mut events).await?;
+    assert_eq!(
+        bound_at.checked_duration_since(spawned),
+        Some(Duration::from_millis(2500)),
+        "the second connect binds exactly 2500 ms after the spawn"
+    );
+    assert_eq!(
+        hanging.connects.load(Ordering::Relaxed),
+        2_usize,
+        "the connector is called exactly twice"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a refused reconnect after a drop does not stop the session
+/// (plan §R4.8): the first connection is dropped, the next connect is
+/// refused and the session retries after the 500 ms `reconnect_min`
+/// backoff (`MaxJitter`); the second connection binds exactly 1500 ms
+/// after the first (500 ms, refused, 1000 ms), the connector is called
+/// exactly three times and a submit over the second connection resolves
+/// `Ok` with the answered message id.
+#[tokio::test(start_paused = true)]
+async fn reconnect_after_drop_survives_a_refused_connect() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let flaky = Arc::new(FlakyConnector::new(
+        0_usize,
+        CountingConnector::new(vec![client1, client2]),
+    ));
+    let shared_connector: Arc<FlakyConnector> = Arc::clone(&flaky);
+    let connector: Arc<dyn Connector> = shared_connector;
+    let mut config = hand_config();
+    config.timers.reconnect_min = Duration::from_millis(500);
+    config.timers.reconnect_max = Duration::from_secs(10);
+    let handle = Session::spawn_with_jitter(
+        config,
+        &connector,
+        Arc::new(MaxJitter),
+        CancellationToken::new(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server1 = HandServer { stream: server1 };
+    let _first_bind = server1.accept_bind().await?;
+    let (first_at, _first) = wait_bound_at(&mut events).await?;
+    flaky.failures.store(1_usize, Ordering::Relaxed);
+    drop(server1);
+    let mut server2 = HandServer { stream: server2 };
+    let _second_bind = server2.accept_bind().await?;
+    let (second_at, _second) = wait_bound_at(&mut events).await?;
+    assert_eq!(
+        second_at.checked_duration_since(first_at),
+        Some(Duration::from_millis(1500)),
+        "the second bind arrives exactly 1500 ms after the first: 500 ms, refused, 1000 ms"
+    );
+    assert_eq!(
+        flaky.connects.load(Ordering::Relaxed),
+        3_usize,
+        "the connector is called exactly three times"
+    );
+    // The submit is spawned: a future does nothing until it is polled, so
+    // the test reads the request while the submit task is in flight.
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    let request = server2.read().await?;
+    assert!(
+        matches!(request.pdu, Pdu::SubmitSm(_)),
+        "the request is a submit_sm: {request:?}"
+    );
+    server2
+        .answer(
+            &request,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let Ok(Ok(crate::SubmitOk {
+        message_id,
+        status: _,
+    })) = result
+    else {
+        panic!("the submit resolves Ok: {result:?}");
+    };
+    assert_eq!(
+        message_id,
+        b"msg-2".to_vec(),
+        "the submit resolves with the answered message id: {message_id:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins the §R4.1 fallback after a close before the bind response: the
+/// first server reads the bind (its version is 0x50) and is dropped
+/// without answering; the second connection's bind carries 0x34 and the
+/// `Bound` event has version 0x34.
+#[tokio::test(start_paused = true)]
+async fn close_before_bind_resp_falls_back() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(fast_config(), &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The first server reads the bind and is dropped: the connection
+    // closes before the bind response.
+    let mut server1 = HandServer { stream: server1 };
+    let first = server1.read().await?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    drop(server1);
+    // The second connection's bind carries 0x34 (the fallback).
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x34_u8,
+        "the second bind carries 0x34"
+    );
+    // The first connection's `Disconnected { Closed }` event arrives
+    // before the second connection's `Bound` event: skip it.
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x34_u8, "the negotiated version is 0x34");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins the cancel during the bind (plan §R4.8): the server reads the bind
+/// and does not answer; the cancel stops the session with
+/// `Disconnected { reason: Stopped }` (no unbind: nothing was bound), the
+/// event channel then gives nothing within 60 s or closes, and exactly 1
+/// connect was counted.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_bind_stops() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The server reads the bind and does not answer: the session waits for
+    // the bind response.
+    let mut server = HandServer { stream: server };
+    let bind = server.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    // The cancel: the session stops without an unbind (nothing was bound).
+    cancel.cancel();
+    let event = timeout(TEST_TIMEOUT, events.recv())
+        .await?
+        .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Disconnected { reason } = event else {
+        panic!("the event is Disconnected: {event:?}");
+    };
+    assert_eq!(
+        reason,
+        crate::types::DisconnectReason::Stopped,
+        "the cancel stops the session"
+    );
+    // The event channel gives nothing within 60 s or is closed: the
+    // session is done.
+    let quiet = timeout(Duration::from_secs(60), events.recv()).await;
+    assert!(
+        matches!(quiet, Ok(None) | Err(_)),
+        "the event channel is quiet or closed: {quiet:?}"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "exactly 1 connect was counted"
+    );
+    drop(handle);
+    Ok(())
+}
+
 /// Scenario 4: window=1 — a second submit is not written before the first
-/// response.
+/// response. The test reads the session's bytes itself: the second
+/// `submit_sm` only reaches the stream after the first response.
 #[tokio::test(start_paused = true)]
 async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> {
-    let (handle, fake) = spawn_session(
-        vec![
-            ScriptStep::ExpectBind {
-                version: 0x50_u8,
-                respond_status: KnownStatus::EsmeRok,
-                system_id: Bytes::from_static(b"mc"),
-                tlvs: Vec::new(),
-            },
-            ScriptStep::RespondSubmit {
-                status: KnownStatus::EsmeRok,
-                message_id: Bytes::from_static(b"msg-1"),
-                tlvs: Vec::new(),
-                delay: Duration::from_secs(1),
-            },
-            ScriptStep::RespondSubmit {
-                status: KnownStatus::EsmeRok,
-                message_id: Bytes::from_static(b"msg-2"),
-                tlvs: Vec::new(),
-                delay: Duration::ZERO,
-            },
-            ScriptStep::DropConnection,
-        ],
-        fast_config(),
+    let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
+    let _bind = server.accept_bind().await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
+    let first_handle = handle.clone();
+    let second_handle = handle.clone();
+    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
     );
-    let first = handle.submit(submit_sm());
-    let second = handle.submit(submit_sm());
-    let first_result = timeout(TEST_TIMEOUT, first).await?;
-    let second_result = timeout(TEST_TIMEOUT, second).await?;
-    wait_received(&fake, 3).await?;
-    timeout(TEST_TIMEOUT, fake.serve()).await??;
-    let received = fake.received();
+    // The window is 1: the second submit is not written while the first is
+    // in flight.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
     assert!(
-        first_result.is_ok(),
-        "the first submit succeeds: {first_result:?}"
+        blocked.is_err(),
+        "the second submit is not written: {blocked:?}"
     );
-    assert!(
-        second_result.is_ok(),
-        "the second submit succeeds: {second_result:?}"
-    );
-    assert!(
-        received.len() >= 3,
-        "the fake recorded the bind and both submits: {received:?}"
-    );
-    let second_submit = decode_frame(&received[2].raw)?;
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let second_submit = timeout(TEST_TIMEOUT, server.read()).await??;
     assert_eq!(
         second_submit.header.command_id,
         CommandId::Known(KnownCommand::SubmitSm),
-        "the third PDU is the second submit"
+        "the second PDU is the second submit"
+    );
+    server
+        .answer(
+            &second_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let first_result = timeout(TEST_TIMEOUT, first).await??;
+    let second_result = timeout(TEST_TIMEOUT, second).await??;
+    let mut ids = [first_result?.message_id, second_result?.message_id];
+    ids.sort();
+    assert_eq!(
+        ids,
+        [b"msg-1".to_vec(), b"msg-2".to_vec()],
+        "both submits succeed with their message ids"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that window 2 lets two submits out at once: the server reads two
+/// `submit_sm` before the third waits, and the third arrives after one
+/// answer frees a slot.
+#[tokio::test(start_paused = true)]
+async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
+    let mut config = hand_config();
+    config.window = 2_u32;
+    let (handle, mut server, _cancel) = spawn_hand_session(config);
+    let _bind = server.accept_bind().await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
+    let first_handle = handle.clone();
+    let second_handle = handle.clone();
+    let third_handle = handle.clone();
+    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
+    let third = tokio::spawn(async move { third_handle.submit(submit_sm()).await });
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
+    );
+    let second_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        second_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the second PDU is the second submit"
+    );
+    // The window is 2: the third submit waits for an answer.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
+    assert!(
+        blocked.is_err(),
+        "the third submit is not written: {blocked:?}"
+    );
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        third_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the third PDU is the third submit"
+    );
+    server
+        .answer(
+            &third_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-3"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    server
+        .answer(
+            &second_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-2"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let first_result = timeout(TEST_TIMEOUT, first).await??;
+    let second_result = timeout(TEST_TIMEOUT, second).await??;
+    let third_result = timeout(TEST_TIMEOUT, third).await??;
+    let mut ids = [
+        first_result?.message_id,
+        second_result?.message_id,
+        third_result?.message_id,
+    ];
+    ids.sort();
+    assert_eq!(
+        ids,
+        [b"msg-1".to_vec(), b"msg-2".to_vec(), b"msg-3".to_vec()],
+        "all three submits succeed with their message ids"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that an abandoned submit (its future dropped before the session
+/// writes it) is never sent: the session skips it and writes the next one.
+#[tokio::test(start_paused = true)]
+async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
+    let (handle, mut server, _cancel) = spawn_hand_session(hand_config());
+    let _bind = server.accept_bind().await?;
+    wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
+    let first_handle = handle.clone();
+    let _first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    // The server reads the first submit BEFORE the test goes on: a spawned
+    // task starts later than a future the test polls itself.
+    let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        first_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the first PDU is the first submit"
+    );
+    // The second submit is abandoned: its future is dropped before the
+    // session writes it, so the 100 ms timeout elapses.
+    let abandoned = timeout(
+        Duration::from_millis(100),
+        handle.submit(submit_sm_to(b"222")),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the abandoned submit is never written");
+    // The third submit is written after the first is answered.
+    let third_handle = handle.clone();
+    let third = tokio::spawn(async move { third_handle.submit(submit_sm_to(b"333")).await });
+    server
+        .answer(
+            &first_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-1"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_submit = timeout(TEST_TIMEOUT, server.read()).await??;
+    assert_eq!(
+        third_submit.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "the next PDU is the third submit"
+    );
+    let Pdu::SubmitSm(third_body) = &third_submit.pdu else {
+        panic!("the PDU is a submit_sm: {third_submit:?}");
+    };
+    assert_eq!(
+        third_body.fields.destination_addr,
+        Bytes::from_static(b"333"),
+        "the next submit carries destination b\"333\""
+    );
+    server
+        .answer(
+            &third_submit,
+            KnownStatus::EsmeRok,
+            Pdu::SubmitSmResp(MessageResponse::new(
+                Bytes::from_static(b"msg-3"),
+                Vec::new(),
+            )),
+        )
+        .await?;
+    let third_result = timeout(TEST_TIMEOUT, third).await??;
+    assert_eq!(
+        third_result?.message_id,
+        b"msg-3".to_vec(),
+        "the third submit succeeds with message_id msg-3"
+    );
+    // The abandoned submit was never written: nothing else arrives.
+    let blocked = timeout(Duration::from_secs(1), server.read()).await;
+    assert!(
+        blocked.is_err(),
+        "the abandoned submit is never sent: {blocked:?}"
     );
     drop(handle);
     Ok(())
@@ -1239,8 +2189,16 @@ async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> 
         matches!(first, Err(crate::error::SubmitError::Throttled)),
         "the first submit is throttled: {first:?}"
     );
+    let before = Instant::now();
     let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
     assert!(second.is_ok(), "the second submit succeeds: {second:?}");
+    let elapsed = Instant::now()
+        .checked_duration_since(before)
+        .unwrap_or_default();
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "at least 500 ms of tokio time pass between the results: {elapsed:?}"
+    );
     // The fake answers both submits (the first `ESME_RTHROTTLED`, the second
     // `ESME_ROK`): the script ends and the fake finishes.
     let done = timeout(TEST_TIMEOUT, fake.done()).await?;
@@ -1250,6 +2208,137 @@ async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> 
         received.len() >= 3,
         "the fake recorded the bind and both submits: {received:?}"
     );
+    drop(handle);
+    Ok(())
+}
+
+/// The expiry of the response deadline frees the window: the next submit
+/// is written and succeeds (plan §R4.8).
+#[tokio::test(start_paused = true)]
+async fn timed_out_submit_frees_the_window() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.window = 1;
+    config.timers.response_timeout = Duration::from_secs(3);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                // The fake's delay outlasts the 3 s response timeout but
+                // stays under the 10 s `TEST_TIMEOUT`: the first submit
+                // resolves `Ambiguous` at 3 s, the response lands at 5 s,
+                // the script ends at the `DropConnection` and `done()`
+                // resolves.
+                delay: Duration::from_secs(5),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(first, Err(crate::error::SubmitError::Ambiguous(_))),
+        "the first submit is ambiguous: {first:?}"
+    );
+    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
+        "the second submit succeeds with message_id msg-2: {second:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// The throttle pause does not block the read/dispatch loop: an injected
+/// `deliver_sm` arrives and is acked while the pause runs, and the second
+/// submit is written only after the pause expires (plan §R4.8).
+#[tokio::test(start_paused = true)]
+async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.timers.throttle_pause = Duration::from_millis(500);
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRthrottled,
+                message_id: Bytes::new(),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-2"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    // The events receiver is taken ONCE: `events()` gives `None` the second
+    // time, so `bind_and_wait` is not called.
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(first, Err(crate::error::SubmitError::Throttled)),
+        "the first submit is throttled: {first:?}"
+    );
+    let first_at = Instant::now();
+    let event = timeout(TEST_TIMEOUT, events.recv())
+        .await?
+        .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    let deliver_at = Instant::now();
+    let since_first = deliver_at
+        .checked_duration_since(first_at)
+        .unwrap_or_default();
+    assert!(
+        since_first < Duration::from_millis(500),
+        "the deliver arrives during the pause: {since_first:?}"
+    );
+    ack.ok();
+    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
+        "the second submit succeeds with message_id msg-2: {second:?}"
+    );
+    let since_first = Instant::now()
+        .checked_duration_since(first_at)
+        .unwrap_or_default();
+    assert!(
+        since_first >= Duration::from_millis(500),
+        "the second submit is written only after the pause: {since_first:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
     drop(handle);
     Ok(())
 }
@@ -1270,19 +2359,20 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
                 tlvs: Vec::new(),
             },
             ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
             ScriptStep::DropConnection,
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The session emits `Bound` before the injected `deliver_sm` arrives:
     // skip the `Bound` events until the `Deliver` event.
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Deliver { .. }) {
             break event;
         }
@@ -1326,19 +2416,20 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
                 tlvs: Vec::new(),
             },
             ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRxTAppn,
+            },
             ScriptStep::DropConnection,
         ],
         fast_config(),
     );
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     // The session emits `Bound` before the injected `deliver_sm` arrives:
     // skip the `Bound` events until the `Deliver` event.
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(event, SessionEvent::Deliver { .. }) {
             break event;
         }
@@ -1357,6 +2448,215 @@ async fn scenario_8_deliver_ack() -> Result<(), Box<dyn Error>> {
         resp.header.command_status,
         CommandStatus::Known(KnownStatus::EsmeRxTAppn),
         "a dropped Acker sends ESME_RX_T_APPN"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// A frame with an invalid `command_length` gets a `generic_nack` with
+/// sequence number 0 and `ESME_RINVCMDLEN`, then the connection closes
+/// (§R4.5): after the bind and instead of the `bind_resp`.
+#[tokio::test(start_paused = true)]
+async fn invalid_length_is_nacked_before_the_close() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    for bound in [true, false] {
+        let (client, server) = duplex(64 * 1024);
+        let connector: Arc<dyn Connector> = Arc::new(CountingConnector::new(vec![client]));
+        let handle = Session::spawn_with_jitter(
+            fast_config(),
+            &connector,
+            Arc::new(MaxJitter),
+            CancellationToken::new(),
+        );
+        let mut mc = Framed::new(server, SmppFrameCodec::new(66_560_u32));
+        let bind = timeout(TEST_TIMEOUT, mc.next())
+            .await?
+            .ok_or("the session sends its bind")??;
+        if bound {
+            mc.send(Command::new(
+                Header::new(
+                    0_u32,
+                    CommandId::Known(KnownCommand::BindTransceiver),
+                    CommandStatus::Known(KnownStatus::EsmeRok),
+                    bind.header.sequence_number,
+                ),
+                Pdu::BindTransceiverResp(BindResponse::new(Bytes::from_static(b"mc"), Vec::new())),
+            ))
+            .await?;
+        }
+        mc.get_mut().write_all(&lying_frame()).await?;
+        let nack = timeout(TEST_TIMEOUT, mc.next())
+            .await?
+            .ok_or("a generic_nack comes before the close")??;
+        assert_eq!(nack.pdu, Pdu::GenericNack, "bound: {bound}");
+        assert_eq!(
+            nack.header.command_id,
+            CommandId::Known(KnownCommand::GenericNack),
+            "bound: {bound}"
+        );
+        assert_eq!(
+            nack.header.command_status,
+            CommandStatus::Known(KnownStatus::EsmeRinvCmdLen),
+            "bound: {bound}"
+        );
+        assert_eq!(nack.header.sequence_number, 0_u32, "bound: {bound}");
+        let end = timeout(TEST_TIMEOUT, mc.next()).await?;
+        assert!(end.is_none(), "the session closes: {end:?}");
+        drop(handle);
+    }
+    Ok(())
+}
+
+/// Pins that a cancel landing while the `generic_nack` write of an
+/// invalid-length frame is blocked is acted on after the bounded write:
+/// the session reports `Disconnected{InvalidCommandLength}`, then stops
+/// (`Disconnected{Stopped}`) and reconnects no more, so no second bind is
+/// written on a session that is already cancelled (reviewer reports 2/3).
+#[tokio::test(start_paused = true)]
+async fn cancel_during_the_nack_write_stops_without_reconnecting() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    // A 1-octet duplex buffer: the 16-octet nack write blocks until the
+    // `NACK_WRITE_TIMEOUT` (5 s, paused) expires, so the cancel lands
+    // inside the nack write window.
+    let (client, server) = duplex(1);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    // The session binds; the test drains the bind so the session proceeds
+    // to the bind response wait.
+    let bind = server.read().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    // The lying frame: the session decodes it and starts the nack write,
+    // which blocks in the 1-octet buffer.
+    server.stream.write_all(&lying_frame()).await?;
+    // Wait until the session has started the nack write: its first
+    // octet lands in the server buffer. Reading it lets the write go on
+    // (and block again on the next octet), so the session is still in
+    // the nack write when the cancel lands.
+    let mut probe = [0_u8; 1];
+    let read = timeout(TEST_TIMEOUT, server.stream.read(&mut probe)).await??;
+    assert!(read > 0, "the session starts its nack write");
+    // The cancel lands while the nack write is in flight.
+    cancel.cancel();
+    // The nack write ends at the 5 s bound (paused time advances while
+    // every task is parked); the session then stops without reconnecting.
+    let mut saw_invalid_length = false;
+    let stopped = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break false;
+            };
+            match event {
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::InvalidCommandLength,
+                } => saw_invalid_length = true,
+                SessionEvent::Disconnected {
+                    reason: crate::types::DisconnectReason::Stopped,
+                } => break true,
+                SessionEvent::Disconnected { .. }
+                | SessionEvent::Bound { .. }
+                | SessionEvent::Deliver { .. } => {}
+            }
+        }
+    })
+    .await?;
+    assert!(stopped, "the session stops");
+    assert!(
+        saw_invalid_length,
+        "the invalid length is reported before the stop"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "no second connect: the cancelled session does not rebind"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Builds a `deliver_sm` request whose body cannot be decoded: `sm_length`
+/// says 5, only 2 octets follow.
+#[must_use]
+fn malformed_deliver_command() -> Command {
+    let mut body = BytesMut::new();
+    body.put_slice(b"\0\x01\x0156982337484\0\x01\x0100000000000\0");
+    body.put_slice(&[0_u8; 9]);
+    body.put_slice(b"\x05He");
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            9_u32,
+        ),
+        Pdu::Unknown {
+            command_id: KnownCommand::DeliverSm.raw(),
+            body: body.freeze(),
+        },
+    )
+}
+
+/// A `deliver_sm` with a broken body does not close the connection (§R4.13):
+/// it is an event with its raw body, `ack.ok()` answers it, and the next
+/// `deliver_sm` arrives on the SAME connection.
+#[tokio::test(start_paused = true)]
+async fn malformed_deliver_is_an_event_and_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let malformed = malformed_deliver_command();
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(malformed.clone()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    wait_bound_event(&mut events).await?;
+    let mut delivered = Vec::new();
+    while delivered.len() < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or(crate::error::SessionError::Stopped)?;
+        let SessionEvent::Deliver { command, ack } = event else {
+            panic!("only deliveries may follow the bind: {event:?}");
+        };
+        ack.ok();
+        delivered.push(command.pdu);
+    }
+    assert_eq!(
+        delivered,
+        vec![malformed.pdu, deliver_sm_command().pdu],
+        "the raw body first, then the good message"
     );
     let done = timeout(TEST_TIMEOUT, fake.done()).await?;
     assert!(done.is_ok(), "the script completes: {done:?}");
@@ -1530,6 +2830,142 @@ async fn scenario_11_cancel_unbinds() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins that the graceful stop waits for the in-flight submit's answer:
+/// the submit resolves `Ok` with `b"msg-1"` and the recorded PDUs are
+/// `bind_transceiver`, `submit_sm`, `unbind` in this order.
+#[tokio::test(start_paused = true)]
+async fn stop_waits_for_the_answer_of_a_submit() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.timers.shutdown_grace = Duration::from_secs(5);
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::from_secs(2),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    // The submit is in flight when the cancel fires: the stop waits for
+    // its answer (the fake answers after 2 s, within the 5 s shutdown
+    // grace), so the submit resolves `Ok` with `b"msg-1"`. The submit is
+    // spawned so the session sends it while the test waits for the records.
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    wait_received(&fake, 2).await?;
+    cancel.cancel();
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let Ok(Ok(crate::SubmitOk {
+        message_id,
+        status: _,
+    })) = result
+    else {
+        panic!("the submit resolves Ok: {result:?}");
+    };
+    assert_eq!(
+        message_id,
+        b"msg-1".to_vec(),
+        "the submit resolves with the fake's message id: {message_id:?}"
+    );
+    wait_received(&fake, 3).await?;
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert_eq!(
+        received.len(),
+        3,
+        "the fake recorded exactly 3 PDUs: {received:?}"
+    );
+    let bind = decode_frame(&received[0].raw)?;
+    assert_eq!(
+        bind.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "record 0 is the bind: {received:?}"
+    );
+    let submit_pdu = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        submit_pdu.header.command_id,
+        CommandId::Known(KnownCommand::SubmitSm),
+        "record 1 is the submit: {received:?}"
+    );
+    let unbind = decode_frame(&received[2].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "record 2 is the unbind: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that the graceful stop gives up after `shutdown_grace`: the
+/// in-flight submit resolves `Ambiguous` at exactly 3 s (the fake answers
+/// it at 30 s, far past the grace).
+#[tokio::test(start_paused = true)]
+async fn stop_gives_up_after_the_grace() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let mut config = fast_config();
+    config.timers.shutdown_grace = Duration::from_secs(3);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::from_secs(30),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    // The submit is spawned so the session sends it while the test waits
+    // for the record; the stop then gives up after the 3 s grace (the fake
+    // answers at 30 s, far past it).
+    let submit_handle = handle.clone();
+    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    wait_received(&fake, 2).await?;
+    let before = Instant::now();
+    cancel.cancel();
+    let result = timeout(TEST_TIMEOUT, submit).await?;
+    let elapsed = Instant::now().checked_duration_since(before);
+    assert!(
+        matches!(result, Ok(Err(crate::error::SubmitError::Ambiguous(_)))),
+        "the submit is ambiguous after the grace: {result:?}"
+    );
+    assert_eq!(
+        elapsed,
+        Some(Duration::from_secs(3)),
+        "the submit is ambiguous after exactly the 3 s grace: {elapsed:?}"
+    );
+    // The fake answers the submit at 30 s and then walks the `ExpectUnbind`
+    // and `DropConnection` steps: the script completes past the grace.
+    let done = timeout(Duration::from_secs(40), fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
 /// Scenario 12: `command_length` 0x00100011 from the MC -> connection
 /// closed, `Disconnected{reason: InvalidCommandLength}`.
 #[tokio::test(start_paused = true)]
@@ -1549,9 +2985,7 @@ async fn scenario_12_invalid_command_length() -> Result<(), Box<dyn Error>> {
     );
     // The session binds through the script, then the MC writes a frame
     // whose `command_length` lies (0x00100011, S5 section 5.2.11).
-    let mut events = handle
-        .events()
-        .ok_or_else(|| crate::error::SessionError::Stopped)?;
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
     write_frame(&stream, &lying_frame()).await?;
     // The script ends with the lying frame: the fake records it and
@@ -1594,7 +3028,7 @@ async fn scenario_12_invalid_command_length() -> Result<(), Box<dyn Error>> {
     let event = loop {
         let event = timeout(TEST_TIMEOUT, events.recv())
             .await?
-            .ok_or_else(|| crate::error::SessionError::Stopped)?;
+            .ok_or(crate::error::SessionError::Stopped)?;
         if matches!(
             event,
             SessionEvent::Disconnected {
@@ -1623,8 +3057,978 @@ async fn probe_watch_visibility() -> Result<(), Box<dyn Error>> {
         tlvs_allowed: false,
         version: 0x50,
     })
-    .unwrap();
+    .map_err(|error| format!("the watch send fails: {error}"))?;
     let current = *rx.borrow();
     assert!(matches!(current, SessionState::Bound { .. }));
+    Ok(())
+}
+
+/// Pins that dropping a clone of an [`Acker`] sends nothing: the response
+/// goes out only through the original (`ok()` -> exactly one `ESME_ROK`),
+/// and dropping the original afterwards sends nothing more.
+#[tokio::test(start_paused = true)]
+async fn acker_dropped_clone_sends_nothing() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
+    let clone = acker.clone();
+    drop(clone);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the dropped clone sends nothing"
+    );
+    acker.ok();
+    let outbound = writer_rx.try_recv()?;
+    let Pdu::DeliverSmResp(response) = outbound.command.pdu else {
+        panic!("the response is a deliver_sm_resp: {:?}", outbound.command);
+    };
+    assert!(
+        response.tlvs.is_empty(),
+        "the response carries no TLV: {response:?}"
+    );
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "ok() sends exactly one ESME_ROK"
+    );
+    drop(acker);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the drop of the original sends nothing more"
+    );
+    Ok(())
+}
+
+/// Pins that the first answer wins: `ok()` on one clone and `temp_error()`
+/// on the other produce exactly one response, the `ESME_ROK`.
+#[tokio::test(start_paused = true)]
+async fn acker_first_answer_wins() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
+    let clone = acker.clone();
+    acker.ok();
+    clone.temp_error();
+    let outbound = writer_rx.try_recv()?;
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the first answer (ESME_ROK) wins"
+    );
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the second answer sends nothing"
+    );
+    drop(acker);
+    drop(clone);
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "the drops send nothing after an answer"
+    );
+    Ok(())
+}
+
+/// Pins that dropping both clones without an answer sends exactly one
+/// `ESME_RX_T_APPN` (0x64): only the drop of the LAST clone answers.
+#[tokio::test(start_paused = true)]
+async fn acker_last_drop_answers_appn() -> Result<(), Box<dyn Error>> {
+    let (writer_tx, mut writer_rx) = mpsc::channel::<Outbound>(4);
+    let acker = crate::types::Acker::new(writer_tx, &deliver_sm_command(), false, 7);
+    let clone = acker.clone();
+    drop(clone);
+    drop(acker);
+    let outbound = writer_rx.try_recv()?;
+    assert_eq!(
+        outbound.command.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRxTAppn),
+        "the last drop answers ESME_RX_T_APPN"
+    );
+    assert_eq!(
+        outbound.connection, 7_u64,
+        "the response carries the connection number"
+    );
+    assert!(
+        writer_rx.try_recv().is_err(),
+        "exactly one response is sent"
+    );
+    Ok(())
+}
+
+/// Pins that the `Bound` event carries the connection number: the first
+/// connection reports `connection` 1, the reconnect after `DropConnection`
+/// reports `connection` 2.
+#[tokio::test(start_paused = true)]
+async fn bound_event_counts_connections() -> Result<(), Box<dyn Error>> {
+    let (handle, _fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut connections = Vec::new();
+    while connections.len() < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or(crate::error::SessionError::Stopped)?;
+        if let SessionEvent::Bound { connection, .. } = event {
+            connections.push(connection);
+        }
+    }
+    assert_eq!(
+        connections,
+        vec![1_u64, 2_u64],
+        "the Bound events carry the connection numbers 1 and 2"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that one connection carries everything: the bind, the injected
+/// `deliver_sm` and its `deliver_sm_resp`, and the unbind all travel on
+/// the bound connection, and the connector is called exactly once.
+#[tokio::test(start_paused = true)]
+async fn one_connection_carries_everything() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let fake = FakeSmsc::spawn(
+        server,
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::ExpectDeliverResp {
+                status: KnownStatus::EsmeRok,
+            },
+            ScriptStep::ExpectUnbind,
+        ],
+    );
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let handle = Session::spawn_with_jitter(
+        fast_config(),
+        &connector,
+        Arc::new(MaxJitter),
+        cancel.clone(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The session emits `Bound` before the injected `deliver_sm` arrives:
+    // skip the `Bound` events until the `Deliver` event.
+    let event = timeout(TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Deliver { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    ack.ok();
+    // Wait until the fake recorded the bind and the deliver_sm_resp (the
+    // fake records the client's PDUs: the injected deliver_sm is a write).
+    wait_received(&fake, 2).await?;
+    cancel.cancel();
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "the connector is called exactly once"
+    );
+    let received = fake.received();
+    assert_eq!(
+        received.len(),
+        3_usize,
+        "the fake recorded exactly 3 PDUs: {received:?}"
+    );
+    let bind = decode_frame(&received[0].raw)?;
+    assert_eq!(
+        bind.header.command_id,
+        CommandId::Known(KnownCommand::BindTransceiver),
+        "the first PDU is the bind"
+    );
+    let deliver_resp = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        deliver_resp.header.command_id,
+        CommandId::Known(KnownCommand::DeliverSm),
+        "the second PDU is the deliver_sm_resp"
+    );
+    assert_eq!(
+        deliver_resp.header.command_status,
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        "the deliver_sm_resp carries ESME_ROK"
+    );
+    let unbind = decode_frame(&received[2].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the third PDU is the unbind"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a `submit` before the first bind is refused at once
+/// (`Err(SubmitError::NotBound)`) and that the request is never written:
+/// after `fake.done()` no recorded PDU is a `submit_sm`.
+#[tokio::test(start_paused = true)]
+async fn submit_while_unbound_is_never_sent() -> Result<(), Box<dyn Error>> {
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    // The submit runs before any other await: the session is still
+    // unbound, so the request is refused at once.
+    let result = handle.submit(submit_sm()).await;
+    assert!(
+        matches!(result, Err(crate::error::SubmitError::NotBound)),
+        "the unbound submit is refused: {result:?}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        !received.iter().any(|pdu| {
+            pdu.command.as_ref().is_some_and(|command| {
+                command.header.command_id == CommandId::Known(KnownCommand::SubmitSm)
+            })
+        }),
+        "no recorded PDU is a submit_sm: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that a `submit` during the reconnect backoff is refused at once
+/// (`Err(SubmitError::NotBound)`) without any tokio time passing.
+#[tokio::test(start_paused = true)]
+async fn submit_during_backoff_is_refused_at_once() -> Result<(), Box<dyn Error>> {
+    let (handle, _fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The first `Disconnected` event: the session is now in the reconnect
+    // backoff.
+    let event = loop {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or(crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Disconnected { .. }) {
+            break event;
+        }
+    };
+    let SessionEvent::Disconnected {
+        reason: crate::types::DisconnectReason::Closed,
+    } = event
+    else {
+        panic!("the event is Disconnected{{Closed}}: {event:?}");
+    };
+    // The submit is refused at once: no tokio time passes.
+    let before = Instant::now();
+    let result = handle.submit(submit_sm()).await;
+    let elapsed = Instant::now().checked_duration_since(before);
+    assert!(
+        matches!(result, Err(crate::error::SubmitError::NotBound)),
+        "the backoff submit is refused: {result:?}"
+    );
+    assert_eq!(
+        elapsed,
+        Some(Duration::ZERO),
+        "the refusal passes no tokio time: {elapsed:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that the answer of an old connection is dropped: the
+/// `deliver_sm_resp` of the first connection never reaches the fake after
+/// the reconnect, so no recorded PDU is a `Pdu::DeliverSmResp(_)`.
+#[tokio::test(start_paused = true)]
+async fn answer_of_an_old_connection_is_dropped() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::InjectDeliver(deliver_sm_command()),
+            ScriptStep::DropConnection,
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectEnquireLink,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // Wait until the second `Bound` event has arrived (the first
+    // connection bound, injected the deliver, dropped; the session
+    // reconnected and bound again).
+    let mut bound = 0_usize;
+    while bound < 2 {
+        let event = timeout(TEST_TIMEOUT, events.recv())
+            .await?
+            .ok_or(crate::error::SessionError::Stopped)?;
+        if matches!(event, SessionEvent::Bound { .. }) {
+            bound = bound.saturating_add(1);
+        }
+    }
+    // The `Acker` of the first connection is still alive: its answer is
+    // queued with connection 1 and dropped by the second connection.
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        !received.iter().any(|pdu| {
+            matches!(
+                &pdu.command,
+                Some(command) if matches!(command.pdu, Pdu::DeliverSmResp(_))
+            )
+        }),
+        "no recorded PDU is a deliver_sm_resp: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Builds an `enquire_link_resp` command echoing `request`'s sequence
+/// number.
+#[must_use]
+fn enquire_link_resp(request: &Command) -> Command {
+    Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            request.header.sequence_number,
+        ),
+        Pdu::EnquireLinkResp,
+    )
+}
+
+/// Waits for the next `Bound` event on `events` and returns it together
+/// with the paused instant at which it was observed (the `enquire_link`
+/// tests measure their deadlines from it).
+///
+/// # Errors
+///
+/// Propagates the `watch` receive errors.
+async fn wait_bound_at(
+    events: &mut mpsc::Receiver<SessionEvent>,
+) -> Result<(Instant, SessionEvent), Box<dyn Error>> {
+    let event = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = event
+    else {
+        panic!("the event is Bound: {event:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    Ok((Instant::now(), event))
+}
+
+/// Pins the dead-connection detection (plan §R4.8): a peer that accepts
+/// the bind and reads the `enquire_link` (exactly 30 s after `Bound`) but
+/// never answers stays silent; the session drops the connection exactly
+/// `enquire_link_interval` + `response_timeout` (90 s) after `Bound` with
+/// `Disconnected { reason: Closed }` and reconnects (the second `Bound`
+/// event follows).
+#[tokio::test(start_paused = true)]
+async fn missing_enquire_link_resp_reconnects() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client1, server1) = duplex(0x1_0000_usize);
+    let (client2, server2) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client1, client2]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    // The first server accepts the bind and reads the enquire_link: the
+    // connection is alive and the peer is silent.
+    let mut server1 = HandServer { stream: server1 };
+    let first = server1.accept_bind().await?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    let (bound_at, _bound) = wait_bound_at(&mut events).await?;
+    // The enquire_link arrives exactly 30 s after the `Bound` event.
+    let enquire = server1.read().await?;
+    assert_eq!(
+        enquire.pdu,
+        Pdu::EnquireLink,
+        "the second PDU is an enquire_link: {enquire:?}"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(30),
+        "the enquire_link arrives exactly 30 s after the Bound event: {since_bound:?}"
+    );
+    // The peer stays silent and alive: the session drops the connection
+    // exactly 90 s after the `Bound` event (30 s interval + 60 s response
+    // timeout).
+    let disconnect = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Disconnected { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Disconnected { reason } = disconnect else {
+        panic!("the event is Disconnected: {disconnect:?}");
+    };
+    assert_eq!(
+        reason,
+        crate::types::DisconnectReason::Closed,
+        "the silent peer is dropped as Closed"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(90),
+        "the drop arrives exactly 90 s after the Bound event: {since_bound:?}"
+    );
+    // The second server accepts the bind: a second `Bound` event follows.
+    let mut server2 = HandServer { stream: server2 };
+    let second = server2.accept_bind().await?;
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the second bind carries 0x50"
+    );
+    let (_second_at, second_bound) = wait_bound_at(&mut events).await?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection,
+    } = second_bound
+    else {
+        panic!("the event is Bound: {second_bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    assert_eq!(connection, 2_u64, "the reconnect is connection 2");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that traffic delays the `enquire_link` (plan §R4.8): a `deliver_sm`
+/// at 20 s resets the idle timer, so the next `enquire_link` arrives
+/// exactly 50 s after `Bound` (20 s + 30 s), not 30 s.
+#[tokio::test(start_paused = true)]
+async fn traffic_delays_enquire_link() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let connector: Arc<dyn Connector> = counting;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let bind = server.accept_bind().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    let bound = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = bound
+    else {
+        panic!("the event is Bound: {bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let bound_at = Instant::now();
+    // The server waits 20 s: no PDU arrives (the idle timer has not fired
+    // yet).
+    let silent = timeout(Duration::from_secs(20), server.read()).await;
+    assert!(
+        silent.is_err(),
+        "the server stays silent for 20 s: {silent:?}"
+    );
+    // The server writes a `deliver_sm`: the session answers it and the
+    // idle timer starts again.
+    server.write(&deliver_sm_command()).await?;
+    let event = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Deliver { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Deliver { ack, .. } = event else {
+        panic!("the event is a Deliver: {event:?}");
+    };
+    ack.ok();
+    // The server reads the `deliver_sm_resp`, then the next PDU is the
+    // `enquire_link` exactly 50 s after `Bound` (20 s + 30 s).
+    let resp = server.read().await?;
+    assert_eq!(
+        resp.pdu,
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+        "the session answers the deliver_sm: {resp:?}"
+    );
+    let enquire = server.read().await?;
+    assert_eq!(
+        enquire.pdu,
+        Pdu::EnquireLink,
+        "the next PDU is an enquire_link: {enquire:?}"
+    );
+    let since_bound = Instant::now()
+        .checked_duration_since(bound_at)
+        .ok_or("the clock moved forward")?;
+    assert_eq!(
+        since_bound,
+        Duration::from_secs(50),
+        "the enquire_link arrives exactly 50 s after the Bound event: {since_bound:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that an answered `enquire_link` keeps the connection (plan
+/// §R4.8): three `enquire_link_resp` answers arrive exactly 30, 60 and
+/// 90 s after `Bound`; exactly 1 connect was counted.
+#[tokio::test(start_paused = true)]
+async fn answered_enquire_link_keeps_the_connection() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (client, server) = duplex(0x1_0000_usize);
+    let counting = Arc::new(CountingConnector::new(vec![client]));
+    let boxed: Arc<CountingConnector> = Arc::clone(&counting);
+    let connector: Arc<dyn Connector> = boxed;
+    let cancel = CancellationToken::new();
+    let mut config = config();
+    config.timers.enquire_link_interval = Duration::from_secs(30);
+    config.timers.response_timeout = Duration::from_secs(60);
+    let handle = Session::spawn_with_jitter(config, &connector, Arc::new(MaxJitter), cancel);
+    let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
+    let mut server = HandServer { stream: server };
+    let bind = server.accept_bind().await?;
+    let Pdu::BindTransceiver(bind_request) = &bind.pdu else {
+        panic!("the first PDU is a bind_transceiver: {bind:?}");
+    };
+    assert_eq!(
+        bind_request.interface_version, 0x50_u8,
+        "the bind carries 0x50"
+    );
+    let bound = timeout(ENQUIRE_TEST_TIMEOUT, async {
+        loop {
+            let Some(event) = events.recv().await else {
+                break None;
+            };
+            if matches!(event, SessionEvent::Bound { .. }) {
+                break Some(event);
+            }
+        }
+    })
+    .await?
+    .ok_or(crate::error::SessionError::Stopped)?;
+    let SessionEvent::Bound {
+        version,
+        tlvs_allowed: _,
+        connection: _,
+    } = bound
+    else {
+        panic!("the event is Bound: {bound:?}");
+    };
+    assert_eq!(version, 0x50_u8, "the negotiated version is 0x50");
+    let bound_at = Instant::now();
+    // The server answers three enquire_links in a row: they arrive exactly
+    // 30, 60 and 90 s after the `Bound` event.
+    let mut answers = Vec::new();
+    for expected in [30_u64, 60_u64, 90_u64] {
+        let enquire = server.read().await?;
+        assert_eq!(
+            enquire.pdu,
+            Pdu::EnquireLink,
+            "the PDU is an enquire_link: {enquire:?}"
+        );
+        let since_bound = Instant::now()
+            .checked_duration_since(bound_at)
+            .ok_or("the clock moved forward")?;
+        assert_eq!(
+            since_bound,
+            Duration::from_secs(expected),
+            "the enquire_link arrives exactly {expected} s after the Bound event: {since_bound:?}"
+        );
+        server.write(&enquire_link_resp(&enquire)).await?;
+        answers.push(expected);
+    }
+    assert_eq!(
+        answers,
+        vec![30_u64, 60_u64, 90_u64],
+        "the three enquire_links arrive at 30, 60 and 90 s"
+    );
+    assert_eq!(
+        counting.connects.load(Ordering::Relaxed),
+        1_usize,
+        "exactly 1 connect was counted"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that `SessionHandle::closed()` is NOT ready while the session is
+/// bound: the 50 ms timeout resolves to `Err`.
+#[tokio::test(start_paused = true)]
+async fn closed_is_not_ready_while_bound() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    let closed = timeout(Duration::from_millis(50), handle.closed()).await;
+    assert!(
+        closed.is_err(),
+        "closed() is not ready while the session is bound: {closed:?}"
+    );
+    cancel.cancel();
+    drop(handle);
+    let _done = fake.done().await;
+    Ok(())
+}
+
+/// Pins that `SessionHandle::closed()` IS ready after the graceful stop:
+/// the fake recorded the `unbind` and the task has ended.
+#[tokio::test(start_paused = true)]
+async fn closed_is_ready_after_the_graceful_stop() -> Result<(), Box<dyn Error>> {
+    init_tracing();
+    let (handle, fake, _stream, cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectUnbind,
+            ScriptStep::DropConnection,
+        ],
+        fast_config(),
+    );
+    bind_and_wait(&handle).await?;
+    cancel.cancel();
+    wait_received(&fake, 2).await?;
+    let closed = timeout(TEST_TIMEOUT, handle.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "closed() is ready after the graceful stop: {closed:?}"
+    );
+    let received = fake.received();
+    let unbind = decode_frame(&received[1].raw)?;
+    assert_eq!(
+        unbind.header.command_id,
+        CommandId::Known(KnownCommand::Unbind),
+        "the fake recorded the unbind: {received:?}"
+    );
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that `HostConnector` connects to a loopback listener by name
+/// ("localhost") and fails with an `Err` for a name that does not exist.
+///
+/// Real time: the name lookup is a blocking resolver call, the paused clock
+/// cannot drive it.
+#[tokio::test]
+async fn host_connector_connects_by_name() -> Result<(), Box<dyn Error>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(io::Error::other)?;
+    let address = listener.local_addr().map_err(io::Error::other)?;
+    let port = address.port();
+    let connector = HostConnector::new("localhost".to_owned(), port, None);
+    let connected = timeout(TEST_TIMEOUT, connector.connect()).await?;
+    let accepted = timeout(TEST_TIMEOUT, listener.accept()).await?;
+    let (_stream, _peer) = accepted?;
+    drop(connected);
+    let missing = HostConnector::new("no-such-host.invalid".to_owned(), port, None);
+    let failed = timeout(TEST_TIMEOUT, missing.connect()).await?;
+    assert!(failed.is_err(), "the missing name fails: {failed:?}");
+    Ok(())
+}
+
+/// Pins the exact gauge value (plan §R7.4: `0..=4`) and the exact state
+/// name of every `SessionState`.
+#[test]
+fn state_gauge_and_name_are_exact() {
+    let states = [
+        (SessionState::Disconnected, 0, "disconnected"),
+        (SessionState::Connecting, 1, "connecting"),
+        (SessionState::Binding, 2, "binding"),
+        (
+            SessionState::Bound {
+                tlvs_allowed: true,
+                version: 0x34,
+            },
+            3,
+            "bound",
+        ),
+        (SessionState::Unbinding, 4, "unbinding"),
+    ];
+    for (state, gauge, name) in states {
+        assert_eq!(state.gauge(), gauge, "gauge of {state:?}");
+        assert_eq!(session_state_gauge(state), gauge);
+        assert_eq!(state.name(), name, "name of {state:?}");
+    }
+}
+/// Pins that `SystemJitter::jitter` returns exactly `0` for `half == 0`
+/// and, for `half > 0`, a value in `[0, half)` drawn from `getrandom`:
+/// no draw reaches `half` and at least one of 64 draws is nonzero
+/// (plan §R4.8).
+#[test]
+fn system_jitter_is_bounded_and_nonzero_sometimes() {
+    assert_eq!(SystemJitter.jitter(0), 0);
+    let draws: Vec<u64> = core::iter::repeat_with(|| SystemJitter.jitter(1_000))
+        .take(64)
+        .collect();
+    assert!(
+        draws.iter().all(|&draw| draw < 1_000),
+        "every draw is below half: {draws:?}"
+    );
+    assert!(
+        draws.iter().any(|&draw| draw > 0),
+        "at least one draw of 64 is nonzero: {draws:?}"
+    );
+}
+
+/// Pins that an accepted submit counts `result="Accepted"` in
+/// `dsgw_smpp_submit_total` (plan §R11.4): the `ESME_ROK` status is the
+/// accepted branch of `record_submit_outcome`, never the rejected one.
+#[tokio::test(start_paused = true)]
+async fn accepted_submit_counts_as_accepted() -> Result<(), Box<dyn Error>> {
+    let metrics = Arc::new(Metrics::new("0.1.0-test"));
+    let mut config = fast_config();
+    config.metrics = Some(Arc::clone(&metrics));
+    config.line = "test".to_owned();
+    let (handle, fake, _stream, _cancel) = spawn_session_bound(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::RespondSubmit {
+                status: KnownStatus::EsmeRok,
+                message_id: Bytes::from_static(b"msg-1"),
+                tlvs: Vec::new(),
+                delay: Duration::ZERO,
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    bind_and_wait(&handle).await?;
+    let result = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    assert!(
+        matches!(result, Ok(crate::SubmitOk { .. })),
+        "the submit is accepted: {result:?}"
+    );
+    let encoded = metrics
+        .encode_text()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    assert!(
+        encoded.contains(r#"dsgw_smpp_submit_total{line="test",result="Accepted"} 1"#),
+        "the accepted submit is counted as Accepted: {encoded}"
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    drop(handle);
+    Ok(())
+}
+
+/// Pins that `write_command` returns `Written::Broken` when the transport
+/// write fails even though the flush succeeds (plan §R4.8): a duplex whose
+/// peer is dropped fails the write but not the flush, so the `||` of the
+/// two results is the only thing that reports the broken transport.
+#[tokio::test(start_paused = true)]
+async fn write_command_reports_broken_when_the_write_fails() -> Result<(), Box<dyn Error>> {
+    let (client, server) = duplex(64 * 1024);
+    drop(server);
+    let mut boxed: crate::BoxedStream = Box::new(client);
+    let mut framed = Framed::new(&mut boxed, SmppFrameCodec::new(66_560_u32));
+    let command = Command::new(
+        Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::EnquireLink),
+            CommandStatus::Known(KnownStatus::EsmeRok),
+            1_u32,
+        ),
+        Pdu::EnquireLink,
+    );
+    let written = write_command(&mut framed, &command, false).await;
+    assert_eq!(written, Written::Broken, "the failed write is Broken");
+    Ok(())
+}
+
+/// Pins that a non-auto config never falls back (plan §R4.1): with
+/// `auto_version = false` and `interface_version = 0x50`, a failed bind
+/// (non-`ESME_ROK`) rebinds with 0x50 again, not with 0x34.
+#[tokio::test(start_paused = true)]
+async fn non_auto_bind_failure_keeps_the_version() -> Result<(), Box<dyn Error>> {
+    let mut config = fast_config();
+    config.auto_version = false;
+    let (handle, fake) = spawn_session(
+        vec![
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRbindFail,
+                system_id: Bytes::new(),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::ExpectBind {
+                version: 0x50_u8,
+                respond_status: KnownStatus::EsmeRok,
+                system_id: Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            },
+            ScriptStep::DropConnection,
+        ],
+        config,
+    );
+    let done = timeout(TEST_TIMEOUT, fake.done()).await?;
+    assert!(done.is_ok(), "the script completes: {done:?}");
+    let received = fake.received();
+    assert!(
+        received.len() >= 2,
+        "the fake recorded both binds: {received:?}"
+    );
+    let first = decode_frame(&received[0].raw)?;
+    let second = decode_frame(&received[1].raw)?;
+    let Pdu::BindTransceiver(first_bind) = &first.pdu else {
+        panic!("the first PDU is a bind_transceiver: {first:?}");
+    };
+    let Pdu::BindTransceiver(second_bind) = &second.pdu else {
+        panic!("the second PDU is a bind_transceiver: {second:?}");
+    };
+    assert_eq!(
+        first_bind.interface_version, 0x50_u8,
+        "the first bind carries 0x50"
+    );
+    assert_eq!(
+        second_bind.interface_version, 0x50_u8,
+        "the rebind keeps 0x50: a non-auto config never falls back"
+    );
+    drop(handle);
     Ok(())
 }

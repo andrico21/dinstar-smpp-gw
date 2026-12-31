@@ -21,14 +21,336 @@ use crate::{
         DeliverSm, DeliverSmResponse, DestAddress, DestFlag, EncodeOptions, MessageFields,
         MessageResponse, Outbind, Pdu, QueryBroadcastSm, QueryBroadcastSmResponse, QuerySm,
         QuerySmResponse, ReplaceSm, ReplaceSmResponse, SubmitMulti, SubmitMultiResponse, SubmitSm,
-        SubmitSmSpecific, UnsuccessSme, decode_pdu, encode_pdu, encode_tlvs_checked,
-        esm_class_udhi, esm_message_type,
+        SubmitSmSpecific, UnsuccessSme, decode_pdu, encode_pdu, encode_pdu_with_length,
+        encode_tlvs_checked, esm_class_udhi, esm_message_type,
     },
     primitives::{Reader, Writer},
     sequence::SequenceNumber,
     status::{CommandStatus, KnownStatus},
-    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, tlv_to_bytes},
+    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlv, tlv_to_bytes},
 };
+
+mod limits;
+mod round_trips;
+mod samples;
+mod tables;
+
+/// Pins `Pdu::deliver`: it returns the exact `deliver_sm` body of a
+/// `DeliverSm` PDU and `None` for every other PDU.
+#[test]
+fn deliver_accessor_returns_the_exact_body() {
+    let deliver = sample_deliver_sm();
+    let pdu = Pdu::DeliverSm(deliver.clone());
+    assert_eq!(pdu.deliver(), Some(&deliver));
+    assert_eq!(Pdu::EnquireLink.deliver(), None);
+}
+
+/// Pins `Pdu::data_sm`: it returns the exact `data_sm` body of a `DataSm`
+/// PDU and `None` for every other PDU.
+#[test]
+fn data_sm_accessor_returns_the_exact_body() {
+    let data_sm = DataSm {
+        fields: MessageFields {
+            service_type: bytes::Bytes::new(),
+            source_addr_ton: 1_u8,
+            source_addr_npi: 1_u8,
+            source_addr: bytes::Bytes::from_static(b"00000000000"),
+            dest_addr_ton: 1_u8,
+            dest_addr_npi: 1_u8,
+            destination_addr: bytes::Bytes::from_static(b"56982337484"),
+            esm_class: 0_u8,
+            protocol_id: 0_u8,
+            priority_flag: 0_u8,
+            schedule_delivery_time: bytes::Bytes::new(),
+            validity_period: bytes::Bytes::new(),
+            registered_delivery: 1_u8,
+            replace_if_present_flag: 0_u8,
+            data_coding: 0_u8,
+            sm_default_msg_id: 0_u8,
+            sm_length: 0_u8,
+            short_message: bytes::Bytes::new(),
+        },
+        tlvs: Vec::new(),
+    };
+    let pdu = Pdu::DataSm(data_sm.clone());
+    assert_eq!(pdu.data_sm(), Some(&data_sm));
+    assert_eq!(Pdu::EnquireLink.data_sm(), None);
+}
+
+/// The session-family PDU samples with their exact wire `command_id`
+/// (S5 section 3.2.1.2): request ids verbatim, response ids with bit 31
+/// set, and the verbatim id of `Pdu::Unknown`.
+fn command_id_raw_session_cases() -> Vec<(Pdu, u32)> {
+    vec![
+        (Pdu::GenericNack, 0x8000_0000_u32),
+        (
+            sample_bind_pdu_for(KnownCommand::BindTransmitter),
+            0x0000_0002_u32,
+        ),
+        (
+            sample_bind_pdu_for(KnownCommand::BindReceiver),
+            0x0000_0001_u32,
+        ),
+        (
+            sample_bind_pdu_for(KnownCommand::BindTransceiver),
+            0x0000_0009_u32,
+        ),
+        (
+            Pdu::BindTransmitterResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0002_u32,
+        ),
+        (
+            Pdu::BindReceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0001_u32,
+        ),
+        (
+            Pdu::BindTransceiverResp(BindResponse {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                tlvs: Vec::new(),
+            }),
+            0x8000_0009_u32,
+        ),
+        (
+            Pdu::Outbind(Outbind {
+                system_id: bytes::Bytes::from_static(b"mc"),
+                password: bytes::Bytes::from_static(b"pw"),
+            }),
+            0x0000_000B_u32,
+        ),
+        (Pdu::Unbind, 0x0000_0006_u32),
+        (Pdu::UnbindResp, 0x8000_0006_u32),
+        (Pdu::EnquireLink, 0x0000_0015_u32),
+        (Pdu::EnquireLinkResp, 0x8000_0015_u32),
+        (
+            Pdu::AlertNotification(AlertNotification {
+                source_addr_ton: 1_u8,
+                source_addr_npi: 1_u8,
+                source_addr: bytes::Bytes::from_static(b"+1234567890"),
+                esme_addr_ton: 1_u8,
+                esme_addr_npi: 1_u8,
+                esme_addr: bytes::Bytes::from_static(b"+0987654321"),
+                tlvs: Vec::new(),
+            }),
+            0x0000_0102_u32,
+        ),
+        (
+            Pdu::Unknown {
+                command_id: 0xDEAD_BEEF_u32,
+                body: bytes::Bytes::new(),
+            },
+            0xDEAD_BEEF_u32,
+        ),
+    ]
+}
+
+/// The message-family PDU samples with their exact wire `command_id`
+/// (S5 section 3.2.1.2): request ids verbatim, response ids with bit 31
+/// set.
+fn command_id_raw_message_cases() -> Vec<(Pdu, u32)> {
+    vec![
+        (sample_pdu_for(KnownCommand::SubmitSm), 0x0000_0004_u32),
+        (
+            sample_response_pdu_for(KnownCommand::SubmitSm),
+            0x8000_0004_u32,
+        ),
+        (sample_pdu_for(KnownCommand::SubmitMulti), 0x0000_0021_u32),
+        (
+            sample_response_pdu_for(KnownCommand::SubmitMulti),
+            0x8000_0021_u32,
+        ),
+        (Pdu::DeliverSm(sample_deliver_sm()), 0x0000_0005_u32),
+        (
+            sample_response_pdu_for(KnownCommand::DeliverSm),
+            0x8000_0005_u32,
+        ),
+        (sample_pdu_for(KnownCommand::DataSm), 0x0000_0103_u32),
+        (
+            sample_response_pdu_for(KnownCommand::DataSm),
+            0x8000_0103_u32,
+        ),
+        (Pdu::QuerySm(sample_query_sm()), 0x0000_0003_u32),
+        (
+            sample_response_pdu_for(KnownCommand::QuerySm),
+            0x8000_0003_u32,
+        ),
+        (Pdu::CancelSm(sample_cancel_sm()), 0x0000_0008_u32),
+        (Pdu::CancelSmResp(CancelSmResponse), 0x8000_0008_u32),
+        (Pdu::ReplaceSm(sample_replace_sm()), 0x0000_0007_u32),
+        (Pdu::ReplaceSmResp(ReplaceSmResponse), 0x8000_0007_u32),
+        (
+            sample_broadcast_pdu_for(KnownCommand::BroadcastSm),
+            0x0000_0111_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::BroadcastSm),
+            0x8000_0111_u32,
+        ),
+        (
+            sample_broadcast_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x0000_0112_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x8000_0112_u32,
+        ),
+        (
+            sample_broadcast_pdu_for(KnownCommand::CancelBroadcastSm),
+            0x0000_0113_u32,
+        ),
+        (
+            Pdu::CancelBroadcastSmResp(CancelBroadcastSmResponse),
+            0x8000_0113_u32,
+        ),
+    ]
+}
+
+/// The debug output of a message, a bind and a TLV shows no number, no text
+/// and no password; bytes would be printed as `b"..."`.
+#[test]
+fn debug_output_hides_private_fields() {
+    let mut fields = sample_deliver_sm().fields;
+    fields.source_addr = bytes::Bytes::from_static(b"79991234512");
+    fields.destination_addr = bytes::Bytes::from_static(b"79991234513");
+    fields.short_message = bytes::Bytes::from_static(b"secret text");
+    let message = format!("{fields:?}");
+    assert!(
+        message.starts_with("MessageFields { service_type: "),
+        "{message}"
+    );
+    assert!(message.ends_with(", .. }"), "{message}");
+    for private in [
+        "7999",
+        "secret",
+        "source_addr:",
+        "destination_addr:",
+        "short_message:",
+    ] {
+        assert!(!message.contains(private), "{private} in {message}");
+    }
+    let bind = BindRequest::new(
+        bytes::Bytes::from_static(b"user"),
+        bytes::Bytes::from_static(b"hunter22"),
+        bytes::Bytes::new(),
+        0x34,
+        0,
+        0,
+        bytes::Bytes::new(),
+    );
+    let shown = format!("{bind:?}");
+    assert!(shown.contains("system_id: b\"user\""), "{shown}");
+    assert!(!shown.contains("hunter22"), "{shown}");
+    let tlv = Tlv::new(
+        TlvTag::Other(0x0424),
+        bytes::Bytes::from_static(b"secret text"),
+    );
+    assert_eq!(format!("{tlv:?}"), "Tlv { tag: Other(1060), .. }");
+    let pdu = Pdu::Unknown {
+        command_id: 0x0001_0203,
+        body: bytes::Bytes::from_static(b"secret text"),
+    };
+    assert_eq!(format!("{pdu:?}"), "Pdu(0x00010203)");
+}
+
+/// Pins `Pdu::command_id_raw` against the exact wire id of every PDU
+/// variant: request ids verbatim, response ids with bit 31 set, and the
+/// verbatim id of `Pdu::Unknown` (S5 section 3.2.1.2).
+#[test]
+fn command_id_raw_returns_the_exact_wire_id() {
+    let cases = command_id_raw_session_cases()
+        .into_iter()
+        .chain(command_id_raw_message_cases());
+    for (pdu, expected) in cases {
+        assert_eq!(
+            pdu.command_id_raw(),
+            expected,
+            "command_id_raw of {pdu:?} must be 0x{expected:08X}"
+        );
+    }
+}
+
+/// Pins the exact wire `command_id` of the eight response variants whose
+/// `| 0x8000_0000` bit was mutated.
+///
+/// The variants are `SubmitMultiResp`, `DeliverSmResp`, `DataSmResp`,
+/// `QuerySmResp`, `CancelSmResp`, `ReplaceSmResp`, `BroadcastSmResp` and
+/// `QueryBroadcastSmResp`. Replacing `|` with `&` clears bit 31, so
+/// every assertion below fails with that change. Replacing `|` with `^`
+/// is invisible for all eight: every base command id has bit 31 clear
+/// (pinned by `mutated_response_base_ids_have_bit_31_clear`), so
+/// `^ 0x8000_0000` equals `| 0x8000_0000` for them.
+#[test]
+fn command_id_raw_response_bit_31_is_set_for_every_mutated_response() {
+    let cases = [
+        (
+            sample_response_pdu_for(KnownCommand::SubmitMulti),
+            0x8000_0021_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::DeliverSm),
+            0x8000_0005_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::DataSm),
+            0x8000_0103_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QuerySm),
+            0x8000_0003_u32,
+        ),
+        (Pdu::CancelSmResp(CancelSmResponse), 0x8000_0008_u32),
+        (Pdu::ReplaceSmResp(ReplaceSmResponse), 0x8000_0007_u32),
+        (
+            sample_response_pdu_for(KnownCommand::BroadcastSm),
+            0x8000_0111_u32,
+        ),
+        (
+            sample_response_pdu_for(KnownCommand::QueryBroadcastSm),
+            0x8000_0112_u32,
+        ),
+    ];
+    for (pdu, expected) in cases {
+        assert_eq!(
+            pdu.command_id_raw(),
+            expected,
+            "command_id_raw of {pdu:?} must be 0x{expected:08X}"
+        );
+    }
+}
+
+/// Pins that the base command ids of the eight mutated response
+/// variants all have bit 31 clear.
+///
+/// With bit 31 clear, `base ^ 0x8000_0000` equals `base | 0x8000_0000`,
+/// so a `|` -> `^` mutation is invisible to
+/// `command_id_raw_response_bit_31_is_set_for_every_mutated_response`.
+#[test]
+fn mutated_response_base_ids_have_bit_31_clear() {
+    let cases = [
+        (KnownCommand::SubmitMulti, 0x0000_0021_u32),
+        (KnownCommand::DeliverSm, 0x0000_0005_u32),
+        (KnownCommand::DataSm, 0x0000_0103_u32),
+        (KnownCommand::QuerySm, 0x0000_0003_u32),
+        (KnownCommand::CancelSm, 0x0000_0008_u32),
+        (KnownCommand::ReplaceSm, 0x0000_0007_u32),
+        (KnownCommand::BroadcastSm, 0x0000_0111_u32),
+        (KnownCommand::QueryBroadcastSm, 0x0000_0112_u32),
+    ];
+    for (command, expected) in cases {
+        let base = command.raw();
+        assert_eq!(base, expected, "{command:?} raw id");
+        assert_eq!(
+            base & 0x8000_0000,
+            0,
+            "{command:?} raw id must have bit 31 clear"
+        );
+    }
+}
 
 /// Builds a PDU frame from its parts, computing `command_length`.
 fn frame(command_id: u32, command_status: u32, sequence_number: u32, body: &[u8]) -> BytesMut {
@@ -113,6 +435,24 @@ fn command_length_bounds() {
     );
 }
 
+/// Pins that `max_pdu_len` itself is an allowed `command_length` (§R4.5):
+/// a 16-octet frame passes with the limit 16 and fails with the limit 15.
+#[test]
+fn command_length_equal_to_the_limit_is_accepted() -> Result<(), Box<dyn Error>> {
+    let frame: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x10, 0x80, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01,
+    ];
+    let decoded = decode_pdu(&frame, 16)?;
+    assert_eq!(decoded.pdu, Pdu::EnquireLinkResp, "the limit is inclusive");
+    assert_eq!(
+        decode_pdu(&frame, 15),
+        Err(DecodeError::InvalidCommandLength(16_u32, 15)),
+        "one octet above the limit must be rejected"
+    );
+    Ok(())
+}
+
 /// Pins the C-Octet string boundary table: max-1, max and max+1 (§R4.6).
 #[test]
 fn c_octet_string_boundaries() {
@@ -175,22 +515,24 @@ fn fixed_octets_round_trip() {
 /// Pins the TLV stream decode, including the overrun case (§R4.4).
 #[test]
 fn tlv_decode_and_overrun() {
-    // One valid TLV (sc_interface_version 0x34, 7 octets) followed by a
-    // TLV header (0x0424) whose 4-octet length field overruns the
-    // remaining body (3 octets left).
-    let body: [u8; 12] = [
-        0x02, 0x10, 0x00, 0x00, 0x00, 0x01, 0x34, 0x04, 0x24, 0x00, 0x00, 0x00,
-    ];
+    // One valid TLV (sc_interface_version 0x34, 5 octets) followed by a
+    // TLV (0x0424) that declares 2 octets and has only 1.
+    let body: [u8; 10] = [0x02, 0x10, 0x00, 0x01, 0x34, 0x04, 0x24, 0x00, 0x02, 0x41];
     let mut reader = Reader::new(&body);
     let tlvs = decode_tlvs(&mut reader);
     assert_eq!(
         tlvs,
-        Err(DecodeError::ShortHeader { need: 4, have: 3 }),
+        Err(DecodeError::InvalidTlvLength {
+            length: 2_u32,
+            offset: 5_usize,
+            have: 1_usize,
+            detail: "length exceeds the remaining body",
+        }),
         "a TLV length field exceeding the body must error"
     );
 
     // The same stream truncated to the first complete TLV decodes cleanly.
-    let mut reader_trunc = Reader::new(&body[..7]);
+    let mut reader_trunc = Reader::new(&body[..5]);
     let tlvs_trunc = decode_tlvs(&mut reader_trunc);
     assert_eq!(
         tlvs_trunc,
@@ -367,6 +709,92 @@ fn tlvs_not_allowed_is_rejected() {
     );
 }
 
+/// Pins that a `data_sm` with a `short_message` is an error: the layout has no
+/// place for it, and the text must not vanish (S5 section 4.2.2.1).
+#[test]
+fn data_sm_refuses_a_short_message() {
+    let mut pdu = sample_pdu_for(KnownCommand::DataSm);
+    if let Pdu::DataSm(data_sm) = &mut pdu {
+        data_sm.fields.short_message = bytes::Bytes::from_static(b"ABC");
+        data_sm.fields.sm_length = 3_u8;
+    }
+    let command = session_command(0x0000_0103_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 3_usize,
+            max: 0_usize,
+        })
+    );
+}
+
+/// Pins that a `data_sm` with a non-zero `sm_length` is an error: the layout
+/// has no place for it, and the value must not vanish (S5 section 4.2.2.1).
+#[test]
+fn data_sm_refuses_a_nonzero_sm_length() {
+    let mut pdu = sample_pdu_for(KnownCommand::DataSm);
+    if let Pdu::DataSm(data_sm) = &mut pdu {
+        data_sm.fields.sm_length = 3_u8;
+    }
+    let command = session_command(0x0000_0103_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "sm_length",
+            have: 3_usize,
+            max: 0_usize,
+        })
+    );
+}
+/// Pins the wire form of a TLV: tag 2 octets, length 2 octets, value.
+///
+/// The octets are written by hand from the field tables of the standard (SMPP
+/// v3.4 section 3.2.4.1, S5 section 4.8), not by the encoder.
+#[test]
+fn tlv_tag_and_length_have_two_octets_each() {
+    let wire: [u8; 9] = [0x00, 0x05, 0x00, 0x01, 0x04, 0x14, 0x01, 0x00, 0x00];
+    let tlvs = vec![
+        Tlv {
+            tag: TlvTag::Known(KnownTag::DestAddrSubunit),
+            value: bytes::Bytes::from_static(&[0x04_u8]),
+        },
+        Tlv {
+            tag: TlvTag::from_raw(0x1401_u16),
+            value: bytes::Bytes::new(),
+        },
+    ];
+    let mut reader = Reader::new(&wire);
+    assert_eq!(decode_tlvs(&mut reader), Ok(tlvs.clone()));
+    let encoded: Vec<u8> = tlvs.iter().flat_map(tlv_to_bytes).collect();
+    assert_eq!(encoded, wire);
+}
+
+/// Pins the largest TLV value: 65535 octets fit the length field, one more is
+/// an error and is never cut.
+#[test]
+fn tlv_value_is_limited_by_its_length_field() {
+    let tlv = |length: usize| Tlv {
+        tag: TlvTag::Known(KnownTag::MessagePayload),
+        value: bytes::Bytes::from(vec![0x41_u8; length]),
+    };
+    let mut out = BytesMut::new();
+    let mut writer = Writer::new(&mut out);
+    assert_eq!(encode_tlv(&mut writer, &tlv(0xFFFF_usize)), Ok(()));
+    assert_eq!(out.len(), 0x1_0003_usize);
+    assert_eq!(out.get(..4), Some(&[0x04_u8, 0x24, 0xFF, 0xFF][..]));
+
+    let mut rest = BytesMut::new();
+    let mut rest_writer = Writer::new(&mut rest);
+    assert_eq!(
+        encode_tlv(&mut rest_writer, &tlv(0x1_0000_usize)),
+        Err(EncodeError::TlvValueTooLarge(0x1_0000_u32))
+    );
+    assert!(rest.is_empty(), "nothing is written");
+}
+
 /// Pins the TLV encode/decode identity for unknown tags (§R4.4).
 #[test]
 fn tlv_round_trip_preserves_unknown_tags() {
@@ -460,8 +888,8 @@ fn golden_bind_transceiver_resp_without_tlvs() -> Result<(), Box<dyn Error>> {
 fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
     let decoded = decode_pdu(
         &[
-            0x00, 0x00, 0x00, 0x1C, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x02, 0x10, 0x00, 0x00, 0x00, 0x01, 0x34,
+            0x00, 0x00, 0x00, 0x1A, 0x80, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x64, 0x73, 0x67, 0x77, 0x00, 0x02, 0x10, 0x00, 0x01, 0x34,
         ],
         66_560,
     )?;
@@ -485,8 +913,270 @@ fn golden_bind_transceiver_resp_with_tlvs() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Pins the 9-octet password boundary: 9 characters fit, 10 characters are
-/// `EncodeError::FieldTooLong { field: "password", max: 8 }` (§R4.6).
+/// Pins the `tlvs_allowed` threshold of `bind_resp` (§R4.1, S5 section
+/// 2.11.2): the `sc_interface_version` TLV enables TLVs only at or above
+/// `0x34`, and a `0x33` peer does not.
+#[test]
+fn tlvs_allowed_needs_sc_interface_version_at_or_above_0x34() {
+    let below = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x33_u8]),
+        )],
+    );
+    assert!(
+        !below.tlvs_allowed(),
+        "sc_interface_version 0x33 is below the 0x34 threshold"
+    );
+
+    let at_threshold = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x34_u8]),
+        )],
+    );
+    assert!(
+        at_threshold.tlvs_allowed(),
+        "sc_interface_version 0x34 is at the threshold"
+    );
+
+    let above = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::ScInterfaceVersion),
+            bytes::Bytes::from_static(&[0x50_u8]),
+        )],
+    );
+    assert!(
+        above.tlvs_allowed(),
+        "sc_interface_version 0x50 is above the threshold"
+    );
+
+    let other_tag = BindResponse::new(
+        bytes::Bytes::from_static(b"mc"),
+        vec![Tlv::new(
+            TlvTag::Known(KnownTag::MessagePayload),
+            bytes::Bytes::from_static(&[0x50_u8]),
+        )],
+    );
+    assert!(
+        !other_tag.tlvs_allowed(),
+        "a message_payload TLV is not sc_interface_version"
+    );
+}
+
+/// Pins that a refusal is read whatever its body holds (S5 section 3.2.1.3):
+/// no body, a single NUL, a whole body, or octets that make no sense.
+///
+/// An error here would close the connection and hide the status.
+#[test]
+fn a_refusal_is_read_with_every_body() -> Result<(), Box<dyn Error>> {
+    let bodies: [&[u8]; 4] = [b"", b"\x00", b"mc\x00\x02\x10\x00\x01\x34", b"\xFF"];
+    for command_id in [
+        0x8000_0001_u32,
+        0x8000_0002_u32,
+        0x8000_0003_u32,
+        0x8000_0004_u32,
+        0x8000_0005_u32,
+        0x8000_0009_u32,
+        0x8000_0021_u32,
+        0x8000_0103_u32,
+        0x8000_0111_u32,
+        0x8000_0112_u32,
+    ] {
+        for body in bodies {
+            let decoded = decode_pdu(&frame(command_id, 0x58_u32, 7_u32, body), 66_560)?;
+            assert_eq!(decoded.pdu.command_id_raw(), command_id);
+            assert_eq!(
+                decoded.header.command_status,
+                CommandStatus::Known(KnownStatus::EsmeRthrottled)
+            );
+            assert_eq!(decoded.header.sequence_number, 7_u32);
+        }
+    }
+    Ok(())
+}
+
+/// Pins that a refusal decodes to the exact typed body, never to
+/// `Pdu::Unknown`: every refusal body field is empty and the TLVs are read
+/// as TLVs (S5 section 3.2.1.3).
+#[test]
+fn a_refusal_decodes_to_the_exact_typed_body() -> Result<(), Box<dyn Error>> {
+    let bodies: [&[u8]; 4] = [b"", b"\x00", b"mc\x00\x02\x10\x00\x01\x34", b"\xFF"];
+    for body in bodies {
+        let transmitter = decode_pdu(&frame(0x8000_0002_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            transmitter.pdu,
+            Pdu::BindTransmitterResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let receiver = decode_pdu(&frame(0x8000_0001_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            receiver.pdu,
+            Pdu::BindReceiverResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let query = decode_pdu(&frame(0x8000_0003_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            query.pdu,
+            Pdu::QuerySmResp(QuerySmResponse::new(
+                bytes::Bytes::new(),
+                bytes::Bytes::new(),
+                0_u8,
+                0_u8,
+            ))
+        );
+        let submit = decode_pdu(&frame(0x8000_0004_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            submit.pdu,
+            Pdu::SubmitSmResp(MessageResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let deliver = decode_pdu(&frame(0x8000_0005_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            deliver.pdu,
+            Pdu::DeliverSmResp(DeliverSmResponse::new(vec![]))
+        );
+        let transceiver = decode_pdu(&frame(0x8000_0009_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            transceiver.pdu,
+            Pdu::BindTransceiverResp(BindResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let broadcast = decode_pdu(&frame(0x8000_0111_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            broadcast.pdu,
+            Pdu::BroadcastSmResp(BroadcastSmResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let query_broadcast = decode_pdu(&frame(0x8000_0112_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            query_broadcast.pdu,
+            Pdu::QueryBroadcastSmResp(QueryBroadcastSmResponse::new(bytes::Bytes::new(), vec![]))
+        );
+        let submit_multi = decode_pdu(&frame(0x8000_0021_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            submit_multi.pdu,
+            Pdu::SubmitMultiResp(SubmitMultiResponse::new(
+                bytes::Bytes::new(),
+                0_u8,
+                Vec::new(),
+                vec![],
+            ))
+        );
+        let data_sm = decode_pdu(&frame(0x8000_0103_u32, 0x58_u32, 7_u32, body), 66_560)?;
+        assert_eq!(
+            data_sm.pdu,
+            Pdu::DataSmResp(MessageResponse::new(bytes::Bytes::new(), vec![]))
+        );
+    }
+    Ok(())
+}
+
+/// Pins that an accepted request still needs its whole body.
+#[test]
+fn an_acceptance_without_its_body_is_an_error() {
+    for (command_id, field, max) in [
+        (0x8000_0004_u32, "message_id", 65_usize),
+        (0x8000_0005_u32, "message_id", 65_usize),
+        (0x8000_0009_u32, "system_id", 16_usize),
+    ] {
+        assert_eq!(
+            decode_pdu(&frame(command_id, 0_u32, 7_u32, b""), 66_560),
+            Err(DecodeError::COctetOverflow { field, max })
+        );
+    }
+}
+
+/// Pins the exact octets that confirm an inbound SMS (S5 section 4.3.1.2):
+/// the unused `message_id` is one NUL. A refusal has no body.
+#[test]
+fn deliver_sm_resp_has_the_unused_message_id() -> Result<(), Box<dyn Error>> {
+    for (status, wire) in [
+        (
+            KnownStatus::EsmeRok,
+            b"\x00\x00\x00\x11\x80\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x13\x00".as_slice(),
+        ),
+        (
+            KnownStatus::EsmeRxTAppn,
+            b"\x00\x00\x00\x10\x80\x00\x00\x05\x00\x00\x00\x64\x00\x00\x00\x13".as_slice(),
+        ),
+    ] {
+        let header = Header::new(
+            0_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            CommandStatus::Known(status),
+            0x13_u32,
+        );
+        let answer = Command::new(
+            header,
+            Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new())),
+        );
+        let mut out = BytesMut::new();
+        encode_pdu_with_length(&answer, &mut out, EncodeOptions::tlvs())?;
+        assert_eq!(out.as_ref(), wire);
+        assert_eq!(decode_pdu(&out, 66_560)?.pdu, answer.pdu);
+    }
+    Ok(())
+}
+
+/// Pins that `pdu_body_len` declares the `message_id` NUL only for
+/// `ESME_ROK`: a refusal `deliver_sm_resp` with empty TLVs has a 0-octet
+/// body, so `encode_pdu` accepts the 16-octet header (S5 section 3.2.1.3).
+#[test]
+fn a_refusal_deliver_sm_resp_declares_no_message_id() -> Result<(), Box<dyn Error>> {
+    let pdu = Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new()));
+    let refusal = CommandStatus::Known(KnownStatus::EsmeRxTAppn);
+    assert_eq!(pdu_body_len(&pdu, refusal), 0_u32);
+    assert_eq!(
+        pdu_body_len(&pdu, CommandStatus::Known(KnownStatus::EsmeRok)),
+        1_u32
+    );
+    let command = Command {
+        header: Header::new(
+            16_u32,
+            CommandId::Known(KnownCommand::DeliverSm),
+            refusal,
+            0x13_u32,
+        ),
+        pdu,
+    };
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    assert_eq!(out.len(), 16);
+    Ok(())
+}
+
+/// Pins that the unused `message_id` value is ignored (S5 section
+/// 4.3.1.2): a peer that sends a non-empty `message_id` decodes to the
+/// same typed body as the NULL one.
+#[test]
+fn a_nonempty_message_id_is_ignored() -> Result<(), Box<dyn Error>> {
+    let nul = decode_pdu(&frame(0x8000_0005_u32, 0_u32, 7_u32, b"\x00"), 66_560)?;
+    let with_value = decode_pdu(&frame(0x8000_0005_u32, 0_u32, 7_u32, b"A\x00"), 66_560)?;
+    assert_eq!(nul.pdu, with_value.pdu);
+    assert_eq!(
+        with_value.pdu,
+        Pdu::DeliverSmResp(DeliverSmResponse::new(Vec::new()))
+    );
+    Ok(())
+}
+
+/// Pins that the TLVs of a refusal without other fields are read.
+#[test]
+fn the_tlvs_of_a_refusal_are_read() -> Result<(), Box<dyn Error>> {
+    let body = b"\x04\x28\x00\x01\x63";
+    let decoded = decode_pdu(&frame(0x8000_0004_u32, 0x58_u32, 7_u32, body), 66_560)?;
+    let expected = MessageResponse::new(
+        bytes::Bytes::new(),
+        vec![Tlv::new(
+            TlvTag::from_raw(0x0428_u16),
+            bytes::Bytes::from_static(b"\x63"),
+        )],
+    );
+    assert_eq!(decoded.pdu, Pdu::SubmitSmResp(expected));
+    Ok(())
+}
+
+/// Pins the 9-octet password boundary: 8 characters fit, 9 characters are
+/// `EncodeError::FieldTooLong { field: "password", max: 9 }` (§R4.6).
 #[test]
 fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
     let command = Command {
@@ -513,7 +1203,7 @@ fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
         Err(EncodeError::FieldTooLong {
             field: "password",
             have: 10_usize,
-            max: 8_usize,
+            max: 9_usize,
         }),
         "a 10-character password exceeds the 8-character maximum"
     );
@@ -552,7 +1242,7 @@ fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
 fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
     let command = Command {
         header: Header {
-            command_length: 28_u32,
+            command_length: 26_u32,
             command_id: CommandId::Known(KnownCommand::BindTransceiver),
             command_status: CommandStatus::Known(KnownStatus::EsmeRok),
             sequence_number: 1_u32,
@@ -578,8 +1268,8 @@ fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
     assert!(result_allowed.is_ok(), "tlvs_allowed permits the stream");
     assert_eq!(
         out_allowed.len(),
-        28_usize,
-        "the frame carries the header plus the 7-octet TLV"
+        26_usize,
+        "the frame carries the header, the system id and the 5-octet TLV"
     );
     let decoded = decode_pdu(&out_allowed, 66_560)?;
     let Pdu::BindTransceiverResp(response) = decoded.pdu else {
@@ -597,6 +1287,382 @@ fn encode_pdu_gates_tlvs() -> Result<(), Box<dyn Error>> {
         response.tlvs_allowed(),
         "the decoded TLV stream enables TLVs"
     );
+    Ok(())
+}
+
+/// Pins the C-Octet field boundary of the encoder.
+///
+/// A value of exactly `max - 1` octets (the maximum that fits with its
+/// NUL) encodes, and `max` octets is
+/// `EncodeError::FieldTooLong { field, have, max }` (§R4.6, S5 section
+/// 4.7.30).
+#[test]
+fn c_octet_field_boundary_is_max_minus_one() -> Result<(), Box<dyn Error>> {
+    // max - 1 = 15 octets: fits inside the 16-octet window with its NUL.
+    let request = BindRequest::new(
+        bytes::Bytes::from_static(b"abcdefghijklmno"),
+        bytes::Bytes::from_static(b"secret"),
+        bytes::Bytes::from_static(b""),
+        0x34_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    );
+    let command = session_command(0x0000_0009_u32, Pdu::BindTransceiver(request.clone()));
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(
+        decoded.pdu,
+        Pdu::BindTransceiver(request),
+        "the 15-octet system_id must round-trip"
+    );
+
+    // max = 16 octets: no room for the NUL, so the field is too long.
+    let request_over = BindRequest::new(
+        bytes::Bytes::from_static(b"abcdefghijklmnop"),
+        bytes::Bytes::from_static(b"secret"),
+        bytes::Bytes::from_static(b""),
+        0x34_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    );
+    let command_over = session_command(0x0000_0009_u32, Pdu::BindTransceiver(request_over));
+    let mut out_over = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command_over, &mut out_over, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "system_id",
+            have: 16_usize,
+            max: 16_usize,
+        }),
+        "a 16-octet system_id leaves no room for the NUL"
+    );
+    Ok(())
+}
+
+/// Pins the `short_message` boundary of `MessageFields::encode`: 254 and 255
+/// octets encode and round-trip, 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn submit_sm_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+        if let Pdu::SubmitSm(submit) = &mut pdu {
+            submit.fields.short_message = short_message;
+            submit.fields.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0004_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+    if let Pdu::SubmitSm(submit) = &mut pdu {
+        submit.fields.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        submit.fields.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0004_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Pins the `short_message` boundary of `ReplaceSm::encode`: 254 and 255
+/// octets encode and round-trip, 255 is not rejected and 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn replace_sm_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+        if let Pdu::ReplaceSm(replace) = &mut pdu {
+            replace.short_message = short_message;
+            replace.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0007_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet replace_sm short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        replace.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet replace_sm short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Pins the C-Octet boundary of `encode_c_octet` on a field the ancillary
+/// encoders reach with the maximum (§R4.6).
+#[test]
+fn ancillary_c_octet_boundary_is_max_minus_one() -> Result<(), Box<dyn Error>> {
+    // max = 21: a 21-octet source_addr leaves no room for the NUL.
+    let mut pdu_over = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu_over {
+        replace.source_addr = bytes::Bytes::from_static(b"0123456789abcdefghijk");
+    }
+    let command_over = session_command(0x0000_0007_u32, pdu_over);
+    let mut out_over = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command_over, &mut out_over, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 21_usize,
+        }),
+        "a 21-octet source_addr leaves no room for the NUL"
+    );
+
+    // max - 1 = 20 octets: fits with its NUL and round-trips.
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.source_addr = bytes::Bytes::from_static(b"0123456789abcdefghij");
+    }
+    let expected = pdu.clone();
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out, 66_560)?;
+    assert_eq!(
+        decoded.pdu, expected,
+        "a 20-octet source_addr must round-trip"
+    );
+    Ok(())
+}
+
+/// Pins that `encode_tlvs_gated` rejects a non-empty TLV stream on an
+/// ancillary PDU when TLVs are not allowed (§R4.1).
+#[test]
+fn ancillary_tlvs_are_gated_by_tlvs_allowed() {
+    let mut pdu = sample_pdu_for(KnownCommand::ReplaceSm);
+    if let Pdu::ReplaceSm(replace) = &mut pdu {
+        replace.tlvs = vec![Tlv {
+            tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+            value: bytes::Bytes::from_static(b"4"),
+        }];
+    }
+    let command = session_command(0x0000_0007_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::no_tlvs()),
+        Err(EncodeError::TlvNotAllowed),
+        "a non-empty TLV stream with tlvs_allowed == false must be rejected"
+    );
+}
+
+/// Pins the `short_message` boundary of `SubmitMulti::encode`: 254 and 255
+/// octets encode and round-trip, 256 is
+/// `FieldTooLong { field, have, max }` (§R4.6, S5 section 4.7.26).
+#[test]
+fn submit_multi_short_message_boundary_is_255() -> Result<(), Box<dyn Error>> {
+    for length in [254_usize, 255_usize] {
+        let short_message: bytes::Bytes = bytes::Bytes::from(vec![0x41_u8; length]);
+        let mut pdu = sample_pdu_for(KnownCommand::SubmitMulti);
+        if let Pdu::SubmitMulti(submit_multi) = &mut pdu {
+            submit_multi.short_message = short_message;
+            submit_multi.sm_length = u8::try_from(length).unwrap_or(u8::MAX);
+        }
+        let expected = pdu.clone();
+        let command = session_command(0x0000_0021_u32, pdu);
+        let mut out = BytesMut::new();
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs())?;
+        let decoded = decode_pdu(&out, 66_560)?;
+        assert_eq!(
+            decoded.pdu, expected,
+            "a {length}-octet short_message must round-trip"
+        );
+    }
+
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitMulti);
+    if let Pdu::SubmitMulti(submit_multi) = &mut pdu {
+        submit_multi.short_message = bytes::Bytes::from(vec![0x41_u8; 256]);
+        submit_multi.sm_length = 255_u8;
+    }
+    let command = session_command(0x0000_0021_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::tlvs()),
+        Err(EncodeError::FieldTooLong {
+            field: "short_message",
+            have: 256_usize,
+            max: 255_usize,
+        }),
+        "a 256-octet short_message leaves no room"
+    );
+    Ok(())
+}
+
+/// Builds a `MessageFields` with a fixed `source_addr` and all other fields
+/// empty or zero, for the exact-bytes test.
+fn message_fields_with_source_addr(source_addr: bytes::Bytes) -> MessageFields {
+    MessageFields::new(
+        bytes::Bytes::new(),
+        1_u8,
+        1_u8,
+        source_addr,
+        1_u8,
+        1_u8,
+        bytes::Bytes::new(),
+        0_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        1_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+    )
+}
+
+/// Pins the exact wire bytes of `MessageFields::encode` for a 20-octet
+/// `source_addr` and the C-Octet boundary at `max == 0` (§R4.6).
+#[test]
+fn c_octet_exact_bytes_and_max_zero() -> Result<(), Box<dyn Error>> {
+    let specific = SubmitSmSpecific::new(
+        0_u8,
+        0_u8,
+        bytes::Bytes::new(),
+        bytes::Bytes::new(),
+        0_u8,
+        0_u8,
+    );
+
+    // 20 octets with max 21: fits with its NUL.
+    let addr: bytes::Bytes = bytes::Bytes::from_static(b"0123456789abcdefghij");
+    let fields = message_fields_with_source_addr(addr);
+    let mut out = BytesMut::new();
+    let mut writer = Writer::new(&mut out);
+    fields.encode(&mut writer, 21_usize, &specific)?;
+    assert_eq!(
+        out.freeze(),
+        expected_fields_wire_bytes_20_octet_source_addr(),
+        "the exact wire bytes of the 20-octet source_addr"
+    );
+
+    // 21 octets with max 21: no room for the NUL.
+    let addr_over: bytes::Bytes = bytes::Bytes::from_static(b"0123456789abcdefghijk");
+    let fields_over = message_fields_with_source_addr(addr_over);
+    let mut out_over = BytesMut::new();
+    let mut writer_over = Writer::new(&mut out_over);
+    assert_eq!(
+        fields_over.encode(&mut writer_over, 21_usize, &specific),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 21_usize,
+        }),
+        "a 21-octet source_addr leaves no room for the NUL"
+    );
+
+    // 21 octets with max 0: `max.saturating_sub(1)` is 0, so any value is too long.
+    let mut out_zero = BytesMut::new();
+    let mut writer_zero = Writer::new(&mut out_zero);
+    assert_eq!(
+        fields_over.encode(&mut writer_zero, 0_usize, &specific),
+        Err(EncodeError::FieldTooLong {
+            field: "source_addr",
+            have: 21_usize,
+            max: 0_usize,
+        }),
+        "max 0 leaves no room for the NUL"
+    );
+
+    // Empty value with max 0: the lone NUL is written.
+    let fields_empty = message_fields_with_source_addr(bytes::Bytes::new());
+    let mut out_empty = BytesMut::new();
+    let mut writer_empty = Writer::new(&mut out_empty);
+    fields_empty.encode(&mut writer_empty, 0_usize, &specific)?;
+    assert_eq!(
+        out_empty.freeze(),
+        expected_fields_wire_bytes_empty_source_addr(),
+        "the exact wire bytes of the empty source_addr with max 0"
+    );
+    Ok(())
+}
+
+/// The expected wire bytes of a `MessageFields` with a 20-octet
+/// `source_addr` and all other fields empty or zero.
+fn expected_fields_wire_bytes_20_octet_source_addr() -> bytes::Bytes {
+    bytes::Bytes::from_static(&[
+        0x00, 0x01, 0x01, b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b',
+        b'c', b'd', b'e', b'f', b'g', b'h', b'i', b'j', 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    ])
+}
+
+/// The expected wire bytes of a `MessageFields` with an empty `source_addr`
+/// and all other fields empty or zero.
+fn expected_fields_wire_bytes_empty_source_addr() -> bytes::Bytes {
+    bytes::Bytes::from_static(&[
+        0x00, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00,
+    ])
+}
+
+/// Pins that `encode_tlvs_gated` rejects a non-empty TLV stream when TLVs
+/// are not allowed and writes it when they are (§R4.1).
+#[test]
+fn submit_sm_tlvs_are_gated_by_tlvs_allowed() -> Result<(), Box<dyn Error>> {
+    let tlvs = vec![Tlv {
+        tag: TlvTag::Known(KnownTag::ScInterfaceVersion),
+        value: bytes::Bytes::from_static(b"4"),
+    }];
+    let mut pdu = sample_pdu_for(KnownCommand::SubmitSm);
+    if let Pdu::SubmitSm(submit) = &mut pdu {
+        submit.tlvs = tlvs.clone();
+    }
+    let command = session_command(0x0000_0004_u32, pdu);
+    let mut out = BytesMut::new();
+    assert_eq!(
+        encode_pdu(&command, &mut out, EncodeOptions::no_tlvs()),
+        Err(EncodeError::TlvNotAllowed),
+        "a non-empty TLV stream with tlvs_allowed == false must be rejected"
+    );
+
+    let mut out_allowed = BytesMut::new();
+    encode_pdu(&command, &mut out_allowed, EncodeOptions::tlvs())?;
+    let decoded = decode_pdu(&out_allowed, 66_560)?;
+    let Pdu::SubmitSm(submit) = decoded.pdu else {
+        return Err("the gated frame must decode to a submit_sm".into());
+    };
+    assert_eq!(submit.tlvs, tlvs, "the allowed TLV stream must round-trip");
     Ok(())
 }
 
@@ -745,9 +1811,9 @@ fn arb_tlvs() -> impl Strategy<Value = Vec<Tlv>> {
     })
 }
 
-/// The wire length of one TLV: the 6-octet header plus the value.
+/// The wire length of one TLV: the 4-octet header plus the value.
 fn tlv_len(tlv: &Tlv) -> u32 {
-    u32::try_from(6_usize.saturating_add(tlv.value.len())).unwrap_or(u32::MAX)
+    u32::try_from(4_usize.saturating_add(tlv.value.len())).unwrap_or(u32::MAX)
 }
 
 /// The wire length of the `submit_sm`/`deliver_sm` shared mandatory fields
@@ -772,7 +1838,7 @@ fn shared_message_body_len(fields: &MessageFields, specific_len: u32, tlvs_len: 
 }
 
 /// The wire length of the session-management PDU bodies (todo 8).
-fn session_body_len(pdu: &Pdu) -> u32 {
+fn session_body_len(pdu: &Pdu, command_status: CommandStatus) -> u32 {
     match pdu {
         Pdu::BindTransmitter(request)
         | Pdu::BindReceiver(request)
@@ -841,7 +1907,7 @@ fn session_body_len(pdu: &Pdu) -> u32 {
         | Pdu::Unbind
         | Pdu::UnbindResp
         | Pdu::EnquireLink
-        | Pdu::EnquireLinkResp => pdu_body_len(pdu),
+        | Pdu::EnquireLinkResp => pdu_body_len(pdu, command_status),
         Pdu::Unknown {
             command_id: _,
             body,
@@ -911,7 +1977,7 @@ fn submit_multi_resp_body_len(response: &SubmitMultiResponse) -> u32 {
 }
 
 /// The wire length of the message PDU bodies (todo 9).
-fn pdu_body_len(pdu: &Pdu) -> u32 {
+fn pdu_body_len(pdu: &Pdu, command_status: CommandStatus) -> u32 {
     match pdu {
         Pdu::SubmitSm(submit) => {
             let specific_len: u32 = u32::try_from(
@@ -952,7 +2018,16 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
                 deliver.tlvs.iter().map(tlv_len).sum(),
             )
         }
-        Pdu::DeliverSmResp(response) => response.tlvs.iter().map(tlv_len).sum(),
+        // The unused `message_id` is one NUL, written only for ESME_ROK
+        // (S5 section 4.3.1.2); a refusal has no body (S5 section 3.2.1.3).
+        Pdu::DeliverSmResp(response) => {
+            let tlvs_len: u32 = response.tlvs.iter().map(tlv_len).sum();
+            if command_status.raw() == KnownStatus::EsmeRok.raw() {
+                tlvs_len.saturating_add(1_u32)
+            } else {
+                tlvs_len
+            }
+        }
         Pdu::DataSm(data_sm) => data_sm
             .tlvs
             .iter()
@@ -969,8 +2044,7 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
                         .saturating_add(data_sm.fields.source_addr.len().saturating_add(1))
                         .saturating_add(2_usize)
                         .saturating_add(data_sm.fields.destination_addr.len().saturating_add(1))
-                        .saturating_add(4_usize)
-                        .saturating_add(data_sm.fields.short_message.len()),
+                        .saturating_add(3_usize),
                 )
                 .unwrap_or(u32::MAX),
             ),
@@ -993,7 +2067,7 @@ fn pdu_body_len(pdu: &Pdu) -> u32 {
         | Pdu::BindReceiverResp(_)
         | Pdu::BindTransceiverResp(_)
         | Pdu::Outbind(_)
-        | Pdu::AlertNotification(_) => session_body_len(pdu),
+        | Pdu::AlertNotification(_) => session_body_len(pdu, command_status),
         Pdu::QuerySm(_) => query_sm_body_len(pdu),
         Pdu::QuerySmResp(_) => query_sm_resp_body_len(pdu),
         Pdu::CancelSm(_) => cancel_sm_body_len(pdu),
@@ -1578,7 +2652,7 @@ fn broadcast_mandatory_tlvs() -> Vec<Tlv> {
 
 /// Builds a `Command` with a valid `command_length` for a PDU.
 fn session_command(command_id: u32, pdu: Pdu) -> Command {
-    let body_len: u32 = pdu_body_len(&pdu);
+    let body_len: u32 = pdu_body_len(&pdu, CommandStatus::Known(KnownStatus::EsmeRok));
     Command {
         header: Header {
             command_length: 16_u32.saturating_add(body_len),
@@ -1865,7 +2939,7 @@ proptest! {
             tlvs,
         };
         let command = session_command(0x0000_0005_u32, Pdu::DeliverSm(deliver.clone()));
-        let body_len: u32 = pdu_body_len(&command.pdu);
+        let body_len: u32 = pdu_body_len(&command.pdu, command.header.command_status);
         let mut out = BytesMut::new();
         let encoded = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
         let header_len: u32 = command.header.command_length;
@@ -1891,23 +2965,8 @@ proptest! {
         esm_class in any::<u8>(),
         registered_delivery in any::<u8>(),
         data_coding in any::<u8>(),
-        (arb_short_message, tlvs) in prop::collection::vec(any::<u8>(), 0..255)
-            .prop_flat_map(|raw_short_message| {
-                let short_message: bytes::Bytes = bytes::Bytes::from(raw_short_message);
-                let sm_length = u8::try_from(short_message.len()).unwrap_or(u8::MAX);
-                let filtered = short_message.clone();
-                (
-                    Just((sm_length, short_message)),
-                    arb_tlvs().prop_filter(
-                        "no message_payload TLV alongside a non-empty short_message",
-                        move |tlvs| {
-                            filtered.is_empty() || !tlvs.iter().any(Tlv::is_message_payload)
-                        },
-                    ),
-                )
-            }),
+        tlvs in arb_tlvs(),
     ) {
-        let (sm_length, short_message) = arb_short_message;
         let data_sm = DataSm {
             fields: MessageFields {
                 service_type,
@@ -1926,8 +2985,8 @@ proptest! {
                 replace_if_present_flag: 0_u8,
                 data_coding,
                 sm_default_msg_id: 0_u8,
-                sm_length,
-                short_message,
+                sm_length: 0_u8,
+                short_message: bytes::Bytes::new(),
             },
             tlvs,
         };
@@ -2337,7 +3396,7 @@ fn payload_conflict_on_decode() {
     writer.u8(1_u8);
     writer.raw(b"x");
     writer.u16(0x0424_u16);
-    writer.u32(14_u32);
+    writer.u16(14_u16);
     writer.raw(b"long user data");
     let mut conflict_frame = BytesMut::new();
     let mut frame_writer = Writer::new(&mut conflict_frame);

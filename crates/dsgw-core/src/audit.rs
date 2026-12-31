@@ -63,7 +63,8 @@ pub fn audit_send_denied(
 #[inline]
 pub fn audit_submit_result(
     outbound_id: Uuid,
-    line: &LineId,
+    line: &str,
+    destination: &str,
     outcome: SubmitOutcome,
     segments_accepted: u32,
     segments_total: u32,
@@ -74,7 +75,8 @@ pub fn audit_submit_result(
         target: AUDIT_TARGET,
         event = "sms_submit_result",
         %outbound_id,
-        line = %line,
+        line,
+        destination = %format!("{:?}", dsgw_observe::MaskedNumber::new(destination)),
         outcome = outcome.as_str(),
         segments_accepted,
         segments_total,

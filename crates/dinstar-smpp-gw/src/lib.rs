@@ -12,13 +12,6 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 #![expect(
     clippy::multiple_crate_versions,
@@ -30,20 +23,34 @@ extern crate alloc;
 mod check_config;
 mod cli;
 mod config_load;
+mod device;
 mod env;
 mod export;
+mod gateway_setup;
+mod health;
 mod healthcheck;
 mod import;
 mod probe;
+mod reload;
 mod run;
 mod secrets;
+mod signals;
+mod start;
 mod startup;
+mod supervise;
+mod syslog;
 mod version;
 mod warnings;
 
+pub use device::{Device, DeviceError, DeviceStatus, start_device};
 pub use env::{
     Env, FakeHarden, Harden, HardenDrop, HardenError, HardenLandlock, RealEnv, RealHarden, TestEnv,
 };
-pub use secrets::Secrets;
+pub use health::{HealthState, router, serve};
+pub use reload::reload;
+pub use run::{RunDeps, RunError, run_daemon};
+pub use secrets::{SecretReadError, Secrets};
+pub use signals::{ChannelSignals, Signal, Signals, UnixSignals};
 pub use startup::cli_main;
+pub use supervise::{Stage, SuperviseError, Supervisor};
 pub use warnings::StartupWarning;

@@ -1,0 +1,6 @@
+# The encrypted store of the daemon. See deploy/quadlet/README.md.
+[Unit]
+Description=Data of dinstar-smpp-gw
+
+[Volume]
+VolumeName=dinstar-smpp-gw-data

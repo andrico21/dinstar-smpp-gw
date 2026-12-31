@@ -1,0 +1,35 @@
+Task 18: dsgw-observe metrics registry (prometheus-client)
+Date: 2026-12-17
+
+Commands + exit codes:
+  cargo nextest run -p dsgw-observe                -> 0 (13/13 pass, incl. 4 new metrics tests)
+  cargo clippy -p dsgw-observe --all-targets -- -D warnings -> 0
+  RUSTDOCFLAGS="-D warnings" cargo doc -p dsgw-observe --no-deps -> 0
+  cargo fmt --all                                  -> 0
+  cargo +nightly-2026-12-01 fmt --all              -> 0
+  cargo tree -d --target all (workspace)           -> 0; duplicates: getrandom 0.4.4,
+      jiff-core 1.1.1, libc 0.2.191, syn 2.0.119/3.0.10 - NO new duplicates from
+      prometheus-client 0.26.0 (parking_lot/lock_api/dtoa/itoa/smallvec all single-version;
+      smallvec 1.16.6 matches the OR-16 skip entry) -> deny.toml OR-28 unchanged.
+
+Implementation:
+  - crates/dsgw-observe/src/metrics.rs: Metrics{new(version), encode_text(), record_*/set_*
+    helpers, build_version(), syslog(), sync_syslog_dropped()}, impl dsgw_tls::KxObserver
+    (group.as_str().unwrap_or("unknown")); label enums Direction/Command/SubmitResult/
+    SmsKind/FinalState/TelegramMethod/TelegramResult/StoreOp (lowercase variants via
+    EncodeLabelValue derive); label structs PduLabels/SubmitLabels/InboundSmsLabels/
+    OutboundSmsLabels/TelegramLabels/LineLabels/KxLabels/EndpointLabels/StoreOpLabels/
+    BuildLabels; command_from_known/command_from_raw map dsgw_smpp_codec::KnownCommand.
+  - Counters registered WITHOUT _total (encoder appends); Info encodes as
+    dsgw_build_info_info{version=...} 1 (prometheus-client 0.26 text encoder).
+  - error.rs: ObserveError::Encode { source: fmt::Error }.
+  - lib.rs: mod metrics; facade.rs: re-exports all public metrics items.
+  - Cargo.toml (root): prometheus-client 0.26.0 workspace dep (peer aws-lc-rs line kept).
+  - crates/dsgw-observe/Cargo.toml: + prometheus-client, + dsgw-smpp-codec (command
+    mapping), dsgw-tls moved dev -> normal.
+  - tests.rs: metrics_encode_every_family (each family incremented once, every metric
+    name asserted in encode_text), kx_observer_records_group (named + Unknown group),
+    metrics_exposition_has_no_phone_numbers (fixture line "personal" + number
+    "+79991234512" in scope; asserts no '+' followed by a digit), command_label_mapping.
+
+Added to the repository on 2026-12-31; the text above is unchanged.

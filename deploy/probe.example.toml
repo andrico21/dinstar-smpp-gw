@@ -7,16 +7,23 @@
 # MUST NOT: put web-UI credentials here (owner constraint, brief section 3);
 # the probe only needs the owner-owned test destination numbers.
 
-# The enabled send tests, at most 4 SMS per line (§R14). Known names:
-#   ucs2-short        - a short UCS-2 message (single segment)
-#   gsm7-short        - a short GSM 7-bit message (single segment)
-#   ucs2-long-udh8    - a long UCS-2 message forcing >= 2 segments (UDH8)
-#   ucs2-long-payload - a long UCS-2 message forcing >= 2 segments (payload TLV)
-# An unknown name is ignored.
-send_tests = ["ucs2-short", "gsm7-short", "ucs2-long-udh8", "ucs2-long-payload"]
+# The enabled send tests, at most 4 SMS per line (§R14). Each one sends REAL
+# SMS, so they are switched off here: gate G1 runs without them, for gate G3
+# remove the `#` and fill in [[test_destinations]] below. Known names:
+#   ucs2-short        - a short UCS-2 message (one SMS)
+#   gsm7-short        - a short GSM 7-bit message (one SMS)
+#   ucs2-long-udh8    - a long UCS-2 message in two parts (UDH8)
+#   ucs2-long-payload - a long UCS-2 message in one request (payload TLV);
+#                       not sent when the gateway does not allow TLVs
+# An unknown name is an error: the probe exits with 2 before it connects.
+# The list below sends exactly the four SMS per line that §R14 allows: one,
+# one and two. ucs2-long-payload is two SMS as well: put it into a run of its
+# own.
+# send_tests = ["ucs2-short", "gsm7-short", "ucs2-long-udh8"]
 
 # How long the probe waits for MC-initiated PDUs (inbound delivers and
 # enquire_links) after the bind and the three enquire_links. Default 10m.
+# After the send tests it waits up to the same time for the receipts.
 inbound_wait = "10m"
 
 # The expected inbound markers: the probe keeps the decoded text of an inbound
@@ -26,11 +33,11 @@ inbound_wait = "10m"
 expected_inbound_markers = ["probe-port-0", "probe-port-1"]
 
 # The owner-owned test destinations: one per SIM line the probe should send to.
-# `line` is the `[[lines]]` id from the main config; `number` is the E.164
+# `line` is the name of a `[sim.<name>]` block of the main config; `number` is the E.164
 # destination the probe submits the send tests to (the owner's own number).
 # MUST be last: TOML arrays-of-tables swallow every following bare key until
 # the next table header, so `send_tests`/`inbound_wait`/`expected_inbound_markers`
 # would parse as `TestDestination` fields if this block came first.
-[[test_destinations]]
-line = "personal"
-number = "+79990000001"
+# [[test_destinations]]
+# line = "personal"
+# number = "+79990000001"

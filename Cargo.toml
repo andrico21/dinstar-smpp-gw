@@ -2,8 +2,8 @@
 #
 # Lint profile: the four tables below are copied VERBATIM from the pinned
 # rust-guidelines core (RUST_GUIDELINES.md section 9 "The profile", lines
-# 1677-1902 at commit 5e41bd93dde2791de21dd30ffebe1a98363c5ec4).
-# scripts/check-lint-policy.py enforces equality. Do not edit locally.
+# 1677-1903 at commit 4b02a79b59ec4956f1abbd85055214a8280607a5).
+# `cargo xtask lint-policy` enforces equality. Do not edit locally.
 
 [workspace]
 resolver = "3"
@@ -12,7 +12,7 @@ exclude = ["fuzz", "spikes"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/andrico21/dinstar-smpp-gw"
 publish = false
@@ -24,6 +24,7 @@ authors = ["andrico21"]
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+proc-macro2 = { version = "1.0.107", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 caps = { version = "0.5.6", default-features = false }
 landlock = { version = "0.4.8", default-features = false }
@@ -131,7 +132,7 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
-# Every `restriction` lint except the documented exclusions (120 of 135)
+# Every `restriction` lint except the documented exclusions (121 of 137)
 absolute_paths = "deny"
 alloc_instead_of_core = "deny"
 allow_attributes = "deny"
@@ -150,6 +151,7 @@ decimal_literal_representation = "deny"
 default_numeric_fallback = "deny"
 default_union_representation = "deny"
 definition_in_module_root = "deny"
+deprecated_attributes_without_note = "deny"
 deref_by_slicing = "deny"
 disallowed_script_idents = "deny"
 doc_include_without_cfg = "deny"
@@ -267,3 +269,13 @@ non_kebab_case_packages = "deny"
 # normalized manifest, where `readme` is always spelled out, and `manual_readme` denies it.
 # Remove this line when Cargo no longer lints the normalized manifest during verification.
 manual_readme = "allow"
+
+[profile.release]
+# The shipped binary (plan section R16.1): small, and an integer overflow or a
+# panic ends the process instead of going on with a wrong value.
+codegen-units = 1
+debug = false
+lto = "fat"
+overflow-checks = true
+panic = "abort"
+strip = "symbols"

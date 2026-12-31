@@ -1,0 +1,84 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo33.md: DONE
+
+model: omp default
+steps: 29 done of 29, attempts: 43, minutes: 412, sessions cut by loop-breaker: 11
+mutants: 34 noticed by tests, 11 not noticed before the extra tests, stopped by the time limit
+requirement still open after the last audit: public `pub async fn run_daemon(config, secrets, deps) -> Result<(), RunError>` replacing the todo-24 placeholder; `RunDeps` carries clock, log handle, Signals impl and test overrides; `cli_main` calls it after §R10.1 step 10; e2e (todo 48) calls it directly: the test `daemon_answers_healthz_and_stops (tests/daemon.rs` does not exist
+requirement still open after the last audit: exit codes: 1 runtime, 3 key/secret, 5 locked store (§R10.4): the test `exit_codes (start.rs` does not exist
+
+1. [done] syslog sender: the last lines are not lost at the stop 9f8566f (1 attempts)
+2. [done] receipt test that really proves it, session end is visible 33f482b (1 attempts)
+3. [done] config, keys and backlog for the daemon 6418928 (1 attempts)
+4. [done] startup: Landlock really off, all files allowed, healthcheck never hangs 5c157db (1 attempts)
+5. [replaced] metrics around the store  (2 attempts)
+6. [done] metrics around the store: finish the draft 5d470c3 (1 attempts)
+7. [done] health and metrics server d5cd144 (2 attempts)
+8. [done] signals and reload 9173e6d (2 attempts)
+9. [replaced] the device side: session, transport, line states  (2 attempts)
+10. [done] the device side: finish the draft e0f5156 (1 attempts)
+11. [done] device test over a loopback connection 36e8045 (1 attempts)
+12. [done] supervisor: the first failure stops all, stop in the right order a3bddd8 (1 attempts)
+13. [done] run_daemon, part 1: store, health, signals, stop a955723 (1 attempts)
+14. [replaced] run_daemon, part 2: the Telegram side  (2 attempts)
+15. [done] tests/daemon.rs: the first three daemon tests 0e65768 (1 attempts)
+16. [done] run_daemon, part 2a: the Telegram side, code c8631a8 (1 attempts)
+17. [done] run_daemon, part 2b: the Telegram side, tests b3e8606 (2 attempts)
+18. [done] run_daemon, part 3: the gateway side and the poller fafccdf (1 attempts)
+19. [replaced] run_daemon, part 4: syslog  (2 attempts)
+20. [done] run_daemon, part 4a: the syslog task, code 8fafcaf (1 attempts)
+21. [done] run_daemon, part 4b: syslog test, no test leaves this computer 2535d9d (1 attempts)
+22. [done] tests/daemon.rs: the daemon with a gateway, three tests dc98688 (1 attempts)
+23. [done] cli_main starts the daemon: logging, runtime, exit codes 022e842 (1 attempts)
+24. [replaced] daemon tests, source guards, architecture  (2 attempts)
+25. [done] start.rs: the command line really starts the daemon c4e6634 (1 attempts)
+26. [done] source guards and architecture 714b799 (1 attempts)
+27. [done] daemon tests: readiness, metrics, a lost gateway connection 4593ef7 (1 attempts)
+28. [done] daemon test: SIGHUP reloads the running daemon a30de11 (1 attempts)
+29. [replaced] run_daemon, part 3: the gateway side and the poller  (0 attempts)
+30. [replaced] run_daemon, part 4: syslog  (0 attempts)
+31. [replaced] cli_main starts the daemon: logging, runtime, exit codes  (0 attempts)
+32. [replaced] daemon tests, source guards, architecture  (0 attempts)
+33. [replaced] supervisor: the first failure stops all, stop in the right order  (0 attempts)
+34. [replaced] run_daemon: all parts together  (0 attempts)
+35. [replaced] cli_main starts the daemon: logging, runtime, exit codes  (0 attempts)
+36. [replaced] daemon tests, source guards, architecture  (0 attempts)
+37. [done] daemon tests: nothing before the start check, a stop in the middle of a  653fdba (2 attempts)
+38. [done] Tests that notice broken code in startup.rs 80c0b03 (1 attempts)
+39. [done] Tests that notice broken code in health.rs 521037f (1 attempts)
+40. [done] Tests that notice broken code in healthcheck.rs 6cd0544 (1 attempts)
+41. [done] Tests that notice broken code in reload.rs 8f815ff (1 attempts)
+42. [done] rustdoc: three comments link to private constants 588aba6 (1 attempts)
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.13s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.39s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 468 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.31s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

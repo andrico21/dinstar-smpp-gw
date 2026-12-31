@@ -4,9 +4,36 @@
 //! Each file is read into a [`SecretString`] so the value is never logged and
 //! never copied implicitly.
 
-use std::{fs, io, path::Path};
+use alloc::fmt;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use secrecy::SecretString;
+
+/// Why one secret file could not be read (§R12).
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub struct SecretReadError {
+    /// The secret file that could not be read.
+    pub path: PathBuf,
+    /// The underlying read failure.
+    #[source]
+    pub source: io::Error,
+}
+
+impl fmt::Display for SecretReadError {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "secret file {} is unreadable: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
 
 /// The secret material for one instance (§R12).
 ///
@@ -26,18 +53,35 @@ pub struct Secrets {
 }
 
 impl Secrets {
+    /// Builds [`Secrets`] from values already in memory.
+    #[must_use]
+    #[inline]
+    pub const fn new(
+        smpp_password: SecretString,
+        telegram_bot_token: SecretString,
+        storage_keys: SecretString,
+        telegram_proxy_url: Option<SecretString>,
+    ) -> Self {
+        Self {
+            smpp_password,
+            telegram_bot_token,
+            storage_keys,
+            telegram_proxy_url,
+        }
+    }
+
     /// Reads every secret file listed in `config` into a [`Secrets`].
     ///
     /// # Errors
     ///
-    /// An [`io::Error`](io::Error) when a file cannot be read.
+    /// A [`SecretReadError`] naming the file that could not be read.
     #[inline]
     pub fn load(
         smpp_password_file: &Path,
         telegram_bot_token_file: &Path,
         storage_keys_file: &Path,
         telegram_proxy_url_file: Option<&Path>,
-    ) -> io::Result<Self> {
+    ) -> Result<Self, SecretReadError> {
         Ok(Self {
             smpp_password: read_secret(smpp_password_file)?,
             telegram_bot_token: read_secret(telegram_bot_token_file)?,
@@ -55,9 +99,12 @@ impl Secrets {
 ///
 /// # Errors
 ///
-/// The underlying read failure.
-fn read_secret(path: &Path) -> io::Result<SecretString> {
-    let content = fs::read_to_string(path)?;
+/// A [`SecretReadError`] naming `path`.
+fn read_secret(path: &Path) -> Result<SecretString, SecretReadError> {
+    let content = fs::read_to_string(path).map_err(|source| SecretReadError {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let trimmed = content.trim_end_matches(['\n', '\r']);
     Ok(SecretString::from(trimmed.to_owned()))
 }

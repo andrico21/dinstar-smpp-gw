@@ -3,3 +3,11 @@
 //! the `/sms` commands and the Retry callback (plan §R6.4-§R6.9).
 //!
 //! Module body filled by todo 31.
+
+mod ingest;
+mod messenger;
+
+#[cfg(test)]
+pub(crate) use ingest::Waits;
+pub use ingest::{CallbackAnswer, IngestLinks, LineStatus, Processed, UpdateIngest};
+pub use messenger::{OutboxSender, TelegramMessenger, deliver_error};

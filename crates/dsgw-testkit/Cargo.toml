@@ -11,6 +11,10 @@ categories.workspace = true
 authors.workspace = true
 version = "0.1.0"
 
+[[bin]]
+name = "dsgw-fakes"
+path = "src/main.rs"
+
 [lints]
 workspace = true
 
@@ -18,13 +22,16 @@ workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1"] }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
-futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+rustls = { workspace = true }
 serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { workspace = true }
 tracing = { version = "0.1.45", default-features = false, features = ["std", "attributes"] }
 
 [dev-dependencies]
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { workspace = true }
 tempfile = { version = "3.27.0", default-features = false }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { workspace = true }

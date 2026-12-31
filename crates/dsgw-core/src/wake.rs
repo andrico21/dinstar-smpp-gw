@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use tokio::sync::Notify;
 
 /// The DLR wake-up (plan §R19).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct DlrWake {
     /// The shared wake-up notification.

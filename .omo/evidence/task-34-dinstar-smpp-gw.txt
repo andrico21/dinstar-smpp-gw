@@ -1,0 +1,70 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo34.md: DONE
+
+model: omp default
+steps: 9 done of 9, attempts: 15, minutes: 114, sessions cut by loop-breaker: 2
+mutants: 7 noticed by tests, 2 not noticed before the extra tests
+requirement still open after the last audit: TDD in dsgw-store export + bin subcommands, per §R8.8 and tls-age-spike: the test `crates/dsgw-store/tests/backup.rs` does not exist
+requirement still open after the last audit: recipients parsed as age::pq::Recipient (age1pq...) OR age::x25519::Recipient (age1...): parse_recipients parses only age::pq::Recipient. The test pins that an age1... X25519 string is REFUSED with 'incorrect HRP' (asserts x25519.parse::<Recipient>() == Err and export with it gives Recipient{index:2}). §R8.8 and the todo both list age::x25519::Recipient as a valid recipient type, and the spike says 'parse as pq OR x25519; no X25519-only narrowing needed', so accepting x25519 is required. The test would FAIL if x25519 were accepted, pinning the gap. No code accepts age1... classic recipients.
+
+1. [done] core tests: two time tests have room for a slow machine 6001d39 (1 attempts)
+2. [done] store: export into an encrypted file 60dc442 (2 attempts)
+   - reviewer said: crates/dsgw-store/tests/backup.rs:541 (fixture_texts) vs :513 (outbound_record): The fixture-text list does not match what `fill` actually stores. `fixture_texts()` lists `"outbound text"`, but no fixture ever writes that string: `outbound_record` sets `text: "hello"`. Conversely the real outbound body `"hello"` is absent from the list (`"hello world"` is a different string, so its absence proves nothing about `"hello"`). The test therefore never checks the outbound row's text, and carries one phantom entry.
+   - reviewer said: crates/dsgw-store/tests/backup.rs:668-678 (X25519 half of `a_bad_second_recipient_creates_no_file`): The second half of the test claims an `age1...` X25519 string "parses as a recipient of the legacy type but not as an `age1pq` one", but nothing asserts that. `export_to` only ever calls `age::pq::Recipient::from_str`, so a valid X25519 recipient and a completely unparseable string produce the identical `BackupError::Recipient { index: 2 }`. The claim is untested: the assertion cannot fail for any input at that position.
+   - reviewer said: crates/dsgw-store/tests/backup.rs:5: `extern crate alloc;` sits between the `//!` doc and the sanctioned frame. The step prescribes exactly: `//!` doc, then `#[cfg(test)] #[expect(missing_errors_doc, missing_panics_doc, …)] #[expect(panic_in_result_fn, …)] mod tests { .. }` with everything inside. This line is outside the module and is not part of that frame (it can live inside `mod tests`, which is also where the only `alloc::` use, `use alloc::sync::Arc;` at line 15, belongs).
+3. [done] store: import from an encrypted file 665b565 (2 attempts)
+   - reviewer said: crates/dsgw-store/src/backup.rs:190: `File::open(identity_file)` failure is mapped to `BackupError::Io`, but both docs promise `BackupError::Identity` for that case: the enum variant doc (line 36) says "The identity file is missing, holds no identity, or a line is none" and `BackupReader::open`'s doc (line 185) says "[`BackupError::Identity`] when the identity file is unreadable or holds no identity". `Identity` is therefore unreachable for the "missing/unreadable" situation the docs describe, and the io error is reported as a generic backup io failure instead.
+4. [done] the export subcommand e86ad5d (2 attempts)
+   - reviewer said: crates/dinstar-smpp-gw/src/export.rs:41,43: `backup_exit_code` uses wildcard arms on workspace enums: the inner `| _` inside the `BackupError::Store(...)` arm matches `StoreError`, and the trailing `| _ => 1_u8` matches `BackupError`. The step's Limits say "no `_ =>` on enums of this workspace", and every variant of both enums is already listed above, so these wildcards are dead and refused by the limit. A future variant would silently map to 1 instead of being named.
+   - reviewer said: crates/dinstar-smpp-gw/tests/backup.rs:6: `extern crate alloc;` sits between the `//!` doc and `mod tests`, but the required frame (crates/dsgw-store/tests/reported_parts.rs) is `//!` doc, then the two `#[expect]`, then `mod tests { .. }` with everything inside. An item outside the test module deviates from the frame.
+5. [done] the import subcommand 27269fd (3 attempts)
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:29: The step says "import creates a missing data_dir like `run`", but nothing in run_import ever creates it. `fs::read_dir(data_dir).ok()` turns a missing directory into `None`, i.e. into "empty", and the code falls through to `Store::open` on a path that does not exist.
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:51-54: Step 4 says "on an error after 3: drop the store, then remove every entry of the data_dir". The cleanup runs only in the `import_from` error arm; a `Store::open` error returns through `fail` without cleaning. `Store::open` on an empty data_dir creates the redb file before it can fail, so the data_dir is left non-empty.
+   - reviewer said: crates/dinstar-smpp-gw/tests/backup.rs:566 (a_damaged_backup_leaves_an_empty_data_dir): The test claims to pin step 4 ("leaves an empty data_dir"), but `b"not an age file at all"` fails in `BackupReader::open` (step 2), before `Store::open` and before `clean_data_dir` is ever reached. The data_dir is empty with or without the cleanup, so the test cannot fail if `clean_data_dir` (or the `drop(store)` + cleanup arm at import.rs:57-62) is deleted.
+   - reviewer said: crates/dinstar-smpp-gw/tests/backup.rs:610 (landlock_rules_name_the_input): Both assertions are tautological: `find(|rule| rule.path == out && !rule.read_write)` already filters on `!rule.read_write`, so `assert!(!input_rule.read_write, ...)` (and the same pair for `identity_path`) can never be false. Only the `ok_or` carries the test.
+   - reviewer said: crates/dinstar-smpp-gw/tests/backup.rs:410 (export_then_import): Step 5 ("imported <rows> rows" plus the "<n> SMS were waiting ..." line) is not pinned by any test. The only assertion on the output is `stdout.starts_with("imported ")`, which does not check the row count, and no test produces `report.uncertain > 0`, so the second line is never executed by the suite.
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:71-83 (clean_data_dir): Every `Result` is dropped silently: `entries.flatten()` discards the `io::Result<DirEntry>`, `let _removed = ...` discards the removal result, and `let Ok(entries) = ... else { return }` discards the read_dir error. The project rule is "never drop a Result silently"; here a failed removal leaves a dirty data_dir and the caller still reports only the import error.
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:30-36: The step names the message `"data_dir is not empty"`; the code appends the first entry's file name (`data_dir is not empty: {name}`), and invents a `"?"` placeholder when the directory iterator yields an `Err`. The file name is user-controlled content in an error line that the spec fixed.
+6. [done] store: ask whether the instance lock is held afe8f21 (1 attempts)
+7. [done] import: never delete the store of another process d45ae84 (2 attempts)
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:77-79: `ensure_unused` turns an unreadable `data_dir` into a hard exit 1, but the most common "cannot be read" case is a `data_dir` that does not exist yet. The removed line `fs::read_dir(data_dir).is_ok_and(|mut dir| dir.next().is_some())` mapped *any* read failure (including `NotFound`) to `non_empty = false`, so the code went on to `Store::open`, which creates the directory and the store. Now `fs::read_dir` on a missing directory returns `Err(NotFound)` and `run_import` exits 1 before anything is created, so a fresh install where the daemon has never run (no `data_dir`) can no longer be imported into. It also runs before `BackupReader::open`, so a missing/unreadable `data_dir` now masks a bad backup or identity file that the old order would have reported first.
+   - reviewer said: crates/dinstar-smpp-gw/src/import.rs:195-326 (tests) vs 64-86 (`ensure_unused`): No test reaches `ensure_unused` or `run_import`; both tests call `restore_into` directly and the third calls `is_foreign_store`. `restore_into` already returns exit 5 for a locked directory on its own (`Store::open` -> `StoreError::Locked` -> `is_foreign_store` -> no clean -> `fail`), so deleting `ensure_unused` entirely and calling `restore_into` straight from `run_import` leaves all three tests green. The three problems this step exists to fix — (a) the running daemon's database being deleted, (c) exit 2 instead of exit 5 with a running daemon, (d) an unreadable `data_dir` counting as empty — are therefore not pinned by any test, and only the "foreign files are kept" half of (a) is.
+8. [done] import: tests for a running daemon and a cut backup 308991e (1 attempts)
+9. [done] Tests that notice broken code in import.rs c93be96 (1 attempts)
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.16s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.07s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.64s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 492 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.70s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

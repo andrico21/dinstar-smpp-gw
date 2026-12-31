@@ -23,8 +23,8 @@ The probe is a static musl binary; build it in a container and copy it out.
 No Rust toolchain is needed on the gateway host.
 
 ```sh
-# 1. Build the static binary (the Containerfile.draft builder stage).
-podman build -f deploy/Containerfile.draft -t dsgw-probe .
+# 1. Build the static binary.
+podman build -f deploy/Containerfile -t dsgw-probe .
 
 # 2. Copy the binary out of the image.
 podman create --name dsgw-probe-extract dsgw-probe
@@ -51,7 +51,8 @@ podman run --rm --network host \
 
 The report file is JSON, mode `0o600`, and contains **no clear phone
 numbers**: every address is replaced by `<len, ton/npi, sha256-8 salted>`
-(the salt is per report, so equality inside one report stays visible).
+(the salt is per report, so equality inside one report stays visible). Only a
+port of one or two digits stays readable: `<port 1, ton/npi>`.
 
 ## G1 - Enable SMPP
 
@@ -87,7 +88,8 @@ into an SMPP server the bridge binds to.
 
 **Expected output.**
 
-After the restart, run the probe (no send tests yet):
+After the restart, run the probe. The example file sends nothing: its
+`send_tests` are switched off until G3.
 
 ```sh
 ./dinstar-smpp-gw probe smpp \
@@ -116,7 +118,9 @@ observations: tlvs=true dest_match=true vendor=false dc0=true udh=false sar=fals
 
 The report file (`/tmp/probe-report.json`) contains `bind[]`,
 `enquire_link_rtt_ms[]`, `inbound[]`, `sends[]`, `receipts[]` and
-`observations`, with no clear phone numbers.
+`observations`, with no clear phone numbers. When something fails, `error`
+or `wait_error` names the reason. An existing report is never overwritten:
+delete it or choose another name before you run the probe again.
 
 **Revert.**
 
@@ -140,10 +144,10 @@ receiving port is signalled over SMPP).
 The executor writes `docs/decisions/0001-device-transport.md` from the
 report. The decision table (plan §R14 G2):
 
-| Condition | Transport | `inbound_line_resolution` | Conditional todos |
+| Condition | Transport | `sim_identity` | Conditional todos |
 |---|---|---|---|
-| (a) inbound PDUs carry a field that distinguishes the SIM (`destination_addr == msisdn` or a vendor TLV) | **SMPP** | that method | 42-43 skipped |
-| (b) only one line is configured | **SMPP** | `only-line` | 42-43 skipped |
+| (a) inbound PDUs carry a field that distinguishes the SIM (`destination_addr` = the port or the msisdn, or a vendor TLV) | **SMPP** | that method | 42-43 skipped |
+| (b) only one line is configured **and** the gateway holds one SIM | **SMPP** | `only-line` | 42-43 skipped |
 | (c) otherwise | **Legacy** | - | 42-43 become active; the owner decides G1' |
 
 TRX accepted? If not, todo 44 becomes active.
@@ -161,53 +165,83 @@ decision table and the resulting config values;
 The decision record is a document: revert by editing it (or by re-running
 the probe after a gateway change and rewriting the record).
 
-## G3 - Routing rules
+## G3 - One rule per SIM
 
-**Purpose.** Per SIM line, one `SMS Routing` rule steers the probe's
-`submit_sm` to the right SIM port (manual section 4.8.3, page 50; finding
-F3). Only for SMPP with more than one line.
+**Purpose.** The gateway has up to 16 SIMs. Without rules it picks a SIM by
+itself, and an inbound SMS does not say which SIM received it (decision 0001,
+probe of 2026-12-30). This gate is needed **always**, also with one line in
+the config: the gateway may hold more SIMs than the bridge uses.
 
 **Before.**
 
 - G1 done (SMPP enabled).
-- The per-line routing prefixes decided (the bridge prepends them to
-  `destination_addr`).
-- **Note the current routing rules** (the existing `SMS Routing` entries).
+- **Note the current routing rules** and the current value of `Destination
+  Address in Deliver_sm`.
+- The SIMs can send: test each port once with **Send SMS** on the gateway. A
+  number without `+` failed on our gateway.
 
 **Steps.**
 
-1. Open **Mobile Configuration -> SMS Routing** (manual section 4.8.3,
-   page 50).
-2. Click **Add**.
-3. Set **Source** = `SMPP`.
-4. Set **Destination Number** = the line's routing prefix (digits).
-5. Set **Destination Port** = `port-<n>` (the SIM port for that line).
-6. Set **Digits to be Deleted** = the length of the prefix.
-7. Set **Prefix to Add** = `""` or `"+"` (the owner's choice; the probe
-   records which combination delivered).
-8. Save.
+1. Open **Mobile Configuration -> Basic Configuration** and set `Destination
+   Address in Deliver_sm` = `Port`. Save. The gateway may ask for a restart,
+   which drops active calls.
+2. Open **SMS Routing** (manual section 4.8.3, page 50) and add one rule per
+   SIM. The prefix is `000` and the port in two digits; no phone number in the
+   international form starts with 0.
 
-Then run the probe **with send tests** (the `deploy/probe.example.toml`
-`send_tests` list):
+   | Source | Destination Number | Destination Port | Digits to be Deleted | Prefix to Add |
+   |---|---|---|---|---|
+   | SMPP | `00000` | `port-0` | 5 | `+` |
+   | SMPP | `00001` | `port-1` | 5 | `+` |
+   | SMPP | `00015` | `port-15` | 5 | `+` |
+
+3. In the config of the bridge: `sim_identity = "port"`, `dest_plus = false`,
+   and one `[sim.<name>]` block per SIM with its `port` and the
+   `routing_prefix` of its rule.
+4. Run `dinstar-smpp-gw check-config --config <file>`. Under `GATEWAY SETUP`
+   it prints this table for **your** config. Compare it with the page of the
+   gateway line by line: the program cannot check the gateway.
+
+**Other gateways.** Another firmware may name the SIM by its card:
+`Destination Address in Deliver_sm` = `IMSI`, `sim_identity = "imsi"` and the
+`imsi` of every SIM. Nobody has tried this with a real gateway; run the probe
+first. When two cards are swapped, the inbound SMS follow the card, but the
+rules above still belong to the port: a reply would leave from the other SIM.
+Change `port` and `routing_prefix` before the program runs again.
+
+Then run the probe **with send tests**. Copy `deploy/probe.example.toml` to
+`probe-send.toml`, remove the `#` before `send_tests` and
+`[[test_destinations]]` with its two keys, and enter **your own** number for
+every line: the probe sends real SMS to it, at most four per line. One test is
+enough here: `send_tests = ["ucs2-short"]`.
 
 ```sh
 ./dinstar-smpp-gw probe smpp \
   --config /etc/dinstar-smpp-gw/config.toml \
-  --probe-config deploy/probe.example.toml \
+  --probe-config probe-send.toml \
   --out /tmp/probe-report-send.json \
-  --wait-inbound 10m
+  --wait-inbound 4m
 ```
+
+While the probe waits, send `probe-port-<n>` to every SIM.
 
 **Expected output.**
 
-The report's `sends[]` shows which `dest_ton`/`dest_npi`/`dest_plus`/
-prefix-to-add combination delivered (the `message_id` of each accepted
-`submit_sm`), and `receipts[]` shows the delivery receipts.
+- `inbound[]`: the `destination_addr` of each `probe-port-<n>` shows
+  `<port n, ...>`.
+- `receipts[]`: every receipt says `Delivered`. A failed one names its `stat`
+  and `err`.
+- The text of each SMS names its line. **Compare the sender on the phone, or
+  the port in the SMS Outbox of the gateway:** a receipt does not say which SIM
+  sent the SMS.
+
+**Moving a SIM to another port** changes the line it belongs to, in both
+directions. Change the `port` and the `routing_prefix` of its block with it.
 
 **Revert.**
 
-Remove the added `SMS Routing` rule(s) (or restore the noted existing
-rules), save.
+Remove the added `SMS Routing` rules (or restore the noted ones) and set
+`Destination Address in Deliver_sm` back to the noted value, save.
 
 ## G4 - Access rule
 

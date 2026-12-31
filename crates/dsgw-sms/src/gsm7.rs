@@ -154,13 +154,19 @@ fn extension_septet_of(ch: char) -> Option<u8> {
 
 /// Decodes unpacked GSM 03.38 septets (one septet per octet). A trailing
 /// `ESC` with no following septet decodes as `ESC` itself.
+///
+/// An octet above 0x7F is no septet (the peer uses another alphabet) and
+/// becomes U+FFFD, also together with an `ESC` before it.
 #[must_use]
 #[inline]
 pub fn decode_unpacked(septets: &[u8]) -> String {
     let mut out = String::with_capacity(septets.len());
     let mut escaped = false;
     for &septet in septets {
-        if escaped {
+        if septet >= 0x80 {
+            out.push('\u{FFFD}');
+            escaped = false;
+        } else if escaped {
             out.push(extension_septet_to_char(septet));
             escaped = false;
         } else if septet == ESCAPE_SEPTET {
@@ -168,7 +174,7 @@ pub fn decode_unpacked(septets: &[u8]) -> String {
         } else if let Some(&chr) = BASIC_TABLE.get(usize::from(septet)) {
             out.push(chr);
         } else {
-            // Septet >= 128: cannot occur; the tables are 128 entries.
+            // Not reachable: the table has an entry for every septet.
         }
     }
     if escaped {
@@ -181,9 +187,10 @@ pub fn decode_unpacked(septets: &[u8]) -> String {
 /// section 6.1.2.1.
 ///
 /// The bit stream of the septets (LSB first within each septet) is cut into
-/// octets; `fill_bits` zero bits are appended after the last septet so the
-/// stream can reach a septet boundary, and the final octet is zero-padded to
-/// completion.
+/// octets; `fill_bits` zero bits stand BEFORE the first septet (TS 23.040
+/// section 9.2.3.24: with a UDH the septets start on a septet boundary
+/// counted from the start of the user data), and the final octet is
+/// zero-padded to completion. Values above 7 are clamped to 7.
 ///
 /// `0x00` (`@`) inside the result is data, never a terminator.
 #[must_use]
@@ -195,7 +202,7 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
                 .map_or(0_usize, |total| total >> 3_u32)
         }));
     let mut acc: u64 = 0;
-    let mut put_bits: u32 = 0;
+    let mut put_bits: u32 = fill_bits.min(7);
     for &septet in septets {
         acc |= u64::from(septet) << put_bits;
         put_bits = put_bits.saturating_add(7);
@@ -204,10 +211,6 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
             acc >>= 8_u64;
             put_bits = put_bits.saturating_sub(8);
         }
-    }
-    if fill_bits > 0 {
-        acc |= u64::from(fill_bits) << put_bits;
-        put_bits = put_bits.saturating_add(fill_bits);
     }
     if put_bits > 0 {
         out.push((acc & 0xFF).to_le_bytes()[0]);
@@ -218,11 +221,15 @@ pub fn pack(septets: &[u8], fill_bits: u32) -> Vec<u8> {
 /// Unpacks `septet_count` septets from packed octets per TS 23.040 section
 /// 9.2.3.24 / TS 23.038 section 6.1.2.1.
 ///
-/// The last `fill_bits` bits of the stream are ignored. Returns `None` when
-/// the octets carry fewer septets.
+/// The lowest `fill_bits` bits of the first octet are fill bits and are
+/// dropped; values above 7 are not valid and yield `None`. Returns `None`
+/// when the octets carry fewer septets.
 #[must_use]
 #[inline]
 pub fn unpack(octets: &[u8], fill_bits: u32, septet_count: usize) -> Option<Vec<u8>> {
+    if fill_bits > 7 {
+        return None;
+    }
     let total_bits: usize = octets
         .len()
         .checked_mul(8)?
@@ -234,7 +241,14 @@ pub fn unpack(octets: &[u8], fill_bits: u32, septet_count: usize) -> Option<Vec<
     let mut out: Vec<u8> = Vec::with_capacity(septet_count);
     let mut acc: u64 = 0;
     let mut get_bits: u32 = 0;
-    let mut octet_index: usize = 0;
+    let mut octet_index: usize = if fill_bits > 0 {
+        let first = *octets.first()?;
+        acc = u64::from(first) >> fill_bits;
+        get_bits = 8_u32.saturating_sub(fill_bits);
+        1_usize
+    } else {
+        0_usize
+    };
     for _ in 0..septet_count {
         while get_bits < 7 {
             let octet = *octets.get(octet_index)?;
@@ -255,8 +269,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        BASIC_TABLE, ESCAPE_SEPTET, decode_unpacked, encodable, extension_septet_to_char, pack,
-        septet_len, unpack,
+        BASIC_TABLE, ESCAPE_SEPTET, decode_unpacked, encodable, extension_septet_to_char,
+        is_char_encodable, pack, septet_len, unpack,
     };
 
     /// Pins every one of the 128 basic codes round-tripping through
@@ -285,6 +299,44 @@ mod tests {
                 "basic septet {septet} must round-trip"
             );
         }
+    }
+
+    /// Pins the default alphabet against the table of TS 23.038 section
+    /// 6.2.1 (V19.0.0), copied row by row in the layout of the standard: the
+    /// row is the high half of the septet, the column the low half.
+    ///
+    /// # Panics
+    ///
+    /// Fails if any of the 128 characters differs.
+    #[test]
+    fn basic_table_equals_the_standard() {
+        let rows: [&str; 16] = [
+            "@\u{00A3}$\u{00A5}\u{00E8}\u{00E9}\u{00F9}\u{00EC}",
+            "\u{00F2}\u{00C7}\n\u{00D8}\u{00F8}\r\u{00C5}\u{00E5}",
+            "\u{0394}_\u{03A6}\u{0393}\u{039B}\u{03A9}\u{03A0}\u{03A8}",
+            "\u{03A3}\u{0398}\u{039E}\u{001B}\u{00C6}\u{00E6}\u{00DF}\u{00C9}",
+            " !\"#\u{00A4}%&'",
+            "()*+,-./",
+            "01234567",
+            "89:;<=>?",
+            "\u{00A1}ABCDEFG",
+            "HIJKLMNO",
+            "PQRSTUVW",
+            "XYZ\u{00C4}\u{00D6}\u{00D1}\u{00DC}\u{00A7}",
+            "\u{00BF}abcdefg",
+            "hijklmno",
+            "pqrstuvw",
+            "xyz\u{00E4}\u{00F6}\u{00F1}\u{00FC}\u{00E0}",
+        ];
+        let mut compared: usize = 0;
+        for (row, cells) in rows.iter().enumerate() {
+            for (column, expected) in cells.chars().enumerate() {
+                let code = (row << 3_u32) | column;
+                assert_eq!(BASIC_TABLE.get(code), Some(&expected), "code {code:#04x}");
+                compared = compared.saturating_add(1);
+            }
+        }
+        assert_eq!(compared, 128, "every code is compared");
     }
 
     /// Pins the 10 extension codes round-tripping through
@@ -381,6 +433,33 @@ mod tests {
         );
     }
 
+    /// Pins that `is_char_encodable` accepts base and extension characters
+    /// and rejects characters outside both tables.
+    ///
+    /// # Panics
+    ///
+    /// Fails if an encodable character is rejected or a foreign one accepted.
+    #[test]
+    fn is_char_encodable_accepts_base_and_extension() {
+        assert!(is_char_encodable('a'), "a base character must be encodable");
+        assert!(
+            is_char_encodable('{'),
+            "an extension character must be encodable"
+        );
+        assert!(
+            is_char_encodable('\u{20AC}'),
+            "the euro sign must be encodable"
+        );
+        assert!(
+            !is_char_encodable('\u{0416}'),
+            "Cyrillic must not be encodable"
+        );
+        assert!(
+            encodable("a\u{20AC}{"),
+            "a string mixing base and extension characters must be encodable"
+        );
+    }
+
     /// Pins that an unknown extension code decodes as the base-table char.
     ///
     /// # Panics
@@ -429,6 +508,56 @@ mod tests {
         );
     }
 
+    /// Pins the fill-bit boundary of `unpack`: `fill_bits == 7` is valid and
+    /// round-trips, `fill_bits == 8` and `9` are above 7 and are rejected.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the fill-bit boundary moves.
+    #[test]
+    fn unpack_fill_bits_boundary() {
+        let packed = pack(&[0x61], 7_u32);
+        assert_eq!(packed, vec![0x80, 0x30], "7 fill bits pack as 0x80 0x30");
+        assert_eq!(
+            unpack(&packed, 7_u32, 1),
+            Some(vec![0x61]),
+            "fill_bits 7 is valid and must round-trip"
+        );
+        assert!(
+            unpack(&[0xFF, 0x7F], 8_u32, 1).is_none(),
+            "fill_bits 8 is above 7 and must be rejected"
+        );
+        assert!(
+            unpack(&[0xFF, 0x7F], 9_u32, 1).is_none(),
+            "fill_bits 9 is above 7 and must be rejected"
+        );
+    }
+
+    /// Pins that one fill bit stands before the first septet: `0x61 << 1`
+    /// is `0xC2` in the first octet.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the fill bits move to the end of the stream.
+    #[test]
+    fn pack_fill_bits_before_first_septet() {
+        assert_eq!(
+            pack(&[0x61], 1_u32),
+            vec![0xC2],
+            "0x61 << 1 = 0xC2 in the first octet"
+        );
+        assert_eq!(
+            pack(&[0x61, 0x62], 1_u32),
+            vec![0xC2, 0x62],
+            "the second septet lands in the second octet"
+        );
+        assert_eq!(
+            unpack(&[0xC2, 0x62], 1_u32, 2),
+            Some(vec![0x61, 0x62]),
+            "unpack must drop the leading fill bits"
+        );
+    }
+
     proptest! {
         /// Pins the unpacked round-trip over strings drawn from the GSM charset.
         #[test]
@@ -445,6 +574,16 @@ mod tests {
             let packed = pack(&septets, 0_u32);
             let unpacked = unpack(&packed, 0_u32, septets.len());
             prop_assert_eq!(unpacked, Some(septets), "packed round-trip must hold");
+        }
+
+        /// Pins the packed round-trip with leading fill bits 0..=6 over
+        /// strings drawn from the GSM charset.
+        #[test]
+        fn packed_round_trip_with_fill(text in gsm_text(), fill_bits in 0_u32..=6_u32) {
+            let septets = super::encode_unpacked(&text);
+            let packed = pack(&septets, fill_bits);
+            let unpacked = unpack(&packed, fill_bits, septets.len());
+            prop_assert_eq!(unpacked, Some(septets), "packed round-trip with fill bits must hold");
         }
     }
 
@@ -469,5 +608,17 @@ mod tests {
                     *chr != '\u{0000}' && !BASIC_TABLE.contains(chr)
                 }),
         ]
+    }
+
+    /// Pins that an octet that is no septet stays visible as U+FFFD, also
+    /// behind an `ESC`: the text must not lose a character silently.
+    ///
+    /// # Panics
+    ///
+    /// Fails if such an octet disappears.
+    #[test]
+    fn an_octet_above_127_is_visible() {
+        assert_eq!(decode_unpacked(b"Jos\xE9!"), "Jos\u{FFFD}!");
+        assert_eq!(decode_unpacked(&[0x61, 0x1B, 0xE9, 0x62]), "a\u{FFFD}b");
     }
 }

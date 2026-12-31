@@ -1,0 +1,17 @@
+Task 28: dsgw-core: the way of an incoming SMS from the gateway to Telegram
+
+This file was written afterwards, on 2026-12-31. The todo itself was finished
+without one. Its code was checked again later, requirement by requirement
+(run "verify28"); the report of that check is below.
+Tests: pipeline_* in crates/dsgw-core/src/tests.rs, inbound_edges.rs, three_parts_over_reconnects_arrive_once, two_ports_are_kept_apart_both_ways
+
+# .git/qrun/tasks/verify28.md: DONE
+
+model: omp default
+steps: 1 done of 1, attempts: 2, minutes: 18, sessions cut by loop-breaker: 0
+mutants: 26 noticed by tests, 5 not noticed before the extra tests, stopped by the time limit
+
+1. [done] Tests that notice broken code in inbound.rs 634b791 (2 attempts)
+   - reviewer said: crates/dsgw-core/src/inbound.rs:534: The `||` -> `&&` mutation at this line is not provably caught. The only new test that can see a blank receipt id is `pipeline_receipt_whitespace_id_is_dropped` (tests.rs:10054). If line 534 and line 570 are two sequential guards on the same "missing or blank correlation id" decision, breaking 534 alone still lets 570 drop the receipt, so the
+   - reviewer said: crates/dsgw-core/src/inbound.rs:570: Same gap from the other side: if 570 is the guard that 534 backs up, then breaking 570 alone still lets 534 drop the whitespace-id receipt and `pipeline_receipt_whitespace_id_is_dropped` passes. One test on one input cannot pin two independent `||` operators on the same value; a second input is needed where only one of the two operands is tr
+   - reviewer said: crates/dsgw-core/src/tests.rs:9883: The new 0x10 SME-ack block does not correspond to any listed mutation. It re-checks what the existing 0x40 block already pins (acked OK, never delivered, no DLR wake) for a second esm_class bit, and the `ack_quarantine.len() == 0` assertion at tests.rs:9808 is likewise unreachable for the five listed changes: none of them turns an ack into a 

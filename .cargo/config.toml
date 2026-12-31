@@ -3,6 +3,9 @@
 # Plan §R3.4: warnings are errors everywhere; the registry enforces the
 # 3-day publish cooldown (guidelines core section 10).
 
+[alias]
+xtask = "run --quiet --package xtask --"
+
 [build]
 warnings = "deny"
 

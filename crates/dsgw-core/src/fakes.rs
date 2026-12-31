@@ -6,6 +6,7 @@
 //! responses (a submit/deliver stays in flight until the test releases it)
 //! and an in-flight set the test can inspect (todo 29 test (l)).
 
+use core::pin::Pin;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -97,10 +98,14 @@ pub enum SubmitScript {
 pub enum DeliverScript {
     /// Deliver with `message_id`.
     Ok(i32),
+    /// Deliver with every id of `message_ids`.
+    OkMany(Vec<i32>),
     /// A retryable error.
     Retryable(String),
     /// A permanent error.
     Permanent(String),
+    /// The forum topic does not exist any more.
+    TopicGone,
     /// Stay in flight until the test releases it (deferred).
     Deferred,
 }
@@ -217,6 +222,36 @@ impl FakeTransport {
         }
     }
 
+    /// Releases the first deferred submit with `result` (todo 29 test (l)).
+    ///
+    /// Waits until the first deferred receiver has been taken by `submit`
+    /// (so a caller may release before the submit future is first polled),
+    /// then sends `result` to that sender only.
+    #[inline]
+    pub async fn release_deferred_one(&self, result: &Result<SubmitReceipt, SubmitError>) {
+        loop {
+            let pending = {
+                let deferred = lock(&self.deferred);
+                deferred.first().is_some_and(|(_tx, rx)| rx.is_some())
+            };
+            if !pending {
+                break;
+            }
+            self.deferred_notify.notified().await;
+        }
+        let taken = {
+            let mut deferred = lock(&self.deferred);
+            if deferred.is_empty() {
+                None
+            } else {
+                Some(deferred.remove(0).0)
+            }
+        };
+        if let Some(sender) = taken {
+            drop(sender.send(result.clone()));
+        }
+    }
+
     /// Injects a transport event.
     #[inline]
     pub fn inject_event(&self, event: TransportEvent) {
@@ -244,7 +279,10 @@ impl Default for FakeTransport {
 
 impl DeviceTransport for FakeTransport {
     #[inline]
-    fn submit(&self, sms: OutboundSms) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> {
+    fn submit(
+        &self,
+        sms: OutboundSms,
+    ) -> impl Future<Output = Result<SubmitReceipt, SubmitError>> + Send {
         let id = sms.outbound_id;
         let transport = self;
         lock(&self.in_flight).push(id);
@@ -348,6 +386,10 @@ pub struct FakeMessenger {
     scripts: Mutex<Vec<DeliverScript>>,
     /// The deferred deliver senders.
     deferred: Mutex<Vec<oneshot::Sender<Result<DeliveryIds, DeliverError>>>>,
+    /// The next topic id handed out by `ensure_topic`.
+    topics: Mutex<i32>,
+    /// The scripted topic ids (FIFO; the last repeats).
+    topic_scripts: Mutex<Vec<i32>>,
 }
 
 impl FakeMessenger {
@@ -359,7 +401,16 @@ impl FakeMessenger {
             calls: Mutex::new(Vec::new()),
             scripts: Mutex::new(Vec::new()),
             deferred: Mutex::new(Vec::new()),
+            topics: Mutex::new(500),
+            topic_scripts: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Scripts the topic ids handed out by `ensure_topic` (FIFO; the last
+    /// script repeats).
+    #[inline]
+    pub fn script_topics(&self, scripts: Vec<i32>) {
+        lock(&self.topic_scripts).extend(scripts);
     }
 
     /// Scripts the next `deliver` responses (FIFO; the last script repeats).
@@ -399,7 +450,7 @@ impl Messenger for FakeMessenger {
         &self,
         destination: Destination,
         render: InboundRender,
-    ) -> impl Future<Output = Result<DeliveryIds, DeliverError>> {
+    ) -> Pin<Box<dyn Future<Output = Result<DeliveryIds, DeliverError>> + Send + '_>> {
         let messenger = self;
         lock(&self.calls).push(MessengerCall::Deliver {
             destination,
@@ -413,14 +464,19 @@ impl Messenger for FakeMessenger {
                 guard.first().cloned().unwrap_or(DeliverScript::Ok(0))
             }
         };
-        async move {
+        Box::pin(async move {
             match script {
                 DeliverScript::Ok(message_id) => Ok(DeliveryIds {
                     chat_id: 0,
-                    message_id,
+                    message_ids: vec![message_id],
+                }),
+                DeliverScript::OkMany(message_ids) => Ok(DeliveryIds {
+                    chat_id: 0,
+                    message_ids,
                 }),
                 DeliverScript::Retryable(detail) => Err(DeliverError::Retryable(detail)),
                 DeliverScript::Permanent(detail) => Err(DeliverError::Permanent(detail)),
+                DeliverScript::TopicGone => Err(DeliverError::TopicGone),
                 DeliverScript::Deferred => {
                     let (sender, receiver) = oneshot::channel();
                     lock(&messenger.deferred).push(sender);
@@ -429,7 +485,7 @@ impl Messenger for FakeMessenger {
                     })
                 }
             }
-        }
+        })
     }
 
     #[inline]
@@ -458,13 +514,44 @@ impl Messenger for FakeMessenger {
     }
 
     #[inline]
+    fn reply_queued(
+        &self,
+        chat: i64,
+        message_id: i32,
+        text: dsgw_sms::SmsText,
+        retry: Option<RetryButton>,
+    ) {
+        lock(&self.calls).push(MessengerCall::Reply {
+            chat,
+            message_id,
+            text,
+            retry,
+        });
+    }
+
+    #[inline]
     fn ensure_topic(
         &self,
         chat: i64,
         name: String,
-    ) -> impl Future<Output = Result<TopicId, DeliverError>> {
+    ) -> Pin<Box<dyn Future<Output = Result<TopicId, DeliverError>> + Send + '_>> {
         lock(&self.calls).push(MessengerCall::EnsureTopic { chat, name });
-        async move { Ok(TopicId::new(0)) }
+        let taken = {
+            let mut scripts = lock(&self.topic_scripts);
+            if scripts.len() > 1 {
+                scripts.remove(0)
+            } else {
+                let scripted = scripts.first().copied();
+                drop(scripts);
+                scripted.unwrap_or_else(|| {
+                    let mut topics = lock(&self.topics);
+                    let taken = *topics;
+                    *topics = taken.saturating_add(1);
+                    taken
+                })
+            }
+        };
+        Box::pin(async move { Ok(TopicId::new(taken)) })
     }
 
     #[inline]

@@ -3,6 +3,8 @@
 //! Typed PDU bodies land here in todos 8-10; the dispatch matches on
 //! [`CommandId`] so new variants slot in without touching the framing.
 
+use core::fmt;
+
 use bytes::{Bytes, BytesMut};
 
 use crate::{
@@ -48,13 +50,152 @@ impl Command {
     }
 }
 
+impl Pdu {
+    /// The typed `deliver_sm` body, when this PDU is one (todo 28).
+    #[must_use]
+    #[inline]
+    pub const fn deliver(&self) -> Option<&DeliverSm> {
+        match self {
+            Self::DeliverSm(deliver) => Some(deliver),
+            Self::GenericNack
+            | Self::BindTransmitter(_)
+            | Self::BindReceiver(_)
+            | Self::BindTransceiver(_)
+            | Self::BindTransmitterResp(_)
+            | Self::BindReceiverResp(_)
+            | Self::BindTransceiverResp(_)
+            | Self::Outbind(_)
+            | Self::Unbind
+            | Self::UnbindResp
+            | Self::EnquireLink
+            | Self::EnquireLinkResp
+            | Self::AlertNotification(_)
+            | Self::SubmitSm(_)
+            | Self::SubmitSmResp(_)
+            | Self::SubmitMulti(_)
+            | Self::SubmitMultiResp(_)
+            | Self::DeliverSmResp(_)
+            | Self::DataSm(_)
+            | Self::DataSmResp(_)
+            | Self::QuerySm(_)
+            | Self::QuerySmResp(_)
+            | Self::CancelSm(_)
+            | Self::CancelSmResp(_)
+            | Self::ReplaceSm(_)
+            | Self::ReplaceSmResp(_)
+            | Self::BroadcastSm(_)
+            | Self::BroadcastSmResp(_)
+            | Self::QueryBroadcastSm(_)
+            | Self::QueryBroadcastSmResp(_)
+            | Self::CancelBroadcastSm(_)
+            | Self::CancelBroadcastSmResp(_)
+            | Self::Unknown {
+                command_id: _,
+                body: _,
+            } => None,
+        }
+    }
+
+    /// The `data_sm` body, when this PDU is one (todo 28, §R4.13).
+    #[must_use]
+    #[inline]
+    pub const fn data_sm(&self) -> Option<&DataSm> {
+        match self {
+            Self::DataSm(data) => Some(data),
+            Self::GenericNack
+            | Self::BindTransmitter(_)
+            | Self::BindReceiver(_)
+            | Self::BindTransceiver(_)
+            | Self::BindTransmitterResp(_)
+            | Self::BindReceiverResp(_)
+            | Self::BindTransceiverResp(_)
+            | Self::Outbind(_)
+            | Self::Unbind
+            | Self::UnbindResp
+            | Self::EnquireLink
+            | Self::EnquireLinkResp
+            | Self::AlertNotification(_)
+            | Self::SubmitSm(_)
+            | Self::SubmitSmResp(_)
+            | Self::SubmitMulti(_)
+            | Self::SubmitMultiResp(_)
+            | Self::DeliverSm(_)
+            | Self::DeliverSmResp(_)
+            | Self::DataSmResp(_)
+            | Self::QuerySm(_)
+            | Self::QuerySmResp(_)
+            | Self::CancelSm(_)
+            | Self::CancelSmResp(_)
+            | Self::ReplaceSm(_)
+            | Self::ReplaceSmResp(_)
+            | Self::BroadcastSm(_)
+            | Self::BroadcastSmResp(_)
+            | Self::QueryBroadcastSm(_)
+            | Self::QueryBroadcastSmResp(_)
+            | Self::CancelBroadcastSm(_)
+            | Self::CancelBroadcastSmResp(_)
+            | Self::Unknown {
+                command_id: _,
+                body: _,
+            } => None,
+        }
+    }
+
+    /// The raw wire `command_id` of this PDU body (S5 section 3.2.1.2):
+    /// response variants carry bit 31, [`Pdu::Unknown`] carries the
+    /// verbatim wire id.
+    #[must_use]
+    #[inline]
+    pub const fn command_id_raw(&self) -> u32 {
+        match self {
+            Self::GenericNack => KnownCommand::GenericNack.raw(),
+            Self::BindTransmitter(_) => KnownCommand::BindTransmitter.raw(),
+            Self::BindReceiver(_) => KnownCommand::BindReceiver.raw(),
+            Self::BindTransceiver(_) => KnownCommand::BindTransceiver.raw(),
+            Self::BindTransmitterResp(_) => KnownCommand::BindTransmitter.raw() | 0x8000_0000,
+            Self::BindReceiverResp(_) => KnownCommand::BindReceiver.raw() | 0x8000_0000,
+            Self::BindTransceiverResp(_) => KnownCommand::BindTransceiver.raw() | 0x8000_0000,
+            Self::Outbind(_) => KnownCommand::Outbind.raw(),
+            Self::Unbind => KnownCommand::Unbind.raw(),
+            Self::UnbindResp => KnownCommand::Unbind.raw() | 0x8000_0000,
+            Self::EnquireLink => KnownCommand::EnquireLink.raw(),
+            Self::EnquireLinkResp => KnownCommand::EnquireLink.raw() | 0x8000_0000,
+            Self::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
+            Self::SubmitSm(_) => KnownCommand::SubmitSm.raw(),
+            Self::SubmitSmResp(_) => KnownCommand::SubmitSm.raw() | 0x8000_0000,
+            Self::SubmitMulti(_) => KnownCommand::SubmitMulti.raw(),
+            Self::SubmitMultiResp(_) => KnownCommand::SubmitMulti.raw() | 0x8000_0000,
+            Self::DeliverSm(_) => KnownCommand::DeliverSm.raw(),
+            Self::DeliverSmResp(_) => KnownCommand::DeliverSm.raw() | 0x8000_0000,
+            Self::DataSm(_) => KnownCommand::DataSm.raw(),
+            Self::DataSmResp(_) => KnownCommand::DataSm.raw() | 0x8000_0000,
+            Self::QuerySm(_) => KnownCommand::QuerySm.raw(),
+            Self::QuerySmResp(_) => KnownCommand::QuerySm.raw() | 0x8000_0000,
+            Self::CancelSm(_) => KnownCommand::CancelSm.raw(),
+            Self::CancelSmResp(_) => KnownCommand::CancelSm.raw() | 0x8000_0000,
+            Self::ReplaceSm(_) => KnownCommand::ReplaceSm.raw(),
+            Self::ReplaceSmResp(_) => KnownCommand::ReplaceSm.raw() | 0x8000_0000,
+            Self::BroadcastSm(_) => KnownCommand::BroadcastSm.raw(),
+            Self::BroadcastSmResp(_) => KnownCommand::BroadcastSm.raw() | 0x8000_0000,
+            Self::QueryBroadcastSm(_) => KnownCommand::QueryBroadcastSm.raw(),
+            Self::QueryBroadcastSmResp(_) => KnownCommand::QueryBroadcastSm.raw() | 0x8000_0000,
+            Self::CancelBroadcastSm(_) => KnownCommand::CancelBroadcastSm.raw(),
+            Self::CancelBroadcastSmResp(_) => KnownCommand::CancelBroadcastSm.raw() | 0x8000_0000,
+            Self::Unknown {
+                command_id,
+                body: _,
+            } => *command_id,
+        }
+    }
+}
+
 /// A PDU body.
 ///
 /// The session-management bodies (todo 8) are typed; the message and
 /// ancillary bodies land in todos 9-10. Every other command id with a valid
 /// length decodes to [`Pdu::Unknown`], preserving the raw body for later
 /// dispatch.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Pdu {
     /// `generic_nack` (`0x8000_0000`): header only, no body (S5 section 4.1.4.1).
@@ -159,6 +300,14 @@ pub enum Pdu {
         /// The PDU body after the 16-octet header, verbatim.
         body: Bytes,
     },
+}
+
+/// Shows the wire id only: the body holds numbers and message text.
+impl fmt::Debug for Pdu {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Pdu({:#010x})", self.command_id_raw())
+    }
 }
 
 /// Encoder options (§R4.1).
@@ -353,9 +502,12 @@ fn decode_body(
         CommandId::Known(KnownCommand::DeliverSm) if !is_response => {
             Ok({ Pdu::DeliverSm(DeliverSm::decode(body_reader)?) })
         }
-        CommandId::Known(KnownCommand::DeliverSm) if is_response => {
-            Ok({ Pdu::DeliverSmResp(DeliverSmResponse::decode(body_reader)?) })
-        }
+        CommandId::Known(KnownCommand::DeliverSm) if is_response => Ok({
+            Pdu::DeliverSmResp(DeliverSmResponse::decode(
+                body_reader,
+                header.command_status,
+            )?)
+        }),
         CommandId::Known(KnownCommand::DataSm) if !is_response => {
             Ok({ Pdu::DataSm(DataSm::decode(body_reader)?) })
         }
@@ -460,7 +612,7 @@ pub fn encode_pdu(
 ) -> Result<(), EncodeError> {
     let mut writer = Writer::new(out);
     writer.u32(command.header.command_length);
-    writer.u32(raw_command_id(&command.pdu));
+    writer.u32(command.pdu.command_id_raw());
     writer.u32(command.header.command_status.raw());
     writer.u32(command.header.sequence_number);
     match &command.pdu {
@@ -494,7 +646,11 @@ pub fn encode_pdu(
         }
         Pdu::DeliverSm(deliver) => deliver.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::DeliverSmResp(response) => {
-            response.encode(&mut writer, options.tlvs_allowed)?;
+            response.encode_with_status(
+                &mut writer,
+                options.tlvs_allowed,
+                command.header.command_status,
+            )?;
         }
         Pdu::DataSm(data_sm) => data_sm.encode(&mut writer, options.tlvs_allowed)?,
         Pdu::QuerySm(query) => query.encode(&mut writer)?,
@@ -535,52 +691,6 @@ pub fn encode_pdu(
         return Err(EncodeError::FrameTooLarge { need: declared });
     }
     Ok(())
-}
-
-/// The raw wire `command_id` of a PDU body: response variants carry bit 31
-/// (S5 section 3.2.1.2), [`Pdu::Unknown`] carries the verbatim wire id.
-#[must_use]
-#[inline]
-const fn raw_command_id(pdu: &Pdu) -> u32 {
-    match pdu {
-        Pdu::GenericNack => KnownCommand::GenericNack.raw(),
-        Pdu::BindTransmitter(_) => KnownCommand::BindTransmitter.raw(),
-        Pdu::BindReceiver(_) => KnownCommand::BindReceiver.raw(),
-        Pdu::BindTransceiver(_) => KnownCommand::BindTransceiver.raw(),
-        Pdu::BindTransmitterResp(_) => KnownCommand::BindTransmitter.raw() | 0x8000_0000,
-        Pdu::BindReceiverResp(_) => KnownCommand::BindReceiver.raw() | 0x8000_0000,
-        Pdu::BindTransceiverResp(_) => KnownCommand::BindTransceiver.raw() | 0x8000_0000,
-        Pdu::Outbind(_) => KnownCommand::Outbind.raw(),
-        Pdu::Unbind => KnownCommand::Unbind.raw(),
-        Pdu::UnbindResp => KnownCommand::Unbind.raw() | 0x8000_0000,
-        Pdu::EnquireLink => KnownCommand::EnquireLink.raw(),
-        Pdu::EnquireLinkResp => KnownCommand::EnquireLink.raw() | 0x8000_0000,
-        Pdu::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
-        Pdu::SubmitSm(_) => KnownCommand::SubmitSm.raw(),
-        Pdu::SubmitSmResp(_) => KnownCommand::SubmitSm.raw() | 0x8000_0000,
-        Pdu::SubmitMulti(_) => KnownCommand::SubmitMulti.raw(),
-        Pdu::SubmitMultiResp(_) => KnownCommand::SubmitMulti.raw() | 0x8000_0000,
-        Pdu::DeliverSm(_) => KnownCommand::DeliverSm.raw(),
-        Pdu::DeliverSmResp(_) => KnownCommand::DeliverSm.raw() | 0x8000_0000,
-        Pdu::DataSm(_) => KnownCommand::DataSm.raw(),
-        Pdu::DataSmResp(_) => KnownCommand::DataSm.raw() | 0x8000_0000,
-        Pdu::QuerySm(_) => KnownCommand::QuerySm.raw(),
-        Pdu::QuerySmResp(_) => KnownCommand::QuerySm.raw() | 0x8000_0000,
-        Pdu::CancelSm(_) => KnownCommand::CancelSm.raw(),
-        Pdu::CancelSmResp(_) => KnownCommand::CancelSm.raw() | 0x8000_0000,
-        Pdu::ReplaceSm(_) => KnownCommand::ReplaceSm.raw(),
-        Pdu::ReplaceSmResp(_) => KnownCommand::ReplaceSm.raw() | 0x8000_0000,
-        Pdu::BroadcastSm(_) => KnownCommand::BroadcastSm.raw(),
-        Pdu::BroadcastSmResp(_) => KnownCommand::BroadcastSm.raw() | 0x8000_0000,
-        Pdu::QueryBroadcastSm(_) => KnownCommand::QueryBroadcastSm.raw(),
-        Pdu::QueryBroadcastSmResp(_) => KnownCommand::QueryBroadcastSm.raw() | 0x8000_0000,
-        Pdu::CancelBroadcastSm(_) => KnownCommand::CancelBroadcastSm.raw(),
-        Pdu::CancelBroadcastSmResp(_) => KnownCommand::CancelBroadcastSm.raw() | 0x8000_0000,
-        Pdu::Unknown {
-            command_id,
-            body: _,
-        } => *command_id,
-    }
 }
 
 /// Encodes a TLV stream after the standard fields of a PDU body (§R4.1).

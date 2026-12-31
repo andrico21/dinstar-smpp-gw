@@ -10,13 +10,15 @@
 //! `deliver_sm`) or max 65 (`data_sm`), `message_id` max 65, `short_message`
 //! 0-255 octets (all C-Octet maxima include the NUL, §R4.6).
 
+use core::fmt;
+
 use bytes::Bytes;
 
 use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{Tlv, decode_tlvs, encode_tlvs},
+    tlv::{Tlv, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `service_type` field maximum, including the NUL (S5 section 4.7.25).
@@ -90,7 +92,7 @@ impl DestFlag {
 
 /// One `submit_multi` destination entry (S5 section 4.2.3.1, Table 4-18):
 /// the composite `dest_address` field.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DestAddress {
     /// `dest_flag`: SME address or distribution list name
@@ -105,6 +107,18 @@ pub struct DestAddress {
     /// `destination_addr` for an SME entry (S5 section 4.7.8); `dl_name`
     /// (S5 section 4.7.10) for a distribution list entry.
     pub address: Bytes,
+}
+
+/// Leaves out `address`: private data never reaches a log.
+impl fmt::Debug for DestAddress {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DestAddress")
+            .field("dest_flag", &self.dest_flag)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DestAddress {
@@ -128,7 +142,7 @@ impl DestAddress {
 
 /// One `unsuccess_sme` entry of a `submit_multi_resp` (S5 section 4.2.3.2,
 /// Table 4-19): the composite field reporting one failed destination.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct UnsuccessSme {
     /// `dest_addr_ton`: type of number for the destination
@@ -143,6 +157,18 @@ pub struct UnsuccessSme {
     /// `error_status_code`: outcome of this destination
     /// (S5 section 4.7.6).
     pub error_status_code: CommandStatus,
+}
+
+/// Leaves out `destination_addr`: private data never reaches a log.
+impl fmt::Debug for UnsuccessSme {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnsuccessSme")
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .field("error_status_code", &self.error_status_code)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnsuccessSme {
@@ -170,7 +196,7 @@ impl UnsuccessSme {
 /// `data_sm` carries a reduced field set: `protocol_id`, `priority_flag`,
 /// the time fields, `replace_if_present_flag` and `sm_default_msg_id` are
 /// `submit_sm`/`deliver_sm` fields only.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MessageFields {
     /// `service_type`: the SMS application service (S5 section 4.7.25).
@@ -226,6 +252,30 @@ pub struct MessageFields {
     /// `short_message`: up to 255 octets of user data, carried verbatim
     /// (S5 section 4.7.26).
     pub short_message: Bytes,
+}
+
+/// Leaves out `source_addr`, `destination_addr` and `short_message`: private data never reaches a log.
+impl fmt::Debug for MessageFields {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageFields")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .field("esm_class", &self.esm_class)
+            .field("protocol_id", &self.protocol_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("replace_if_present_flag", &self.replace_if_present_flag)
+            .field("data_coding", &self.data_coding)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("sm_length", &self.sm_length)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `submit_sm`-specific fields of [`MessageFields`]: the fields
@@ -306,8 +356,9 @@ pub struct DeliverSm {
 pub struct DataSm {
     /// The mandatory fields shared with `submit_sm` and `deliver_sm`;
     /// `protocol_id`, `priority_flag`, the time fields,
-    /// `replace_if_present_flag` and `sm_default_msg_id` are not part of
-    /// the `data_sm` layout.
+    /// `replace_if_present_flag`, `sm_default_msg_id`, `sm_length` and
+    /// `short_message` are not part of the `data_sm` layout: the text of a
+    /// `data_sm` is always in the `message_payload` TLV.
     pub fields: MessageFields,
     /// The optional message submission TLVs, in wire order
     /// (S5 section 4.2.4).
@@ -315,7 +366,7 @@ pub struct DataSm {
 }
 
 /// A decoded `submit_multi` body (S5 section 4.2.3.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct SubmitMulti {
     /// `service_type`: the SMS application service
@@ -371,6 +422,31 @@ pub struct SubmitMulti {
     /// The optional message submission TLVs, in wire order
     /// (S5 section 4.2.4).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr` and `short_message`: private data never reaches a log.
+impl fmt::Debug for SubmitMulti {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitMulti")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("number_of_dests", &self.number_of_dests)
+            .field("destinations", &self.destinations)
+            .field("esm_class", &self.esm_class)
+            .field("protocol_id", &self.protocol_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("replace_if_present_flag", &self.replace_if_present_flag)
+            .field("data_coding", &self.data_coding)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("sm_length", &self.sm_length)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A decoded `submit_sm_resp` / `data_sm_resp` body (S5 sections 4.2.1.2 and
@@ -450,7 +526,7 @@ impl SubmitMultiResponse {
                 message_id: Bytes::new(),
                 no_unsuccess: 0_u8,
                 unsuccess: Vec::new(),
-                tlvs: decode_tlvs(reader)?,
+                tlvs: decode_refused_body(reader),
             });
         }
         let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
@@ -757,7 +833,9 @@ impl DataSm {
     }
 
     /// Decodes the `data_sm` body after the 16-octet header: the reduced
-    /// field set of S5 section 4.2.2.1.
+    /// field set of S5 section 4.2.2.1. The text of a `data_sm` is always in
+    /// the `message_payload` TLV, so `short_message` stays empty and
+    /// `sm_length` stays zero.
     ///
     /// # Errors
     ///
@@ -775,8 +853,6 @@ impl DataSm {
         let esm_class = reader.u8()?;
         let registered_delivery = reader.u8()?;
         let data_coding = reader.u8()?;
-        let sm_length = reader.u8()?;
-        let short_message = reader.octets(usize::from(sm_length), "short_message")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self {
             fields: MessageFields {
@@ -796,8 +872,8 @@ impl DataSm {
                 replace_if_present_flag: 0_u8,
                 data_coding,
                 sm_default_msg_id: 0_u8,
-                sm_length,
-                short_message,
+                sm_length: 0_u8,
+                short_message: Bytes::new(),
             },
             tlvs,
         })
@@ -807,13 +883,25 @@ impl DataSm {
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError::PayloadConflict`] when a `message_payload` TLV
-    /// is present while `short_message` is non-empty (§R4.6),
-    /// [`EncodeError::FieldTooLong`] for an oversize field, and propagates
-    /// the TLV encoder errors.
+    /// Returns [`EncodeError::FieldTooLong`] for an oversize field, for a
+    /// non-empty `short_message` and for a non-zero `sm_length`, which a
+    /// `data_sm` does not have, and propagates the TLV encoder errors.
     #[inline]
     pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
-        reject_payload_conflict(&self.fields.short_message, &self.tlvs)?;
+        if !self.fields.short_message.is_empty() {
+            return Err(EncodeError::FieldTooLong {
+                field: "short_message",
+                have: self.fields.short_message.len(),
+                max: 0_usize,
+            });
+        }
+        if self.fields.sm_length != 0_u8 {
+            return Err(EncodeError::FieldTooLong {
+                field: "sm_length",
+                have: usize::from(self.fields.sm_length),
+                max: 0_usize,
+            });
+        }
         encode_c_octet(
             writer,
             &self.fields.service_type,
@@ -839,8 +927,6 @@ impl DataSm {
         writer.u8(self.fields.esm_class);
         writer.u8(self.fields.registered_delivery);
         writer.u8(self.fields.data_coding);
-        writer.u8(self.fields.sm_length);
-        writer.raw(&self.fields.short_message);
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
 }
@@ -1047,11 +1133,10 @@ impl MessageResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }
@@ -1102,26 +1187,54 @@ impl DeliverSmResponse {
         Self { tlvs }
     }
 
-    /// Decodes the `deliver_sm_resp` body after the 16-octet header: no
-    /// `message_id` field exists (S5 section 4.3.1.2).
+    /// Decodes the `deliver_sm_resp` body after the 16-octet header. Its
+    /// `message_id` is unused and set to NULL, one octet on the wire (S5
+    /// section 4.3.1.2): it must be there, its value is ignored.
+    ///
+    /// `command_status` is the header status: a non-`ESME_ROK` status
+    /// permits any body (S5 section 3.2.1.3), so the body is read as TLVs
+    /// only when it consists of TLVs.
     ///
     /// # Errors
     ///
-    /// Propagates the TLV stream decode errors.
+    /// Propagates the C-Octet string and TLV stream decode errors.
     #[inline]
-    pub fn decode(reader: &mut Reader<'_>) -> Result<Self, DecodeError> {
+    pub fn decode(
+        reader: &mut Reader<'_>,
+        command_status: CommandStatus,
+    ) -> Result<Self, DecodeError> {
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self {
+                tlvs: decode_refused_body(reader),
+            });
+        }
+        let _unused = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         Ok(Self {
             tlvs: decode_tlvs(reader)?,
         })
     }
 
-    /// Encodes the `deliver_sm_resp` body, then the optional TLV stream.
+    /// Encodes the `deliver_sm_resp` body under the `command_status` gate,
+    /// then the optional TLV stream.
+    ///
+    /// The unused `message_id` is one NUL (S5 section 4.3.1.2); a refusal
+    /// (`command_status != 0`) has none, like every other refusal (S5
+    /// section 3.2.1.3), mirroring [`decode`](Self::decode); the frame
+    /// stays decodable because the decoder applies the same gate.
     ///
     /// # Errors
     ///
     /// Propagates the TLV encoder errors.
     #[inline]
-    pub fn encode(&self, writer: &mut Writer<'_>, tlvs_allowed: bool) -> Result<(), EncodeError> {
+    pub fn encode_with_status(
+        &self,
+        writer: &mut Writer<'_>,
+        tlvs_allowed: bool,
+        command_status: CommandStatus,
+    ) -> Result<(), EncodeError> {
+        if command_status.raw() == KnownStatus::EsmeRok.raw() {
+            writer.u8(0_u8);
+        }
         encode_tlvs_gated(writer, &self.tlvs, tlvs_allowed)
     }
 }

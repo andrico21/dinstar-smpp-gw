@@ -5,8 +5,9 @@
 //! isolation unit (D4): every inbound SMS is delivered to exactly one
 //! destination, and a paused destination stops deliveries for one line only.
 
-use core::fmt::{Debug, Formatter, Result as FmtResult};
+use core::fmt::{self, Debug, Formatter, Result as FmtResult};
 
+use bytes::Bytes;
 use dsgw_smpp_codec::{CommandStatus, DeliverSm};
 use dsgw_sms::{Address, SmsText};
 use serde::{Deserialize, Serialize, de::Error as DeError};
@@ -15,8 +16,12 @@ use uuid::Uuid;
 
 use crate::config::{DigitString, LineId, PortIndex, TgUserId};
 
-/// A SIM line as configured (`[[lines]]`, plan §R6.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// A SIM line as configured (`[sim.<name>]`, plan §R6.1).
+///
+/// Serialized, the MSISDN and the IMSI are masked (§R11.3) and `None` stays
+/// `null`, so a line without a number is not confused with an empty list of
+/// numbers.
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Line {
     /// The line identifier.
@@ -28,6 +33,8 @@ pub struct Line {
     /// The line MSISDN, when the device reports one (inbound line
     /// resolution `destination-addr`).
     pub msisdn: Option<String>,
+    /// The IMSI of the SIM card (inbound line resolution `imsi`).
+    pub imsi: Option<String>,
     /// The SMS Routing prefix steering prefix (0..=8 digits).
     pub routing_prefix: DigitString,
     /// The owning Telegram user.
@@ -38,10 +45,69 @@ pub struct Line {
     pub daily_send_cap: u32,
     /// The national-8 to `+7` rewrite knob (§R5.6).
     pub national_prefix_8_to_plus7: bool,
+    /// The starts of the numbers this line may send to (`+` digits; empty =
+    /// may not send).
+    pub allowlist_to: Vec<String>,
 }
 
-/// A configured Telegram user (`[[telegram.users]]`, plan §R6.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Leaves out `msisdn`, `imsi` and `allowlist_to`: private data never reaches a log.
+impl Debug for Line {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Line")
+            .field("id", &self.id)
+            .field("port", &self.port)
+            .field("label", &self.label)
+            .field("routing_prefix", &self.routing_prefix)
+            .field("owner", &self.owner)
+            .field("send_enabled", &self.send_enabled)
+            .field("daily_send_cap", &self.daily_send_cap)
+            .field(
+                "national_prefix_8_to_plus7",
+                &self.national_prefix_8_to_plus7,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl Serialize for Line {
+    #[inline]
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let mut line = serializer.serialize_struct("Line", 11_usize)?;
+        line.serialize_field("id", &self.id)?;
+        line.serialize_field("port", &self.port)?;
+        line.serialize_field("label", &self.label)?;
+        let masked = |number: &Option<String>| {
+            number
+                .as_deref()
+                .map(|digits| format!("{:?}", dsgw_observe::MaskedNumber::new(digits)))
+        };
+        line.serialize_field("msisdn", &masked(&self.msisdn))?;
+        line.serialize_field("imsi", &masked(&self.imsi))?;
+        line.serialize_field("routing_prefix", &self.routing_prefix)?;
+        line.serialize_field("owner", &self.owner)?;
+        line.serialize_field("send_enabled", &self.send_enabled)?;
+        line.serialize_field("daily_send_cap", &self.daily_send_cap)?;
+        line.serialize_field(
+            "national_prefix_8_to_plus7",
+            &self.national_prefix_8_to_plus7,
+        )?;
+        let masked_allowlist: Vec<String> = self
+            .allowlist_to
+            .iter()
+            .map(|number| format!("{:?}", dsgw_observe::MaskedNumber::new(number)))
+            .collect();
+        line.serialize_field("allowlist_to", &masked_allowlist)?;
+        line.end()
+    }
+}
+
+/// A configured Telegram user (`[sim.<name>.telegram]`, plan §R6.1).
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TelegramUser {
     /// The Telegram user id.
@@ -50,14 +116,23 @@ pub struct TelegramUser {
     pub name: String,
     /// The lines bound to this user.
     pub lines: Vec<LineId>,
-    /// Whether the user may select a line with `/sms @<line-id>`.
-    pub may_select_line: bool,
-    /// The allowed destination prefixes (`+` digits; empty = may not send).
-    pub allowed_destination_prefixes: Vec<String>,
     /// The per-minute send rate limit.
     pub per_minute: u32,
     /// The per-day send cap.
     pub per_day: u32,
+}
+
+/// Leaves out `name`: private data never reaches a log.
+impl Debug for TelegramUser {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramUser")
+            .field("id", &self.id)
+            .field("lines", &self.lines)
+            .field("per_minute", &self.per_minute)
+            .field("per_day", &self.per_day)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a destination chat is used (plan §R6.1).
@@ -135,25 +210,39 @@ pub struct Conversation {
 }
 
 /// A rendered inbound SMS ready for Telegram (plan §R6.6).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct InboundRender {
-    /// The rendered text (plain, no `parse_mode`).
+    /// The rendered text (plain, no parse mode).
     pub text: SmsText,
     /// The forum topic name (`<full number or sender>`, at most 128 chars).
     pub topic_name: String,
+    /// The forum topic id the message is delivered into (§R6.6).
+    pub topic_id: Option<i32>,
     /// The number of missing segments, when the message is partial.
     pub segments_missing: Option<(u32, u32)>,
 }
 
+/// Leaves out `topic_name`: private data never reaches a log.
+impl Debug for InboundRender {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundRender")
+            .field("text", &self.text)
+            .field("topic_id", &self.topic_id)
+            .field("segments_missing", &self.segments_missing)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The Telegram message ids returned for a delivered inbound SMS.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DeliveryIds {
     /// The chat the message was delivered to.
     pub chat_id: i64,
-    /// The delivered message id.
-    pub message_id: i32,
+    /// The delivered message ids.
+    pub message_ids: Vec<i32>,
 }
 
 /// An outbound SMS request handed to a [`crate::transport::DeviceTransport`].
@@ -276,6 +365,14 @@ pub enum TransportEvent {
         /// The acknowledgement handle.
         ack: AckHandle,
     },
+    /// An inbound `deliver_sm`/`data_sm` whose body cannot be decoded
+    /// (plan §R4.13): it is stored for diagnosis and acknowledged.
+    Malformed {
+        /// The complete PDU as received.
+        frame: Bytes,
+        /// The acknowledgement handle.
+        ack: AckHandle,
+    },
     /// The connection state changed.
     StateChanged(TransportState),
 }
@@ -308,6 +405,9 @@ pub enum DeliverError {
     /// A permanent Telegram error.
     #[error("permanent Telegram error: {0}")]
     Permanent(String),
+    /// The forum topic does not exist any more.
+    #[error("the forum topic does not exist any more")]
+    TopicGone,
 }
 
 /// The E.164 destination of an outbound SMS (plan §R6.4).
@@ -332,9 +432,7 @@ impl MsisdnE164 {
     #[inline]
     pub fn parse(input: &str) -> Result<Self, ModelError> {
         dsgw_sms::MsisdnE164::parse(input)
-            .map_err(|_parse_error| ModelError::NotE164 {
-                input: input.to_owned(),
-            })
+            .map_err(|_parse_error| ModelError::NotE164)
             .map(|inner| Self { inner })
     }
 
@@ -393,9 +491,6 @@ impl<'de> Deserialize<'de> for MsisdnE164 {
 #[non_exhaustive]
 pub enum ModelError {
     /// The input is not a `+` followed by 1..=15 digits, first digit 1-9.
-    #[error("not an E.164 MSISDN: {input:?}")]
-    NotE164 {
-        /// The offending input.
-        input: String,
-    },
+    #[error("not an E.164 number")]
+    NotE164,
 }

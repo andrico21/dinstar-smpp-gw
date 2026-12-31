@@ -4,7 +4,8 @@
 //! paths the subcommand needs, read-only or read-write. [`apply_landlock`]
 //! turns a plan into a real ruleset on the running kernel. Landlock is best
 //! effort by default (the outcome records the ABI that was enforced);
-//! [`LandlockMode::Required`] turns "kernel too old" into a start-up failure.
+//! [`LandlockMode::Required`] refuses any ruleset that is not fully
+//! enforced, so a missing or partial enforcement is a start-up failure.
 //!
 //! Path rules need existing paths, so the binary creates `instance.data_dir`
 //! (mode `0o700`) before calling in, and a missing path is skipped rather
@@ -26,7 +27,7 @@ pub enum LandlockMode {
     /// Unsupported features are silently ignored; the outcome records what
     /// was enforced (the default, `instance.landlock = "best-effort"`).
     BestEffort,
-    /// An unsupported feature is a start-up failure
+    /// A ruleset that is not fully enforced is a start-up failure
     /// (`instance.landlock = "required"`).
     Required,
 }
@@ -303,9 +304,9 @@ impl fmt::Display for LandlockOutcome {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LandlockError {
-    /// The kernel does not implement Landlock and the mode is
+    /// The kernel does not enforce the whole ruleset and the mode is
     /// [`LandlockMode::Required`].
-    #[error("landlock required but the running kernel does not support it")]
+    #[error("landlock required but the running kernel does not fully support it")]
     Unsupported,
 
     /// A ruleset, rule or syscall failed.
@@ -345,6 +346,22 @@ fn handled_access() -> BitFlags<AccessFs> {
     AccessFs::from_all(ABI::V1)
 }
 
+/// The access rights of a rule on `path`: the wanted set, narrowed to the
+/// file subset when `path` is not a directory (`AccessFs::ReadDir` is only
+/// valid for a directory).
+fn rule_access(path: &Path, read_write: bool) -> BitFlags<AccessFs> {
+    let wanted = if read_write {
+        AccessFs::from_all(ABI::V1)
+    } else {
+        AccessFs::from_read(ABI::V1)
+    };
+    if path.is_dir() {
+        wanted
+    } else {
+        wanted & AccessFs::from_file(ABI::V1)
+    }
+}
+
 /// Applies `plan` to the calling process (plan §R10.1 step 7).
 ///
 /// Needs `no_new_privs`, which [`crate::drop_privileges`] has already set.
@@ -352,21 +369,19 @@ fn handled_access() -> BitFlags<AccessFs> {
 /// file reads also denies `/proc/self/status`.
 ///
 /// # Errors
-/// [`LandlockError::Unsupported`] when the kernel has no Landlock and the
-/// mode is [`LandlockMode::Required`]; [`LandlockError::Ruleset`] and
+/// [`LandlockError::Unsupported`] when the ruleset is not fully enforced and
+/// the mode is [`LandlockMode::Required`]; [`LandlockError::Ruleset`] and
 /// [`LandlockError::Path`] when a syscall or path rule fails.
 #[inline]
 pub fn apply_landlock(
     plan: &LandlockPlan,
     mode: LandlockMode,
 ) -> Result<LandlockOutcome, LandlockError> {
-    let compat = match mode {
-        LandlockMode::BestEffort => CompatLevel::BestEffort,
-        LandlockMode::Required => CompatLevel::HardRequirement,
-    };
-
+    // `BestEffort` in both modes, so that the crate reports what it could not
+    // enforce; under `Required` the guard below refuses everything but a
+    // fully enforced ruleset.
     let mut ruleset = Ruleset::default()
-        .set_compatibility(compat)
+        .set_compatibility(CompatLevel::BestEffort)
         .handle_access(handled_access())
         .map_err(|source| LandlockError::Ruleset { source })?
         .create()
@@ -379,11 +394,7 @@ pub fn apply_landlock(
             let Ok(path_fd) = PathFd::new(&rule.path) else {
                 continue;
             };
-            let access = if rule.read_write {
-                AccessFs::from_all(ABI::V1)
-            } else {
-                AccessFs::from_read(ABI::V1)
-            };
+            let access = rule_access(&rule.path, rule.read_write);
             ruleset = ruleset
                 .add_rule(PathBeneath::new(path_fd, access))
                 .map_err(|source| LandlockError::Ruleset { source })?;
@@ -393,7 +404,7 @@ pub fn apply_landlock(
     let status = ruleset
         .restrict_self()
         .map_err(|source| LandlockError::Ruleset { source })?;
-    if status.ruleset == RulesetStatus::NotEnforced && mode == LandlockMode::Required {
+    if unsupported_for_mode(&status.ruleset, mode) {
         return Err(LandlockError::Unsupported);
     }
     // The ruleset status reports the effective ABI of the ruleset call; the
@@ -408,9 +419,16 @@ pub fn apply_landlock(
     })
 }
 
+/// `true` when the mode is [`LandlockMode::Required`] and the ruleset is not
+/// fully enforced: a ruleset enforced only in part is refused like none.
+#[inline]
+pub(crate) fn unsupported_for_mode(status: &RulesetStatus, mode: LandlockMode) -> bool {
+    *status != RulesetStatus::FullyEnforced && mode == LandlockMode::Required
+}
+
 /// The numeric Landlock ABI version, for logging.
 #[inline]
-const fn abi_version(status: LandlockStatus) -> u32 {
+pub(crate) const fn abi_version(status: LandlockStatus) -> u32 {
     match status {
         LandlockStatus::NotEnabled | LandlockStatus::NotImplemented => 0_u32,
         LandlockStatus::Available {

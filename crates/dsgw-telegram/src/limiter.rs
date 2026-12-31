@@ -5,11 +5,6 @@
 //! rate and is drained by one token per send; the wait is computed from
 //! the injected [`Clock`], never from real time.
 
-#![expect(
-    clippy::float_arithmetic,
-    reason = "token buckets refill proportionally to elapsed time; a fractional token count is the natural model"
-)]
-
 use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter, Result as FmtResult},
@@ -32,58 +27,76 @@ const GROUP_REFILL: Duration = Duration::from_millis(3_000_u64);
 /// The global rate: 30 messages per second.
 const GLOBAL_REFILL: Duration = Duration::from_millis(33_u64);
 
-/// One token bucket.
+/// One token bucket, kept as the instant at which it is full again.
+///
+/// Every token taken moves that instant one refill period ahead, so no
+/// fraction of a token is ever computed.
 #[derive(Clone, Copy, Debug)]
 struct Bucket {
-    /// The tokens currently available (may exceed 1 after idle).
-    tokens: f64,
-    /// The instant the tokens were last refilled.
-    last: Instant,
+    /// The instant at which the bucket is full; in the past when it is.
+    full_at: Instant,
     /// The refill period (one token per period).
     refill: Duration,
-    /// The bucket capacity (1 token for the per-chat buckets, 30 for the
-    /// global one).
-    capacity: f64,
+    /// How far ahead `full_at` may be while a token is still available:
+    /// one period less than the capacity.
+    burst: Duration,
 }
 
 impl Bucket {
-    /// A full bucket refilling at `refill` with `capacity` tokens.
+    /// A full bucket refilling at `refill` with room for `capacity` tokens.
     #[must_use]
     #[inline]
-    const fn new(now: Instant, refill: Duration, capacity: f64) -> Self {
+    const fn new(now: Instant, refill: Duration, capacity: u32) -> Self {
         Self {
-            tokens: capacity,
-            last: now,
+            full_at: now,
             refill,
-            capacity,
+            burst: refill.saturating_mul(capacity.saturating_sub(1_u32)),
         }
-    }
-
-    /// Refills the bucket up to `now` and returns the updated bucket.
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        let gained = elapsed / self.refill.as_secs_f64();
-        self.tokens = (self.tokens + gained).min(self.capacity);
-        self.last = now;
     }
 
     /// The instant at which one token becomes available (or `now` when a
     /// token is available).
     fn wait_until(&self, now: Instant) -> Instant {
-        let mut probe = *self;
-        probe.refill(now);
-        if probe.tokens >= 1_f64 {
-            return now;
-        }
-        let missing = 1_f64 - probe.tokens;
-        let wait = Duration::from_secs_f64(missing * probe.refill.as_secs_f64());
-        now.checked_add(wait).unwrap_or(now)
+        self.full_at.checked_sub(self.burst).unwrap_or(now).max(now)
     }
 
-    /// Takes one token (the bucket must have one).
-    fn take(&mut self) {
-        self.tokens -= 1_f64;
+    /// Takes one token at `now`; without one, the bucket goes into debt.
+    ///
+    /// When `full_at` plus one refill period saturates, the debt stops at
+    /// the largest representable instant, so the token is never silently
+    /// lost.
+    fn take(&mut self, now: Instant) {
+        let from = self.full_at.max(now);
+        self.full_at = from
+            .checked_add(self.refill)
+            .unwrap_or_else(|| largest_instant(from));
     }
+}
+
+/// The largest instant this platform can represent: the largest `delta`
+/// such that `instant + delta` is still an instant, added to `instant`.
+fn largest_instant(instant: Instant) -> Instant {
+    let mut delta = Duration::from_secs(1_u64);
+    while instant.checked_add(delta).is_some() {
+        delta = delta.saturating_mul(2_u32);
+    }
+    let mut low = Duration::ZERO;
+    let mut high = delta;
+    while let Some(step) = high
+        .checked_sub(low)
+        .and_then(|span| span.checked_div(2_u32))
+    {
+        if step.is_zero() {
+            break;
+        }
+        let mid = low.saturating_add(step);
+        if instant.checked_add(mid).is_some() {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    instant.checked_add(low).unwrap_or(instant)
 }
 
 /// The rate limiter: per-chat buckets plus the global bucket.
@@ -116,7 +129,7 @@ impl RateLimiter {
         Self {
             clock,
             chats: Mutex::new(HashMap::new()),
-            global: Mutex::new(Bucket::new(now, GLOBAL_REFILL, 30.0)),
+            global: Mutex::new(Bucket::new(now, GLOBAL_REFILL, 30_u32)),
         }
     }
 
@@ -134,15 +147,19 @@ impl RateLimiter {
         let mut chats = lock(&self.chats);
         let bucket = chats
             .entry(chat_id)
-            .or_insert_with(|| Bucket::new(now, refill, 1.0));
-        bucket.refill(now);
+            .or_insert_with(|| Bucket::new(now, refill, 1_u32));
         let chat_deadline = bucket.wait_until(now);
         drop(chats);
-        let mut global = lock(&self.global);
-        global.refill(now);
-        let global_deadline = global.wait_until(now);
-        drop(global);
-        chat_deadline.max(global_deadline)
+        chat_deadline.max(self.wait_until_global())
+    }
+
+    /// The instant the next call that posts nothing into a chat may
+    /// proceed (the global bucket only).
+    #[must_use]
+    #[inline]
+    pub fn wait_until_global(&self) -> Instant {
+        let now = self.clock.now();
+        lock(&self.global).wait_until(now)
     }
 
     /// Records that one send for `chat_id` proceeded (takes one token
@@ -158,14 +175,17 @@ impl RateLimiter {
         let mut chats = lock(&self.chats);
         let bucket = chats
             .entry(chat_id)
-            .or_insert_with(|| Bucket::new(now, refill, 1.0));
-        bucket.refill(now);
-        bucket.take();
+            .or_insert_with(|| Bucket::new(now, refill, 1_u32));
+        bucket.take(now);
         drop(chats);
-        let mut global = lock(&self.global);
-        global.refill(now);
-        global.take();
-        drop(global);
+        self.record_global();
+    }
+
+    /// Records one call that posts nothing into a chat (one global token).
+    #[inline]
+    pub fn record_global(&self) {
+        let now = self.clock.now();
+        lock(&self.global).take(now);
     }
 
     /// The clock the limiter waits on (for tests).
@@ -175,14 +195,15 @@ impl RateLimiter {
         self.clock.as_ref()
     }
 
-    /// The per-chat bucket states (for tests and diagnostics).
+    /// How long each per-chat bucket needs until it is full (for tests and
+    /// diagnostics).
     #[must_use]
     #[inline]
-    pub fn chat_buckets(&self) -> Vec<(i64, f64)> {
-        let chats = lock(&self.chats);
-        chats
+    pub fn chat_buckets(&self) -> Vec<(i64, Duration)> {
+        let now = self.clock.now();
+        lock(&self.chats)
             .iter()
-            .map(|(id, bucket)| (*id, bucket.tokens))
+            .map(|(id, bucket)| (*id, bucket.full_at.saturating_duration_since(now)))
             .collect()
     }
 }

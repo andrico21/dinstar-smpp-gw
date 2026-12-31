@@ -1,0 +1,61 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo41.md: DONE
+
+model: omp default
+steps: 5 done of 5, attempts: 7, minutes: 38, sessions cut by loop-breaker: 1
+requirement still open after the last audit: docs/configuration.md: every key of §R12 with type, default, reloadable yes/no, validation: the test `test_check_doc_config_passes_on_the_repository` does not exist
+requirement still open after the last audit: Acceptance: a script compares the keys of deploy/config.example.toml with docs/configuration.md: the test `test_check_doc_config_passes_on_the_repository` does not exist
+requirement still open after the last audit: Acceptance: typos and the markdown link check pass (small Python checker scripts/check-doc-links.py): the test `test_check_doc_links_passes_on_the_repository` does not exist
+requirement still open after the last audit: QA scenario: remove one key from the doc -> the script fails (record), then revert: the test `test_check_doc_config_finds_a_key_removed_from_the_page` does not exist
+
+1. [done] Quadlet instructions: keep the storage key before the files are deleted a53b2b2 (1 attempts)
+2. [done] Documentation: README, architecture, security and the outlook c441fa2 (2 attempts)
+   - reviewer said: README.md:17: The README states the Landlock limit unconditionally ("limits its file access with Landlock"), but docs/security.md:21 says `best-effort` continues on a kernel without Landlock and `required` only stops unless the rules are fully enforced. The two documents disagree on whether the limit is always in force, and the project rule "never pin a value of this PC (kernel or Landlock ABI)" says it is not.
+   - reviewer said: docs/architecture.md:16: The `dsgw-testkit` row lists `dsgw-smpp-codec` as its only own-crate dependency, but the testkit is defined by the workspace as the home of `FakeTransport`, `FakeMessenger`, `FakeSmsc` and `FakeBotApi`. An SMPP fake needs the session types of `dsgw-smpp` (codec alone does not give bind/window/reconnect state) and the two Bot-API fakes need `dsgw-telegram`. The row is incomplete, and the test at `crates/dinstar-smpp-gw/tests/architecture.rs` that "keeps the dependencies inside this table" only agrees with it if it checks listed pairs and not that every real dependency is listed.
+   - reviewer said: docs/research/README.md:14: The precedence list (owner brief > owner decisions > plan > specifications > findings) has no place for `docs/decisions/0001-device-transport.md`, which the project rules name as a normative source ("Device decision") and which README.md:5 cites as the only part already verified against real hardware. A reader who follows this list to settle a device question finds no entry for it.
+3. [done] Documentation: every setting, operations, and the two checks of the docu 4d7cca4 (2 attempts)
+   - reviewer said: scripts/check-doc-links.py:15: FENCE = re.compile(r"^(```|~~~).*?^\1", ...) anchors the fence marker at column 0, so a fenced block that is indented inside a list item is never stripped. Its content is then scanned as prose and every [text](target) inside it is checked as a real link.
+   - reviewer said: scripts/check-doc-links.py:32: `target = (page.parent / path).resolve() if path else page` then `target.exists()` is true for a directory, and line 35 calls `target.read_text()` on it. A link to a directory that carries an anchor crashes the script with IsADirectoryError instead of printing a problem, so the run ends with a traceback and no `check-doc-links: N pages` line.
+   - reviewer said: scripts/check-doc-links.py:14: LINK = r"\[[^\]]*\]\(([^)\s]+)\)" only matches an inline link whose URL contains no whitespace and no `)`. A link with a title, a URL containing `)`, or a reference-style pair (`[text][ref]` plus `[ref]: target`) is silently skipped, so a broken link of that shape can never fail the check.
+   - reviewer said: scripts/check-doc-config.py:15: KEY = r"^(?:# ?)?([a-z][a-z0-9_]*) = " requires a space on both sides of `=`. Valid TOML written without those spaces is invisible to the check: the key is neither in `wanted` nor counted, so the page can document a key the example really has and the script still reports `not in the example` (or, worse, the count drops below 97 while the exit code stays 0).
+   - reviewer said: scripts/check-doc-config.py:34: `page = Path(sys.argv[1])` is resolved against the current working directory, while `example` is resolved against ROOT. Running the script from anywhere else reads a different (or no) page, so the optional `[<page>]` argument does not mean what the docstring implies.
+4. [done] Remove the compiled Python files from the repository 72a2081 (1 attempts)
+5. [done] Ignore compiled Python files d2526f8 (1 attempts)
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.02s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.20s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.69s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 523 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.55s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.01s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

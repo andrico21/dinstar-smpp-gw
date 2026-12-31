@@ -1,0 +1,52 @@
+# Production image: one static musl binary on distroless/static, no shell.
+# The findings behind the choices are in docs/research/build-spike.md.
+#
+#   podman build -f deploy/Containerfile \
+#     --build-arg DSGW_GIT_SHA="$(git rev-parse --short=12 HEAD)" -t dsgw:local .
+
+# docker.io/library/rust:1.100.1-alpine, the multi-arch index, resolved with
+# `podman manifest inspect`. It brings the C toolchain for aws-lc-sys; the
+# Rust toolchain below replaces its own, because no 1.101 image exists yet.
+FROM docker.io/library/rust:1.100.1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 AS builder
+
+ARG TARGETARCH
+ARG DSGW_GIT_SHA=unknown
+
+# At least rust-version of Cargo.toml.
+ENV RUSTUP_TOOLCHAIN=1.101.0
+
+RUN case "${TARGETARCH}" in \
+      amd64) echo x86_64-unknown-linux-musl > /target.txt ;; \
+      arm64) echo aarch64-unknown-linux-musl > /target.txt ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal \
+      --target "$(cat /target.txt)" && \
+    cargo install cargo-auditable --version 0.7.8 --locked
+
+WORKDIR /src
+COPY . .
+
+# Both variables are read by crates/dinstar-smpp-gw/src/version.rs.
+RUN DSGW_GIT_SHA="${DSGW_GIT_SHA}" DSGW_RUSTC_VERSION="$(rustc --version)" \
+      cargo auditable build --release --locked \
+      --target "$(cat /target.txt)" -p dinstar-smpp-gw && \
+    mkdir -p /out && \
+    cp "target/$(cat /target.txt)/release/dinstar-smpp-gw" /out/dinstar-smpp-gw
+
+# The binary must be static: readelf has to work, and it must list no NEEDED.
+RUN readelf -d /out/dinstar-smpp-gw > /out/dynamic.txt && \
+    if grep -q NEEDED /out/dynamic.txt; then \
+      echo "the binary is not static:" >&2; cat /out/dynamic.txt >&2; exit 1; \
+    fi
+
+# gcr.io/distroless/static-debian13:nonroot, the multi-arch index, resolved
+# with `podman manifest inspect`.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+
+COPY --from=builder /out/dinstar-smpp-gw /usr/local/bin/dinstar-smpp-gw
+
+USER 65532:65532
+EXPOSE 9464
+ENTRYPOINT ["/usr/local/bin/dinstar-smpp-gw"]
+CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]

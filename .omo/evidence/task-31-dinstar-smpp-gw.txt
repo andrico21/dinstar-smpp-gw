@@ -1,0 +1,60 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo31.md: DONE
+
+model: omp default
+steps: 16 done of 16, attempts: 24, minutes: 326, sessions cut by loop-breaker: 2
+mutants: 0 noticed by tests, 0 not noticed before the extra tests (exit 4)
+
+1. [done] telegram client: spawnable, never hangs, never shows the token bc0e239 (3 attempts)
+   - reviewer said: crates/dsgw-telegram/src/api.rs:122: `SendMessage::reply_to` takes `Option<ReplyParameters>`, but the step specifies the builder `reply_to(Option<i64>)` (the message id to reply to, turned into `ReplyParameters::new`). The signature is not the one the step names, so the intended call shape does not exist.
+   - reviewer said: crates/dsgw-telegram/src/types.rs:59 and :62: `Message` gets the fields `reply_to` and `is_topic` (with `#[serde(rename = "reply_to_message")]` / `"is_topic_message"`), but the step names the fields `pub reply_to_message: Option<Box<Message>>` and `pub is_topic_message: Option<bool>`. The renames keep the wire format identical, but the Rust field names — which is what every consumer crate reads and writes — differ from the step.
+   - reviewer said: crates/dsgw-telegram/src/client.rs:400 and :405: The step says the request and the reading of its body run *together* in `tokio::time::timeout(limit, ..)`. The code wraps each phase in its own `timeout(limit, ..)`, so each phase gets a full fresh `limit` and the total bound is up to 2x `limit` (for `getUpdates`, up to 2x(30s + poll_timeout) instead of 30s + poll_timeout).
+   - reviewer said: crates/dsgw-telegram/src/tests.rs:195 (`truncated_server`) and :503 (`truncated_body_times_out_without_the_token`): `truncated_server` moves the stream into the task and then loops on `stream.read`, so the connection is never closed. `response.bytes()` therefore hangs and the result is `TelegramError::Timeout`, which has no fields and no source chain. Consequently (a) the `{:?}`/token assertions in the test can never fail (`format!("{err:?}")` is literally `"Timeout"`), and (b) the new `source.without_url()` on the bytes error (client.rs:408-411, step item 3) is exercised by no test at all — the step's "all its `source()`s contain neither the token nor `/bot`" is vacuous.
+   - reviewer said: crates/dsgw-telegram/src/client.rs:16 vs :197: The diff adds `use tokio::time::timeout;` while `get_updates` already has a parameter named `timeout: Option<u32>`, so the parameter shadows the imported function inside `get_updates`. The strict profile rejects shadowing a name, and the import is what introduces the clash (the parameter predates the step).
+2. [done] FakeBotApi: real answers and updates until they are confirmed 8e0d280 (2 attempts)
+3. [done] store: lookups, conversation of a new SMS, reply outbox b76659f (1 attempts)
+4. [done] sender form, target resolution and authorization c420474 (1 attempts)
+5. [done] delivery: one topic per conversation, every chunk mapped 2eaec7c (1 attempts)
+6. [done] TelegramMessenger over BotClient 5639c3b (2 attempts)
+7. [replaced] ingest: messages and commands become outbound rows  (2 attempts)
+8. [done] outbox sender: Retry button, no lost wake, short waits 450b8e9 (1 attempts)
+9. [done] ingest: one update, one write; the commands that send nothing 9376819 (1 attempts)
+10. [done] ingest: /sms becomes one outbound row 15b6fe0 (1 attempts)
+11. [done] ingest: replies and topics go to their conversation, owner check 0229822 (1 attempts)
+12. [done] ingest: Retry button a99dfa0 (1 attempts)
+13. [done] ingest: polling loop 8b9f3c2 (1 attempts)
+14. [replaced] ingest: the whole way with real parts  (2 attempts)
+15. [done] bridge tests: all real parts together, direct replies ed60dcd (1 attempts)
+16. [done] bridge tests: forum topics over a restart, long SMS 62df6ba (1 attempts)
+17. [done] Make retry_after_waits_on_the_clock reliable a7ec831 (1 attempts)
+18. [done] Make two_rows_first_send_500_retries_in_order reliable 461b98a (1 attempts)
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test result: ok. 438 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.55s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 88 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 45 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

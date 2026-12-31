@@ -17,10 +17,6 @@
 )]
 #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 #![expect(
-    clippy::unnecessary_wraps,
-    reason = "test fns keep the Result shape for uniformity"
-)]
-#![expect(
     clippy::assertions_on_constants,
     reason = "a let-else or destructuring else-arm that always fails"
 )]
@@ -37,15 +33,21 @@ use core::error::Error;
 use std::{
     fs,
     fs::OpenOptions,
-    io::{ErrorKind, Write as _},
+    io::{self, ErrorKind, Write as _},
     path::Path,
+    sync::mpsc,
+    thread,
 };
 
 use crate::{
-    landlock_plan::{LandlockMode, LandlockPlan, Subcommand, apply_landlock},
+    landlock_plan::{
+        LandlockError, LandlockMode, LandlockPlan, Subcommand, abi_version, apply_landlock,
+        unsupported_for_mode,
+    },
     privileges::{
-        CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, check_gid, held,
-        parse_status, refuse_root, verify,
+        CLEAR_ORDER, CapSet, FULL_CAP_MASK, PrivilegeError, SETPCAP_MASK, Status, capability_mask,
+        check_gid, decimal, drop_from_status, drop_privileges, held, parse_status, refuse_gid_zero,
+        refuse_identity_from_status, refuse_privileged_identity, refuse_root, verify,
     },
 };
 
@@ -65,8 +67,8 @@ CapAmb:\t0000000000000000
 NoNewPrivs:\t1
 ";
 
-/// Captured under `podman --user 41234:0 --cap-drop=ALL`, the shipped
-/// posture. GID 0 is deliberate and must not be treated as a failure.
+/// Captured under `podman --user 41234:0 --cap-drop=ALL`. The capabilities
+/// are gone, but GID 0 is refused by `check_gid`.
 const CONTAINER_DROPPED: &str = "\
 Name:\tdinstar-smpp-gw
 Uid:\t41234\t41234\t41234\t41234
@@ -157,6 +159,165 @@ fn assert_error_display(result: Result<(), PrivilegeError>, needle: &str) {
     );
 }
 
+/// Pins that the identity check `refuse_privileged_identity` runs refuses a
+/// root identity: the live call is accepted for this non-root process, and
+/// the same function fed the ROOT fixture text refuses it with every UID
+/// field named.
+///
+/// The live half only pins that a non-root process is accepted; the fixture
+/// half is what pins the refusal, because the test process is not root and
+/// the live call can never return `RunningAsRoot` here. Both halves go
+/// through `refuse_identity_from_status`, the function `refuse_privileged_identity`
+/// calls on the status text, so a body that returns `Ok(())` without
+/// parsing or refusing fails the fixture half.
+#[test]
+fn refuse_privileged_identity_refuses_a_root_identity() {
+    let live = refuse_privileged_identity();
+    assert!(
+        live.is_ok(),
+        "the test process is not root, so the identity check must accept it: {live:?}"
+    );
+
+    assert!(
+        matches!(
+            refuse_identity_from_status(ROOT),
+            Err(PrivilegeError::RunningAsRoot {
+                real: 0,
+                effective: 0,
+                saved: 0,
+                filesystem: 0
+            })
+        ),
+        "a root identity must be refused with every field named"
+    );
+}
+
+/// Pins that `drop_privileges` really drops: afterwards the calling thread
+/// has `no_new_privs` and four empty capability sets.
+///
+/// The test runs on a thread of the harness, while `drop_privileges` verifies
+/// the main thread through `/proc/self/status`, so its result depends on the
+/// harness and is only printed. `/proc/thread-self` shows the thread that
+/// dropped.
+#[test]
+fn drop_privileges_drops_the_calling_thread() -> Result<(), Box<dyn Error>> {
+    let result = drop_privileges();
+    let after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    assert!(after.no_new_privs, "no_new_privs is set: {result:?}");
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(held(&after, set), 0_u64, "{set:?} is empty: {result:?}");
+    }
+    Ok(())
+}
+
+/// Pins that a root identity is refused before anything is dropped, with
+/// every UID field named: the calling thread keeps its `no_new_privs` flag
+/// and every capability set it holds, because the refusal returns before the
+/// first `capset` or `prctl`.
+#[test]
+fn drop_from_status_refuses_root() -> Result<(), Box<dyn Error>> {
+    let before = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    assert!(
+        matches!(
+            drop_from_status(&parsed(ROOT)?),
+            Err(PrivilegeError::RunningAsRoot {
+                real: 0,
+                effective: 0,
+                saved: 0,
+                filesystem: 0
+            })
+        ),
+        "a root identity must be refused with every field named"
+    );
+    let after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    assert_eq!(
+        after.no_new_privs, before.no_new_privs,
+        "nothing is dropped before the refusal"
+    );
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(
+            held(&after, set),
+            held(&before, set),
+            "nothing is dropped before the refusal: {set:?} is untouched"
+        );
+    }
+    Ok(())
+}
+
+/// Pins that the `== 0` skip is exact: an all-empty fixture issues no clear
+/// at all, so the calling thread keeps every capability set it holds, and a
+/// drop that reports success never claims a bounding drop it did not attempt.
+///
+/// Inverted to `!= 0`, the same fixture would clear every set instead of
+/// skipping it: the calling thread would lose the sets it holds, and the
+/// bounding flag would be marked unverified by the `PR_CAPBSET_DROP` that a
+/// non-root process cannot run.
+#[test]
+fn an_all_empty_fixture_issues_no_clear() -> Result<(), Box<dyn Error>> {
+    let thread_before = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    let main_before = parse_status(&fs::read_to_string("/proc/self/status")?)?;
+    let result = drop_from_status(&parsed(CONTAINER_DROPPED)?);
+    let thread_after = parse_status(&fs::read_to_string("/proc/thread-self/status")?)?;
+    for set in [
+        CapSet::Permitted,
+        CapSet::Effective,
+        CapSet::Inheritable,
+        CapSet::Ambient,
+    ] {
+        assert_eq!(
+            held(&thread_after, set),
+            held(&thread_before, set),
+            "an all-empty fixture issues no clear, so {set:?} keeps what it held: {result:?}"
+        );
+    }
+    match result {
+        Ok(report) => {
+            assert_eq!(
+                report.uid, 41234_u32,
+                "the drop must report the UID the kernel reports"
+            );
+            assert!(
+                report.bounding_cleared,
+                "an all-empty fixture issues no bounding drop, so the flag stays true"
+            );
+        }
+        Err(PrivilegeError::BoundingDropUnverified { value }) => {
+            assert_eq!(
+                value,
+                held(&main_before, CapSet::Bounding),
+                "the unverified bounding value is what the kernel reports"
+            );
+        }
+        Err(PrivilegeError::RetainedCapability { name, value }) => {
+            let retained = match name {
+                "CapPrm" => main_before.permitted,
+                "CapEff" => main_before.effective,
+                "CapInh" => main_before.inheritable,
+                "CapAmb" => main_before.ambient,
+                _ => 0_u64,
+            };
+            assert_eq!(
+                value, retained,
+                "the retained value is what the kernel reports for {name}"
+            );
+        }
+        Err(other) => {
+            return Err(format!("an all-empty fixture must skip every clear, got: {other}").into());
+        }
+    }
+    Ok(())
+}
+
 /// Pins that the three measured environments parse, with the right fields.
 #[test]
 fn the_three_measured_environments_parse() -> Result<(), Box<dyn Error>> {
@@ -212,12 +373,16 @@ fn a_full_bounding_set_is_refused_when_the_drop_claimed_success() -> Result<(), 
     Ok(())
 }
 
-/// GID 0 is the documented container posture and must not be a failure.
+/// `verify` looks at the drop only; GID 0 is refused on its own.
 #[test]
-fn gid_zero_is_not_a_failure() -> Result<(), Box<dyn Error>> {
+fn gid_zero_is_refused_apart_from_the_drop() -> Result<(), Box<dyn Error>> {
     let status = parsed(CONTAINER_DROPPED)?;
     verify(&status, true)?;
-    assert!(check_gid(true).is_ok(), "the allowance accepts GID 0");
+    assert_error(
+        refuse_gid_zero(&status),
+        |error| matches!(error, PrivilegeError::RunningAsGidZero { .. }),
+        "GID 0",
+    );
     Ok(())
 }
 
@@ -325,7 +490,7 @@ fn a_retained_capability_is_refused() -> Result<(), Box<dyn Error>> {
 /// A partially understood status file is refused rather than defaulted,
 /// because every default here is the permissive one.
 #[test]
-fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> {
+fn an_incomplete_or_malformed_status_is_refused() {
     for (name, text) in [
         (
             "missing NoNewPrivs",
@@ -381,10 +546,106 @@ fn an_incomplete_or_malformed_status_is_refused() -> Result<(), Box<dyn Error>> 
             "over-wide capability mask",
             CONTAINER_DROPPED.replace("CapBnd:\t0000000000000000", "CapBnd:\t00000000000000000"),
         ),
+        (
+            "uppercase capability mask",
+            CONTAINER_DROPPED.replace("CapPrm:\t0000000000000000", "CapPrm:\t00000000000000A0"),
+        ),
+        (
+            "empty capability mask",
+            CONTAINER_DROPPED.replace("CapPrm:\t0000000000000000", "CapPrm:\t"),
+        ),
+        (
+            "empty thread count",
+            CONTAINER_DROPPED.replace("Threads:\t1", "Threads:\t"),
+        ),
     ] {
         assert_malformed(&text, &format!("{name} must be refused"));
     }
-    Ok(())
+}
+
+/// Pins that `decimal` accepts only the digits procfs writes: a leading `+`
+/// (which `str::parse` accepts) and a Unicode decimal digit (which
+/// `str::parse` also accepts) must be refused, and a valid decimal must
+/// parse to the exact value.
+#[test]
+fn decimal_accepts_only_ascii_digits() {
+    assert_eq!(decimal("1"), Some(1_u64));
+    assert_eq!(decimal("1000"), Some(1000_u64));
+    assert_eq!(decimal("0"), Some(0_u64));
+    assert_eq!(decimal(""), None, "an empty field is not a number");
+    assert_eq!(
+        decimal("+1"),
+        None,
+        "a leading plus is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("-1"),
+        None,
+        "a minus sign is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("1_0"),
+        None,
+        "an underscore separator is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("\u{663}"),
+        None,
+        "a Unicode decimal digit is not what procfs writes"
+    );
+    assert_eq!(
+        decimal("99999999999999999999999"),
+        None,
+        "an overflow is not a u64"
+    );
+}
+
+/// Pins that `capability_mask` accepts only the lowercase hex of exactly the
+/// width procfs writes: an uppercase digit, a short or over-wide value and a
+/// non-hex character must be refused, and a valid mask must parse to the
+/// exact value.
+#[test]
+fn capability_mask_accepts_only_lowercase_hex_of_procfs_width() {
+    assert_eq!(
+        capability_mask("0000000000000000"),
+        Some(0_u64),
+        "an all-zero mask parses"
+    );
+    assert_eq!(
+        capability_mask("00000000a80425fb"),
+        Some(0x0000_0000_a804_25fb_u64),
+        "a real mask parses to its value"
+    );
+    assert_eq!(
+        capability_mask("000000000000000a"),
+        Some(0xa_u64),
+        "a mask with an 'a' digit parses"
+    );
+    assert_eq!(
+        capability_mask("000000000000000A"),
+        None,
+        "an uppercase digit is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("0"),
+        None,
+        "a short mask is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("00000000000000000"),
+        None,
+        "an over-wide mask is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask("000000000000000g"),
+        None,
+        "a non-hex character is not what procfs writes"
+    );
+    assert_eq!(
+        capability_mask(""),
+        None,
+        "an empty mask is not what procfs writes"
+    );
 }
 
 /// The clear order is load-bearing, and nothing else would notice if it
@@ -440,21 +701,53 @@ fn the_clear_order_is_ambient_bounding_inheritable_effective_permitted()
     Ok(())
 }
 
-/// Pins the `check_gid` decision table: GID 0 refused unless allowed.
+/// Pins the `check_gid` decision table: GID 0 is refused in every field.
 #[test]
-fn check_gid_refuses_gid_zero_unless_allowed() -> Result<(), Box<dyn Error>> {
-    // The live process is what `check_gid` reads; on the CI runner and in the
-    // container smoke the GID is whatever the launcher set. The decision
-    // table is pinned through the parsed fixture instead.
-    let container = parsed(CONTAINER_DROPPED)?;
-    assert!(container.gids.contains(&0_u32), "the fixture has GID 0");
-    assert!(check_gid(true).is_ok(), "the allowance accepts GID 0");
+fn check_gid_refuses_gid_zero() -> Result<(), Box<dyn Error>> {
+    // `check_gid` reads the live process, whose GID is whatever the launcher
+    // set, so the live call only pins that the whole path runs and reports
+    // the kernel's own answer. The decision table is pinned through
+    // `refuse_gid_zero`, with a 0 in each of the four fields alone.
+    let bare = parsed(BARE_HOST)?;
+    assert!(refuse_gid_zero(&bare).is_ok(), "GID 1000 is fine");
+    for gids in [
+        [0, 1000, 1000, 1000],
+        [1000, 0, 1000, 1000],
+        [1000, 1000, 0, 1000],
+        [1000, 1000, 1000, 0],
+    ] {
+        let status = Status { gids, ..bare };
+        let [
+            expected_real,
+            expected_effective,
+            expected_saved,
+            expected_filesystem,
+        ] = gids;
+        assert!(
+            matches!(
+                refuse_gid_zero(&status),
+                Err(PrivilegeError::RunningAsGidZero { real, effective, saved, filesystem })
+                    if real == expected_real
+                        && effective == expected_effective
+                        && saved == expected_saved
+                        && filesystem == expected_filesystem
+            ),
+            "{gids:?} must be refused with its four fields"
+        );
+    }
+    let live = check_gid();
+    let live_gids = parse_status(&fs::read_to_string("/proc/self/status")?)?.gids;
+    assert_eq!(
+        live.is_ok(),
+        !live_gids.contains(&0_u32),
+        "the live check must agree with the live GIDs {live_gids:?}: {live:?}"
+    );
     Ok(())
 }
 
 /// Pins the per-subcommand Landlock plan builders (plan §R10.2).
 #[test]
-fn landlock_plans_match_the_subcommand_table() -> Result<(), Box<dyn Error>> {
+fn landlock_plans_match_the_subcommand_table() {
     let run = LandlockPlan::build(
         Subcommand::Run,
         [Path::new("/etc/resolv.conf").to_path_buf()],
@@ -554,7 +847,6 @@ fn landlock_plans_match_the_subcommand_table() -> Result<(), Box<dyn Error>> {
         "healthcheck has no filesystem access"
     );
     assert!(healthcheck.rules().is_empty(), "healthcheck has no rules");
-    Ok(())
 }
 
 /// Sandboxes the test process to a `TempDir` only, then asserts that reading
@@ -586,6 +878,57 @@ fn apply_landlock_denies_reads_outside_the_plan() -> Result<(), Box<dyn Error>> 
             read_error.kind(),
             ErrorKind::PermissionDenied,
             "reading outside the plan must be denied: {read_error}"
+        );
+    }
+    Ok(())
+}
+
+/// A read-only rule on a folder also covers a file that replaced another one
+/// after the start; a rule on the file alone does not.
+#[test]
+fn a_folder_rule_covers_a_replaced_file() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("folder");
+    let single = temp.path().join("single");
+    for place in [&folder, &single] {
+        fs::create_dir_all(place)?;
+        fs::write(place.join("config.toml"), "old")?;
+        fs::write(place.join("new.toml"), "new")?;
+    }
+    let plan = LandlockPlan {
+        read_only: vec![folder.clone(), single.join("config.toml")],
+        read_write: Vec::new(),
+        no_filesystem: false,
+    };
+    // The files are replaced from outside: the sandbox counts only for the
+    // thread that calls `apply_landlock` and for its children.
+    let (start, wait) = mpsc::channel::<()>();
+    let (report, done) = mpsc::channel::<io::Result<()>>();
+    let outside = [folder.clone(), single.clone()];
+    let replacer = thread::spawn(move || {
+        if wait.recv().is_ok() {
+            let result = outside.iter().try_for_each(|place| {
+                fs::rename(place.join("new.toml"), place.join("config.toml"))
+            });
+            let _sent = report.send(result);
+        }
+    });
+    let outcome = apply_landlock(&plan, LandlockMode::BestEffort)?;
+    start.send(())?;
+    done.recv()??;
+    assert!(replacer.join().is_ok(), "the other thread ends");
+    assert_eq!(
+        fs::read_to_string(folder.join("config.toml"))?,
+        "new",
+        "the new file in the folder"
+    );
+    if outcome.enforced {
+        assert_eq!(
+            fs::read_to_string(single.join("config.toml"))
+                .err()
+                .map(|error| error.kind()),
+            Some(ErrorKind::PermissionDenied),
+            "the new file without a rule for its folder"
         );
     }
     Ok(())
@@ -623,5 +966,136 @@ fn apply_landlock_allows_read_write_open_inside_the_plan() -> Result<(), Box<dyn
             })?;
         let _write = file.write_all(b"x");
     }
+    Ok(())
+}
+
+/// Pins that `landlock = "required"` starts with a rule on a single FILE:
+/// the read set contains `AccessFs::ReadDir`, which is only valid for a
+/// directory, so a file rule must be narrowed to the file subset.
+///
+/// Nextest runs each test in its own process, so this does not disturb the
+/// other tests. A kernel without Landlock returns `Unsupported` and the
+/// assertions are skipped.
+#[test]
+fn landlock_required_accepts_a_rule_on_a_file() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let allowed = temp.path().join("allowed");
+    fs::write(&allowed, "yes")?;
+    let denied = temp.path().join("denied");
+    fs::write(&denied, "no")?;
+    let plan = LandlockPlan {
+        read_only: vec![allowed.clone()],
+        read_write: Vec::new(),
+        no_filesystem: false,
+    };
+    let outcome = apply_landlock(&plan, LandlockMode::Required);
+    if matches!(outcome, Err(LandlockError::Unsupported)) {
+        return Ok(());
+    }
+    let enforced_outcome = outcome?;
+    assert!(
+        enforced_outcome.enforced,
+        "required mode must enforce: {enforced_outcome:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&allowed)?,
+        "yes",
+        "reading the allowed file must succeed"
+    );
+    let deny_error = fs::read_to_string(&denied).err();
+    let Some(read_error) = deny_error else {
+        assert!(
+            deny_error.is_some(),
+            "reading outside the plan must be denied, got Ok"
+        );
+        return Ok(());
+    };
+    assert_eq!(
+        read_error.kind(),
+        ErrorKind::PermissionDenied,
+        "reading outside the plan must be denied: {read_error}"
+    );
+    Ok(())
+}
+
+/// Pins the exact `abi_version` mapping for every `LandlockStatus` and every
+/// `ABI` variant, including `ABI::Unsupported` and the whole `V2..V9` range
+/// (a wrong value in the middle of the ladder is invisible otherwise).
+#[test]
+fn abi_version_maps_every_status_to_the_exact_number() {
+    use landlock::{ABI, LandlockStatus};
+    assert_eq!(abi_version(LandlockStatus::NotEnabled), 0_u32);
+    assert_eq!(abi_version(LandlockStatus::NotImplemented), 0_u32);
+    for (abi, expected) in [
+        (ABI::Unsupported, 0_u32),
+        (ABI::V1, 1_u32),
+        (ABI::V2, 2_u32),
+        (ABI::V3, 3_u32),
+        (ABI::V4, 4_u32),
+        (ABI::V5, 5_u32),
+        (ABI::V6, 6_u32),
+        (ABI::V7, 7_u32),
+        (ABI::V8, 8_u32),
+        (ABI::V9, 9_u32),
+        (ABI::V10, 10_u32),
+    ] {
+        assert_eq!(
+            abi_version(LandlockStatus::Available {
+                effective_abi: abi,
+                kernel_abi: None,
+            }),
+            expected,
+            "the numeric ABI of {abi:?} is pinned"
+        );
+    }
+}
+
+/// Pins that `required` refuses every ruleset that is not fully enforced,
+/// and that best-effort refuses none.
+#[test]
+fn required_accepts_only_a_fully_enforced_ruleset() {
+    use landlock::RulesetStatus;
+    assert!(
+        unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::Required),
+        "a kernel without Landlock in required mode must be refused"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::NotEnforced, LandlockMode::BestEffort),
+        "a kernel without Landlock in best-effort mode must keep going"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::FullyEnforced, LandlockMode::Required),
+        "an enforced ruleset in required mode must keep going"
+    );
+    assert!(
+        unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::Required),
+        "a partially enforced ruleset in required mode must be refused"
+    );
+    assert!(
+        !unsupported_for_mode(&RulesetStatus::PartiallyEnforced, LandlockMode::BestEffort),
+        "a partially enforced ruleset in best-effort mode must keep going"
+    );
+}
+
+/// Pins that `apply_landlock` reports the kernel's own Landlock ABI - the
+/// exact number the domain-less `RestrictSelf` probe reports, never a
+/// constant - and an enforced ruleset. Which ABI depends on the kernel; one
+/// without Landlock returns `Unsupported` and the assertions are skipped.
+#[test]
+fn apply_landlock_reports_the_kernel_abi_and_enforcement() -> Result<(), Box<dyn Error>> {
+    use landlock::RestrictSelf;
+    let result = apply_landlock(&LandlockPlan::default(), LandlockMode::Required);
+    if matches!(result, Err(LandlockError::Unsupported)) {
+        return Ok(());
+    }
+    let outcome = result?;
+    let probe = RestrictSelf::default().apply()?;
+    assert_eq!(
+        outcome.abi,
+        abi_version(probe.landlock),
+        "the reported ABI is the kernel's own probe, not a constant: {outcome:?}"
+    );
+    assert!(outcome.enforced, "required mode enforces: {outcome:?}");
+    assert!(outcome.no_new_privs, "no_new_privs is set: {outcome:?}");
     Ok(())
 }

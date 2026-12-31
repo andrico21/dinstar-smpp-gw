@@ -5,13 +5,17 @@
 use redb::{TableDefinition, WriteTransaction};
 use uuid::Uuid;
 
-use crate::{error::StoreError, keyring::KeyRing};
+use crate::{
+    envelope::{Envelope, open_bytes},
+    error::StoreError,
+    keyring::KeyRing,
+};
 
 /// The redb file name (§R8.1).
 pub(crate) const DB_FILE: &str = "dsgw.redb";
 
 /// The instance lock file name (§R8.1).
-pub(crate) const LOCK_FILE: &str = "instance.lock";
+pub const LOCK_FILE: &str = "instance.lock";
 
 /// The meta table (§R8.6).
 pub const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("meta");
@@ -20,50 +24,48 @@ pub const META_TABLE: TableDefinition<'_, &str, &[u8]> = TableDefinition::new("m
 pub const OUTBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("outbound");
 
 /// The outbound-by-Telegram table (§R8.6).
-pub(crate) const OUTBOUND_BY_TG_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const OUTBOUND_BY_TG_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("outbound_by_tg");
 
 /// The SMPP message id table (§R8.6).
-pub(crate) const SMPP_MSGID_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("smpp_msgid");
+pub const SMPP_MSGID_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("smpp_msgid");
 
 /// The pending DLR table (§R8.6).
-pub(crate) const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const PENDING_DLR_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("pending_dlr");
 
 /// The inbound table (§R8.6).
 pub const INBOUND_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("inbound");
+
+/// The ids of every inbound row that is not yet `Delivered`.
+pub const INBOUND_OPEN_TABLE: TableDefinition<'_, Uuid, ()> = TableDefinition::new("inbound_open");
 
 /// The inbound dedup table (§R8.6).
 pub(crate) const INBOUND_DEDUP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("inbound_dedup");
 
 /// The reassembly table (§R8.6).
-pub(crate) const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("reassembly");
+pub const REASSEMBLY_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("reassembly");
 
 /// The quarantine table (§R8.6).
-pub(crate) const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> =
-    TableDefinition::new("quarantine");
+pub const QUARANTINE_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("quarantine");
 
 /// The conversations table (§R8.6).
-pub(crate) const CONVERSATIONS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const CONVERSATIONS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("conversations");
 
 /// The Telegram message map table (§R8.6).
-pub(crate) const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
-    TableDefinition::new("tg_msg_map");
+pub const TG_MSG_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> = TableDefinition::new("tg_msg_map");
 
 /// The Telegram topic map table (§R8.6).
-pub(crate) const TG_TOPIC_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const TG_TOPIC_MAP_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("tg_topic_map");
 
 /// The Telegram outbox table (§R8.6).
-pub(crate) const TG_OUTBOX_TABLE: TableDefinition<'_, Uuid, &[u8]> =
-    TableDefinition::new("tg_outbox");
+pub const TG_OUTBOX_TABLE: TableDefinition<'_, Uuid, &[u8]> = TableDefinition::new("tg_outbox");
 
 /// The rate counters table (§R8.6).
-pub(crate) const RATE_COUNTERS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
+pub const RATE_COUNTERS_TABLE: TableDefinition<'_, &[u8], &[u8]> =
     TableDefinition::new("rate_counters");
 
 /// The history table (§R8.6).
@@ -80,6 +82,9 @@ pub(crate) const META_UDH8_REF: &str = "udh8_ref";
 
 /// The meta key for the 16-bit UDH reference.
 pub(crate) const META_UDH16_REF: &str = "udh16_ref";
+
+/// The meta key for the counting day of the daily caps (§R6.4).
+pub(crate) const META_CAP_DAY: &str = "cap_day";
 
 /// The meta key for the sealed key check (§R8.3).
 pub(crate) const META_KEY_CHECK: &str = "key_check";
@@ -100,6 +105,7 @@ pub(crate) fn open_all_tables(txn: &WriteTransaction) -> Result<(), StoreError> 
     drop(txn.open_table(SMPP_MSGID_TABLE)?);
     drop(txn.open_table(PENDING_DLR_TABLE)?);
     drop(txn.open_table(INBOUND_TABLE)?);
+    drop(txn.open_table(INBOUND_OPEN_TABLE)?);
     drop(txn.open_table(INBOUND_DEDUP_TABLE)?);
     drop(txn.open_table(REASSEMBLY_TABLE)?);
     drop(txn.open_table(QUARANTINE_TABLE)?);
@@ -118,7 +124,7 @@ pub(crate) fn open_all_tables(txn: &WriteTransaction) -> Result<(), StoreError> 
 ///
 /// [`StoreError::Envelope`] when the cipher fails.
 pub(crate) fn seal_key_check(keyring: &KeyRing) -> Result<Vec<u8>, StoreError> {
-    crate::envelope::Envelope::seal(
+    Envelope::seal(
         keyring,
         "meta",
         META_KEY_CHECK.as_bytes(),
@@ -134,8 +140,8 @@ pub(crate) fn seal_key_check(keyring: &KeyRing) -> Result<Vec<u8>, StoreError> {
 /// [`StoreError::KeyMismatch`] when the envelope does not open with the
 /// loaded keys; [`StoreError::Envelope`] on other failures.
 pub(crate) fn open_key_check(keyring: &KeyRing, bytes: &[u8]) -> Result<(), StoreError> {
-    let plaintext = crate::envelope::open_bytes(keyring, "meta", META_KEY_CHECK.as_bytes(), bytes)
-        .map_err(|_| StoreError::KeyMismatch)?;
+    let plaintext = open_bytes(keyring, "meta", META_KEY_CHECK.as_bytes(), bytes)
+        .map_err(|_err| StoreError::KeyMismatch)?;
     if plaintext == KEY_CHECK_PLAINTEXT {
         Ok(())
     } else {

@@ -58,6 +58,16 @@ pub enum ScriptStep {
     },
     /// Expect an `enquire_link`, then respond with `enquire_link_resp`.
     ExpectEnquireLink,
+    /// Wait for a `deliver_sm_resp` whose `command_status` is `status`.
+    ///
+    /// The test needs the answer on the open connection before the script
+    /// goes on.
+    ExpectDeliverResp {
+        /// The `command_status` the `deliver_sm_resp` must carry.
+        status: KnownStatus,
+    },
+    /// Wait for an `enquire_link`, record it, do NOT answer it.
+    IgnoreEnquireLink,
     /// Expect an `unbind`, then respond with `unbind_resp`.
     ExpectUnbind,
     /// Expect a `data_sm`, then respond with `status` and `message_id`.
@@ -106,7 +116,8 @@ impl ScriptStep {
                 delay: _,
             } => "submit_sm",
             Self::RespondDeliver { status: _ } => "deliver_sm",
-            Self::ExpectEnquireLink => "enquire_link",
+            Self::ExpectEnquireLink | Self::IgnoreEnquireLink => "enquire_link",
+            Self::ExpectDeliverResp { status: _ } => "deliver_sm_resp",
             Self::ExpectUnbind => "unbind",
             Self::RespondDataSm {
                 status: _,
@@ -139,6 +150,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -181,6 +194,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -213,6 +228,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -245,6 +262,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -277,6 +296,8 @@ impl ScriptStep {
                 delay: _,
             }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -310,6 +331,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::InjectDeliver(_)
             | Self::InjectAlertNotification(_)
@@ -340,6 +363,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -374,6 +399,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,
@@ -407,6 +434,8 @@ impl ScriptStep {
             }
             | Self::RespondDeliver { status: _ }
             | Self::ExpectEnquireLink
+            | Self::ExpectDeliverResp { status: _ }
+            | Self::IgnoreEnquireLink
             | Self::ExpectUnbind
             | Self::RespondDataSm {
                 status: _,

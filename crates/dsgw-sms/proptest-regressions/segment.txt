@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8ea34e4267e9f7ff385a8a4dd230a330d57e4fc31ece4c54f9fe83aab89ed874 # shrinks to text = "a a00aaa  aa A0AaAaaA AAA 0aa aAaaA  0A0A00aaaA0AaA0aaA00A 0a0aa Aaaaa a00a  AAA A00 a  Aa a 0aAAa aA0A  a0000Aa a0a00a A  Aaa a0aAAaAa0A0aAAa0AA0aa0AA0AAA", concat = None
+cc a2ca7af7486f2425f91efdc3705cee0b0e9094d11f7b3d564e35c6bb08800006 # shrinks to text = "0aaAAA 0a0 0A  0000AaaA0aA0aaA0Aa000 A A00  aaAaaaAAA0A00A A0AaaAa  0a0AaA 0 aaAa 0AA0A  00000Aa0A aA AA0Aa  aaa AA aA a0A 0aaaaaAAA0a00AA 00aaaa 0 aA0A ", concat = Udh16

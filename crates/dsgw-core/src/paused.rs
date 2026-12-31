@@ -12,7 +12,7 @@ use arc_swap::ArcSwap;
 use crate::model::DestinationKey;
 
 /// The paused-destinations registry (plan §R6.8).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PausedDestinations {
     /// The paused destination keys.

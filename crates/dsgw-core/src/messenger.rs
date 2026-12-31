@@ -8,6 +8,8 @@
 //! (Cloud API), email (lettre) and a REST ingress would be further
 //! implementations.
 
+use core::pin::Pin;
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dsgw_sms::SmsText;
 use uuid::Uuid;
@@ -87,7 +89,11 @@ impl TopicId {
 }
 
 /// The messenger seam (plan §R19).
-pub trait Messenger {
+///
+/// Object-safe by hand (no `async_trait`): the `async` methods return boxed
+/// futures, so the pipelines hold an `Arc<dyn Messenger>`. The trait object
+/// is `Send + Sync` (the pipelines await it across tasks).
+pub trait Messenger: Send + Sync {
     /// Delivers a rendered inbound SMS to a destination.
     ///
     /// # Errors
@@ -98,7 +104,7 @@ pub trait Messenger {
         &self,
         destination: Destination,
         render: InboundRender,
-    ) -> impl Future<Output = Result<DeliveryIds, DeliverError>>;
+    ) -> Pin<Box<dyn Future<Output = Result<DeliveryIds, DeliverError>> + Send + '_>>;
 
     /// Sets a status reaction on the user's message (plan §R6.7).
     fn react(&self, chat: i64, message_id: i32, reaction: Reaction);
@@ -106,6 +112,11 @@ pub trait Messenger {
     /// Replies to the user's message, optionally with a Retry button
     /// (plan §R6.7).
     fn reply(&self, chat: i64, message_id: i32, text: SmsText, retry: Option<RetryButton>);
+
+    /// The reply is already saved in `tg_outbox`. The implementation only
+    /// wakes its sender and never sends or saves the text a second time; the
+    /// arguments are for fakes and tests.
+    fn reply_queued(&self, chat: i64, message_id: i32, text: SmsText, retry: Option<RetryButton>);
 
     /// Ensures a forum topic exists for a conversation (plan §R6.6).
     ///
@@ -116,7 +127,7 @@ pub trait Messenger {
         &self,
         chat: i64,
         name: String,
-    ) -> impl Future<Output = Result<TopicId, DeliverError>>;
+    ) -> Pin<Box<dyn Future<Output = Result<TopicId, DeliverError>> + Send + '_>>;
 
     /// Posts the paused notice to a destination's General topic
     /// (plan §R6.8).

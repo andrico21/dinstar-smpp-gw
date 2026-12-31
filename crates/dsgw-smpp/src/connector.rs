@@ -79,6 +79,65 @@ impl Connector for TcpConnector {
     }
 }
 
+/// A connector that resolves the device BY NAME (plan §R4.8): the name is
+/// looked up again at EVERY connect.
+///
+/// With `tls` the connection is wrapped in a TLS handshake with the host as
+/// the SNI `ServerName`; an invalid name is an I/O error of kind
+/// [`io::ErrorKind::InvalidInput`].
+#[derive(Clone, Debug)]
+pub struct HostConnector {
+    /// The device host name.
+    host: String,
+    /// The device port.
+    port: u16,
+    /// The TLS client configuration, when the device speaks TLS.
+    tls: Option<Arc<rustls::ClientConfig>>,
+}
+
+impl HostConnector {
+    /// Builds a host-name connector for `host` and `port`.
+    #[must_use]
+    #[inline]
+    pub const fn new(host: String, port: u16, tls: Option<Arc<rustls::ClientConfig>>) -> Self {
+        Self { host, port, tls }
+    }
+}
+
+impl Connector for HostConnector {
+    /// Connects to `host:port` (the name is looked up again at every
+    /// connect) and sets `TCP_NODELAY`; with `tls` the handshake runs with
+    /// the host as the SNI name.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the connect, `set_nodelay` and TLS handshake errors; an
+    /// invalid host name is [`io::ErrorKind::InvalidInput`].
+    // cancel-safe: the connect future is cancelled by dropping; no state is
+    // mutated, so a cancelled connect simply retries.
+    #[inline]
+    fn connect(&self) -> Pin<Box<dyn Future<Output = io::Result<BoxedStream>> + Send>> {
+        let host = self.host.clone();
+        let port = self.port;
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let stream = TcpStream::connect((host.as_str(), port)).await?;
+            stream.set_nodelay(true)?;
+            let Some(config) = tls else {
+                let boxed: BoxedStream = Box::new(stream);
+                return Ok(boxed);
+            };
+            let server_name = pki_types::ServerName::try_from(host).map_err(|_err| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid server name")
+            })?;
+            let connector = tokio_rustls::TlsConnector::from(config);
+            let secure: TlsStream<TcpStream> = connector.connect(server_name, stream).await?;
+            let boxed: BoxedStream = Box::new(secure);
+            Ok(boxed)
+        })
+    }
+}
+
 /// A TLS connector over a [`dsgw_tls`] [`TlsPolicy`] (plan §R4.8, §R9).
 ///
 /// The [`rustls::ClientConfig`] is built once (the single crypto policy of

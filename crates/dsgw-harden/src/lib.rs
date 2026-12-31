@@ -5,7 +5,7 @@
 //! to plan `.omo/plans/dinstar-smpp-gw.md` §R10 and the
 //! `hardened-linux-daemons` overlay: the drop is split from the verification
 //! (`drop_privileges` -> `verify`), the GID-0 check is a separate
-//! [`check_gid`] that the configuration decides, and the Landlock rulesets are
+//! [`check_gid`] without an exception, and the Landlock rulesets are
 //! built per subcommand by [`LandlockPlan`].
 //!
 //! This module is the only place in the workspace that calls capability,
@@ -27,13 +27,6 @@
 //!   reading `/etc/hostname` fails with `PermissionDenied` when the reported
 //!   ABI is enforced (the outcome is recorded either way).
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 
 extern crate alloc;

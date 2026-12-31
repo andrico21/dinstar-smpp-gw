@@ -36,9 +36,9 @@ pub enum OutboundState {
     Pending,
     /// At least one segment written; responses pending.
     Submitting,
-    /// Every segment got ESME_ROK.
+    /// Every segment got `ESME_ROK`.
     Submitted,
-    /// An intermediate receipt (Accepted/EnRoute/ReportUnknown).
+    /// An intermediate receipt (`Accepted`/`EnRoute`/`ReportUnknown`).
     Accepted,
     /// An intermediate receipt.
     EnRoute,
@@ -130,12 +130,20 @@ pub struct OutboundRecord {
     pub state: OutboundState,
     /// When the row was created.
     pub created_at: Timestamp,
-    /// When the row reached its final state.
+    /// When the row became Pending last: created, or retried;
+    /// `outbound_pending_ttl` counts from here.
+    pub pending_since: Timestamp,
+    /// When the row became Submitted last; `dlr_wait` counts from here.
+    pub submitted_at: Option<Timestamp>,
+    /// When the row reached its final state, or `Unknown`.
     pub final_at: Option<Timestamp>,
     /// Earliest submit time (throttle resume / retry).
     pub not_before: Option<Timestamp>,
     /// The SMPP message ids of accepted segments.
     pub message_ids: Vec<String>,
+    /// The last receipt state per accepted segment, same index as
+    /// `message_ids`.
+    pub receipts: Vec<Option<ReceiptState>>,
     /// The concatenation reference in use.
     pub concat_ref: Option<u16>,
     /// The accepted segment ids of a throttled resume.
@@ -173,17 +181,23 @@ pub struct InboundRecord {
     pub retry_at: Option<Timestamp>,
     /// Whether the body was deleted (history opted in).
     pub body_deleted: bool,
+    /// The missing-segment count and the declared total of a partial
+    /// reassembly (§R5.5): the renderer adds the
+    /// `[segments missing: k/n]` header line.
+    pub segments_missing: Option<(u32, u32)>,
 }
 
 redact_debug!(InboundRecord);
 
 /// A persisted delivery receipt (§R4.12, §R8.6).
-#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReceiptRecord {
     /// The record schema version.
     pub schema: u16,
     /// The receipt state.
     pub state: ReceiptState,
+    /// The `receipted_message_id` TLV or the text-form `id:` value.
+    pub message_id: Option<String>,
     /// The SMPP error code, when failed.
     pub err: Option<u32>,
     /// The network error code TLV, when present.
@@ -262,6 +276,22 @@ pub enum HistoryDirection {
     Outbound,
 }
 
+/// A `tg_msg_map` or `tg_topic_map` row (§R8.6): the conversation key of
+/// one Telegram message or topic, plus the pair the key names.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TgMapEntry {
+    /// The record schema version.
+    pub schema: u16,
+    /// The Telegram chat.
+    pub chat: i64,
+    /// The message id or the topic id.
+    pub id: i64,
+    /// The plain conversation key: line, 0x00, remote.
+    pub conversation: Vec<u8>,
+}
+
+redact_debug!(TgMapEntry);
+
 /// A persisted Telegram outbox reply (§R6.4, §R8.6).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TgOutboxRecord {
@@ -271,27 +301,53 @@ pub struct TgOutboxRecord {
     pub id: Uuid,
     /// The target chat.
     pub chat: i64,
+    /// The forum topic of the chat, when the chat is a forum.
+    pub thread: Option<i32>,
     /// The reply text.
     pub text: String,
     /// The reply-to message id, when a reply.
     pub reply_to: Option<i64>,
-    /// The inline keyboard JSON, when present.
+    /// The callback data of the Retry button, when present.
     pub keyboard: Option<String>,
 }
 
 redact_debug!(TgOutboxRecord);
 
-/// A persisted reassembly part (§R8.6).
+/// A status reply queued in `tg_outbox` (§R6.4): the text and the inline
+/// keyboard of the bot reply that belongs to a state change.
+#[derive(Clone, Eq, PartialEq)]
+pub struct StatusReply {
+    /// The reply text.
+    pub text: String,
+    /// The callback data of the Retry button, when present.
+    pub keyboard: Option<String>,
+}
+
+redact_debug!(StatusReply);
+
+/// A persisted reassembly part (§R5.5, §R8.6).
+///
+/// The part is stored as **raw user-data bytes** and decoded only after all
+/// parts of the group are joined, so a UTF-16 surrogate pair split across
+/// parts decodes correctly (Metis 23).
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReassemblyPart {
     /// The record schema version.
     pub schema: u16,
-    /// The part index.
-    pub segment: u16,
-    /// The total segments.
+    /// The SIM line the part arrived on.
+    pub line: String,
+    /// The originating address.
+    pub source: String,
+    /// The concatenation reference (8- or 16-bit).
+    pub reference: u16,
+    /// The declared total number of parts.
     pub total: u16,
-    /// The part text.
-    pub text: String,
+    /// The 1-based sequence number of this part.
+    pub segment: u16,
+    /// The `data_coding` of the part's user data.
+    pub data_coding: u8,
+    /// The raw user-data bytes of the part (UDH already stripped).
+    pub user_data: Vec<u8>,
     /// When the part arrived.
     pub received_at: Timestamp,
 }
@@ -318,11 +374,23 @@ pub struct MsgIdEntry {
     pub schema: u16,
     /// The outbound row id.
     pub outbound_id: Uuid,
-    /// The segment index.
+    /// The segment number, the first one is 1.
     pub segment: u16,
 }
 
 redact_debug!(MsgIdEntry);
 
 /// The rate counter value (§R8.6).
-pub type RateValue = u32;
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RateCounter {
+    /// The record schema version.
+    pub schema: u16,
+    /// The name of the `RateScope`: the key is made of it and `day`.
+    pub scope: String,
+    /// The number of the counting day the count belongs to.
+    pub day: i64,
+    /// The number of messages counted for the scope on that day.
+    pub count: u32,
+}
+
+redact_debug!(RateCounter);

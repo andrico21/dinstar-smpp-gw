@@ -1,0 +1,53 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo37.md: DONE
+
+model: omp default
+steps: 4 done of 4, attempts: 7, minutes: 28, sessions cut by loop-breaker: 1
+mutants: 0 noticed by tests, 0 not noticed before the extra tests (exit 0)
+requirement still open after the last audit: Evidence .omo/evidence/task-37-dinstar-smpp-gw.txt: File not present; the task says the script writes it, so this is the script's job, not the step's.
+requirement still open after the last audit: §R16.1: `file` says 'statically linked': Only the readelf/NEEDED assertion exists; no `file` step. The task's own bullet list also omits it, so the todo and section disagree and §R16.1 wins — worth adding or noting.
+
+1. [done] fix: a config error of an unknown kind is not printed b4e080c (1 attempts)
+2. [done] fix: version prints the real rustc version or says that it is unknown 1db67f8 (1 attempts)
+3. [done] build: the release profile of the shipped binary 152a733 (3 attempts)
+   - reviewer said: Cargo.toml:270-272: The appended text is not the text the step gives: the two comment lines are placed AFTER the `[profile.release]` header, but the step's block puts them BEFORE it (comment, then `[profile.release]`, then the keys). The step says to append 'exactly this text'. Functionally TOML accepts both, and `taplo fmt --check` will not catch it, so nothing else in the step detects the swap.
+4. [done] build(container): static distroless image with pinned digests cbaee75 (2 attempts)
+   - reviewer said: .containerignore:14: The file is written without a trailing newline; the step says the file must have exactly the given content, and every line of that block (including the last, `**/*.bak`) is followed by a newline. A missing final newline also makes the last line's own `\n` absent, so any tool that appends to it (or `cat`-concatenates ignore files) glues `**/*.bak` onto the next content.
+   - reviewer said: deploy/Containerfile:52: Same deviation from "exactly this content": the last line `CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]` has no terminating newline (diff shows `\ No newline at end of file`).
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.03s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.21s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.76s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.13s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 521 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.64s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

@@ -29,13 +29,6 @@
 //! [`SubmitError::Ambiguous`] through the pending-map cleanup, never
 //! "lost".
 
-#![cfg_attr(
-    test,
-    expect(
-        dead_code_pub_in_binary,
-        reason = "public API: unused inside the unit-test harness"
-    )
-)]
 #![expect(clippy::pub_use, reason = "public facade")]
 #![expect(
     clippy::multiple_crate_versions,
@@ -57,8 +50,8 @@ mod types;
 mod tests;
 
 pub use facade::{
-    Acker, BoxedStream, CodecError, Connector, DisconnectReason, JitterSource, Session,
-    SessionConfig, SessionError, SessionEvent, SessionHandle, SessionState, SessionTimers,
+    Acker, BoxedStream, CodecError, Connector, DisconnectReason, HostConnector, JitterSource,
+    Session, SessionConfig, SessionError, SessionEvent, SessionHandle, SessionState, SessionTimers,
     SmppFrameCodec, Stream, SubmitError, SubmitOk, SystemJitter, TcpConnector, TlsConnector,
     equal_jitter_wait, session_state_gauge,
 };

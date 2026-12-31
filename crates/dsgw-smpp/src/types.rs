@@ -23,6 +23,8 @@ pub enum SessionEvent {
         version: u8,
         /// Whether the peer allowed TLVs (§R4.1).
         tlvs_allowed: bool,
+        /// The number of the connection, starting at 1; it grows with every reconnect.
+        connection: u64,
     },
     /// The connection dropped.
     Disconnected {
@@ -63,48 +65,32 @@ pub struct SubmitOk {
 }
 
 /// One outbound PDU plus the TLV encoding rule of the current negotiation
-/// state (§R4.1). The writer task owns the write half and encodes every
+/// state (§R4.1). The connection loop owns the stream and encodes every
 /// [`Outbound`] it receives.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub(crate) struct Outbound {
     /// The PDU to write.
     pub command: Command,
     /// Whether the peer negotiated TLV support (§R4.1).
     pub tlvs_allowed: bool,
+    /// The number of the connection the PDU belongs to.
+    pub connection: u64,
 }
 
 /// The acknowledgement handle of one inbound PDU (plan §R4.13).
 ///
-/// Dropping the handle without calling [`Acker::ok`], [`Acker::temp_error`]
-/// or [`Acker::status`] sends `ESME_RX_T_APPN` (0x64): the MC retries.
-///
 /// Cloning the handle shares the acknowledgement state: the first
-/// acknowledgement (or drop) wins.
+/// acknowledgement (or drop) wins, so exactly one response is sent per PDU.
+///
+/// Dropping the LAST handle without calling [`Acker::ok`],
+/// [`Acker::temp_error`] or [`Acker::status`] sends `ESME_RX_T_APPN`
+/// (0x64): the MC retries.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Acker {
-    /// The writer channel the response command is sent through.
-    writer: mpsc::Sender<Outbound>,
-    /// The sequence number the response echoes.
-    sequence: u32,
-    /// The request command id the response answers.
-    command_id: CommandId,
-    /// Whether the peer negotiated TLV support (§R4.1).
-    tlvs_allowed: bool,
-    /// Whether a response was already sent (the drop is then a no-op).
-    acked: Arc<AtomicBool>,
-}
-
-impl Clone for Acker {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self {
-            writer: self.writer.clone(),
-            sequence: self.sequence,
-            command_id: self.command_id,
-            tlvs_allowed: self.tlvs_allowed,
-            acked: Arc::clone(&self.acked),
-        }
-    }
+    /// The shared acknowledgement state.
+    state: Arc<AckerState>,
 }
 
 impl fmt::Debug for Acker {
@@ -114,45 +100,70 @@ impl fmt::Debug for Acker {
     }
 }
 
+/// The shared state of the clones of one [`Acker`]: the first answer wins.
+struct AckerState {
+    /// The writer channel the response command is sent through.
+    writer: mpsc::Sender<Outbound>,
+    /// The sequence number the response echoes.
+    sequence: u32,
+    /// The request command id the response answers.
+    command_id: CommandId,
+    /// Whether the peer negotiated TLV support (§R4.1).
+    tlvs_allowed: bool,
+    /// The number of the connection the PDU belongs to.
+    connection: u64,
+    /// Whether a response was already sent (the drop is then a no-op).
+    acked: AtomicBool,
+}
+
 impl Acker {
-    /// Builds an [`Acker`] over `writer` for the PDU `command`.
+    /// Builds an [`Acker`] over `writer` for the PDU `command` of the
+    /// connection `connection`.
     #[must_use]
     #[inline]
     pub(crate) fn new(
         writer: mpsc::Sender<Outbound>,
         command: &Command,
         tlvs_allowed: bool,
+        connection: u64,
     ) -> Self {
         Self {
-            writer,
-            sequence: command.header.sequence_number,
-            command_id: command.header.command_id,
-            tlvs_allowed,
-            acked: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(AckerState {
+                writer,
+                sequence: command.header.sequence_number,
+                command_id: command.header.command_id,
+                tlvs_allowed,
+                connection,
+                acked: AtomicBool::new(false),
+            }),
         }
     }
 
     /// Acknowledges with `ESME_ROK`.
     #[inline]
     pub fn ok(&self) {
-        self.status_raw(KnownStatus::EsmeRok.raw());
+        self.state.respond(KnownStatus::EsmeRok.raw());
     }
 
     /// Acknowledges with `ESME_RX_T_APPN` (0x64, temporary failure).
     #[inline]
     pub fn temp_error(&self) {
-        self.status_raw(KnownStatus::EsmeRxTAppn.raw());
+        self.state.respond(KnownStatus::EsmeRxTAppn.raw());
     }
 
     /// Acknowledges with an explicit raw status.
     #[inline]
     pub fn status(&self, status: u32) {
-        self.status_raw(status);
+        self.state.respond(status);
     }
+}
 
-    /// Sends the response command with `status`.
-    fn status_raw(&self, status: u32) {
-        self.acked.store(true, Ordering::Relaxed);
+impl AckerState {
+    /// Sends the response command with `status` when nobody answered yet.
+    fn respond(&self, status: u32) {
+        if self.acked.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let response_id = self.command_id.raw() | 0x8000_0000;
         let command = Command::new(
             Header::new(
@@ -163,21 +174,23 @@ impl Acker {
             ),
             response_pdu(self.command_id),
         );
-        let _send = self.writer.try_send(Outbound {
+        let send = self.writer.try_send(Outbound {
             command,
             tlvs_allowed: self.tlvs_allowed,
+            connection: self.connection,
         });
+        if send.is_err() {
+            tracing::warn!("smpp: a response could not be queued, the MC will send the PDU again");
+        }
     }
 }
 
-impl Drop for Acker {
-    /// Sends `ESME_RX_T_APPN` (0x64) when the handle was dropped without
-    /// acknowledging (plan §R4.13): the MC retries the PDU.
+impl Drop for AckerState {
+    /// Sends `ESME_RX_T_APPN` (0x64) when the last handle was dropped
+    /// without acknowledging (plan §R4.13): the MC retries the PDU.
     #[inline]
     fn drop(&mut self) {
-        if !self.acked.swap(true, Ordering::Relaxed) {
-            self.status_raw(KnownStatus::EsmeRxTAppn.raw());
-        }
+        self.respond(KnownStatus::EsmeRxTAppn.raw());
     }
 }
 

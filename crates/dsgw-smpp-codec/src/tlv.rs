@@ -1,6 +1,6 @@
 //! SMPP TLV parameters (§R4.4, S5 section 4.8).
 
-use core::str;
+use core::{fmt, str};
 
 use bytes::{Bytes, BytesMut};
 
@@ -324,13 +324,23 @@ impl TlvTag {
 }
 
 /// One TLV parameter: the tag and the raw value bytes, in wire order (§R4.4).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Tlv {
     /// The TLV tag.
     pub tag: TlvTag,
     /// The TLV value, verbatim.
     pub value: Bytes,
+}
+
+/// Leaves out `value`: private data never reaches a log.
+impl fmt::Debug for Tlv {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tlv")
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tlv {
@@ -453,15 +463,32 @@ impl Tlv {
         typed_u8(self, KnownTag::MessageState)
     }
 
-    /// The `network_error_code` value as a `u8` (§R4.4).
+    /// The `network_error_code` value: the network type and the 2-octet
+    /// error code (§R4.4, SMPP v5.0 §4.8.4.42).
     ///
     /// # Errors
     ///
     /// Returns [`DecodeError::ShortTlvValue`] when the TLV is not
-    /// `network_error_code` or its value is not exactly 1 octet.
+    /// `network_error_code` or its value is not exactly 3 octets.
     #[inline]
-    pub fn network_error_code(&self) -> Result<u8, DecodeError> {
-        typed_u8(self, KnownTag::NetworkErrorCode)
+    pub fn network_error_code(&self) -> Result<(u8, u16), DecodeError> {
+        if self.tag != TlvTag::Known(KnownTag::NetworkErrorCode) || self.value.len() != 3 {
+            return Err(DecodeError::ShortTlvValue {
+                tag: self.tag.raw(),
+                need: 3,
+                have: self.value.len(),
+            });
+        }
+        let have: usize = self.value.len();
+        let error = DecodeError::ShortTlvValue {
+            tag: self.tag.raw(),
+            need: 3,
+            have,
+        };
+        let (head, _rest) = self.value.split_first_chunk::<3>().ok_or(error)?;
+        let network_type = head[0];
+        let code = u16::from_be_bytes([head[1], head[2]]);
+        Ok((network_type, code))
     }
 
     /// The `congestion_state` value as a `u8` (§R4.4).
@@ -549,22 +576,32 @@ pub fn decode_tlvs(reader: &mut Reader<'_>) -> Result<Vec<Tlv>, DecodeError> {
     while !reader.is_empty() {
         let offset: usize = reader.remaining().len();
         let tag = TlvTag::from_raw(reader.u16()?);
-        let raw_length = reader.u32()?;
-        let length: usize = match usize::try_from(raw_length) {
-            Ok(length) => length,
-            Err(_) => {
-                return Err(DecodeError::InvalidTlvLength {
-                    length: raw_length,
-                    offset,
-                    have: reader.remaining().len(),
-                    detail: "length exceeds usize",
-                });
-            }
-        };
-        let value = reader.bytes(length)?;
+        let length = reader.u16()?;
+        let have = reader.remaining().len();
+        if usize::from(length) > have {
+            return Err(DecodeError::InvalidTlvLength {
+                length: u32::from(length),
+                offset,
+                have,
+                detail: "length exceeds the remaining body",
+            });
+        }
+        let value = reader.bytes(usize::from(length))?;
         tlvs.push(Tlv { tag, value });
     }
     Ok(tlvs)
+}
+
+/// Reads what a refused request (`command_status != 0`) is answered with.
+///
+/// Usually there is no body, but some peers always send one, for example a
+/// single NUL for the empty `message_id`. The receiver ignores such a body
+/// (S5 section 3.2.1.3): it must never hide the status. Only a body that
+/// consists of TLVs is read.
+#[must_use]
+#[inline]
+pub(crate) fn decode_refused_body(reader: &mut Reader<'_>) -> Vec<Tlv> {
+    decode_tlvs(reader).unwrap_or_default()
 }
 
 /// Appends one TLV (tag, length, value) to `writer`.
@@ -572,10 +609,10 @@ pub fn decode_tlvs(reader: &mut Reader<'_>) -> Result<Vec<Tlv>, DecodeError> {
 /// # Errors
 ///
 /// Returns [`EncodeError::FieldTooLong`] when the value cannot be represented
-/// as a `u32` TLV length.
+/// as a 2-octet TLV length (S5 section 4.8.1).
 #[inline]
 pub fn encode_tlv(writer: &mut Writer<'_>, tlv: &Tlv) -> Result<(), EncodeError> {
-    let length: u32 = match u32::try_from(tlv.value.len()) {
+    let length: u16 = match u16::try_from(tlv.value.len()) {
         Ok(length) => length,
         Err(_) => {
             return Err(EncodeError::TlvValueTooLarge(
@@ -584,7 +621,7 @@ pub fn encode_tlv(writer: &mut Writer<'_>, tlv: &Tlv) -> Result<(), EncodeError>
         }
     };
     writer.u16(tlv.tag.raw());
-    writer.u32(length);
+    writer.u16(length);
     writer.raw(&tlv.value);
     Ok(())
 }

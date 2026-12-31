@@ -1,0 +1,106 @@
+Final gate, 2026-12-31. Shortened transcripts; paths are cut.
+
+== scripts/ci-local.sh --ci --container (dbbe7c7 plus the repaired script)
+6979a14 the check script reads all options
+Thu Dec 31 15:21:38 +04 2026
+PASS typos (0s)
+PASS taplo (0s)
+PASS fmt (2s)
+PASS lint-policy (1s)
+PASS check (1s)
+PASS clippy (2s)
+PASS nextest (48s)
+PASS rustdoc (0s)
+PASS machete (0s)
+PASS deny (1s)
+PASS audit (3s)
+PASS vet (1s)
+PASS gitleaks (1s)
+PASS workflows (0s)
+PASS fuzz (0s)
+PASS container (460s)
+exit 0
+Thu Dec 31 15:30:18 +04 2026
+
+== cargo fuzz run <target> -- -max_total_time=300 -rss_limit_mb=1500
+eb0cc77:
+decode-pdu: Done 33903909 runs, exit 0
+decode-tlvs: Done 13622126 runs, exit 0
+parse-udh: Done 17590903 runs, exit 0
+parse-receipt: Done 3839142 runs, exit 0
+dbbe7c7:
+decode-pdu: Done 50092822 runs, exit 0
+
+== cargo mutants -p dsgw-smpp-codec -p dsgw-sms --timeout 300 (eb0cc77, in two halves)
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:153:81: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:154:75: replace | with ^ in Pdu::command_id_raw in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:155:81: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:158:60: replace | with ^ in Pdu::command_id_raw in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:160:70: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:163:67: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:165:73: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:167:69: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:169:63: replace | with ^ in Pdu::command_id_raw in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:171:65: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:173:67: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:175:69: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:177:73: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:179:83: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:181:85: replace | with ^ in Pdu::command_id_raw in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:463:60: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:466:57: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:469:60: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:474:51: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:476:56: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:483:53: replace match guard is_response with true in decode_body in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:489:56: replace match guard is_response with true in decode_body in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:495:54: replace match guard is_response with true in decode_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:504:51: replace match guard is_response with true in decode_body in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:530:52: replace match guard is_response with true in decode_ancillary_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:536:53: replace match guard is_response with true in decode_ancillary_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:542:54: replace match guard is_response with true in decode_ancillary_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:548:56: replace match guard is_response with true in decode_ancillary_body in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:554:61: replace match guard is_response with true in decode_ancillary_body in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:563:62: replace match guard is_response with true in decode_ancillary_body in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:696:76: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:697:70: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:698:76: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:701:55: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:703:65: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:706:62: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:708:68: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:710:64: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:712:58: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:714:60: replace | with ^ in raw_command_id in 0s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:716:62: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:718:64: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:720:68: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:722:78: replace | with ^ in raw_command_id in 1s build + 0s test
+MISSED   crates/dsgw-smpp-codec/src/pdu.rs:724:80: replace | with ^ in raw_command_id in 1s build + 0s test
+438 mutants tested in 11m: 45 missed, 342 caught, 51 unviable
+MISSED   crates/dsgw-sms/src/receipt.rs:193:15: replace < with <= in parse_receipt_text in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/render.rs:99:17: replace < with <= in split_labelled in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/render.rs:168:12: delete ! in split_labelled in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/render.rs:188:48: replace > with >= in count_chunks in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/render.rs:192:22: replace > with >= in count_chunks in 0s build + 2s test
+MISSED   crates/dsgw-sms/src/segment.rs:330:39: replace && with || in split_cluster in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/segment.rs:330:21: replace != with == in split_cluster in 0s build + 1s test
+MISSED   crates/dsgw-sms/src/segment.rs:330:45: replace == with != in split_cluster in 0s build + 1s test
+438 mutants tested in 11m: 8 missed, 203 caught, 227 unviable
+
+== cargo mutants -p dsgw-sms --re 'count_chunks|split_labelled|split_cluster'
+dbbe7c7 one table of the wire ids
+Thu Dec 31 15:30:38 +04 2026
+Found 31 mutants to test
+ok       Unmutated baseline in 1s build + 0s test
+MISSED   crates/dsgw-sms/src/render.rs:99:17: replace < with <= in split_labelled in 0s build + 0s test
+31 mutants tested in 38s: 1 missed, 23 caught, 7 unviable
+exit 2
+Thu Dec 31 15:31:17 +04 2026
+(exit 2 is the code of cargo-mutants for "not every change was noticed")
+
+== cargo llvm-cov nextest --workspace --summary-only (dbbe7c7)
+     Summary [  57.716s] 1433 tests run: 1433 passed, 0 skipped
+Filename                                   Regions    Missed Regions     Cover   Functions  Missed Functions  Executed       Lines      Missed Lines     Cover    Branches   Missed Branches     Cover
+TOTAL                                        29079              4018    86.18%        2868               322    88.77%       26459              2628    90.07%           0                 0         -
+exit 0

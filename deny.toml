@@ -1,7 +1,7 @@
 # deny.toml - workspace root
 #
 # Starts from the RUST_GUIDELINES.md section 10 sample (guidelines commit
-# 5e41bd93dde2791de21dd30ffebe1a98363c5ec4, "DO: Configure cargo deny with a
+# 4b02a79b59ec4956f1abbd85055214a8280607a5, "DO: Configure cargo deny with a
 # deny.toml"), plus the project additions of plan §R2/§R3.7:
 #   - [graph] targets: the deployment targets (musl containers + native);
 #   - licence allowlist additions: "Apache-2.0 WITH LLVM-exception" (rustix),
@@ -25,6 +25,12 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
+ignore = [
+    # Reaches us only through age -> i18n-embed-fl (a build-time macro); no
+    # fixed version exists. Approved by the owner on 2026-12-27 for todo 34
+    # (encrypted backup). Remove it when age drops the dependency.
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, build-time only, via age 0.13" },
+]
 
 [licenses]
 confidence-threshold = 0.93

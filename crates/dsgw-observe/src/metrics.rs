@@ -15,6 +15,7 @@ use core::{
     fmt::{Debug, Write as _},
     hash::Hash,
 };
+use std::sync::Mutex;
 
 use dsgw_smpp_codec::KnownCommand;
 use prometheus_client::{
@@ -188,14 +189,20 @@ pub enum SmsKind {
 }
 
 /// The final state of an outbound SMS (`dsgw_sms_outbound_total`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
 #[non_exhaustive]
 pub enum FinalState {
     /// The delivery receipt reported `DELIVRD`.
     Delivered,
     /// The delivery receipt reported a failure.
     Failed,
-    /// The delivery receipt never arrived.
+    /// The gateway refused the message.
+    Rejected,
+    /// The outcome is unknown, nothing is resent.
+    Unknown,
+    /// No delivery receipt came in time.
+    NoReport,
+    /// The message waited too long and was never sent.
     Expired,
 }
 
@@ -468,6 +475,8 @@ pub struct Metrics {
     inbound_backlog: Gauge<i64>,
     /// `dsgw_inbound_backlog_full_total`.
     inbound_backlog_full: Counter<u64>,
+    /// `dsgw_dlr_unmatched_total`.
+    dlr_unmatched: Counter<u64>,
     /// `dsgw_tls_kx_completed_total{endpoint,group}`.
     tls_kx_completed: Family<KxLabels, Counter<u64>>,
     /// `dsgw_tls_pq_fallback_total{endpoint}`.
@@ -481,6 +490,9 @@ pub struct Metrics {
     /// The syslog sender whose drop counter feeds
     /// `dsgw_syslog_dropped_total`.
     syslog: SyslogSender,
+    /// The last `dropped` value taken over by
+    /// [`Metrics::sync_syslog_dropped`].
+    syslog_synced: Mutex<u64>,
 }
 
 /// Registers one counter family and returns its handle.
@@ -495,6 +507,133 @@ where
     let family = Family::<S, Counter<u64>>::default();
     registry.register(name, help, family.clone());
     family
+}
+
+/// Registers one plain counter and returns its handle.
+fn register_counter(registry: &mut Registry, name: &str, help: &str) -> Counter<u64> {
+    let counter = Counter::<u64>::default();
+    registry.register(name, help, counter.clone());
+    counter
+}
+
+/// Every §R11.4 family registered in one registry, with the version label
+/// of `dsgw_build_info`.
+struct Families {
+    /// `dsgw_smpp_pdus_total{direction,command}`.
+    smpp_pdus: Family<PduLabels, Counter<u64>>,
+    /// `dsgw_smpp_session_state{line}`.
+    smpp_session_state: Family<LineLabels, Gauge<i64>>,
+    /// `dsgw_smpp_submit_total{line,result}`.
+    smpp_submit: Family<SubmitLabels, Counter<u64>>,
+    /// `dsgw_sms_inbound_total{line,kind}`.
+    sms_inbound: Family<InboundSmsLabels, Counter<u64>>,
+    /// `dsgw_sms_outbound_total{line,final_state}`.
+    sms_outbound: Family<OutboundSmsLabels, Counter<u64>>,
+    /// `dsgw_telegram_requests_total{method,result}`.
+    telegram_requests: Family<TelegramLabels, Counter<u64>>,
+    /// `dsgw_destination_paused{line}`.
+    destination_paused: Family<LineLabels, Gauge<i64>>,
+    /// `dsgw_inbound_backlog`.
+    inbound_backlog: Gauge<i64>,
+    /// `dsgw_inbound_backlog_full_total`.
+    inbound_backlog_full: Counter<u64>,
+    /// `dsgw_dlr_unmatched_total`.
+    dlr_unmatched: Counter<u64>,
+    /// `dsgw_tls_kx_completed_total{endpoint,group}`.
+    tls_kx_completed: Family<KxLabels, Counter<u64>>,
+    /// `dsgw_tls_pq_fallback_total{endpoint}`.
+    tls_pq_fallback: Family<EndpointLabels, Counter<u64>>,
+    /// `dsgw_syslog_dropped_total`.
+    syslog_dropped: Counter<u64>,
+    /// `dsgw_store_errors_total{op}`.
+    store_errors: Family<StoreOpLabels, Counter<u64>>,
+}
+
+/// Registers every §R11.4 metric family in `registry` and returns the
+/// handles; `dsgw_build` (exposed as `dsgw_build_info`) is registered
+/// separately by the caller.
+fn register_families(registry: &mut Registry) -> Families {
+    let smpp_pdus = register_counter_family(
+        registry,
+        "dsgw_smpp_pdus",
+        "SMPP PDUs exchanged, by direction and command",
+    );
+    let smpp_session_state = register_gauge_family(
+        registry,
+        "dsgw_smpp_session_state",
+        "SMPP session state per line",
+    );
+    let smpp_submit = register_counter_family(
+        registry,
+        "dsgw_smpp_submit",
+        "SMPP submit_sm results, by line",
+    );
+    let sms_inbound =
+        register_counter_family(registry, "dsgw_sms_inbound", "Inbound SMS by kind, by line");
+    let sms_outbound = register_counter_family(
+        registry,
+        "dsgw_sms_outbound",
+        "Outbound SMS final states, by line",
+    );
+    let telegram_requests = register_counter_family(
+        registry,
+        "dsgw_telegram_requests",
+        "Telegram Bot API requests, by method and result",
+    );
+    let destination_paused = register_gauge_family(
+        registry,
+        "dsgw_destination_paused",
+        "Destinations currently paused, by line",
+    );
+    let inbound_backlog = Gauge::<i64>::default();
+    registry.register(
+        "dsgw_inbound_backlog",
+        "Current inbound backlog depth",
+        inbound_backlog.clone(),
+    );
+    let inbound_backlog_full = register_counter(
+        registry,
+        "dsgw_inbound_backlog_full",
+        "Inbound deliveries dropped because the backlog is full",
+    );
+    let dlr_unmatched = register_counter(
+        registry,
+        "dsgw_dlr_unmatched",
+        "Delivery receipts expired without a matching message",
+    );
+    let tls_kx_completed = register_counter_family(
+        registry,
+        "dsgw_tls_kx_completed",
+        "Completed TLS key exchanges, by endpoint and negotiated group",
+    );
+    let tls_pq_fallback = register_counter_family(
+        registry,
+        "dsgw_tls_pq_fallback",
+        "Fallbacks to the classical-only TLS policy, by endpoint",
+    );
+    let syslog_dropped = register_counter(
+        registry,
+        "dsgw_syslog_dropped",
+        "Syslog messages dropped because the sender channel is full",
+    );
+    let store_errors =
+        register_counter_family(registry, "dsgw_store_errors", "Store errors, by operation");
+    Families {
+        smpp_pdus,
+        smpp_session_state,
+        smpp_submit,
+        sms_inbound,
+        sms_outbound,
+        telegram_requests,
+        destination_paused,
+        inbound_backlog,
+        inbound_backlog_full,
+        dlr_unmatched,
+        tls_kx_completed,
+        tls_pq_fallback,
+        syslog_dropped,
+        store_errors,
+    }
 }
 
 /// Registers one gauge family and returns its handle.
@@ -516,104 +655,51 @@ impl Metrics {
     ///
     /// The syslog sink is started with the `udp` transport and the default
     /// capacity; the binary (todo 24) re-creates it from config and mirrors
-    /// its drop counter via [`Metrics::sync_syslog_dropped`].
+    /// its drop counter via [`Metrics::sync_syslog_dropped`]. Use
+    /// [`Metrics::with_syslog`] to inject a sender.
     #[must_use]
     #[inline]
     pub fn new(version: &str) -> Self {
+        Self::with_syslog(version, SyslogSender::new())
+    }
+
+    /// Builds the registry with every §R11.4 family registered and the
+    /// given syslog sender; its drop counter feeds
+    /// `dsgw_syslog_dropped_total` via [`Metrics::sync_syslog_dropped`].
+    #[must_use]
+    #[inline]
+    pub fn with_syslog(version: &str, syslog: SyslogSender) -> Self {
         let mut registry = Registry::default();
-        let smpp_pdus = register_counter_family(
-            &mut registry,
-            "dsgw_smpp_pdus",
-            "SMPP PDUs exchanged, by direction and command",
-        );
-        let smpp_session_state = register_gauge_family(
-            &mut registry,
-            "dsgw_smpp_session_state",
-            "SMPP session state per line",
-        );
-        let smpp_submit = register_counter_family(
-            &mut registry,
-            "dsgw_smpp_submit",
-            "SMPP submit_sm results, by line",
-        );
-        let sms_inbound = register_counter_family(
-            &mut registry,
-            "dsgw_sms_inbound",
-            "Inbound SMS by kind, by line",
-        );
-        let sms_outbound = register_counter_family(
-            &mut registry,
-            "dsgw_sms_outbound",
-            "Outbound SMS final states, by line",
-        );
-        let telegram_requests = register_counter_family(
-            &mut registry,
-            "dsgw_telegram_requests",
-            "Telegram Bot API requests, by method and result",
-        );
-        let destination_paused = register_gauge_family(
-            &mut registry,
-            "dsgw_destination_paused",
-            "Destinations currently paused, by line",
-        );
-        let inbound_backlog = Gauge::<i64>::default();
-        registry.register(
-            "dsgw_inbound_backlog",
-            "Current inbound backlog depth",
-            inbound_backlog.clone(),
-        );
-        let inbound_backlog_full = Counter::<u64>::default();
-        registry.register(
-            "dsgw_inbound_backlog_full",
-            "Inbound deliveries dropped because the backlog is full",
-            inbound_backlog_full.clone(),
-        );
-        let tls_kx_completed = register_counter_family(
-            &mut registry,
-            "dsgw_tls_kx_completed",
-            "Completed TLS key exchanges, by endpoint and negotiated group",
-        );
-        let tls_pq_fallback = register_counter_family(
-            &mut registry,
-            "dsgw_tls_pq_fallback",
-            "TLS handshakes that fell back to the PQ-only policy, by endpoint",
-        );
-        let syslog_dropped = Counter::<u64>::default();
-        registry.register(
-            "dsgw_syslog_dropped",
-            "Syslog messages dropped because the sender channel is full",
-            syslog_dropped.clone(),
-        );
-        let store_errors = register_counter_family(
-            &mut registry,
-            "dsgw_store_errors",
-            "Store errors, by operation",
-        );
+        let families = register_families(&mut registry);
         let build_info = BuildLabels {
             version: version.to_owned(),
         };
+        // The exposition adds the suffix: the name on the wire is
+        // `dsgw_build_info`.
         registry.register(
-            "dsgw_build_info",
+            "dsgw_build",
             "Build information",
             Info::new(build_info.clone()),
         );
         Self {
             registry,
-            smpp_pdus,
-            smpp_session_state,
-            smpp_submit,
-            sms_inbound,
-            sms_outbound,
-            telegram_requests,
-            destination_paused,
-            inbound_backlog,
-            inbound_backlog_full,
-            tls_kx_completed,
-            tls_pq_fallback,
-            syslog_dropped,
-            store_errors,
+            smpp_pdus: families.smpp_pdus,
+            smpp_session_state: families.smpp_session_state,
+            smpp_submit: families.smpp_submit,
+            sms_inbound: families.sms_inbound,
+            sms_outbound: families.sms_outbound,
+            telegram_requests: families.telegram_requests,
+            destination_paused: families.destination_paused,
+            inbound_backlog: families.inbound_backlog,
+            inbound_backlog_full: families.inbound_backlog_full,
+            dlr_unmatched: families.dlr_unmatched,
+            tls_kx_completed: families.tls_kx_completed,
+            tls_pq_fallback: families.tls_pq_fallback,
+            syslog_dropped: families.syslog_dropped,
+            store_errors: families.store_errors,
             build_info,
-            syslog: SyslogSender::new(),
+            syslog,
+            syslog_synced: Mutex::new(0),
         }
     }
 
@@ -640,6 +726,7 @@ impl Metrics {
     /// does, so the error is mapped to [`ObserveError::Encode`].
     #[inline]
     pub fn encode_text(&self) -> Result<String, ObserveError> {
+        self.sync_syslog_dropped();
         let mut out = String::new();
         text::encode(&mut out, &self.registry).map_err(|source| ObserveError::Encode { source })?;
         Ok(out)
@@ -693,6 +780,17 @@ impl Metrics {
         let _: u64 = counter.inc();
     }
 
+    /// Increments `dsgw_sms_outbound_total` by `count` for one outbound
+    /// final state (the `ExpireNoReport` bulk path, §R7.1).
+    #[inline]
+    pub fn add_outbound_sms(&self, line: &str, final_state: FinalState, count: u64) {
+        let counter = self.sms_outbound.get_or_create(&OutboundSmsLabels {
+            line: line.to_owned(),
+            final_state,
+        });
+        let _: u64 = counter.inc_by(count);
+    }
+
     /// Increments `dsgw_telegram_requests_total` for one Bot API request.
     #[inline]
     pub fn record_telegram_request(&self, method: TelegramMethod, result: TelegramResult) {
@@ -723,6 +821,12 @@ impl Metrics {
         let _: u64 = self.inbound_backlog_full.inc();
     }
 
+    /// Increments `dsgw_dlr_unmatched_total` by `count`.
+    #[inline]
+    pub fn record_dlr_unmatched(&self, count: u64) {
+        let _incremented: u64 = self.dlr_unmatched.inc_by(count);
+    }
+
     /// Increments `dsgw_tls_kx_completed_total` for one endpoint.
     #[inline]
     pub fn record_kx_completed(&self, endpoint: &str, group: &str) {
@@ -744,12 +848,17 @@ impl Metrics {
 
     /// Mirrors the [`SyslogSender`] drop counter into
     /// `dsgw_syslog_dropped_total` (call after the sender has run).
+    ///
+    /// The last value taken over is kept in `syslog_synced`, so two
+    /// concurrent requests never count the same drop twice.
     #[inline]
     pub fn sync_syslog_dropped(&self) {
         let dropped: u64 = self.syslog.dropped();
-        let current: u64 = self.syslog_dropped.get();
-        let delta: u64 = dropped.saturating_sub(current);
-        let _: u64 = self.syslog_dropped.inc_by(delta);
+        if let Ok(mut synced) = self.syslog_synced.lock() {
+            let delta: u64 = dropped.saturating_sub(*synced);
+            let _: u64 = self.syslog_dropped.inc_by(delta);
+            *synced = dropped;
+        }
     }
 
     /// Increments `dsgw_store_errors_total` for one operation.

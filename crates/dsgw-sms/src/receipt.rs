@@ -7,6 +7,8 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{self, Debug, Formatter};
+
 /// The SMPP `message_state` TLV values (S5 section 4.8.4.37, Table 4-50).
 ///
 /// The values are the raw octet of the TLV; any other value maps to
@@ -99,7 +101,7 @@ pub enum ReceiptState {
 ///
 /// Every field is optional: the receipt format is vendor-specific, keys are
 /// case-insensitive, unknown keys are ignored and missing keys are allowed.
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub struct Receipt {
     /// The `id:` value: the message id allocated by the SMSC.
@@ -121,6 +123,17 @@ pub struct Receipt {
     /// The mapped state: the `message_state` TLV when present, else the
     /// `stat:` text.
     pub state: ReceiptState,
+}
+
+/// Manual: a receipt quotes the text of the SMS (§R11.3), so only the state is
+/// shown.
+impl Debug for Receipt {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receipt")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Receipt {
@@ -208,6 +221,10 @@ pub fn parse_receipt_text(input: &str) -> Receipt {
             assign(&mut receipt, open_key, value);
         }
         open = Some((key, value_start));
+        if key == "text" {
+            // The text of the user runs to the end: a key inside it is text.
+            break;
+        }
         pos = value_start;
     }
     if let Some((open_key, open_value_start)) = open {
@@ -245,7 +262,7 @@ fn assign(receipt: &mut Receipt, key: &'static str, value: String) {
 ///
 /// Used to close an open token at the start of an unknown key.
 fn last_segment_start(candidate: &str, base: usize) -> usize {
-    let trimmed = candidate.trim();
+    let trimmed = candidate.trim_end();
     let mut last_seg_start: Option<usize> = None;
     for (index, ch) in trimmed.char_indices() {
         if ch.is_whitespace() {
@@ -311,18 +328,9 @@ const KNOWN_KEYS: &[&str] = &[
 ];
 
 #[cfg(test)]
-#[expect(
-    clippy::missing_errors_doc,
-    reason = "test code is not rendered API documentation"
-)]
-#[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "test code returns Result for the ? operator pattern"
-)]
 mod tests {
 
-    use core::error::Error;
+    use proptest::prelude::*;
 
     use super::{MessageState, Receipt, ReceiptState, parse_receipt_text};
 
@@ -526,13 +534,65 @@ mod tests {
         );
     }
 
+    /// Pins that `Debug` of a [`Receipt`] shows the state only: every other
+    /// field can hold a part of the message text (§R11.3).
+    ///
+    /// # Panics
+    ///
+    /// Fails if a field value appears in the `Debug` output.
+    #[test]
+    fn receipt_debug_shows_no_text() {
+        let receipt = parse_receipt_text("id:abc stat:DELIVRD err:000 text:secret");
+        assert_eq!(format!("{receipt:?}"), "Receipt { state: Delivered, .. }");
+    }
+
+    /// Pins that keys inside the `text:` value are text: the SMS of the user
+    /// must not change the id, the state or the error of its own receipt.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a key inside the text overwrites a field.
+    #[test]
+    fn parse_text_with_keys_changes_no_field() {
+        let receipt =
+            parse_receipt_text("id:abc stat:UNDELIV err:069 text:Id: 4711 stat:DELIVRD err:000");
+        assert_eq!(receipt.id.as_deref(), Some("abc"), "id mismatch");
+        assert_eq!(receipt.stat.as_deref(), Some("UNDELIV"), "stat mismatch");
+        assert_eq!(receipt.state, ReceiptState::Failed, "state mismatch");
+        assert_eq!(receipt.err.as_deref(), Some("069"), "err mismatch");
+        assert_eq!(
+            receipt.text.as_deref(),
+            Some("Id: 4711 stat:DELIVRD err:000"),
+            "the text must run to the end"
+        );
+    }
+
+    /// Pins that a trailing known key needs a whitespace boundary: `Xstat:`
+    /// is not the `stat:` key, so the receipt keeps `ReportUnknown` and the
+    /// open `id:` token closes at the last segment.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the boundary check changes.
+    #[test]
+    fn known_key_needs_whitespace_boundary() {
+        let receipt = parse_receipt_text("id:abc Xstat:delivrd");
+        assert_eq!(receipt.id.as_deref(), Some("abc"), "id mismatch");
+        assert_eq!(receipt.stat.as_deref(), None, "Xstat must not be stat");
+        assert_eq!(
+            receipt.state,
+            ReceiptState::ReportUnknown,
+            "no stat must be ReportUnknown"
+        );
+    }
+
     /// Pins that an empty receipt parses to all-`None` fields.
     ///
     /// # Panics
     ///
     /// Fails if the empty parse changes.
     #[test]
-    fn parse_empty() -> Result<(), Box<dyn Error>> {
+    fn parse_empty() {
         let receipt = parse_receipt_text("");
         assert!(receipt.id.is_none(), "id must be None");
         assert!(receipt.stat.is_none(), "stat must be None");
@@ -541,6 +601,74 @@ mod tests {
             ReceiptState::ReportUnknown,
             "empty must be ReportUnknown"
         );
-        Ok(())
+    }
+
+    /// Pins that spaces in front of a value do not cut its end when an
+    /// unknown key follows: a shorter id would match no SMS.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a value is cut.
+    #[test]
+    fn spaces_before_a_value_do_not_cut_it() {
+        for text in ["id:ABC foo:1", "id: ABC foo:1", "id:   ABC foo:1"] {
+            assert_eq!(
+                parse_receipt_text(text).id.as_deref(),
+                Some("ABC"),
+                "{text}"
+            );
+        }
+    }
+
+    proptest! {
+        /// Pins that every text is read without a panic, also one made of
+        /// keys, colons, spaces and letters of several octets.
+        #[test]
+        fn any_text_is_read(
+            text in ".{0,200}",
+            parts in prop::collection::vec(
+                prop::sample::select(vec![
+                    "id", "sub", "submit date", "stat", "text", "foo", ":", " ", "\u{a0}",
+                    "\u{436}", "DELIVRD", "1",
+                ]),
+                0..40,
+            ),
+        ) {
+            for input in [text, parts.concat()] {
+                let receipt = parse_receipt_text(&input);
+                let expected = receipt
+                    .stat
+                    .as_deref()
+                    .map_or(ReceiptState::ReportUnknown, Receipt::state_from_stat);
+                prop_assert_eq!(receipt.state, expected);
+            }
+        }
+
+        /// Pins that every value of a complete receipt is found, whatever
+        /// stands in the text of the user and however many spaces there are.
+        #[test]
+        fn every_value_is_found(
+            id in "[0-9a-zA-Z-]{1,36}",
+            sub in "[0-9]{3}",
+            date in "[0-9]{10}",
+            stat in prop::sample::select(vec!["DELIVRD", "ACCEPTD", "UNDELIV"]),
+            lead in " {0,4}",
+            gap in " {1,3}",
+            vendor in prop::sample::select(vec!["", "foo:1 ", "smsc:x y "]),
+            text in "[a-z:]{1,20}",
+        ) {
+            let receipt = parse_receipt_text(&format!(
+                "id:{lead}{id}{gap}{vendor}sub:{sub}{gap}dlvrd:{sub}{gap}submit date:{lead}{date} \
+                 done date:{date}{gap}{vendor}stat:{lead}{stat}{gap}{vendor}err:{sub} text:{text}"
+            ));
+            prop_assert_eq!(receipt.id, Some(id));
+            prop_assert_eq!(receipt.sub, Some(sub.clone()));
+            prop_assert_eq!(receipt.dlvrd, Some(sub.clone()));
+            prop_assert_eq!(receipt.submit_date, Some(date.clone()));
+            prop_assert_eq!(receipt.done_date, Some(date));
+            prop_assert_eq!(receipt.stat.as_deref(), Some(stat));
+            prop_assert_eq!(receipt.err, Some(sub));
+            prop_assert_eq!(receipt.text, Some(text));
+        }
     }
 }

@@ -3,6 +3,8 @@
 //!
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
+use core::fmt::{self, Debug, Formatter};
+
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::{
@@ -41,13 +43,25 @@ pub enum ConcatMode {
 
 /// One planned segment: its user-data bytes and, for the UDH modes, the
 /// User Data Header to prepend.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Segment {
     /// The segment's user-data bytes (septets, packed septets or UTF-16BE).
     pub user_data: Vec<u8>,
     /// The UDH to prepend, when the concatenation mode carries one.
     pub udh: Option<Udh>,
+}
+
+/// Manual: the user data is the text of the SMS (§R11.3), so only its length is
+/// shown.
+impl Debug for Segment {
+    #[inline]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Segment")
+            .field("user_data_len", &self.user_data.len())
+            .field("udh", &self.udh)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors produced while planning segments.
@@ -90,6 +104,10 @@ pub const DEFAULT_MAX_SEGMENTS: usize = 6;
 ///
 /// The reference counter is supplied by the caller through `reference`.
 ///
+/// The reference and the UDH are only for messages with more than one part:
+/// a text that fits a single segment (160 septets / 70 UTF-16 code units,
+/// §R5.3) is planned with [`ConcatMode::None`] and carries no UDH.
+///
 /// # Errors
 ///
 /// - [`SegmentError::TooLong`] when the text needs more than `max_segments`
@@ -105,7 +123,6 @@ pub fn plan_segments(
     max_segments: usize,
 ) -> Result<Vec<Segment>, SegmentError> {
     let limit = max_segments.min(MAX_SEGMENTS_LIMIT);
-    let capacity = capacity_for(encoding, concat);
     if encoding != Encoding::Ucs2 {
         for ch in text.chars() {
             if char_to_septet(ch).is_none() && !is_extension_char(ch) {
@@ -117,6 +134,22 @@ pub fn plan_segments(
             }
         }
     }
+    // The reference and the UDH are only for messages with more than one
+    // part (§R5.3: single 160 septets / 70 units): count first with the
+    // capacity of `ConcatMode::None`; a text that fits one segment is
+    // planned without a UDH.
+    let effective = match concat {
+        ConcatMode::Udh8 | ConcatMode::Udh16 => {
+            let single_capacity = capacity_for(encoding, ConcatMode::None);
+            if count_segments(text, encoding, single_capacity) <= 1 {
+                ConcatMode::None
+            } else {
+                concat
+            }
+        }
+        ConcatMode::None | ConcatMode::Sar | ConcatMode::Payload => concat,
+    };
+    let capacity = capacity_for(encoding, effective);
     // Pass 1: count the segments the text needs (the UDH `total` field and
     // the `TooLong` check both need the count before any UDH is built).
     let needed = count_segments(text, encoding, capacity);
@@ -156,7 +189,7 @@ pub fn plan_segments(
                     segments.push(finish_segment(
                         &piece,
                         encoding,
-                        concat,
+                        effective,
                         reference,
                         segments.len(),
                         total,
@@ -172,7 +205,7 @@ pub fn plan_segments(
         segments.push(finish_segment(
             &current,
             encoding,
-            concat,
+            effective,
             reference,
             segments.len(),
             total,
@@ -184,7 +217,7 @@ pub fn plan_segments(
         segments.push(finish_segment(
             &current,
             encoding,
-            concat,
+            effective,
             reference,
             segments.len(),
             total,
@@ -326,7 +359,7 @@ fn width_of_scalar(cluster: &Cluster, encoding: Encoding) -> usize {
         return 1;
     };
     if encoding == Encoding::Ucs2 {
-        return usize::from(u16::try_from(*ch).is_ok());
+        return ch.len_utf16();
     }
     if is_extension_char(*ch) {
         return 2;
@@ -344,7 +377,7 @@ fn finish_segment(
     index: usize,
     total: u8,
 ) -> Segment {
-    let user_data = encode_clusters(clusters, encoding);
+    let user_data = encode_clusters(clusters, encoding, fill_bits_for(concat));
     let udh = match concat {
         ConcatMode::Udh8 | ConcatMode::Udh16 => {
             let sequence = u8::try_from(index.saturating_add(1)).unwrap_or(1);
@@ -355,8 +388,22 @@ fn finish_segment(
     Segment { user_data, udh }
 }
 
-/// Encodes the clusters of one segment into user-data bytes.
-fn encode_clusters(clusters: &[Cluster], encoding: Encoding) -> Vec<u8> {
+/// The number of fill bits that stand before the first septet of a packed
+/// segment (TS 23.040 section 9.2.3.24).
+///
+/// The UDH8 header is 6 octets with UDHL, so the septets start 1 bit off
+/// the octet boundary; every other mode leaves them on the boundary.
+const fn fill_bits_for(concat: ConcatMode) -> u32 {
+    match concat {
+        ConcatMode::Udh8 => 1,
+        ConcatMode::Udh16 | ConcatMode::None | ConcatMode::Sar | ConcatMode::Payload => 0,
+    }
+}
+
+/// Encodes the clusters of one segment into user-data bytes. `fill_bits`
+/// are the fill bits that stand before the first septet; unpacked and
+/// UCS-2 ignore them.
+fn encode_clusters(clusters: &[Cluster], encoding: Encoding, fill_bits: u32) -> Vec<u8> {
     match encoding {
         Encoding::Ucs2 => {
             let mut text = String::new();
@@ -386,8 +433,6 @@ fn encode_clusters(clusters: &[Cluster], encoding: Encoding) -> Vec<u8> {
                     Cluster::Scalar(ch) => push_septets(&mut septets, &ch.to_string()),
                 }
             }
-            let total_bits = septets.len().checked_mul(7).unwrap_or(0_usize);
-            let fill_bits = u32::try_from(total_bits.checked_rem(8).unwrap_or(0)).unwrap_or(0);
             pack(&septets, fill_bits)
         }
     }
@@ -443,9 +488,11 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{ConcatMode, Encoding, SegmentError, capacity_for, plan_segments};
+    use super::{
+        Cluster, ConcatMode, Encoding, SegmentError, capacity_for, plan_segments, split_cluster,
+    };
     use crate::{
-        gsm7::{decode_unpacked, septet_len},
+        gsm7::{decode_unpacked, encode_unpacked, pack, septet_len, unpack},
         ucs2::decode_utf16be,
         udh::{ConcatRef, IEI_CONCAT_8BIT, Udh, encode},
     };
@@ -621,10 +668,12 @@ mod tests {
     #[test]
     fn surrogate_pair_moves_to_next_segment() -> Result<(), Box<dyn Error>> {
         // 66 BMP chars, then an emoji occupying units 66-67 (0-based), then
-        // one more char: the emoji must not be split.
+        // three more chars: the text exceeds the 70-unit single-segment
+        // capacity, so the UDH8 capacity applies and the emoji must not be
+        // split.
         let mut text = "\u{043F}".repeat(66);
         text.push('\u{1F600}');
-        text.push('\u{043F}');
+        text.push_str("\u{043F}\u{043F}\u{043F}");
         let segments = plan(
             &text,
             Encoding::Ucs2,
@@ -670,7 +719,8 @@ mod tests {
     }
 
     /// Pins that the euro sign at septet 153 (an `ESC` pair straddling the
-    /// boundary) moves whole to the next segment.
+    /// boundary) moves whole to the next segment: the text exceeds the 160
+    /// septet single-segment capacity, so the UDH8 capacity applies.
     ///
     /// # Panics
     ///
@@ -680,6 +730,7 @@ mod tests {
         let mut text = "a".repeat(152);
         text.push('\u{20AC}');
         text.push('b');
+        text.push_str("aaaaaa");
         let segments = plan(
             &text,
             Encoding::Gsm7Unpacked,
@@ -707,8 +758,8 @@ mod tests {
         assert_eq!(first.len(), 152, "the first segment must hold 152 septets");
         let second = decode_unpacked(&second_seg.user_data);
         assert_eq!(
-            second, "\u{20AC}b",
-            "the euro sign and the trailing char must move together"
+            second, "\u{20AC}baaaaaa",
+            "the euro sign and the trailing chars must move together"
         );
     }
 
@@ -745,6 +796,188 @@ mod tests {
             .collect();
         let decoded = decode_utf16be(&joined)?;
         assert_eq!(decoded, text, "the join must reproduce the input");
+        Ok(())
+    }
+
+    /// Pins that `Debug` of a segment shows the length and not the octets of
+    /// the text (§R11.3).
+    ///
+    /// # Panics
+    ///
+    /// Fails if the octets appear in the `Debug` output.
+    #[test]
+    fn segment_debug_shows_no_text() {
+        let segments = plan(
+            "abc",
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(
+            format!("{segments:?}"),
+            "[Segment { user_data_len: 3, udh: None, .. }]"
+        );
+    }
+
+    /// Pins that one cluster of joined emoji wider than a segment is split at
+    /// scalar boundaries, with 2 code units for each emoji.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a segment is over the capacity or the text changes.
+    #[test]
+    fn joined_emoji_wider_than_a_segment_keep_the_capacity() -> Result<(), Box<dyn Error>> {
+        // 40 times emoji + joiner: one grapheme cluster of 120 code units.
+        let text = "\u{1F468}\u{200D}".repeat(40);
+        let segments = plan(
+            &text,
+            Encoding::Ucs2,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        let units: Vec<usize> = segments
+            .iter()
+            .map(|segment| segment.user_data.len() >> 1_u32)
+            .collect();
+        assert_eq!(units, vec![66, 54], "an emoji at units 67 and 68 moves on");
+        let joined: Vec<u8> = segments
+            .iter()
+            .flat_map(|segment| segment.user_data.iter().copied())
+            .collect();
+        assert_eq!(
+            decode_utf16be(&joined)?,
+            text,
+            "the join must reproduce the input"
+        );
+        Ok(())
+    }
+
+    /// Pins that a text of exactly `max_segments` segments still plans.
+    ///
+    /// The `TooLong` condition is `needed > limit`, not `needed >= limit`.
+    /// 161 chars at the UDH8 capacity of 153 septets need 2 segments, so a
+    /// max of 2 plans them and a max of 1 errors with the needed count.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the `TooLong` condition turns into `>=`.
+    #[test]
+    fn exactly_max_segments_still_plans() -> Result<(), Box<dyn Error>> {
+        let text = "a".repeat(161);
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            2,
+        );
+        assert_eq!(segments.len(), 2, "161 septets need exactly 2 segments");
+        let Err(SegmentError::TooLong {
+            segments_needed,
+            max_segments: configured_max,
+        }) = plan_segments(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            1,
+        )
+        else {
+            return Err("2 segments over a max of 1 must be TooLong".into());
+        };
+        assert_eq!(segments_needed, 2, "the needed count must be reported");
+        assert_eq!(configured_max, 1, "the configured max must be reported");
+        Ok(())
+    }
+
+    /// Pins that an `ESC` pair straddling the UDH8 boundary moves whole to
+    /// the next segment.
+    ///
+    /// `clusters_of` pairs the `ESC` septet with the following grapheme in
+    /// a GSM encoding, so the pair (2 septets) does not fit the 153-septet
+    /// segment and the first segment holds exactly the 152 `a` septets.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the `ESC` pairing in `clusters_of` changes.
+    #[test]
+    fn esc_pair_straddling_the_udh8_boundary_moves_whole() -> Result<(), Box<dyn Error>> {
+        let mut text = "a".repeat(152);
+        text.push('\u{1B}');
+        text.push('b');
+        text.push_str("cccccccccc");
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Unpacked,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 2, "the text must split into two");
+        let Some(first_seg) = segments.first() else {
+            return Err("the plan must hold a first segment".into());
+        };
+        let Some(second_seg) = segments.get(1) else {
+            return Err("the plan must hold a second segment".into());
+        };
+        let first = decode_unpacked(&first_seg.user_data);
+        assert_eq!(
+            first,
+            "a".repeat(152),
+            "the first segment must hold exactly the 152 a septets"
+        );
+        let second = decode_unpacked(&second_seg.user_data);
+        assert_eq!(
+            second, "bcccccccccc",
+            "the ESC pair and the trailing chars must move together"
+        );
+        Ok(())
+    }
+
+    /// Pins that a cluster wider than the UDH8 capacity splits at scalar
+    /// boundaries.
+    ///
+    /// A ZWJ family followed by 100 combining marks is one grapheme
+    /// cluster of 105 code units (pictographic ZWJ pictographic, then
+    /// Extend after Extend), and the split fills the first segment with
+    /// exactly 67 units (the 5-unit family prefix plus 62 marks) and moves
+    /// the 38 remaining marks whole to the next segment.
+    ///
+    /// # Panics
+    ///
+    /// Fails if `split_cluster` does not split the cluster at scalar
+    /// boundaries.
+    #[test]
+    fn wide_cluster_splits_at_scalar_boundaries() -> Result<(), Box<dyn Error>> {
+        let mut text = String::from("\u{1F468}\u{200D}\u{1F469}");
+        text.push_str(&"\u{0301}".repeat(100));
+        let segments = plan(
+            &text,
+            Encoding::Ucs2,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        let units: Vec<usize> = segments
+            .iter()
+            .map(|segment| segment.user_data.len() >> 1_u32)
+            .collect();
+        assert_eq!(
+            units,
+            vec![67, 38],
+            "the family prefix plus 62 marks must fill the 67-unit segment"
+        );
+        let joined: Vec<u8> = segments
+            .iter()
+            .flat_map(|segment| segment.user_data.iter().copied())
+            .collect();
+        assert_eq!(
+            decode_utf16be(&joined)?,
+            text,
+            "the join must reproduce the input"
+        );
         Ok(())
     }
 
@@ -854,6 +1087,11 @@ mod tests {
     /// Pins the packed encoding: the golden 161-char split packs to 134
     /// octets in the first segment (153 septets = 1071 bits, one fill bit).
     ///
+    /// The second segment carries 8 octets: 8 septets = 56 bits plus 1 fill
+    /// bit = 57 bits, which need 8 octets; 7 would hold only 56. The old
+    /// expectation of 7 octets belonged to the mistake of appending the fill
+    /// bits after the last septet.
+    ///
     /// # Panics
     ///
     /// Fails if the packed encoding changes.
@@ -888,7 +1126,96 @@ mod tests {
             134,
             "153 septets pack to 134 octets"
         );
-        assert_eq!(second_seg.user_data.len(), 7, "8 septets pack to 7 octets");
+        assert_eq!(
+            second_seg.user_data.len(),
+            8,
+            "8 septets + 1 fill bit = 57 bits pack to 8 octets"
+        );
+    }
+
+    /// Pins the packed UDH8 split of 161 x 'a': the first segment carries
+    /// 134 octets whose 153 septets unpack to 153 x 'a', the second 8
+    /// octets whose 8 septets unpack to 8 x 'a'.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the packed UDH8 split changes.
+    #[test]
+    fn packed_udh8_split_unpacks() -> Result<(), Box<dyn Error>> {
+        let text = "a".repeat(161);
+        let segments = plan(
+            &text,
+            Encoding::Gsm7Packed,
+            ConcatMode::Udh8,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 2, "the text must split into two");
+        let (first_pair, second_pair) = segments.split_at(1);
+        let Some((first_seg, _)) = first_pair.split_first() else {
+            assert!(!first_pair.is_empty(), "first segment");
+            return Ok(());
+        };
+        let Some((second_seg, _)) = second_pair.split_first() else {
+            assert!(!second_pair.is_empty(), "second segment");
+            return Ok(());
+        };
+        assert_eq!(
+            first_seg.user_data.len(),
+            134,
+            "the first segment must carry 134 octets"
+        );
+        let first_unpacked =
+            unpack(&first_seg.user_data, 1_u32, 153).ok_or("the first segment must unpack")?;
+        assert_eq!(
+            first_unpacked,
+            vec![b'a'; 153],
+            "the first segment must unpack to 153 x 'a'"
+        );
+        assert_eq!(
+            second_seg.user_data.len(),
+            8,
+            "the second segment must carry 8 octets"
+        );
+        let second_unpacked =
+            unpack(&second_seg.user_data, 1_u32, 8).ok_or("the second segment must unpack")?;
+        assert_eq!(
+            second_unpacked,
+            vec![b'a'; 8],
+            "the second segment must unpack to 8 x 'a'"
+        );
+        Ok(())
+    }
+
+    /// Pins that 'Hello' as a single packed segment equals `pack(.., 0)`:
+    /// without a UDH the septets start on the octet boundary.
+    ///
+    /// # Panics
+    ///
+    /// Fails if the no-UDH packed encoding changes.
+    #[test]
+    fn packed_hello_single_segment_no_fill() -> Result<(), Box<dyn Error>> {
+        let segments = plan(
+            "Hello",
+            Encoding::Gsm7Packed,
+            ConcatMode::None,
+            ConcatRef::Eight(0x01),
+            6,
+        );
+        assert_eq!(segments.len(), 1, "'Hello' must stay one segment");
+        let (first_pair, _) = segments.split_at(1);
+        let Some((first_seg, _)) = first_pair.split_first() else {
+            assert!(!first_pair.is_empty(), "first segment");
+            return Ok(());
+        };
+        let septets = septet_len("Hello").ok_or("'Hello' must be 5 septets")?;
+        let expected = pack(&encode_unpacked("Hello"), 0_u32);
+        assert_eq!(septets, 5, "'Hello' must be 5 septets");
+        assert_eq!(
+            first_seg.user_data, expected,
+            "'Hello' packed without a UDH must equal pack(.., 0)"
+        );
+        Ok(())
     }
 
     /// Pins the non-encodable error for Cyrillic in a GSM encoding.
@@ -974,7 +1301,13 @@ mod tests {
                 255,
             )
             .map_err(|err| TestCaseError::fail(err.to_string()))?;
-            let capacity = capacity_for(Encoding::Gsm7Unpacked, concat);
+            // A single segment carries the full 160 septets (no UDH);
+            // otherwise the UDH capacity of the mode applies.
+            let capacity = if segments.len() == 1 {
+                160
+            } else {
+                capacity_for(Encoding::Gsm7Unpacked, concat)
+            };
             for segment in &segments {
                 let septets = decode_unpacked(&segment.user_data);
                 prop_assert!(
@@ -1005,13 +1338,52 @@ mod tests {
             )
             .map_err(|err| TestCaseError::fail(err.to_string()))?;
             let septets = text.len();
-            let capacity = capacity_for(Encoding::Gsm7Unpacked, concat);
-            let expected = septets.div_ceil(capacity);
+            // A text that fits one segment (160 septets) is planned without
+            // a UDH; otherwise the UDH capacity of the mode applies.
+            let expected = if septets <= 160 {
+                septets.min(1)
+            } else {
+                septets.div_ceil(capacity_for(Encoding::Gsm7Unpacked, concat))
+            };
             prop_assert_eq!(
                 segments.len(),
                 expected,
                 "segment count must be minimal for ASCII"
             );
         }
+    }
+
+    /// Pins that a wide cluster falls apart into scalars, and that only the
+    /// GSM alphabet keeps an `ESC` with the character behind it.
+    ///
+    /// # Panics
+    ///
+    /// Fails when a cluster falls apart in another way.
+    #[test]
+    fn a_wide_cluster_keeps_only_escape_pairs_together() {
+        let scalars = |text: &str| text.chars().map(Cluster::Scalar).collect::<Vec<_>>();
+        let plain = Cluster::Grapheme("ab".to_owned());
+        let escaped = Cluster::Grapheme("a\u{1b}eb".to_owned());
+        for encoding in [Encoding::Gsm7Unpacked, Encoding::Ucs2] {
+            assert_eq!(
+                split_cluster(&plain, encoding),
+                scalars("ab"),
+                "{encoding:?}"
+            );
+        }
+        assert_eq!(
+            split_cluster(&escaped, Encoding::Gsm7Unpacked),
+            vec![
+                Cluster::Scalar('a'),
+                Cluster::Grapheme("\u{1b}e".to_owned()),
+                Cluster::Scalar('b'),
+            ],
+            "the escape pair stays together"
+        );
+        assert_eq!(
+            split_cluster(&escaped, Encoding::Ucs2),
+            scalars("a\u{1b}eb"),
+            "UCS-2 has no escape pairs"
+        );
     }
 }

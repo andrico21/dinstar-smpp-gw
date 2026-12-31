@@ -7,7 +7,9 @@
 //! Plan §R10.1; the `hardened-linux-daemons` overlay ("Enforce the privilege
 //! floor first").
 
+use core::mem;
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Write as _},
     path::{Path, PathBuf},
@@ -15,7 +17,7 @@ use std::{
 };
 
 use dsgw_harden::{
-    LandlockError, LandlockMode as HardenLandlockMode, LandlockPlan, PrivilegeError,
+    LandlockError, LandlockMode as HardenLandlockMode, LandlockPlan, LandlockRule, PrivilegeError,
 };
 
 /// Why a hardening step refused to proceed.
@@ -30,8 +32,8 @@ pub enum HardenError {
     #[error("refusing to run: running as root (uid/euid/suid/fsuid contains 0)")]
     Root,
 
-    /// The real GID is 0 and the configuration does not allow it.
-    #[error("refusing to run: running as gid 0 (set instance.allow_gid_zero to accept it)")]
+    /// Some GID is 0: the service never needs the root group.
+    #[error("refusing to run: running as gid 0 (gid/egid/sgid/fsgid contains 0)")]
     GidZero,
 
     /// `/proc/self/status` could not be read.
@@ -47,6 +49,16 @@ pub enum HardenError {
     MalformedStatus {
         /// The field that could not be read.
         field: &'static str,
+    },
+
+    /// A file the hardening step needed could not be removed.
+    #[error("startup rejected: {path} could not be removed: {source}")]
+    RemoveFailed {
+        /// The file that could not be removed.
+        path: PathBuf,
+        /// The underlying remove failure.
+        #[source]
+        source: io::Error,
     },
 
     /// A `dsgw-harden` privilege failure.
@@ -97,13 +109,13 @@ pub trait Harden: Send + Sync {
     /// [`HardenError::MalformedStatus`].
     fn refuse_privileged_identity(&self, status: &str) -> Result<(), HardenError>;
 
-    /// Refuses a GID of 0 unless `allow_gid_zero`.
+    /// Refuses a process with any GID of 0, from `status`.
     ///
     /// # Errors
     ///
     /// [`HardenError::GidZero`], [`HardenError::StatusUnreadable`] or
     /// [`HardenError::MalformedStatus`].
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError>;
+    fn check_gid(&self, status: &str) -> Result<(), HardenError>;
 
     /// Drops every capability set, then `no_new_privs`, `dumpable`,
     /// `RLIMIT_CORE` and the umask.
@@ -164,9 +176,9 @@ impl Harden for RealHarden {
     }
 
     #[inline]
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
         let parsed = dsgw_harden::parse_status(status)?;
-        if allow_gid_zero || !parsed.gids.contains(&0_u32) {
+        if !parsed.gids.contains(&0_u32) {
             return Ok(());
         }
         Err(HardenError::GidZero)
@@ -226,6 +238,13 @@ pub trait Env: Send + Sync {
     /// The hardening delegate.
     fn harden(&self) -> &dyn Harden;
 
+    /// The variables that the `DSGW__` overlay reads. `None`, the default,
+    /// means the environment of the process.
+    #[inline]
+    fn variables(&self) -> Option<HashMap<String, String>> {
+        None
+    }
+
     /// Flushes buffered output to the real stdout/stderr.
     ///
     /// The default is a no-op; [`RealEnv`] overrides it to write its buffers
@@ -238,7 +257,8 @@ pub trait Env: Send + Sync {
 ///
 /// Buffers stdout and stderr into owned `Vec<u8>` so the [`Env`] trait can
 /// hand out [`MutexGuard`]s; [`RealEnv::flush`] writes the buffers to the
-/// process stdout and stderr at the end of [`cli_main`](crate::cli_main).
+/// process stdout and stderr and empties them, at the end of
+/// [`cli_main`](crate::cli_main) and when a text must be read at once.
 #[derive(Debug)]
 pub struct RealEnv {
     /// The hardening delegate.
@@ -292,14 +312,12 @@ impl Env for RealEnv {
 
     #[inline]
     fn flush(&self) {
-        let out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = mem::take(&mut *self.stdout());
         let _w1 = io::stdout().write_all(&out);
         let _f1 = io::stdout().flush();
-        drop(out);
-        let err = self.err.lock().unwrap_or_else(PoisonError::into_inner);
+        let err = mem::take(&mut *self.stderr());
         let _w2 = io::stderr().write_all(&err);
         let _f2 = io::stderr().flush();
-        drop(err);
     }
 }
 
@@ -315,6 +333,8 @@ pub struct FakeHarden {
     pub bounding_cleared: bool,
     /// The ABI reported by [`FakeHarden::apply_landlock`].
     pub landlock_abi: u32,
+    /// The rules of the last plan passed to [`FakeHarden::apply_landlock`].
+    pub last_plan_rules: Mutex<Vec<LandlockRule>>,
 }
 
 impl FakeHarden {
@@ -327,6 +347,7 @@ impl FakeHarden {
             drop_uid: 1_000_u32,
             bounding_cleared: false,
             landlock_abi: 7_u32,
+            last_plan_rules: Mutex::new(Vec::new()),
         }
     }
 
@@ -358,10 +379,10 @@ impl Harden for FakeHarden {
     }
 
     #[inline]
-    fn check_gid(&self, status: &str, allow_gid_zero: bool) -> Result<(), HardenError> {
+    fn check_gid(&self, status: &str) -> Result<(), HardenError> {
         self.record("check_gid");
         let parsed = dsgw_harden::parse_status(status)?;
-        if allow_gid_zero || !parsed.gids.contains(&0_u32) {
+        if !parsed.gids.contains(&0_u32) {
             return Ok(());
         }
         Err(HardenError::GidZero)
@@ -385,10 +406,14 @@ impl Harden for FakeHarden {
     #[inline]
     fn apply_landlock(
         &self,
-        _plan: &LandlockPlan,
+        plan: &LandlockPlan,
         _mode: HardenLandlockMode,
     ) -> Result<HardenLandlock, HardenError> {
         self.record("apply_landlock");
+        *self
+            .last_plan_rules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = plan.rules();
         Ok(HardenLandlock {
             abi: self.landlock_abi,
             enforced: true,
@@ -412,6 +437,10 @@ pub struct TestEnv {
     pub err: Mutex<Vec<u8>>,
     /// The recording hardening fake.
     pub harden: FakeHarden,
+    /// The variables that the `DSGW__` overlay reads.
+    pub variables: HashMap<String, String>,
+    /// The length of the stderr buffer at each [`Env::flush`].
+    pub flushes: Mutex<Vec<usize>>,
 }
 
 impl TestEnv {
@@ -424,6 +453,8 @@ impl TestEnv {
             out: Mutex::new(Vec::new()),
             err: Mutex::new(Vec::new()),
             harden: FakeHarden::new(),
+            variables: HashMap::new(),
+            flushes: Mutex::new(Vec::new()),
         }
     }
 
@@ -467,6 +498,24 @@ impl Env for TestEnv {
     #[inline]
     fn harden(&self) -> &dyn Harden {
         &self.harden
+    }
+
+    #[inline]
+    fn variables(&self) -> Option<HashMap<String, String>> {
+        if self.variables.is_empty() {
+            None
+        } else {
+            Some(self.variables.clone())
+        }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        let written = self.stderr().len();
+        self.flushes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(written);
     }
 }
 

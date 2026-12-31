@@ -16,15 +16,14 @@ use std::path::{Path, PathBuf};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme, SupportedCipherSuite,
     SupportedProtocolVersion, client,
-    client::{
-        ResolvesClientCert,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    },
-    crypto::{CryptoProvider, SupportedKxGroup},
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
-    sign::CertifiedKey,
+    server::ServerConfig,
     version::{TLS12, TLS13},
 };
+#[cfg(test)]
+use rustls::{client::ResolvesClientCert, sign::CertifiedKey};
 use rustls_pki_types::pem::PemObject as _;
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +223,34 @@ pub fn client_config(
     Ok(Arc::new(config))
 }
 
+/// Builds the [`ServerConfig`] for `cert`/`key` with the default provider
+/// and the safe protocol versions, and offers `http/1.1` in ALPN.
+///
+/// This is the server half of the TLS policy: the workspace's only
+/// `ServerConfig` builder (the source guard in the binary crate enforces
+/// that `ClientConfig::builder` and `ServerConfig::builder` live only in
+/// this crate and the sanctioned test code).
+///
+/// # Errors
+///
+/// Returns [`TlsError::Config`] when the rustls builder rejects the
+/// configuration.
+#[inline]
+pub fn server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<ServerConfig, TlsError> {
+    let builder = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|source| TlsError::Config { source })?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|source| TlsError::Config { source })?;
+    let mut config = builder;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 /// Builds the [`CryptoProvider`] for `policy`: observed `kx_groups` per
 /// [`PqMode`] and filtered `cipher_suites` per §R9.3.
 fn build_provider(
@@ -379,12 +406,21 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
 
 /// A [`ResolvesClientCert`] backed by a single [`CertifiedKey`].
 #[derive(Debug)]
-#[expect(dead_code, reason = "used by the dsgw-tls test server config")]
-struct SingleCertResolver {
+#[cfg(test)]
+pub(crate) struct SingleCertResolver {
     /// The certified key.
     certified: Arc<CertifiedKey>,
 }
 
+#[cfg(test)]
+impl SingleCertResolver {
+    /// Builds a resolver for `certified`.
+    pub(crate) fn new(certified: Arc<CertifiedKey>) -> Self {
+        Self { certified }
+    }
+}
+
+#[cfg(test)]
 impl ResolvesClientCert for SingleCertResolver {
     fn resolve(
         &self,

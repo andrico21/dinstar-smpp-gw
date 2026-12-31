@@ -84,13 +84,10 @@ pub enum PrivilegeError {
         filesystem: u32,
     },
 
-    /// The real GID is 0 and the configuration does not allow it.
-    ///
-    /// Some platforms mount secrets readable through GID 0, so the allowance
-    /// is a configuration key (`instance.allow_gid_zero`), not a convention.
+    /// Some GID is 0: the service never needs the root group.
     #[error(
         "startup rejected: running as gid 0 (gid real={real} effective={effective} \
-         saved={saved} fs={filesystem}); set instance.allow_gid_zero to accept it"
+         saved={saved} fs={filesystem}); the service never needs the root group"
     )]
     RunningAsGidZero {
         /// Real GID.
@@ -218,7 +215,7 @@ pub struct DropReport {
 /// Refuses a privileged process: any UID of 0 is rejected.
 ///
 /// Runs before any operator-named path is opened. GID 0 is checked later by
-/// [`check_gid`], because it needs the configuration.
+/// [`check_gid`].
 ///
 /// # Errors
 /// [`PrivilegeError::RunningAsRoot`] naming every UID field, or
@@ -226,32 +223,42 @@ pub struct DropReport {
 /// when the kernel's own report cannot be obtained.
 #[inline]
 pub fn refuse_privileged_identity() -> Result<(), PrivilegeError> {
-    let before = parse_status(&read_status()?)?;
+    refuse_identity_from_status(&read_status()?)
+}
+
+/// The identity half of [`refuse_privileged_identity`], with the status text
+/// as an input so a test can feed it a root status the test process itself
+/// is not.
+///
+/// # Errors
+/// [`PrivilegeError::MalformedStatus`] when the text does not parse, or
+/// [`PrivilegeError::RunningAsRoot`] naming every UID field.
+#[inline]
+pub(crate) fn refuse_identity_from_status(text: &str) -> Result<(), PrivilegeError> {
+    let before = parse_status(text)?;
     refuse_root(&before)
 }
 
-/// Refuses a GID of 0 unless the configuration explicitly allows it.
-///
-/// Some platforms mount secrets readable through GID 0; the allowance is
-/// `instance.allow_gid_zero` and the caller logs it at `warn`.
+/// Refuses a process with any GID of 0. There is no exception.
 ///
 /// # Errors
 /// [`PrivilegeError::RunningAsGidZero`] naming every GID field, or
 /// [`PrivilegeError::StatusUnreadable`] / [`PrivilegeError::MalformedStatus`]
 /// when the kernel's own report cannot be obtained.
 #[inline]
-pub fn check_gid(allow_gid_zero: bool) -> Result<(), PrivilegeError> {
-    let status = parse_status(&read_status()?)?;
-    if allow_gid_zero || !status.gids.contains(&0_u32) {
-        return Ok(());
-    }
-    let [real, effective, saved, filesystem] = status.gids;
-    Err(PrivilegeError::RunningAsGidZero {
-        real,
-        effective,
-        saved,
-        filesystem,
-    })
+pub fn check_gid() -> Result<(), PrivilegeError> {
+    check_gid_from_status(&read_status()?)
+}
+
+/// The GID half of [`check_gid`], with the status text as an input so a test
+/// can feed it a GID the test process itself does not have.
+///
+/// # Errors
+/// [`PrivilegeError::RunningAsGidZero`] naming every GID field, or
+/// [`PrivilegeError::MalformedStatus`] when the text does not parse.
+#[inline]
+pub(crate) fn check_gid_from_status(text: &str) -> Result<(), PrivilegeError> {
+    refuse_gid_zero(&parse_status(text)?)
 }
 
 /// Drops every capability set, then sets `no_new_privs`, clears `dumpable`,
@@ -276,11 +283,22 @@ pub fn check_gid(allow_gid_zero: bool) -> Result<(), PrivilegeError> {
 #[inline]
 pub fn drop_privileges() -> Result<DropReport, PrivilegeError> {
     let before = parse_status(&read_status()?)?;
-    refuse_root(&before)?;
+    drop_from_status(&before)
+}
+
+/// The drop half of [`drop_privileges`], with the pre-drop status as an
+/// input so a test can feed it a state the test process itself is not in.
+///
+/// # Errors
+/// [`PrivilegeError`] naming the first unmet requirement; every path is
+/// fatal.
+#[inline]
+pub(crate) fn drop_from_status(before: &Status) -> Result<DropReport, PrivilegeError> {
+    refuse_root(before)?;
 
     let mut bounding_cleared = true;
     for set in CLEAR_ORDER {
-        if held(&before, set) == 0_u64 {
+        if held(before, set) == 0_u64 {
             continue;
         }
         // `CapSet` implements no `PartialEq`, so the bounding entry is
@@ -464,12 +482,29 @@ pub(crate) fn refuse_root(status: &Status) -> Result<(), PrivilegeError> {
     Ok(())
 }
 
+/// Refuses a process whose GID set contains 0.
+///
+/// # Errors
+/// [`PrivilegeError::RunningAsGidZero`] naming every GID field.
+pub(crate) fn refuse_gid_zero(status: &Status) -> Result<(), PrivilegeError> {
+    if status.gids.contains(&0_u32) {
+        let [real, effective, saved, filesystem] = status.gids;
+        return Err(PrivilegeError::RunningAsGidZero {
+            real,
+            effective,
+            saved,
+            filesystem,
+        });
+    }
+    Ok(())
+}
+
 /// Decimal, as the kernel writes it.
 ///
 /// `str::parse` additionally accepts a leading `+` and any Unicode decimal
 /// digit; procfs emits neither, so accepting them means accepting input this
 /// file did not produce.
-fn decimal(value: &str) -> Option<u64> {
+pub(crate) fn decimal(value: &str) -> Option<u64> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -477,8 +512,12 @@ fn decimal(value: &str) -> Option<u64> {
 }
 
 /// Lowercase hex of exactly the width procfs uses for a capability mask.
-fn capability_mask(value: &str) -> Option<u64> {
-    if value.len() != 16_usize || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+pub(crate) fn capability_mask(value: &str) -> Option<u64> {
+    if value.len() != 16_usize
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
         return None;
     }
     u64::from_str_radix(value, 16_u32).ok()

@@ -1,0 +1,4 @@
+# dinstar-submit_sm_resp: the submit_sm_resp the real device sent
+# Layout from docs/decisions/0001-probe-report.json: sends[0].message_id (36 characters)
+# Numbers, ids and text are fixtures (todo 36).
+0000003580000004000000000000000330313233343536372d383961622d636465662d303132332d34353637383961626364656600

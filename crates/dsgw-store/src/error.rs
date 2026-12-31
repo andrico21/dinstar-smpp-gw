@@ -3,6 +3,7 @@
 //! Part of [dinstar-smpp-gw](https://github.com/andrico21/dinstar-smpp-gw).
 
 use core::fmt;
+use std::io;
 
 /// Every failure mode of `dsgw-store`.
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +70,12 @@ pub enum StoreError {
         /// Human-readable cause.
         reason: String,
     },
+    /// A row of the meta table has a wrong length: the file is damaged.
+    #[error("meta row {name} is damaged")]
+    Meta {
+        /// The key of the row.
+        name: &'static str,
+    },
     /// A base64 decode failed.
     #[error("base64: {0}")]
     Base64(#[from] base64::DecodeError),
@@ -78,9 +85,18 @@ pub enum StoreError {
     /// A timestamp conversion failed.
     #[error("timestamp: {0}")]
     Timestamp(#[from] jiff::Error),
+    /// A backup line is not readable (§R8.6).
+    #[error("backup line {line} is not readable")]
+    Dump {
+        /// The 1-based line number.
+        line: u64,
+    },
+    /// The store is not empty (§R8.6).
+    #[error("the store is not empty")]
+    NotEmpty,
     /// An I/O operation failed.
     #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[from] io::Error),
     /// The writer actor thread died.
     #[error("store writer: {0}")]
     Writer(String),

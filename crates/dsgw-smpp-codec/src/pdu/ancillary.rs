@@ -16,13 +16,15 @@
 //! `message_id` max 65, `source_addr`/`destination_addr` max 21,
 //! `short_message` 0-255 octets (all C-Octet maxima include the NUL, §R4.6).
 
+use core::fmt;
+
 use bytes::Bytes;
 
 use crate::{
     error::{DecodeError, EncodeError},
     primitives::{Reader, Writer},
     status::{CommandStatus, KnownStatus},
-    tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlvs},
+    tlv::{KnownTag, Tlv, TlvTag, decode_refused_body, decode_tlvs, encode_tlvs},
 };
 
 /// The `service_type` field maximum, including the NUL (S5 section 4.7.25).
@@ -43,7 +45,7 @@ const TIME_FIELD_MAX: usize = 17;
 /// `tlvs` carries the mandatory broadcast TLVs plus the optional broadcast
 /// request TLVs in wire order; the decode side reports
 /// [`DecodeError::MissingTlv`] when a mandatory TLV is absent.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BroadcastSm {
     /// `service_type`: the CBS application service
@@ -84,6 +86,26 @@ pub struct BroadcastSm {
     /// The broadcast TLVs (mandatory and optional), in wire order
     /// (S5 sections 4.4.1.1 and 4.4.2).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for BroadcastSm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BroadcastSm")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("message_id", &self.message_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("replace_if_present_flag", &self.replace_if_present_flag)
+            .field("data_coding", &self.data_coding)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl BroadcastSm {
@@ -229,11 +251,10 @@ impl BroadcastSmResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }
@@ -252,7 +273,7 @@ impl BroadcastSmResponse {
 }
 
 /// A decoded `cancel_sm` body (S5 section 4.5.1.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct CancelSm {
     /// `service_type`: the SMS application service, set to cancel a group of
@@ -280,6 +301,21 @@ pub struct CancelSm {
     /// `destination_addr`: address of the destination
     /// (S5 section 4.7.8).
     pub destination_addr: Bytes,
+}
+
+/// Leaves out `source_addr` and `destination_addr`: private data never reaches a log.
+impl fmt::Debug for CancelSm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelSm")
+            .field("service_type", &self.service_type)
+            .field("message_id", &self.message_id)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CancelSm {
@@ -395,7 +431,7 @@ impl CancelSmResponse {
 }
 
 /// A decoded `query_sm` body (S5 section 4.5.2.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct QuerySm {
     /// `message_id`: the MC message ID of the message whose state is
@@ -410,6 +446,18 @@ pub struct QuerySm {
     /// `source_addr`: address of the originating SME
     /// (S5 section 4.7.29).
     pub source_addr: Bytes,
+}
+
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for QuerySm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuerySm")
+            .field("message_id", &self.message_id)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuerySm {
@@ -516,6 +564,7 @@ impl QuerySmResponse {
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
         if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            let _tlvs = decode_refused_body(reader);
             return Ok(Self {
                 message_id: Bytes::new(),
                 final_date: Bytes::new(),
@@ -552,7 +601,7 @@ impl QuerySmResponse {
 }
 
 /// A decoded `replace_sm` body (S5 section 4.5.3.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ReplaceSm {
     /// `message_id`: the MC message ID of the message to replace
@@ -589,6 +638,24 @@ pub struct ReplaceSm {
     /// The message replacement TLVs (`message_payload`), in wire order
     /// (S5 section 4.5.3.3).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr` and `short_message`: private data never reaches a log.
+impl fmt::Debug for ReplaceSm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplaceSm")
+            .field("message_id", &self.message_id)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("sm_length", &self.sm_length)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ReplaceSm {
@@ -737,7 +804,7 @@ impl ReplaceSmResponse {
 }
 
 /// A decoded `query_broadcast_sm` body (S5 section 4.6.1.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct QueryBroadcastSm {
     /// `message_id`: the MC message ID of the queried broadcast; empty when
@@ -756,6 +823,19 @@ pub struct QueryBroadcastSm {
     /// The query broadcast request TLVs (`user_message_reference`), in wire
     /// order (S5 section 4.6.1.2).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for QueryBroadcastSm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueryBroadcastSm")
+            .field("message_id", &self.message_id)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QueryBroadcastSm {
@@ -851,11 +931,10 @@ impl QueryBroadcastSmResponse {
         reader: &mut Reader<'_>,
         command_status: CommandStatus,
     ) -> Result<Self, DecodeError> {
-        let message_id = if command_status.raw() == KnownStatus::EsmeRok.raw() {
-            reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?
-        } else {
-            Bytes::new()
-        };
+        if command_status.raw() != KnownStatus::EsmeRok.raw() {
+            return Ok(Self::new(Bytes::new(), decode_refused_body(reader)));
+        }
+        let message_id = reader.c_octet_string(MESSAGE_ID_MAX, "message_id")?;
         let tlvs = decode_tlvs(reader)?;
         Ok(Self { message_id, tlvs })
     }
@@ -875,7 +954,7 @@ impl QueryBroadcastSmResponse {
 }
 
 /// A decoded `cancel_broadcast_sm` body (S5 section 4.6.2.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct CancelBroadcastSm {
     /// `service_type`: the CBS application service, set to cancel a group of
@@ -898,6 +977,20 @@ pub struct CancelBroadcastSm {
     /// The cancel broadcast optional TLVs (`broadcast_content_type`,
     /// `user_message_reference`), in wire order (S5 section 4.6.2.2).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr`: private data never reaches a log.
+impl fmt::Debug for CancelBroadcastSm {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelBroadcastSm")
+            .field("service_type", &self.service_type)
+            .field("message_id", &self.message_id)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CancelBroadcastSm {

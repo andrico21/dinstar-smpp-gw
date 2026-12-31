@@ -1,0 +1,69 @@
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo38.md: DONE
+
+model: omp default
+steps: 7 done of 7, attempts: 11, minutes: 108, sessions cut by loop-breaker: 1
+mutants: 14 noticed by tests, 15 not noticed before the extra tests
+
+1. [done] dsgw-testkit: a syslog collector for the smoke test d625951 (2 attempts)
+   - reviewer said: crates/dsgw-testkit/src/syslogserver.rs:172: `while let Ok((stream, _peer)) = listener.accept().await` drops the `Err` instead of handling or logging it, and one accept error ends the accept loop for good. The doc on lines 168-169 claims the loop runs "until the task is aborted", and the project rule is that a `Result` is never dropped silently. After the loop exits, `tasks` still holds a finished task, `addr()` still reports the (now closed) port, and `wait_for` keeps polling a collector that can never accept again.
+   - reviewer said: crates/dinstar-smpp-gw/tests/source_guards.rs:178-179: The doc comments of `tls_allowed` (178-179) and of `tls_builder_guard` (215-216) still state that the TLS builders live only in `crates/dsgw-tls/src` and in the sanctioned *test* code of dsgw-tls, dsgw-testkit and dsgw-observe. This step makes `ServerConfig::builder` legal in a non-test file, so both claims are now false; only the new `tls_server_allowed` doc records the exception. The guard itself is correct (the needles are not swapped: `let [client, server] = TLS_NEEDLES` binds `ClientConfig::builder` to `tls_allowed` and `ServerConfig::builder` to `tls_server_allowed`, matching the removed loop).
+2. [done] dsgw-testkit: the scenario of the smoke test and the bin dsgw-fakes f164ea5 (2 attempts)
+   - reviewer said: crates/dsgw-testkit/src/smoke.rs:310: `check_syslog` claims (smoke.rs:295-296) that no frame carries "a text or a full number of the scenario", but the privacy list is `[TEXT_IN, TEXT_AGAIN, TEXT_OUT, PEER]` and leaves out `LINE` (smoke.rs:38, "79990000001", "The number of the line"). The scenario has two full numbers and only one is checked, so the check does not test its claim.
+   - reviewer said: crates/dsgw-testkit/src/smoke.rs:265: `self.line("the reload in the syslog", "config reloaded", "")` passes an empty second part. `line` (smoke.rs:281-293) documents "Waits for a syslog line with both parts" and evaluates `text.contains(one) && text.contains(two)`; `contains("")` is always true, so the reload step checks one substring only and the second argument is deadweight. Unlike the second call (smoke.rs:268-272) it also does not require the RFC 5424 prefix or a severity, so any frame containing "config reloaded" satisfies it.
+   - reviewer said: crates/dsgw-testkit/src/smoke.rs:253-256: `reaction` delegates to `api_shows`, which matches only `request.method`, top-level `chat_id == OWNER` and the pointer `/reaction/0/emoji`. It never checks `message_id`, so the step "the receipt changes the reaction" does not pin that the reaction landed on the outbound reply (`REPLY_ID`, smoke.rs:53) rather than on any other message of the owner's chat.
+   - reviewer said: crates/dsgw-testkit/src/smoke.rs:136-138: `check_syslog()` runs before `signal(dir, "want-stop", "")`, and `run_smoke` then only waits for the unbind and returns. Nothing inspects the syslog stream after the stop signal, and none of the three fakes is stopped (`SyslogServer::stop()` exists and is used at tests.rs:1997 but is never called here), so the daemon's shutdown lines are never read at all — neither for RFC 5424 shape, nor for privacy, nor for the `PRI_INFO` requirement.
+3. [done] The seccomp profile and its documentation 2fb0410 (2 attempts)
+   - reviewer said: deploy/seccomp.json:128 and deploy/seccomp.md:36: Neither new file ends with a newline. The step's diff has no `\ No newline at end of file` marker on either file, so the applied content is not the content the step names; the done-condition says "the diff equals the one above". `jq empty` still passes and git still reports 128/36 lines, so nothing else catches it.
+   - reviewer said: deploy/seccomp.json:114 (value 2114060288) with deploy/seccomp.md:27: The mask 0x7E020000 covers CLONE_NEWNS(0x20000), CLONE_NEWCGROUP(0x2000000), CLONE_NEWUTS(0x4000000), CLONE_NEWIPC(0x8000000), CLONE_NEWUSER(0x10000000), CLONE_NEWPID(0x20000000) and CLONE_NEWNET(0x40000000) but not CLONE_NEWTIME(0x80). The document states the rule as "allowed only without a CLONE_NEW* flag", which the mask does not do.
+   - reviewer said: deploy/seccomp.md:7, :11 and :15: The accounting does not close on its own. The file holds 92 allowed names; the "Added without having been observed" table lists 44 (18+8+2+2+2+1+11); the document says the strace run gave 60. 60 + 44 = 104 > 92, so exactly 12 names must be both observed and listed as added by hand, and the only place that says so is the trailing clause "most of them were observed too" on the row whose heading (line 11) is "Added without having been observed". Nothing in the step pins which 12, so a reader cannot reproduce the 60 from the two files.
+4. [done] The container smoke test ae1231a (2 attempts)
+   - reviewer said: scripts/container-smoke.sh:101: The tcp cleanup range `/^\[logging\.syslog\.tls\]/,/^\[health\]/{/^\[health\]/!d}` deletes from the tls header up to the FIRST later `[health]`. If `[health]` is not after `[logging.syslog.tls]` in deploy/config.example.toml (tls section last, or `[health]` earlier in the file), the end pattern is never found, the range runs to EOF, and `[health]` — with its `listen` — is deleted together with the tls section.
+   - reviewer said: scripts/container-smoke.sh:89: `s|^port = 2775|port = $(port smpp)|` matches only the literal `2775`. Any other port in the example config (or a second `port = ` line) is left at its example value while the SMSC fake listens on the random port from ports.json, so the daemon and the fake never meet. The failure surfaces 70 s later as "the scenario before SIGHUP", which names neither the port nor the cause.
+   - reviewer said: scripts/container-smoke.sh:97: `s|^# ca_file = .*|ca_file = ...|` (and likewise `s|^listen = .*|` on line 98) require the example line to be exactly `# ca_file = ` / `listen = ` with that spacing and uncommented. A commented `#listen = ...`, a `#ca_file`, or an uncommented `ca_file = ""` silently keeps its example value: roots = "file" then has no ca_file, and the health port stays at the example value.
+   - reviewer said: scripts/container-smoke.sh:88: `s|^host = .*|host = "127.0.0.1"|` is unanchored to a section: it rewrites EVERY `host = ` line in the file, not just the SMPP one. A host in any other section (a second listener, a syslog host, a health host) is silently forced to loopback too.
+   - reviewer said: scripts/container-smoke.sh:148: `podman logs "${ID}" >"${WORK}/daemon-$1.log" 2>&1` and `podman rm "${ID}" >/dev/null` (line 154) run under `set -e` with no `|| fail`. If either returns non-zero the script exits through the trap with that code and prints no `SMOKE FAIL:` line and no log tail, so the reason for the failure is lost — exactly the swallowed-error case.
+   - reviewer said: scripts/container-smoke.sh:71: `local options=()` is expanded as `"${options[@]}"` on line 81 with `set -u` active. On bash < 4.4 an empty array expansion is an unbound variable, so every `container` call that passes no extra options dies before podman runs. Same shape on line 112 (`local mounts=()`) expanded on lines 127, 145, 155 and 157 for the tcp scenario, where mounts is always empty.
+   - reviewer said: scripts/container-smoke.sh:157: The export step only checks the exit status. `--out "/var/lib/dinstar-smpp-gw/smoke-$1.age"` writes into the named volume, and nothing afterwards verifies that the file exists or is non-empty, so an export that writes nothing (or writes to the wrong path inside the container) still passes.
+   - reviewer said: scripts/container-smoke.sh:188: The file has no trailing newline (`\ No newline at end of file`), while the step's diff ends `echo "SMOKE PASS"` with a newline and the done-condition is "the diff equals the one above". The two differ by that byte.
+5. [done] Tests that notice broken code in smoke.rs e133524 (1 attempts)
+6. [done] Tests that notice broken code in smoke.rs bcbb27a (1 attempts)
+7. [done] Tests that notice broken code in syslogserver.rs 2d1c88d (1 attempts)
+
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.20s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.71s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.11s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 521 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.73s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 110 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 94 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

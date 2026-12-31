@@ -4,9 +4,14 @@
 # advisory-ignore | license | other), location (path or crate), lint_or_item,
 # reason, owner_ruling_date (YYYY-MM-DD or PENDING), ruling (text).
 #
-# scripts/check-lint-policy.py fails on any PENDING date and on any `expect(`
+# `cargo xtask lint-policy` fails on any PENDING date and on any `expect(`
 # attribute (crates/ and fuzz/) that is neither a sanctioned §R3.6 form nor
 # covered by an entry whose location and lint_or_item match.
+#
+# An entry with [entry.places] approves its lint only in the files named
+# there, and in each file exactly the given number of attributes. One more or
+# one less fails the check, so every new exception needs a new ruling. The
+# location of such an entry only says in which part of the tree the files are.
 
 # OR-1: cargo-semver-checks runs informational only (scheduled job,
 # continue-on-error); it never blocks a merge.
@@ -43,9 +48,8 @@ owner_ruling_date = "2026-12-16"
 ruling = "gate tools pinned: cargo-deny 0.22.3, cargo-audit 0.23.0, cargo-vet 0.10.5"
 
 # OR-4: the sanctioned core §9 expect forms (§R3.6) need no per-occurrence
-# entry: the test-module pair, the lib.rs dead_code_pub_in_binary cfg_attr
-# (removed by todo 46), missing_copy_implementations on secret material, and
-# pub_use on re-export modules.
+# entry: the test-module pair, missing_copy_implementations on secret
+# material, and pub_use on re-export modules.
 [[entry]]
 id = "OR-4"
 kind = "expect"
@@ -56,7 +60,6 @@ owner_ruling_date = "2026-12-16"
 ruling = """sanctioned expect forms:
 - #[expect(clippy::missing_errors_doc, clippy::missing_panics_doc, reason = "test code is not rendered API documentation")] (optionally with clippy::too_long_first_doc_paragraph)
 - #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
-- #![cfg_attr(test, expect(dead_code_pub_in_binary, reason = "public API: unused inside the unit-test harness"))]
 - #[expect(missing_copy_implementations, reason = "secret material must not be implicitly copied")]
 - #![expect(clippy::pub_use, reason = "public facade")]"""
 
@@ -264,6 +267,17 @@ lint_or_item = "clippy::unreachable"
 reason = "test code reaches an always-failing else-arm; the expect sits on the block, not the macro"
 owner_ruling_date = "2026-12-16"
 ruling = "unreachable-on-block test form approved 2026-12-16 (plan codec facts)"
+[entry.places]
+"crates/dsgw-core/src/fakes.rs" = 2
+"crates/dsgw-core/src/outbound.rs" = 4
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-smpp-codec/src/tests.rs" = 4
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-sms/src/address.rs" = 6
+"crates/dsgw-sms/src/segment.rs" = 18
+"crates/dsgw-sms/src/udh.rs" = 3
+"crates/dsgw-telegram/src/tests.rs" = 7
+"crates/dsgw-tls/src/tests.rs" = 4
 
 # OR-26: the rustc `variant_size_differences` expect on the superset enums
 # (`CommandId`, `CommandStatus`, `TlvTag`): the `Other(raw)` variant preserves
@@ -277,6 +291,9 @@ lint_or_item = "variant_size_differences"
 reason = "the Other(raw) variant preserves any vendor value verbatim; the size gap is inherent to the superset design"
 owner_ruling_date = "2026-12-16"
 ruling = "variant_size_differences on the superset enums approved 2026-12-16 (plan codec facts)"
+[entry.places]
+"crates/dsgw-smpp-codec/src/command.rs" = 1
+"crates/dsgw-smpp-codec/src/status.rs" = 1
 
 # OR-28: the crate-root `#![expect(clippy::multiple_crate_versions)]` in
 # crates/dsgw-observe/src/lib.rs and crates/dsgw-tls/src/lib.rs: the §R2
@@ -291,6 +308,16 @@ lint_or_item = "clippy::multiple_crate_versions"
 reason = "untrusted 0.7.1 (aws-lc-rs) and windows-sys 0.52.0 (ring) are forced by the §R2 crypto set"
 owner_ruling_date = "2026-12-16"
 ruling = "multiple_crate_versions on the crypto set approved 2026-12-16 (OR-5 crypto provider ruling)"
+[entry.places]
+"crates/dinstar-smpp-gw/src/lib.rs" = 1
+"crates/dinstar-smpp-gw/src/main.rs" = 1
+"crates/dsgw-core/src/lib.rs" = 1
+"crates/dsgw-observe/src/lib.rs" = 1
+"crates/dsgw-smpp/src/lib.rs" = 1
+"crates/dsgw-store/src/lib.rs" = 1
+"crates/dsgw-telegram/src/lib.rs" = 1
+"crates/dsgw-testkit/src/lib.rs" = 1
+"crates/dsgw-tls/src/lib.rs" = 1
 
 # OR-29: the `#[expect(dead_code)]` on SingleCertResolver in
 # crates/dsgw-tls/src/policy.rs: the resolver is referenced only by the
@@ -303,6 +330,13 @@ lint_or_item = "dead_code"
 reason = "SingleCertResolver is used by the dsgw-tls test server config only"
 owner_ruling_date = "2026-12-16"
 ruling = "dead_code on the test-only resolver approved 2026-12-16 (todo 15)"
+[entry.places]
+"crates/dinstar-smpp-gw/src/env.rs" = 5
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-testkit/src/fakesmsc.rs" = 1
+"crates/dsgw-testkit/src/lib.rs" = 1
+"crates/dsgw-testkit/src/script.rs" = 8
 
 # OR-30: the `#[expect(clippy::assertions_on_constants)]` on the BLOCK
 # wrapping `assert!(false, ...)` in the else-arm of a `let Some(..) = .. else`
@@ -316,20 +350,11 @@ lint_or_item = "clippy::assertions_on_constants"
 reason = "the else-arm of a let-else always fails; the constant assert! is the failure message"
 owner_ruling_date = "2026-12-16"
 ruling = "assertions_on_constants on the always-failing else-arm approved 2026-12-16 (OR-25 shape)"
-
-# OR-27: multi-line `#[expect(...)]` / `#![cfg_attr(..., expect(...))]`
-# attributes: the lint-policy scanner reads one line at a time, so a
-# multi-line expect parses as an empty lint set and empty reason. Covered
-# here as a scanner artifact; the real forms are the sanctioned §R3.6 ones
-# (OR-4) plus OR-25/OR-26.
-[[entry]]
-id = "OR-27"
-kind = "expect"
-location = "crates/**"
-lint_or_item = ""
-reason = "multi-line expect attributes parse as empty on the scanner's single-line pass"
-owner_ruling_date = "2026-12-16"
-ruling = "multi-line expect scanner artifact covered 2026-12-16"
+[entry.places]
+"crates/dsgw-harden/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-sms/src/address.rs" = 6
+"crates/dsgw-tls/src/tests.rs" = 4
 
 # OR-31: the `#![expect(clippy::mem_forget, ...)]` in the dsgw-observe and
 # dsgw-tls test modules: the temp CA file/dir must outlive the test, so the
@@ -342,6 +367,9 @@ lint_or_item = "clippy::mem_forget"
 reason = "the temp CA file/dir must outlive the test; the test forgets the Arc to keep the path alive"
 owner_ruling_date = "2026-12-17"
 ruling = "mem_forget on the test-only CA lifetime extension approved 2026-12-17 (todo 11)"
+[entry.places]
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
 
 # OR-32: the `#![expect(clippy::panic, reason = "a test fails by panicking")]`
 # in the dsgw-core and dsgw-testkit test modules: the test code panics on
@@ -355,3 +383,391 @@ lint_or_item = "clippy::panic"
 reason = "a test fails by panicking"
 owner_ruling_date = "2026-12-17"
 ruling = "clippy::panic on test modules approved 2026-12-17 (todo 22)"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/cli.rs" = 1
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-smpp-codec/tests/golden.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+"crates/dsgw-testkit/src/tests.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-33: RUSTSEC-2026-0374 (basic-toml is unmaintained) reaches us only
+# through age -> i18n-embed-fl, a build-time macro; no fixed version exists.
+# Mirrored into deny.toml [advisories] ignore. Remove both when age drops the
+# dependency.
+[[entry]]
+id = "OR-33"
+kind = "advisory-ignore"
+location = "deny.toml"
+lint_or_item = "RUSTSEC-2026-0374"
+reason = "basic-toml is unmaintained, build-time only, via age 0.13"
+owner_ruling_date = "2026-12-27"
+ruling = "advisory ignored for the encrypted backup, approved 2026-12-27 (todo 34)"
+
+# OR-34: the daemon must never start another program (clippy.toml,
+# disallowed-methods). `cargo xtask lint-policy` is a tool for developers and
+# CI, not part of the daemon; check (e) asks `rustc` and `clippy-driver` for
+# their lints.
+[[entry]]
+id = "OR-34"
+kind = "expect"
+location = "crates/xtask/**"
+lint_or_item = "clippy::disallowed_methods"
+reason = "a developer tool, not the daemon"
+owner_ruling_date = "2026-12-30"
+ruling = "starting rustc and clippy-driver in crates/xtask approved 2026-12-30"
+[entry.places]
+"crates/xtask/src/tools.rs" = 1
+
+# OR-35: clippy::too_many_arguments in the program, 8x.
+[[entry]]
+id = "OR-35"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::too_many_arguments"
+reason = "the parameters mirror the fields of the SMPP messages, the Bot API call or the stored record"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/inbound.rs" = 1
+"crates/dsgw-smpp-codec/src/pdu/ancillary.rs" = 3
+"crates/dsgw-smpp-codec/src/pdu/message.rs" = 2
+"crates/dsgw-store/src/lib.rs" = 1
+"crates/dsgw-telegram/src/client.rs" = 1
+
+# OR-36: clippy::too_many_lines in the program, 5x.
+[[entry]]
+id = "OR-36"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::too_many_lines"
+reason = "one linear flow; splitting it would only hide the order of its steps"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/inbound.rs" = 2
+"crates/dsgw-smpp/src/session.rs" = 2
+"crates/dsgw-store/src/lib.rs" = 1
+
+# OR-37: clippy::unnecessary_wraps in the program, 3x.
+[[entry]]
+id = "OR-37"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::unnecessary_wraps"
+reason = "every message type has the same decode signature"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-smpp-codec/src/pdu/ancillary.rs" = 3
+
+# OR-38: clippy::needless_pass_by_value in the program, 2x.
+[[entry]]
+id = "OR-38"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::needless_pass_by_value"
+reason = "the signature is fixed by the callers, which hand over their Arc"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-tls/src/kx.rs" = 2
+
+# OR-39: clippy::struct_field_names in the program, 2x.
+[[entry]]
+id = "OR-39"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::struct_field_names"
+reason = "the field names are those of the Telegram Bot API"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-telegram/src/types.rs" = 2
+
+# OR-40: clippy::exhaustive_structs in the program, 1x.
+[[entry]]
+id = "OR-40"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::exhaustive_structs"
+reason = "stored records are closed sets: a new field changes the storage format"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-store/src/lib.rs" = 1
+
+# OR-41: clippy::exhaustive_enums in the program, 1x.
+[[entry]]
+id = "OR-41"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::exhaustive_enums"
+reason = "stored enums are closed sets: a new variant changes the storage format"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-store/src/lib.rs" = 1
+
+# OR-42: clippy::missing_errors_doc in the program, 1x.
+[[entry]]
+id = "OR-42"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::missing_errors_doc"
+reason = "private helpers only pass StoreError on"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-store/src/lib.rs" = 1
+
+# OR-43: clippy::missing_inline_in_public_items in the program, 1x.
+[[entry]]
+id = "OR-43"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::missing_inline_in_public_items"
+reason = "the store waits for the disk; inlining gains nothing"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-store/src/lib.rs" = 1
+
+# OR-44: clippy::struct_excessive_bools in the program, 1x.
+[[entry]]
+id = "OR-44"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::struct_excessive_bools"
+reason = "the report of the device probe has one yes/no per question"
+owner_ruling_date = "2026-12-30"
+ruling = "style, size or naming in the program: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/src/probe/report.rs" = 1
+
+# OR-45: clippy::absolute_paths in test code, 6x.
+[[entry]]
+id = "OR-45"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::absolute_paths"
+reason = "a path that is used once is clearer in place"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-46: clippy::default_numeric_fallback in test code, 2x.
+[[entry]]
+id = "OR-46"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::default_numeric_fallback"
+reason = "plain numbers in test data"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+
+# OR-47: clippy::missing_errors_doc in test code, 8x.
+[[entry]]
+id = "OR-47"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::missing_errors_doc"
+reason = "test code is not rendered API documentation"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/src/probe/record.rs" = 1
+"crates/dinstar-smpp-gw/src/probe/runner.rs" = 1
+"crates/dsgw-smpp-codec/tests/golden.rs" = 1
+"crates/dsgw-sms/src/reassembly.rs" = 1
+"crates/dsgw-sms/src/render.rs" = 1
+"crates/dsgw-sms/src/segment.rs" = 1
+"crates/dsgw-sms/src/udh.rs" = 1
+"crates/dsgw-testkit/src/tests.rs" = 1
+
+# OR-48: clippy::missing_panics_doc in test code, 5x.
+[[entry]]
+id = "OR-48"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::missing_panics_doc"
+reason = "test code is not rendered API documentation"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/outbound.rs" = 1
+"crates/dsgw-core/src/telegram_ui/messenger.rs" = 1
+"crates/dsgw-observe/src/pii.rs" = 1
+"crates/dsgw-smpp-codec/tests/golden.rs" = 1
+"crates/dsgw-testkit/src/tests.rs" = 1
+
+# OR-49: clippy::too_long_first_doc_paragraph in test code, 8x.
+[[entry]]
+id = "OR-49"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::too_long_first_doc_paragraph"
+reason = "test code is not rendered API documentation"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dinstar-smpp-gw/tests/source_guards.rs" = 1
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-harden/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-sms/src/render.rs" = 1
+"crates/dsgw-telegram/src/tests.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-50: clippy::ref_patterns in test code, 1x.
+[[entry]]
+id = "OR-50"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::ref_patterns"
+reason = "patterns on test data"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-smpp-codec/tests/golden.rs" = 1
+
+# OR-51: clippy::rest_pattern_accessible_field in test code, 4x.
+[[entry]]
+id = "OR-51"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::rest_pattern_accessible_field"
+reason = "a test names only the fields it is about"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-harden/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-52: clippy::shadow_reuse in test code, 3x.
+[[entry]]
+id = "OR-52"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::shadow_reuse"
+reason = "a test rebinds a name for its next step"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+
+# OR-53: clippy::shadow_unrelated in test code, 2x.
+[[entry]]
+id = "OR-53"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::shadow_unrelated"
+reason = "a test rebinds a name for its next step"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+
+# OR-54: clippy::std_instead_of_alloc in test code, 5x.
+[[entry]]
+id = "OR-54"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::std_instead_of_alloc"
+reason = "test code imports from std"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-telegram/src/tests.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-55: clippy::std_instead_of_core in test code, 5x.
+[[entry]]
+id = "OR-55"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::std_instead_of_core"
+reason = "test code imports from std"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-telegram/src/tests.rs" = 1
+"crates/dsgw-tls/src/tests.rs" = 1
+
+# OR-56: clippy::tests_outside_test_module in test code, 3x.
+[[entry]]
+id = "OR-56"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::tests_outside_test_module"
+reason = "a file in tests/ is a test module by itself"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/cli.rs" = 1
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-store/tests/store.rs" = 1
+
+# OR-57: clippy::too_many_lines in test code, 1x.
+[[entry]]
+id = "OR-57"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::too_many_lines"
+reason = "a long scenario is easier to read in one piece"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-core/src/tests.rs" = 1
+
+# OR-58: clippy::indexing_slicing in test code, 5x.
+[[entry]]
+id = "OR-58"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::indexing_slicing"
+reason = "a wrong index makes the test fail"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dinstar-smpp-gw/tests/probe.rs" = 1
+"crates/dsgw-core/src/tests.rs" = 1
+"crates/dsgw-observe/src/tests.rs" = 1
+"crates/dsgw-smpp/src/tests.rs" = 1
+"crates/dsgw-sms/src/render.rs" = 1
+
+# OR-59: clippy::wildcard_enum_match_arm in test code, 1x.
+[[entry]]
+id = "OR-59"
+kind = "expect"
+location = "crates/**"
+lint_or_item = "clippy::wildcard_enum_match_arm"
+reason = "the test is about one variant"
+owner_ruling_date = "2026-12-30"
+ruling = "test code: approved 2026-12-30, only in the places below"
+[entry.places]
+"crates/dsgw-smpp-codec/tests/golden.rs" = 1

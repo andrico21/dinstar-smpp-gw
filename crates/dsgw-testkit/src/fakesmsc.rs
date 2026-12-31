@@ -26,6 +26,9 @@ use crate::{
     script::ScriptStep,
 };
 
+/// The steps of one connection script, in order.
+pub type Script = Vec<ScriptStep>;
+
 /// The default `max_pdu_len` of the fake SMSC (S5 section 5.2.11).
 pub const DEFAULT_MAX_PDU_LEN: u32 = 66_560;
 
@@ -127,6 +130,28 @@ enum ConnectionOutcome {
     Failed(FakeSmscError),
 }
 
+/// The outcome of one connection script: the script ran to completion, or a
+/// step failed with its error.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum ScriptOutcome {
+    /// Every step ran and the connection closed as scripted.
+    Completed,
+    /// A step failed with this error.
+    Failed(FakeSmscError),
+}
+
+impl PartialEq for ScriptOutcome {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Completed, Self::Completed) => true,
+            (Self::Failed(left), Self::Failed(right)) => left.to_string() == right.to_string(),
+            _ => false,
+        }
+    }
+}
+
 /// The scriptable fake SMSC.
 ///
 /// One fake serves the client's connections. The connection is any
@@ -136,7 +161,7 @@ enum ConnectionOutcome {
 /// `Send*` steps write a PDU back, and `DropConnection` closes the
 /// connection. The session reconnects after every `DropConnection`, so the
 /// fake re-accepts the same script on every connection (up to
-/// [`MAX_CONNECTIONS`]). Every received PDU is recorded;
+/// `MAX_CONNECTIONS_U32`). Every received PDU is recorded;
 /// [`FakeSmsc::wait_for`] blocks until a predicate holds.
 ///
 /// # Example
@@ -316,7 +341,7 @@ impl FakeSmsc {
     /// or the client closes the connection. A fake whose script ends with a
     /// `DropConnection` serves the session's reconnects on the same
     /// transport: the task then stays alive until the connection bound
-    /// ([`MAX_CONNECTIONS`]) is reached or the client closes.
+    /// (`MAX_CONNECTIONS_U32`) is reached or the client closes.
     ///
     /// The outcome is resolved as soon as the script ends (before the
     /// reconnect loop), so a test that awaits `done()` while the fake keeps
@@ -357,6 +382,36 @@ impl FakeSmsc {
             .await
             .map_err(|_err| FakeSmscError::NoValue("server task vanished".to_owned()))?;
         self.done().await
+    }
+
+    /// Runs the server task to completion and returns its outcome as a
+    /// [`ScriptOutcome`].
+    ///
+    /// The difference to [`FakeSmsc::serve`]: the outcome is a value the
+    /// caller asserts on, not a `Result` the caller unwraps. A script that
+    /// ran to completion is [`ScriptOutcome::Completed`]; a failed step is
+    /// [`ScriptOutcome::Failed`] with its error. A vanished server task is
+    /// [`ScriptOutcome::Failed`] with [`FakeSmscError::NoValue`].
+    #[inline]
+    pub async fn serve_outcome(&self) -> ScriptOutcome {
+        let receiver_opt = lock(&self.served).take();
+        let Some(receiver) = receiver_opt else {
+            return ScriptOutcome::Failed(FakeSmscError::NoValue(
+                "server task vanished".to_owned(),
+            ));
+        };
+        match receiver.await {
+            Ok(()) => {}
+            Err(_err) => {
+                return ScriptOutcome::Failed(FakeSmscError::NoValue(
+                    "server task vanished".to_owned(),
+                ));
+            }
+        }
+        match self.done().await {
+            Ok(()) => ScriptOutcome::Completed,
+            Err(error) => ScriptOutcome::Failed(error),
+        }
     }
 }
 
@@ -558,18 +613,34 @@ where
                 });
             };
             if is_enquire_link(&command) && !step.expects_enquire_link() {
+                if matches!(step, ScriptStep::IgnoreEnquireLink) {
+                    // The `IgnoreEnquireLink` step: the `enquire_link` is
+                    // recorded and the cursor advances WITHOUT an answer.
+                    step_index = step_index.saturating_add(1);
+                    continue;
+                }
                 // The session's idle timer keeps the connection alive between
                 // the scripted PDUs: answer the `enquire_link` and retry the
                 // step (the cursor does not advance).
-                let response = response_command(
-                    &command,
-                    CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000),
-                    KnownStatus::EsmeRok,
-                    Pdu::EnquireLinkResp,
-                );
-                write_command(stream, &response).await?;
-                bump_sequence(shared);
+                answer_enquire_link(stream, &command, shared).await?;
                 continue;
+            }
+            if let ScriptStep::ExpectDeliverResp { status } = step
+                && matches!(command.pdu, Pdu::DeliverSmResp(_))
+            {
+                // The `ExpectDeliverResp` step: the client's
+                // `deliver_sm_resp` must carry the scripted status; the
+                // cursor advances on a match and the script ends with a
+                // mismatch otherwise. Other responses are recorded and
+                // skipped like any other client reply.
+                if command.header.command_status == CommandStatus::Known(*status) {
+                    step_index = step_index.saturating_add(1);
+                    continue;
+                }
+                return Err(FakeSmscError::ScriptMismatch {
+                    expected: "deliver_sm_resp",
+                    received: "deliver_sm_resp",
+                });
             }
             if is_response(&frame.raw)
                 && !(matches!(step, ScriptStep::ExpectUnbind | ScriptStep::SendUnbind)
@@ -734,7 +805,9 @@ where
         } => {
             apply_data_sm(step, command, shape, stream, shared).await?;
         }
-        ScriptStep::InjectDeliver(_)
+        ScriptStep::ExpectDeliverResp { status: _ }
+        | ScriptStep::IgnoreEnquireLink
+        | ScriptStep::InjectDeliver(_)
         | ScriptStep::InjectAlertNotification(_)
         | ScriptStep::SendGenericNack(_)
         | ScriptStep::DropConnection
@@ -892,6 +965,32 @@ where
     Ok(())
 }
 
+/// Answers an `enquire_link` received while a step waits for another shape
+/// (the session's idle timer keeps the connection alive between the
+/// scripted PDUs).
+///
+/// # Errors
+///
+/// Propagates the write error.
+async fn answer_enquire_link<S>(
+    stream: &mut S,
+    command: &Command,
+    shared: &Arc<Shared>,
+) -> Result<(), FakeSmscError>
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = response_command(
+        command,
+        CommandId::from_raw(command.header.command_id.raw() | 0x8000_0000),
+        KnownStatus::EsmeRok,
+        Pdu::EnquireLinkResp,
+    );
+    write_command(stream, &response).await?;
+    bump_sequence(shared);
+    Ok(())
+}
+
 /// Applies the [`ExpectUnbind`](ScriptStep::ExpectUnbind) or
 /// [`SendUnbind`](ScriptStep::SendUnbind) step.
 ///
@@ -1004,6 +1103,8 @@ fn step_pdu(step: &ScriptStep, sequence_number: u32) -> Command {
         }
         | ScriptStep::RespondDeliver { status: _ }
         | ScriptStep::ExpectEnquireLink
+        | ScriptStep::ExpectDeliverResp { status: _ }
+        | ScriptStep::IgnoreEnquireLink
         | ScriptStep::ExpectUnbind
         | ScriptStep::RespondDataSm {
             status: _,
@@ -1070,7 +1171,7 @@ fn bump_sequence(shared: &Arc<Shared>) {
 
 /// Builds the response command for a request: the same sequence number,
 /// the response command id, and the response body.
-const fn response_command(
+pub(crate) const fn response_command(
     request: &Command,
     command_id: CommandId,
     status: KnownStatus,
@@ -1088,16 +1189,14 @@ const fn response_command(
 }
 
 /// The `interface_version` of a bind request, when the PDU is one.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "Pdu is non_exhaustive with 30+ variants; every non-bind variant maps to None"
-)]
 const fn bind_request_version(command: &Command) -> Option<u8> {
-    match &command.pdu {
-        Pdu::BindTransmitter(request)
-        | Pdu::BindReceiver(request)
-        | Pdu::BindTransceiver(request) => Some(request.interface_version),
-        _ => None,
+    if let Pdu::BindTransmitter(request)
+    | Pdu::BindReceiver(request)
+    | Pdu::BindTransceiver(request) = &command.pdu
+    {
+        Some(request.interface_version)
+    } else {
+        None
     }
 }
 
@@ -1166,7 +1265,7 @@ fn command_length_of(raw: &Bytes) -> u32 {
 /// # Errors
 ///
 /// Propagates the transport I/O errors.
-async fn read_frame<S>(
+pub(crate) async fn read_frame<S>(
     stream: &mut S,
     buffer: &mut BytesMut,
     max_pdu_len: u32,
@@ -1246,7 +1345,7 @@ where
 /// # Errors
 ///
 /// Propagates the encode and transport I/O errors.
-async fn write_command<S>(stream: &mut S, command: &Command) -> Result<(), FakeSmscError>
+pub(crate) async fn write_command<S>(stream: &mut S, command: &Command) -> Result<(), FakeSmscError>
 where
     S: AsyncWrite + Unpin,
 {
