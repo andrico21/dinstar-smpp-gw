@@ -9,13 +9,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant as StdInstant},
 };
 
 use dsgw_store::{
     Command as StoreCommand, CommandResult, InboundRecord, IngestAction, IngestOutcome,
-    NewOutboundRequest, OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, StoreHandle,
-    TgOutboxRecord, TransitionOutcome,
+    NewOutboundRequest, OutboundRecord, OutboundState, SCHEMA_VERSION, StoreError, TgOutboxRecord,
+    TransitionOutcome,
 };
 use dsgw_telegram::{CallbackQuery, Chat, Clock, Message, SendMessage, Update, User};
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
@@ -23,14 +23,14 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, watch},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore, advance,
-    captured_text, line_id,
+    DEST_NUMBER, LINE_ID, LogCapture, OWNER, PipelineFixture, SECOND, ScriptedStore, StoreHandle,
+    advance, captured_text, line_id,
     telegram::{BotClock, TOKEN, TgFixture, build_client, run_outbox},
 };
 use crate::{
@@ -42,10 +42,10 @@ use crate::{
     transport::Shared,
 };
 
-/// The hang guard of every real-time test (10 s).
+/// The hang guard of every test (10 s).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The polling waits of the loop tests: 20 ms everywhere, real time.
+/// The polling waits of the loop tests: 20 ms everywhere.
 pub(super) fn test_waits() -> Waits {
     Waits {
         store: Duration::from_millis(20),
@@ -256,7 +256,7 @@ pub(super) fn sent_texts(api: &FakeBotApi) -> Vec<String> {
 /// Pins (p): a `ScriptedStore` that fails the first `IngestUpdate` makes the
 /// sticky update come again: `getUpdates` is called with the old offset
 /// twice and later with `update_id + 1`, and exactly one row is stored.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let scripted = ScriptedStore::new(tg.fixture.handle.clone());
@@ -322,7 +322,7 @@ async fn ingest_poll_retries_a_failed_ingest() -> Result<(), Box<dyn Error>> {
 /// Pins that `run` takes the long-poll time from
 /// `telegram.poll_timeout`: with `poll_timeout = "7s"` the first
 /// `getUpdates` request carries `"timeout": 7`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn poll_timeout_comes_from_the_config() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let mut config = tg.fixture.config.clone();
@@ -371,7 +371,7 @@ async fn poll_timeout_comes_from_the_config() -> Result<(), Box<dyn Error>> {
 /// Pins (q): two updates `/whoami` and `/lines` are processed without a
 /// running outbox sender; then new objects on the same store and one
 /// outbox sender send two `sendMessage` requests, each text once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_processes_updates_then_the_outbox_sends() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
@@ -446,7 +446,7 @@ async fn ingest_poll_processes_updates_then_the_outbox_sends() -> Result<(), Box
 
 /// Pins that three updates in one batch, the second one failing once in the
 /// store, end as three rows in the order 1, 2, 3, none twice.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_batch_second_update_fails_once() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let scripted = ScriptedStore::new(tg.fixture.handle.clone());
@@ -513,7 +513,7 @@ async fn ingest_poll_batch_second_update_fails_once() -> Result<(), Box<dyn Erro
 /// Pins that a 409 with `waits.conflict` = 10 min waits exactly once: one
 /// `getUpdates` is recorded, and `cancel` ends `run_with` within the hang
 /// guard.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
@@ -561,7 +561,7 @@ async fn ingest_poll_conflict_waits_and_cancel_ends() -> Result<(), Box<dyn Erro
 /// `getUpdates`, and that its body lists the commands `start`, `help`,
 /// `sms`, `lines`, `whoami` in this order, each with a non-empty
 /// description.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_commands_are_registered_before_the_first_poll() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let ingester = ingest(&tg.fixture);
@@ -639,7 +639,7 @@ async fn the_commands_are_registered_before_the_first_poll() -> Result<(), Box<d
 
 /// Pins that a refused `setMyCommands` does not stop the polling: the
 /// `getUpdates` is still recorded.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dyn Error>> {
     let _capture = LogCapture::start();
     let tg = TgFixture::new().await?;
@@ -694,7 +694,7 @@ async fn a_refused_command_list_does_not_stop_the_polling() -> Result<(), Box<dy
 
 /// Pins that the token does not occur in the captured log after 500, 429,
 /// 400 and a closed port (a new client on a port of a dropped listener).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> {
     let _capture = LogCapture::start();
     let tg = TgFixture::new().await?;
@@ -736,7 +736,7 @@ async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> 
     // A new client on a port of a dropped listener.
     let closed_api = FakeBotApi::spawn().await?;
     let closed_url = closed_api.base_url();
-    let closed_clock: Arc<dyn Clock> = Arc::new(BotClock::new(Instant::now()));
+    let closed_clock: Arc<dyn Clock> = Arc::new(BotClock::new(StdInstant::now()));
     let closed = build_client(&closed_url, &closed_clock);
     if let Ok(client) = closed {
         let request = SendMessage::new(OWNER, "closed".to_owned());
@@ -760,7 +760,7 @@ async fn ingest_poll_logs_never_carry_the_token() -> Result<(), Box<dyn Error>> 
 /// `answerCallbackQuery` "Retrying" and one `editMessageReplyMarkup` with
 /// the chat and message id; a callback of another configured user answers
 /// "Not allowed" with no `editMessageReplyMarkup`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> {
     let tg = TgFixture::new().await?;
     let second_id = SECOND
@@ -1109,7 +1109,7 @@ impl StorePort for RaceStore {
 
 /// Pins that an unknown user (999) gets no reply and no row, the offset
 /// moves and the log names the unknown user without the message text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -1141,7 +1141,7 @@ async fn ingest_unknown_user_moves_offset_without_reply() -> Result<(), Box<dyn 
 
 /// Pins that a bot sender and an update with only `update_id` ingest as
 /// `None` with no reply and move the offset.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_bot_and_empty_update_do_nothing() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let mut bot_update = text_update(11, 100, "/help");
@@ -1165,7 +1165,7 @@ async fn ingest_bot_and_empty_update_do_nothing() -> Result<(), Box<dyn Error>> 
 
 /// Pins that an edited message answers `EditedMessage` and a message
 /// without text answers `NoText`, each with the exact text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let mut edited = text_update(31, 100, "/help");
@@ -1205,7 +1205,7 @@ async fn ingest_edited_and_textless_reply() -> Result<(), Box<dyn Error>> {
 }
 
 /// Pins the exact `/whoami` text of the base config owner.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(51, 100, "/whoami");
@@ -1225,7 +1225,7 @@ async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
 
 /// Pins the `/lines` rows: bound without a time, connecting, and down
 /// with the last bound time.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(61, 100, "/lines");
@@ -1306,7 +1306,7 @@ async fn ingest_lines_reports_states() -> Result<(), Box<dyn Error>> {
 
 /// Pins that `/help@some_bot` answers the usage text, `/foo` answers the
 /// unknown command with no row, and plain text answers the `/sms` hint.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1357,7 +1357,7 @@ async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
 
 /// Pins that `/whoami` in a chat that is not a destination of the user
 /// answers `ChatNotDestination`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_whoami_in_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let mut update = text_update(81, 100, "/whoami");
@@ -1379,7 +1379,7 @@ async fn ingest_whoami_in_foreign_chat_is_denied() -> Result<(), Box<dyn Error>>
 
 /// Pins that `message_thread_id` becomes the reply thread only when
 /// `is_topic_message` is true.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_thread_only_for_topic_messages() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let mut update = text_update(91, 100, "/help");
@@ -1441,7 +1441,7 @@ fn fails_rate_check(command: &StoreCommand) -> bool {
 /// Pins that `/sms +79991234567 hello  world\nline 2` inserts exactly one
 /// Pending row with the data of this message, an empty outbox and the moved
 /// offset.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_inserts_one_row() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = text_update(101, 42, "/sms +79991234567 hello  world\nline 2");
@@ -1464,7 +1464,7 @@ async fn ingest_sms_inserts_one_row() -> Result<(), Box<dyn Error>> {
 
 /// Pins that the same `/sms` update twice inserts once and answers
 /// `Duplicate` the second time, with one row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1480,7 +1480,7 @@ async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Erro
 /// Pins that `/sms @work ...` on a line of another user answers
 /// `LineNotAvailableInChat` with the exact text and inserts no row: the
 /// line is configured and bound to this chat, but it is not the owner's.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_line_selection_of_a_foreign_line() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     let other: TgUserId = SECOND
@@ -1522,7 +1522,7 @@ async fn ingest_sms_line_selection_of_a_foreign_line() -> Result<(), Box<dyn Err
 /// `MissingNumber` with the exact usage text: the `@personal` word is
 /// pushed to the args, the empty number word is not, and the row stays
 /// empty.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1544,7 +1544,7 @@ async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<d
 /// and the moved offset. Deleting the `!` at ingest.rs:1214 makes
 /// `@personal` the number word, so the row is never inserted and the
 /// outcome is `Done` instead of `Inserted`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_line_selection_inserts_the_selected_line() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1567,7 +1567,7 @@ async fn ingest_sms_line_selection_inserts_the_selected_line() -> Result<(), Box
 }
 
 /// Pins the `/sms` usage and bad-number denials: the exact texts, no rows.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1596,7 +1596,7 @@ async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
 
 /// Pins that `/sms` in a chat that is not a destination answers
 /// `ChatNotDestination` and inserts no row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let mut update = text_update(511, 510, "/sms +79991234567 hi");
@@ -1617,7 +1617,7 @@ async fn ingest_sms_foreign_chat_is_denied() -> Result<(), Box<dyn Error>> {
 /// Pins the per-minute rate limit: six `/sms` give five rows and the sixth
 /// answers `RateLimitPerMinute`; after `advance(&fixture, 60)` the seventh
 /// is inserted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
@@ -1644,7 +1644,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
 
 /// The daily cap of the line starts again at midnight in the configured time
 /// zone, and not a second earlier.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     fixture.config.lines[0].daily_send_cap = 1;
@@ -1659,8 +1659,7 @@ async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Err
         .timestamp();
     let rest = u64::try_from(midnight.as_second().saturating_sub(now.as_second()))?;
     // The minute cap is 100, so the per-minute scope never interferes, and
-    // the boundary keeps at least 60 s of clock: the injected clock also
-    // runs on in real time.
+    // the boundary keeps at least 60 s of clock.
     let before = rest.saturating_sub(120);
     let after = rest.saturating_add(120);
     for (update_id, wait, expected) in [
@@ -1683,7 +1682,7 @@ async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Err
 /// Pins that the daily cap of the line ends at local midnight even when the
 /// per-minute cap is 1: the denial of 662 and 664 comes from the day
 /// boundary, and 663 on the new day is never denied by the minute scope.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_daily_cap_is_not_the_minute_cap() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     fixture.config.lines[0].daily_send_cap = 1;
@@ -1719,7 +1718,7 @@ async fn ingest_sms_daily_cap_is_not_the_minute_cap() -> Result<(), Box<dyn Erro
 /// Pins the audit privacy of `/sms`: one `sms_send_attempt` and one
 /// `sms_send_denied`, the masked number twice, the text and the full number
 /// never.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -1754,7 +1753,7 @@ async fn ingest_sms_audit_masks_destination_and_text() -> Result<(), Box<dyn Err
 
 /// Pins that a denied `/sms` logs one `sms_send_denied` without the message
 /// text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -1769,7 +1768,7 @@ async fn ingest_sms_denied_audit_has_no_text() -> Result<(), Box<dyn Error>> {
 
 /// Pins that a failing `IngestUpdate` leaves `process` as Err with no row,
 /// no reply, the old offset and no audit; the second call inserts one row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -1803,7 +1802,7 @@ async fn ingest_sms_store_failure_is_not_swallowed() -> Result<(), Box<dyn Error
 
 /// Pins that a failing `CheckAndIncrement` leaves `process` as Err with no
 /// row; the second call inserts one row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_rate_check_failure_is_not_swallowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -1833,7 +1832,7 @@ async fn ingest_sms_rate_check_failure_is_not_swallowed() -> Result<(), Box<dyn 
 /// Pins that a reply to a mapped message goes to the number of its own
 /// conversation: two conversations, one reply to each, one row per reply
 /// with the exact destination and text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_reply_to_message_targets_its_conversation() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     create_conversation(&fixture, OWNER, "personal", "+79991111111", OWNER, 71, None).await?;
@@ -1868,7 +1867,7 @@ async fn ingest_reply_to_message_targets_its_conversation() -> Result<(), Box<dy
 
 /// Pins that a topic message goes to the number of its conversation, even
 /// when its `reply_to_message` points to an unknown message.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_topic_message_targets_its_conversation() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     create_conversation(
@@ -1918,7 +1917,7 @@ async fn ingest_topic_message_targets_its_conversation() -> Result<(), Box<dyn E
 
 /// Pins that the same message id in another chat finds no conversation:
 /// the reply is `ChatNotDestination` and no row is made.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_reply_in_another_chat_finds_nothing() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     create_conversation(&fixture, OWNER, "personal", "+79991111111", OWNER, 71, None).await?;
@@ -1935,7 +1934,7 @@ async fn ingest_reply_in_another_chat_finds_nothing() -> Result<(), Box<dyn Erro
 
 /// Pins that a reply to an unknown message answers the `/sms` hint and
 /// makes no row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let update = user_update(931, 100, OWNER, OWNER, Some(77), None, "answer");
@@ -1954,7 +1953,7 @@ async fn ingest_reply_to_unknown_message_uses_sms_hint() -> Result<(), Box<dyn E
 /// Pins that `/sms` to the number of a conversation of SECOND is denied
 /// with `ConversationOwnerMismatch`: one denial reply, no row, one
 /// `sms_send_denied`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -1973,7 +1972,7 @@ async fn ingest_sms_foreign_conversation_is_denied() -> Result<(), Box<dyn Error
 
 /// Pins that a reply to a message of a conversation of SECOND is denied
 /// with `ConversationOwnerMismatch`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2001,7 +2000,7 @@ async fn ingest_reply_to_foreign_conversation_is_denied() -> Result<(), Box<dyn 
 
 /// Pins that a reply to a message of a conversation whose remote is
 /// alphanumeric answers `NotReplyable`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     create_conversation(&fixture, OWNER, "personal", "MYBANK", OWNER, 71, None).await?;
@@ -2019,7 +2018,7 @@ async fn ingest_reply_to_alphanumeric_sender_cannot_receive() -> Result<(), Box<
 /// lookup, so the `/sms` is denied with `ConversationOwnerMismatch`, the
 /// outcome is Done, no row of OWNER, one `sms_send_denied`, no
 /// `sms_send_attempt`, and the offset moves.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_sms_owner_race_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2181,7 +2180,7 @@ fn retry_row() -> OutboundRecord {
 /// Pins (h): another configured user (SECOND, with its own destination)
 /// clicks the Retry button -> "Not allowed", the button stays, the row
 /// stays Unknown and no audit event is logged.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     let second_id = SECOND
@@ -2227,7 +2226,7 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
 /// Pins (s): the owner, but the callback message is in another chat ->
 /// "Not allowed", the button stays, the row stays Unknown and no audit
 /// event is logged.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2250,7 +2249,7 @@ async fn ingest_retry_in_another_chat_is_not_allowed() -> Result<(), Box<dyn Err
 
 /// Pins that an unknown user clicking the Retry button gets no callback
 /// answer, the row stays unchanged and the offset moves.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_by_unknown_user_moves_offset_without_answer() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let id = insert_row(&fixture, retry_row()).await;
@@ -2270,7 +2269,7 @@ async fn ingest_retry_by_unknown_user_moves_offset_without_answer() -> Result<()
 /// remove (OWNER, 900), then "Already retried"; the row is Pending with
 /// the new `pending_since` and exactly one `sms_send_attempt` with
 /// `retry = true`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2321,7 +2320,7 @@ async fn ingest_retry_twice_retries_once() -> Result<(), Box<dyn Error>> {
 /// Pins that a row whose line is not a destination of the user in the
 /// callback chat is denied `ChatNotDestination`: the reply "Not sent",
 /// the button stays and the row stays Unknown.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2356,7 +2355,7 @@ async fn ingest_retry_row_line_not_a_destination_is_denied() -> Result<(), Box<d
 /// is `user && chat && line`; with `||` at 515:66 the predicate becomes
 /// `user || (chat && line)`, true for this row, so the retry proceeds and
 /// answers "Retrying" instead of "Not sent".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2388,7 +2387,7 @@ async fn ingest_retry_row_chat_not_a_destination_is_denied() -> Result<(), Box<d
 /// Pins (l): with a config without the prefix the retry answers "Not
 /// sent", the reply names the reason, one `sms_send_denied` is logged and
 /// the row stays Unknown; with the old config again the row is Pending.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let _capture = LogCapture::start();
@@ -2444,7 +2443,7 @@ async fn ingest_retry_denied_by_the_current_config() -> Result<(), Box<dyn Error
 /// Pins that the data "r:xx", "x" and `None` all answer "This message is
 /// not available any more" with the button removed and nothing changes; a
 /// row in Submitted answers "Already retried" and stays unchanged.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ingest_retry_bad_data_and_submitted_row() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let id = insert_row(&fixture, retry_row()).await;
@@ -2515,6 +2514,29 @@ async fn ingest_retry_bad_data_and_submitted_row() -> Result<(), Box<dyn Error>>
         submitted_row.state,
         OutboundState::Submitted,
         "the row is unchanged"
+    );
+    Ok(())
+}
+
+/// Pins that the wait guards of this file measure the paused clock: the
+/// `Instant` of a wait is `tokio::time::Instant`, which a paused runtime
+/// moves with its `sleep`, and not the std `Instant`, which a paused
+/// runtime leaves at wall-clock time.
+#[tokio::test(start_paused = true)]
+async fn wait_guards_measure_the_paused_clock() -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(50),
+        "the paused clock must move: {elapsed:?}"
+    );
+    let std_start = StdInstant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let std_elapsed = std_start.elapsed();
+    assert!(
+        std_elapsed < Duration::from_millis(50),
+        "the std Instant must not move: {std_elapsed:?}"
     );
     Ok(())
 }

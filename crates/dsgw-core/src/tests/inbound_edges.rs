@@ -14,7 +14,7 @@ use bytes::Bytes;
 use dsgw_smpp_codec::{KnownTag, Tlv, TlvTag};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, InboundRecord, InboundState, ReceiptState, StoreError,
-    StoreHandle, TransitionOutcome,
+    TransitionOutcome,
 };
 use dsgw_telegram::Clock as _;
 use jiff::Timestamp;
@@ -23,8 +23,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    LogCapture, OWNER, PipelineFixture, advance, captured_text, deliver_command, deliver_count,
-    deliver_event, gsm7, line_id, owner_id, send_sms, udh8, udh16, wait_rows,
+    LogCapture, OWNER, PipelineFixture, StoreHandle, advance, captured_text, deliver_command,
+    deliver_count, deliver_event, gsm7, line_id, owner_id, send_sms, udh8, udh16, wait_rows,
 };
 use crate::{fakes::MessengerCall, inbound::StorePort, model::DestinationKey};
 
@@ -148,7 +148,7 @@ async fn wait_until(what: &str, done: impl Fn() -> bool) {
 
 /// Two long SMS from one sender arrive interleaved: the reference keeps
 /// their parts apart, with 8 and with 16 bits.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn interleaved_long_sms_are_not_mixed() -> Result<(), BoxError> {
     for wide in [false, true] {
         let fixture = PipelineFixture::new();
@@ -218,7 +218,7 @@ async fn interleaved_long_sms_are_not_mixed() -> Result<(), BoxError> {
 
 /// A row that another worker marked first is left alone: no delivery, and
 /// no retry is written over the other worker's state.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_row_of_another_worker_is_left_alone() -> Result<(), BoxError> {
     for (paused, wanted) in [
         (false, InboundState::Delivering),
@@ -257,7 +257,7 @@ async fn a_row_of_another_worker_is_left_alone() -> Result<(), BoxError> {
 }
 
 /// A mark that the store could not save is not sent again within a second.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unsaved_mark_waits_a_whole_second() -> Result<(), BoxError> {
     let fixture = PipelineFixture::new();
     let store = EdgeStore::new(&fixture, false, |to| {
@@ -293,7 +293,7 @@ async fn an_unsaved_mark_waits_a_whole_second() -> Result<(), BoxError> {
 }
 
 /// A store that is down is logged once a minute, not on every pass.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_store_that_is_down_is_logged_once_a_minute() -> Result<(), BoxError> {
     let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
@@ -317,7 +317,7 @@ async fn a_store_that_is_down_is_logged_once_a_minute() -> Result<(), BoxError> 
 /// A long SMS of one part is a normal SMS: no warning, while a part whose
 /// sequence is beyond the total warns. The control pins the boundary: the
 /// check above is the rule, not a short-circuit on `total <= 1`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_part_of_one_is_no_warning() -> Result<(), BoxError> {
     let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
@@ -370,7 +370,7 @@ async fn one_part_of_one_is_no_warning() -> Result<(), BoxError> {
 }
 
 /// Every `message_state` of the standard (table 4-50) as a receipt state.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_message_state_has_its_receipt_state() -> Result<(), BoxError> {
     let states = [
         (0_u8, ReceiptState::EnRoute),

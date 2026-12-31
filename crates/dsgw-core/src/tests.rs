@@ -4195,7 +4195,7 @@ fn paused_destinations_pause_and_resume() {
 }
 
 /// `DlrWake` notifies and awaits.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dlr_wake_notifies() {
     let wake = DlrWake::new();
     wake.notify_one();
@@ -4205,7 +4205,7 @@ async fn dlr_wake_notifies() {
 }
 
 /// `AckHandle` acknowledges.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ack_handle_acknowledges() {
     let (sender, mut receiver) = mpsc::channel(4);
     let handle = AckHandle::new(sender);
@@ -4307,7 +4307,7 @@ fn ack_status_maps_errors() {
 // ---------------------------------------------------------------------------
 
 /// `FakeTransport` records submits and scripts the responses.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_transport_records_and_scripts() {
     let transport = FakeTransport::new();
     transport.script(vec![SubmitScript::Ok("msg-1".to_owned())]);
@@ -4329,7 +4329,7 @@ async fn fake_transport_records_and_scripts() {
 }
 
 /// `FakeTransport` defers a submit until the test releases it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_transport_deferred_submit() {
     let fake_transport = FakeTransport::new();
     fake_transport.script(vec![SubmitScript::Deferred]);
@@ -4356,7 +4356,7 @@ async fn fake_transport_deferred_submit() {
 }
 
 /// `FakeMessenger` records calls and scripts the deliver responses.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_messenger_records_and_scripts() {
     let messenger = FakeMessenger::new();
     messenger.script(vec![DeliverScript::Ok(7)]);
@@ -4383,7 +4383,7 @@ async fn fake_messenger_records_and_scripts() {
 }
 
 /// `FakeMessenger` reacts and replies.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_messenger_reacts_and_replies() {
     let messenger = FakeMessenger::new();
     messenger.react(OWNER, 1, Reaction::ThumbsUp);
@@ -4890,7 +4890,7 @@ fn keyring_load_refuses_malformed() {
 }
 
 /// `Store::open` opens and closes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn store_open_and_close() {
     let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
     let keys_path = secret_file(
@@ -4903,13 +4903,13 @@ async fn store_open_and_close() {
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
     let store = Store::open(&data_dir, keyring).unwrap_or_else(|err| panic!("store open: {err}"));
-    let handle = store.handle();
+    let handle = StoreHandle(store.handle());
     let result = handle.send(StoreCommand::NextUdh8Ref).await;
     assert!(result.is_ok(), "NextUdh8Ref must succeed: {result:?}");
 }
 
 /// `Store::open` refuses a locked store.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn store_open_refuses_locked() {
     let temp = TempDir::new().unwrap_or_else(|_| unreachable!());
     let keys_path = secret_file(
@@ -5049,7 +5049,7 @@ fn envelope_seal_round_trips() {
 // ---------------------------------------------------------------------------
 
 /// `FakeSmsc` walks a bind + `enquire_link` script over duplex.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_bind_and_enquire() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -5130,7 +5130,7 @@ async fn fake_smsc_bind_and_enquire() {
 }
 
 /// `FakeSmsc` records the received PDUs.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_records_pdus() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -5187,7 +5187,7 @@ async fn fake_smsc_records_pdus() {
 }
 
 /// `FakeSmsc` reports a script mismatch.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_script_mismatch() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -5232,7 +5232,7 @@ async fn fake_smsc_script_mismatch() {
 }
 
 /// `FakeSmsc` injects a deliver and records the ack.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_injects_deliver() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let deliver = dsgw_testkit::mo_gsm7();
@@ -5261,7 +5261,7 @@ async fn fake_smsc_injects_deliver() {
 }
 
 /// `FakeSmsc` responds to a submit.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_responds_to_submit() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -5331,7 +5331,7 @@ async fn fake_smsc_responds_to_submit() {
 }
 
 /// `FakeSmsc` reports the `max_pdu_len`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_max_pdu_len() {
     let (_client, server) = duplex(1024);
     let fake = FakeSmsc::with_max_pdu_len(server, Vec::new(), 1024);
@@ -5339,7 +5339,7 @@ async fn fake_smsc_max_pdu_len() {
 }
 
 /// `FakeSmsc` reports the next sequence.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_next_sequence() {
     let (_client, server) = duplex(1024);
     let fake = FakeSmsc::spawn(server, vec![ScriptStep::DropConnection]);
@@ -5348,7 +5348,7 @@ async fn fake_smsc_next_sequence() {
 }
 
 /// `FakeSmsc` reports the received count.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_smsc_received_count() {
     let (_client, server) = duplex(1024);
     let fake = FakeSmsc::spawn(server, vec![ScriptStep::DropConnection]);
@@ -5372,7 +5372,7 @@ fn http_client() -> reqwest::Client {
 }
 
 /// `FakeBotApi` serves the scripted updates.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_bot_api_serves_updates() {
     let api = dsgw_testkit::FakeBotApi::spawn()
         .await
@@ -5398,7 +5398,7 @@ async fn fake_bot_api_serves_updates() {
 }
 
 /// `FakeBotApi` records the requests.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_bot_api_records_requests() {
     let api = dsgw_testkit::FakeBotApi::spawn()
         .await
@@ -5419,7 +5419,7 @@ async fn fake_bot_api_records_requests() {
 }
 
 /// `FakeBotApi` scripts the error responses.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_bot_api_scripts_errors() {
     let api = dsgw_testkit::FakeBotApi::spawn()
         .await
@@ -5444,7 +5444,7 @@ async fn fake_bot_api_scripts_errors() {
 }
 
 /// `FakeBotApi` sets the default response.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_bot_api_default_response() {
     let api = dsgw_testkit::FakeBotApi::spawn()
         .await
@@ -5465,7 +5465,7 @@ async fn fake_bot_api_default_response() {
 }
 
 /// `FakeBotApi` reports the base URL.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn fake_bot_api_base_url() {
     let api = dsgw_testkit::FakeBotApi::spawn()
         .await
@@ -6203,7 +6203,7 @@ use dsgw_smpp::{Session, SessionConfig};
 use dsgw_store::{
     Command as StoreCommand, CommandResult, DeliverOutcome, DeliverRequest, Envelope,
     INBOUND_TABLE, InboundRecord, InboundState, KeyRing, ReassemblyPart, ReceiptState, Store,
-    StoreError, StoreHandle, open_envelope_for_test,
+    StoreError, StoreHandle as RawStoreHandle, open_envelope_for_test,
 };
 use dsgw_telegram::Clock;
 use jiff::Timestamp;
@@ -6372,7 +6372,7 @@ impl ScriptedStore {
 }
 
 /// Waits until exactly `left` failure predicates are unused, in rounds of
-/// 10 ms of real time, at most 500 rounds; panics with the number that is
+/// 10 ms, at most 500 rounds; panics with the number that is
 /// left.
 async fn wait_failures_left(scripted: &ScriptedStore, left: usize) {
     for _ in 0..500 {
@@ -6561,7 +6561,7 @@ impl PipelineFixture {
         std::fs::create_dir_all(&data_dir).unwrap_or_else(|_| unreachable!());
         let store =
             Store::open(&data_dir, keyring).unwrap_or_else(|err| panic!("store open: {err}"));
-        let handle = store.handle();
+        let handle = StoreHandle(store.handle());
         let config = base_valid();
         let clock = Arc::new(PipelineClock::new(StdInstant::now()));
         let dyn_clock = Arc::clone(&clock);
@@ -6816,6 +6816,46 @@ impl PipelineFixture {
     }
 }
 
+/// The store handle of the tests.
+///
+/// While a command runs, a blocking task waits for its end. Tokio does not
+/// move a paused clock then, so the writer thread never loses a race against
+/// a timer.
+#[derive(Clone, Debug)]
+struct StoreHandle(RawStoreHandle);
+
+impl StoreHandle {
+    /// Runs `work` while the paused clock stands still.
+    async fn hold<T>(work: impl Future<Output = T>) -> T {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let guard = tokio::task::spawn_blocking(move || {
+            let _ended = wait.recv();
+        });
+        let result = work.await;
+        drop(done);
+        let _joined = guard.await;
+        result
+    }
+
+    /// Sends one command.
+    async fn send(&self, command: StoreCommand) -> Result<CommandResult, StoreError> {
+        Self::hold(self.0.send(command)).await
+    }
+
+    /// The rows that are due.
+    async fn due_inbound(&self, now: Timestamp) -> Result<Vec<(Uuid, InboundRecord)>, StoreError> {
+        Self::hold(self.0.due_inbound(now)).await
+    }
+}
+
+impl core::ops::Deref for StoreHandle {
+    type Target = RawStoreHandle;
+
+    fn deref(&self) -> &RawStoreHandle {
+        &self.0
+    }
+}
+
 /// The `StorePort` adapter over a `StoreHandle`.
 #[derive(Debug)]
 struct StorePortAdapter(Arc<StoreHandle>);
@@ -7059,7 +7099,7 @@ async fn raw_inbound_ids(fixture: &PipelineFixture) -> Vec<Uuid> {
 
 /// (a) A UCS-2 MO delivers exactly once to the owner's destination with the
 /// exact header text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_ucs2_mo_delivers_once() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -7135,7 +7175,7 @@ async fn pipeline_ucs2_mo_delivers_once() {
 
 /// Pins that a binary SMS and an unsupported `data_coding` are delivered to
 /// the owner with their marker text and never quarantined.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_binary_and_unsupported_are_delivered() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -7236,7 +7276,7 @@ async fn pipeline_binary_and_unsupported_are_delivered() {
 
 /// Pins that a broken single UCS-2 (a lone high surrogate) is quarantined
 /// `undecodable`, not delivered.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_unpaired_surrogate_quarantines() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -7281,7 +7321,7 @@ async fn pipeline_unpaired_surrogate_quarantines() {
 /// Pins that a part with impossible numbers (`seq` > `total`) carrying
 /// binary content is delivered as a single SMS with its binary marker and
 /// is never lost as a part.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_impossible_part_binary_is_delivered() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -7372,7 +7412,7 @@ async fn pipeline_impossible_part_binary_is_delivered() -> Result<(), Box<dyn co
 
 /// Pins that a part with impossible numbers carrying broken UCS-2 is
 /// quarantined `undecodable` and never acknowledged as a part.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_impossible_part_broken_is_quarantined() -> Result<(), Box<dyn core::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -7441,7 +7481,7 @@ impl std::io::Write for CaptureWriter {
 
 /// One process-wide subscriber whose writer appends to a per-thread buffer.
 ///
-/// `#[tokio::test]` runs all tasks of a test on its own thread, therefore
+/// `#[tokio::test(start_paused = true)]` runs all tasks of a test on its own thread, therefore
 /// each test sees only its own lines. A unit struct: `Send + Sync`, so a
 /// `&LogCapture` held across an await stays `Send`.
 struct LogCapture;
@@ -7540,7 +7580,7 @@ fn concat_part_numbers() {
 }
 /// Pins that three texts with impossible part numbers are each delivered as
 /// a single SMS and log exactly one WARN without number and text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
 -> Result<(), Box<dyn core::error::Error>> {
     let capture = LogCapture::start();
@@ -7656,7 +7696,7 @@ async fn pipeline_impossible_part_text_is_delivered_with_a_warning()
 
 /// (a2) A forum destination: `ensure_topic` runs before the delivery and
 /// the topic is mapped onto the conversation.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_forum_ensures_topic_before_delivery() {
     let mut fixture = PipelineFixture::new();
     // The owner's destination becomes a forum chat.
@@ -7729,7 +7769,7 @@ async fn pipeline_forum_ensures_topic_before_delivery() {
 /// The stored `tg_msg_map` conversation bytes are `line \0 sender` for each
 /// sender (the key is the inbound row's line and source, not the resolved
 /// destination user).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_conversation_key_is_line_and_sender() {
     let fixture = PipelineFixture::new();
     fixture
@@ -7789,7 +7829,7 @@ async fn pipeline_conversation_key_is_line_and_sender() {
 /// The stored `tg_msg_map` rows carry the whole `TgMapEntry`: the schema
 /// version, the chat, the message id and the conversation bytes, not only
 /// the conversation bytes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_tg_msg_map_entry_carries_every_field() {
     let fixture = PipelineFixture::new();
     fixture
@@ -7869,7 +7909,7 @@ async fn pipeline_tg_msg_map_entry_carries_every_field() {
 
 /// The stored `tg_topic_map` conversation bytes are `line \0 sender` for each
 /// sender in forum mode.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_conversation_key_is_line_and_sender_forum() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -7928,7 +7968,7 @@ async fn pipeline_conversation_key_is_line_and_sender_forum() {
 /// One forum topic per conversation: two SMS from number A and one from
 /// number B cause exactly two `ensure_topic` calls, and the renders carry
 /// the topics 500, 500 and 501.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_topic_per_number() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -7961,7 +8001,7 @@ async fn one_topic_per_number() {
 
 /// The same sender on two lines of one owner in one shared forum chat:
 /// the conversations are (line, sender), so two topics are created.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn two_lines_do_not_share_a_topic() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -8032,7 +8072,7 @@ async fn two_lines_do_not_share_a_topic() {
 
 /// A conversation keeps its topic across a restart: a new worker on the
 /// same store delivers a further SMS from A without any `ensure_topic`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn topic_survives_a_restart() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -8089,7 +8129,7 @@ async fn topic_survives_a_restart() {
 /// `TopicGone`, the conversation forgets the topic, and after the backoff
 /// the SMS is delivered into a new topic (501). One more SMS from A goes
 /// into 501 without another `ensure_topic`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn deleted_topic_is_created_again() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -8140,7 +8180,7 @@ async fn deleted_topic_is_created_again() {
 
 /// Every Telegram message of an SMS is mapped: `OkMany([11, 12, 13])`
 /// makes `LookupTgMessage` find the conversation for 11, 12 and 13.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_chunk_is_mapped() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     fixture
@@ -8187,7 +8227,7 @@ async fn every_chunk_is_mapped() -> Result<(), Box<dyn core::error::Error>> {
 
 /// A long message arrives with `sm_length = 0` and the body in a
 /// `message_payload` TLV: the payload is stored as the message text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_message_payload_tlv_is_stored() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8248,7 +8288,7 @@ async fn pipeline_message_payload_tlv_is_stored() {
 /// A concatenated message carried entirely in `message_payload` TLVs
 /// (empty `short_message`, `esm_class` 0x40): the UDH is parsed and stripped
 /// from the payload and the parts reassemble into one delivery.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_message_payload_concatenated_with_udh() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8316,7 +8356,7 @@ async fn pipeline_message_payload_concatenated_with_udh() {
 /// A receipt whose text arrives in a `message_payload` TLV (empty
 /// `short_message`, `esm_class` 0x04) is stored with state `Delivered` and
 /// the text-form `id:` as message id.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_text_in_message_payload() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8366,7 +8406,7 @@ async fn pipeline_receipt_text_in_message_payload() {
 }
 
 /// (b) A duplicate PDU within the TTL: one delivery, both acked OK.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_duplicate_acks_both() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8418,7 +8458,7 @@ async fn pipeline_duplicate_acks_both() {
 }
 
 /// (c) 3-part concatenated arriving 1,3,2: one delivery, complete text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_concatenated_out_of_order() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8503,7 +8543,7 @@ async fn pipeline_concatenated_out_of_order() {
 /// first `CommitReassembly` fails (no row, no delivery), the repeated part
 /// is a Duplicate and completes the group, and a third part changes
 /// nothing (one row, one delivery).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_repeated_last_part_completes_the_group() {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -8653,7 +8693,7 @@ async fn pipeline_repeated_last_part_completes_the_group() {
 }
 
 /// (d) Parts 1,2 of 3 then +10min: a partial with the missing marker.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_reassembly_timeout_partial() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8709,7 +8749,7 @@ async fn pipeline_reassembly_timeout_partial() {
         )
         .await;
     });
-    // The ticker ticks every 10 ms of real time: wait for the partial.
+    // The ticker ticks every 10 ms: wait for the partial.
     let rows = wait_rows(&fixture, |rows| {
         rows.iter().any(|row| row.segments_missing.is_some())
     })
@@ -8736,7 +8776,7 @@ async fn pipeline_reassembly_timeout_partial() {
 
 /// Pins the §R6.6 direct-mode header: `SMS | <label> (port <n>)`,
 /// `From: <sender>`, `Received: <time>`, an empty line and the text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_direct_text_is_exact() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -8786,7 +8826,7 @@ async fn pipeline_direct_text_is_exact() {
 /// Pins the §R6.6 forum-mode header: only `Received: <time>`, an empty line
 /// and the text (the topic already names the sender), and the `EnsureTopic`
 /// call carries the sender as the topic name.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_forum_text_is_exact() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -8847,7 +8887,7 @@ type RowSummary<'row> = (&'row str, &'row str, InboundState, Option<(u32, u32)>)
 
 /// Pins the §R6.6 forum-mode header of a partial: `Received: <time>`, the
 /// `[segments missing: k/n]` line, an empty line and the joined text.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_forum_partial_text_is_exact() {
     let mut fixture = PipelineFixture::new();
     fixture.config.destinations[0].mode = ChatMode::Forum;
@@ -8991,7 +9031,7 @@ async fn pipeline_forum_partial_text_is_exact() {
 }
 
 /// (d2) A 16-bit UDH (IEI 0x08) reassembles like the 8-bit form.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_concatenated_udh16() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9056,7 +9096,7 @@ async fn pipeline_concatenated_udh16() {
 /// (d3) A foreign information element before the concat element: the
 /// concat element is found and the user data is the octets after the
 /// whole header.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_concatenated_foreign_first_iei() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9125,7 +9165,7 @@ async fn pipeline_concatenated_foreign_first_iei() {
 
 /// (d4) A UDH without a concatenation element (application ports, IEI
 /// 0x05): the header is stripped, the text arrives clean.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_udh_without_concat_is_stripped() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9159,7 +9199,7 @@ async fn pipeline_udh_without_concat_is_stripped() {
 }
 
 /// (e) An undecodable PDU: a quarantine row, ack OK, the owner notice.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_undecodable_quarantines() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9213,7 +9253,7 @@ async fn pipeline_undecodable_quarantines() {
 
 /// PDUs whose body cannot be decoded (§R4.13): one quarantine row with the
 /// complete frame, `ESME_ROK` and one owner notice for each, no inbound row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_malformed_pdu_is_quarantined() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9274,7 +9314,7 @@ async fn pipeline_malformed_pdu_is_quarantined() -> Result<(), Box<dyn core::err
 
 /// The quarantined PDU round-trips with its TLVs intact: the stored
 /// `raw_pdu` must keep the TLVs (they are no longer dropped).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_undecodable_quarantine_keeps_tlvs() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9327,7 +9367,7 @@ async fn pipeline_undecodable_quarantine_keeps_tlvs() {
 }
 
 /// (f) The store failing: ack temp error 0x64.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_store_failure_acks_temp_error() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9386,7 +9426,7 @@ async fn pipeline_store_failure_acks_temp_error() {
 }
 
 /// (g) A full backlog: 0x64, no row.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_backlog_full_acks_temp_error() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9589,7 +9629,7 @@ async fn send_sms_to(
 
 /// (h) The messenger failing twice, then OK: delivered once, and each retry
 /// waits for its backoff (2s, then 4s).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_messenger_retry_backoff() {
     let fixture = PipelineFixture::new();
     fixture.messenger.script(vec![
@@ -9632,7 +9672,7 @@ async fn pipeline_messenger_retry_backoff() {
 }
 
 /// (h2) A row that waits for its retry does not hold up the next one.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_backoff_does_not_block_other_rows() {
     let fixture = PipelineFixture::new();
     fixture.messenger.script(vec![
@@ -9667,7 +9707,7 @@ async fn pipeline_backoff_does_not_block_other_rows() {
 /// `Delivering`: the first `Stored -> Delivering` mark fails, so no delivery
 /// starts; after the retry backoff the mark succeeds and the row is
 /// delivered exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_delivers_only_after_the_mark() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -9711,7 +9751,7 @@ async fn worker_delivers_only_after_the_mark() -> Result<(), Box<dyn core::error
 }
 
 /// (h3) A permanent error keeps the SMS and tries again after 10 minutes.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_permanent_error_keeps_the_sms() {
     let fixture = PipelineFixture::new();
     fixture.messenger.script(vec![
@@ -9740,7 +9780,7 @@ async fn pipeline_permanent_error_keeps_the_sms() {
 }
 
 /// (i) An unknown line: quarantine `unknown-line`, no delivery.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_unknown_line_quarantines() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -9850,7 +9890,7 @@ async fn pipeline_unknown_line_quarantines() {
 }
 
 /// (j) Two lines, two users: line A's SMS never reaches user B's destination.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_isolation_two_lines() {
     let mut fixture = PipelineFixture::new();
     // A second line (`work`, owned by the second user) and a second user
@@ -9972,7 +10012,7 @@ async fn pipeline_isolation_two_lines() {
 /// of the worker fails, the row waits (no delivery, no default owner); after
 /// the retry backoff the conversation resolves and the SMS reaches the
 /// SECOND user, whose conversation was created first.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Error>> {
     let mut fixture = PipelineFixture::new();
     // A second user with its own destination on the base line (the config
@@ -10078,7 +10118,7 @@ async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Err
 
 /// The owner has no destination on the line: the row is never delivered,
 /// stays `Stored` and carries a retry time about 600 s after now.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_waits_when_the_owner_has_no_destination() -> Result<(), Box<dyn core::error::Error>>
 {
     let fixture = PipelineFixture::new();
@@ -10138,7 +10178,7 @@ async fn worker_waits_when_the_owner_has_no_destination() -> Result<(), Box<dyn 
 /// exactly once (the row is in `unsaved`), and after one second the pending
 /// change is resent: the row is `Delivered`, its text is empty and
 /// `body_deleted` is true; still exactly one delivery after 60 more seconds.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -10210,7 +10250,7 @@ async fn worker_saves_delivered_later() -> Result<(), Box<dyn core::error::Error
 /// saved: the row stays `Delivering`, the mark is resent one second later
 /// (the row goes back to `Stored` with its retry time), is delivered again
 /// (2 deliveries) and ends `Delivered`, without a restart.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     fixture.messenger.script(vec![
@@ -10282,7 +10322,7 @@ async fn worker_retries_after_a_lost_failure_mark() -> Result<(), Box<dyn core::
 /// injected failures are used one per second (the row stays `Delivering`),
 /// then the mark is saved, the body is deleted and the row is delivered
 /// exactly once.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -10345,7 +10385,7 @@ async fn worker_resends_marks_once_per_second() -> Result<(), Box<dyn core::erro
 /// `DeleteInboundBody` failure injected (never used), the row ends
 /// `Delivered` with an empty text and `body_deleted` true, and the
 /// injected failure stays unused: nobody sent a second command.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn worker_needs_one_write_for_delivered() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
@@ -10389,7 +10429,7 @@ async fn worker_needs_one_write_for_delivered() -> Result<(), Box<dyn core::erro
 /// A Held row costs no store transaction while it waits: after the row is
 /// Held, 200 ms of worker ticks send nothing; on unpause the SMS is
 /// delivered exactly once and the row ends `Delivered`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let paused_key = DestinationKey {
@@ -10448,7 +10488,7 @@ async fn held_row_does_not_touch_the_store() -> Result<(), Box<dyn core::error::
 /// A Held row survives a restart: the new worker sends at most 2 commands
 /// (`RecoverDelivering`, `ResolveConversation`) while the destination stays
 /// paused; on unpause exactly 1 delivery reaches the conversation owner.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let paused_key = DestinationKey {
@@ -10544,7 +10584,7 @@ async fn held_row_survives_a_restart() -> Result<(), Box<dyn core::error::Error>
 /// A stored conversation carries the owner of the line, never 0: the
 /// worker resolves a conversation with the line owner as the default, so
 /// a new conversation is owned by the line owner, not by 0.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stored_conversation_owner_is_the_line_owner() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -10604,7 +10644,7 @@ async fn stored_conversation_owner_is_the_line_owner() -> Result<(), Box<dyn cor
 
 /// (k) A row left in `Delivering` (simulated crash): back to `Stored` at
 /// startup and delivered once more.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_crash_recovery_redelivers() {
     let fixture = PipelineFixture::new();
     let id = Uuid::now_v7();
@@ -10684,7 +10724,7 @@ async fn pipeline_crash_recovery_redelivers() {
 
 /// One unparsable row is skipped (logged, left `Stored`) while the others
 /// deliver: a bad row never stops the loop.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_unparsable_row_is_skipped_others_deliver() {
     let fixture = PipelineFixture::new();
     let good_delivering = Uuid::now_v7();
@@ -10846,7 +10886,7 @@ async fn pipeline_unparsable_row_is_skipped_others_deliver() {
 
 /// An unreadable row is skipped (left in the table, undecryptable) while the
 /// others deliver: a row sealed under the wrong AAD never stops the loop.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_unreadable_row_is_skipped_others_deliver() {
     let fixture = PipelineFixture::new();
     let good_delivering = Uuid::now_v7();
@@ -11091,7 +11131,7 @@ fn pipeline_gsm_classes_ignore_latin1() {
 
 /// (m) `esm_class` 0x08 (SME ack): acked, nothing delivered; `esm_class` 0x20:
 /// stored as an `EnRoute` receipt.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_esm_class_receipts() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11301,7 +11341,7 @@ async fn pipeline_esm_class_receipts() {
 /// A receipt whose state arrives as text (`id: ... stat: DELIVRD err: ...`
 /// in `short_message`, no `message_state` TLV) is stored with state
 /// `Delivered` and the text-form `id:` as message id.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_text_form_falls_back() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11358,7 +11398,7 @@ async fn pipeline_receipt_text_form_falls_back() {
 /// (k) A receipt without a message id (no `receipted_message_id` TLV and
 /// no text-form `id:`) is acknowledged with 0 and dropped: no pending
 /// receipt, no inbound row, no quarantine row, no wake.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_without_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11413,7 +11453,7 @@ async fn pipeline_receipt_without_id_is_dropped() -> Result<(), Box<dyn core::er
 /// A receipt whose correlation id is only whitespace (the `TLV value is
 /// empty after the trim`) is dropped like a missing id: no pending receipt,
 /// no inbound row, no quarantine row, no wake.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_whitespace_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11472,7 +11512,7 @@ async fn pipeline_receipt_whitespace_id_is_dropped() -> Result<(), Box<dyn core:
 /// of the trim predicate, `ch == '\0'`, while `ch.is_whitespace()` is
 /// false) is dropped like a missing id: no pending receipt, no inbound
 /// row, no quarantine row, no wake.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_nul_id_is_dropped() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11530,7 +11570,7 @@ async fn pipeline_receipt_nul_id_is_dropped() -> Result<(), Box<dyn core::error:
 /// A receipt with `message_state` 5 (UNDELIVERABLE) and a
 /// `network_error_code` TLV is stored with state `Failed` and the
 /// 2-octet code (without the network type) as `network_error_code`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_receipt_network_error_code_is_stored() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -11599,7 +11639,7 @@ async fn pipeline_receipt_network_error_code_is_stored() {
 /// A receipt with no `message_state` TLV and no `stat:` text defaults to
 /// `EnRoute` for `esm_class` 0x20 (intermediate) and `ReportUnknown` for
 /// `esm_class` 0x04 (final).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_intermediate_receipt_defaults() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -12046,7 +12086,7 @@ fn pipeline_time_source_advances() {
 }
 
 /// `quarantine_notice` posts the owner notice (todo 28, §R7.3).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_quarantine_notice_posts() {
     let fixture = PipelineFixture::new();
     let config = Arc::new(fixture.config.clone());
@@ -12075,7 +12115,7 @@ async fn pipeline_quarantine_notice_posts() {
 
 /// `reassembly_timeout_ticker` stops on cancel and returns `Ok(())`
 /// (todo 28, §R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_ticker_stops_on_cancel() {
     let fixture = PipelineFixture::new();
     let cancel = CancellationToken::new();
@@ -12100,7 +12140,7 @@ async fn reassembly_ticker_stops_on_cancel() {
 /// The reassembly ticker reads its timeout from the configuration: with
 /// `limits.reassembly_timeout = "2m"` the partial arrives after 121 s of
 /// the injected clock, not after the fixed 600 s (todo 28, §R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn core::error::Error>>
 {
     let mut fixture = PipelineFixture::new();
@@ -12147,7 +12187,7 @@ async fn reassembly_ticker_uses_the_configured_timeout() -> Result<(), Box<dyn c
         .await;
     });
     // 60 s: inside the 2-minute limit, with a minute of room, no row may
-    // exist yet. The ticker polls every 10 ms of real time: wait until it
+    // exist yet. The ticker polls every 10 ms: wait until it
     // has really looked again after the advance.
     advance(&fixture, 60);
     let counting = Arc::new(TickerStore::new(fixture.port()));
@@ -12366,7 +12406,7 @@ async fn commit_parts(
 
 /// A timed-out group is delivered once: the parts are gone, and 5 more
 /// minutes of ticks still leave exactly one inbound row (§R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_commit_timeout_leaves_one_row() {
     let fixture = PipelineFixture::new();
     store_parts(&fixture, &[1_u16, 2_u16], fixture.time.now()).await;
@@ -12386,7 +12426,7 @@ async fn reassembly_commit_timeout_leaves_one_row() {
         )
         .await;
     });
-    // The ticker ticks every 10 ms of real time: wait for the partial.
+    // The ticker ticks every 10 ms: wait for the partial.
     let rows = wait_rows(&fixture, |rows| !rows.is_empty()).await;
     assert_eq!(rows.len(), 1, "the partial must be delivered");
     assert_eq!(rows[0].segments_missing, Some((1_u32, 3_u32)));
@@ -12394,7 +12434,7 @@ async fn reassembly_commit_timeout_leaves_one_row() {
         fixture.reassembly_parts().await.is_empty(),
         "the parts must be deleted"
     );
-    // 5 more minutes of ticks: the ticker polls every 10 ms of real time,
+    // 5 more minutes of ticks: the ticker polls every 10 ms,
     // so wait until it has really looked 30 more times.
     let counting = Arc::new(TickerStore::new(fixture.port()));
     let shared: Arc<TickerStore> = Arc::clone(&counting);
@@ -12429,7 +12469,7 @@ async fn reassembly_commit_timeout_leaves_one_row() {
 }
 
 /// A full backlog: no inbound row, and all the parts are kept (§R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_commit_backlog_full_keeps_parts() {
     let fixture = PipelineFixture::new();
     let received = fixture.time.now();
@@ -12451,7 +12491,7 @@ async fn reassembly_commit_backlog_full_keeps_parts() {
 }
 
 /// `expected_parts` does not match: nothing changes (§R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_commit_expected_parts_mismatch_changes_nothing() {
     let fixture = PipelineFixture::new();
     let received = fixture.time.now();
@@ -12474,7 +12514,7 @@ async fn reassembly_commit_expected_parts_mismatch_changes_nothing() {
 
 /// A surrogate pair split between two UCS-2 parts: neither part decodes
 /// alone, the joined message must still arrive whole (§R5.5).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reassembly_split_surrogate_pair_is_not_lost() {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -12512,7 +12552,7 @@ async fn reassembly_split_surrogate_pair_is_not_lost() {
 }
 
 /// `SmppTransport` maps the session events (todo 28).
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_smpp_transport_maps_events() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -12564,7 +12604,7 @@ async fn pipeline_smpp_transport_maps_events() {
 
 /// A `deliver_sm` with a broken body over the real session (§R4.13): the
 /// mapper hands on the complete frame, and `ESME_ROK` goes back to the MC.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_smpp_transport_maps_a_malformed_pdu() -> Result<(), Box<dyn core::error::Error>> {
     let malformed = Command::new(
         Header::new(
@@ -12633,7 +12673,7 @@ async fn pipeline_smpp_transport_maps_a_malformed_pdu() -> Result<(), Box<dyn co
 /// One response per inbound PDU over the real session (todo 28, §R4.13):
 /// the mapped [`TransportEvent::Deliver`] acknowledges exactly once and the
 /// `FakeSmsc` records exactly one `deliver_sm_resp`.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_smpp_transport_answers_once() -> Result<(), Box<dyn core::error::Error>> {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(
@@ -12764,7 +12804,7 @@ fn inbound_body_maps_data_sm() -> Result<(), Box<dyn core::error::Error>> {
 
 /// A `data_sm` reaches the inbound store like a `deliver_sm` (§R4.13): the
 /// mapped `DeliverSm` carries the `message_payload` TLV text "Hi".
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_data_sm_is_stored() -> Result<(), Box<dyn core::error::Error>> {
     let fixture = PipelineFixture::new();
     let (events_tx, events_rx) = mpsc::channel(16);
@@ -12852,7 +12892,7 @@ async fn pipeline_data_sm_is_stored() -> Result<(), Box<dyn core::error::Error>>
 /// `FakeSmsc` receives the PDU, the addressing (§R4.9) and the `data_coding`
 /// (§R5.4) come from the config, and the session maps the outcome onto
 /// [`SubmitReceipt`].
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pipeline_smpp_transport_submit_pdu_decodes() {
     let (client_stream, server_stream) = duplex(64 * 1024);
     let fake = FakeSmsc::spawn(

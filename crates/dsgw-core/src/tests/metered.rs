@@ -118,7 +118,7 @@ fn counter_value(metrics: &Metrics, family: &str, label: &str) -> u64 {
 async fn metered_counts_one_delivery_and_a_duplicate() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let delivery = mo_delivery("hello");
@@ -170,7 +170,7 @@ async fn metered_counts_one_delivery_and_a_duplicate() -> Result<(), Box<dyn Err
 async fn metered_counts_a_backlog_full() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let mut delivery = mo_delivery("hello");
@@ -199,7 +199,7 @@ async fn metered_counts_a_backlog_full() -> Result<(), Box<dyn Error>> {
 async fn metered_counts_a_final_transition_and_a_conflict() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let id = insert_row(&fixture, outbound_row("hello")).await;
@@ -291,7 +291,7 @@ async fn metered_counts_a_final_transition_and_a_conflict() -> Result<(), Box<dy
 async fn metered_counts_a_receipt_making_delivered() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let id = insert_row(&fixture, outbound_row("hello")).await;
@@ -423,7 +423,7 @@ async fn metered_counts_a_receipt_making_delivered() -> Result<(), Box<dyn Error
 async fn metered_counts_a_store_error_after_shutdown() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let shutdown = port.send(StoreCommand::Shutdown).await;
@@ -454,7 +454,7 @@ async fn metered_counts_a_store_error_after_shutdown() -> Result<(), Box<dyn Err
 async fn metered_counts_expired_rows_together() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
-    let store = MeteredStore::new(fixture.handle.clone(), Arc::clone(&metrics));
+    let store = MeteredStore::new(fixture.handle.0.clone(), Arc::clone(&metrics));
     let port: Arc<dyn StorePort> = Arc::new(store);
 
     let id = insert_row(&fixture, outbound_row("hello")).await;
