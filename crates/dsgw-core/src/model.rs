@@ -42,6 +42,9 @@ pub struct Line {
     pub daily_send_cap: u32,
     /// The national-8 to `+7` rewrite knob (§R5.6).
     pub national_prefix_8_to_plus7: bool,
+    /// The starts of the numbers this line may send to (`+` digits; empty =
+    /// may not send).
+    pub allowlist_to: Vec<String>,
 }
 
 impl Serialize for Line {
@@ -51,7 +54,7 @@ impl Serialize for Line {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct as _;
-        let mut line = serializer.serialize_struct("Line", 9_usize)?;
+        let mut line = serializer.serialize_struct("Line", 10_usize)?;
         line.serialize_field("id", &self.id)?;
         line.serialize_field("port", &self.port)?;
         line.serialize_field("label", &self.label)?;
@@ -70,6 +73,12 @@ impl Serialize for Line {
             "national_prefix_8_to_plus7",
             &self.national_prefix_8_to_plus7,
         )?;
+        let masked_allowlist: Vec<String> = self
+            .allowlist_to
+            .iter()
+            .map(|number| format!("{:?}", dsgw_observe::MaskedNumber::new(number)))
+            .collect();
+        line.serialize_field("allowlist_to", &masked_allowlist)?;
         line.end()
     }
 }

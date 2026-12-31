@@ -1047,6 +1047,7 @@ fn test_line(prefix: &str) -> Line {
         send_enabled: true,
         daily_send_cap: 200_u32,
         national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
     }
 }
 

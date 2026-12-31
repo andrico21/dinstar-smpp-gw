@@ -904,6 +904,7 @@ async fn window_one_lines_do_not_block_each_other() -> Result<(), Box<dyn std::e
         send_enabled: true,
         daily_send_cap: 200,
         national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
     });
     let personal_first = outbound_row("personal first", LINE_ID);
     let personal_first_id = personal_first.id;

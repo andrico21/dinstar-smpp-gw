@@ -356,6 +356,7 @@ owner = {OWNER}
 send_enabled = true
 daily_send_cap = 200
 national_prefix_8_to_plus7 = false
+allowlist_to = ["+7"]
 
 [telegram]
 bot_token_file = "{}"
@@ -572,6 +573,22 @@ fn base_config_validates() {
     assert!(result.is_ok(), "base config must validate: {result:?}");
 }
 
+/// Pins that `validate` copies `allowlist_to` from the TOML into the
+/// validated `Line`: the base config writes `["+7"]`, and the validated
+/// line must carry exactly that value.
+#[test]
+fn allowlist_to_reaches_the_validated_line() {
+    let valid = base_valid();
+    let line = valid
+        .line(&line_id())
+        .unwrap_or_else(|| unreachable!("the line must be configured"));
+    assert_eq!(
+        line.allowlist_to,
+        vec!["+7".to_owned()],
+        "the TOML allowlist must reach the validated line"
+    );
+}
+
 /// A line whose owner is not a configured user.
 #[test]
 fn line_owner_unknown() {
@@ -769,6 +786,7 @@ fn port_conflict() {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -855,6 +873,7 @@ fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -900,6 +919,7 @@ fn lines_without_msisdn_do_not_conflict() {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -933,6 +953,7 @@ fn routing_prefix_conflict() {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -962,6 +983,7 @@ fn routing_prefix_ambiguous() {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -1317,6 +1339,7 @@ fn only_line_multiple() {
             send_enabled: true,
             daily_send_cap: 100,
             national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
         });
     });
     assert!(
@@ -2220,6 +2243,31 @@ fn bad_line_msisdn() {
     assert_eq!(shown, format!("line {LINE_ID} msisdn is not E.164"));
 }
 
+/// An `allowlist_to` entry that is not a `+` digit prefix is a violation.
+#[test]
+fn bad_line_allowlist_entry() {
+    let violations = base_violations(|config| {
+        config.lines[0].allowlist_to = vec!["79991234512".to_owned()];
+    });
+    assert!(
+        violations.contains(&ConfigViolation::BadLineAllowlistEntry {
+            line: LINE_ID.to_owned(),
+            value: "79991234512".to_owned(),
+        }),
+        "must report BadLineAllowlistEntry: {violations:?}"
+    );
+    let empty = base_violations(|config| {
+        config.lines[0].allowlist_to = vec![String::new()];
+    });
+    assert!(
+        empty.contains(&ConfigViolation::BadLineAllowlistEntry {
+            line: LINE_ID.to_owned(),
+            value: String::new(),
+        }),
+        "an empty entry must be reported: {empty:?}"
+    );
+}
+
 /// The `dest_plus` flag is inconsistent with `dest_ton`.
 #[test]
 fn dest_plus_inconsistent() {
@@ -3101,6 +3149,24 @@ fn example_config_validates() {
     );
 }
 
+/// The example config carries `allowlist_to` on its line, so an operator
+/// copying it does not get a line that may not send to anyone.
+#[test]
+fn example_config_carries_allowlist_to() -> Result<(), Box<dyn core::error::Error>> {
+    let document = std::fs::read_to_string(EXAMPLE_CONFIG)?;
+    let config = parse_config(&document);
+    let line = config
+        .lines
+        .first()
+        .ok_or("the example config must carry a line")?;
+    assert_eq!(
+        line.allowlist_to,
+        vec!["+7".to_owned()],
+        "the example line must carry allowlist_to"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // §R12: the example config carries the values of decision 0001.
 // ---------------------------------------------------------------------------
@@ -3319,6 +3385,38 @@ fn msisdn_e164_serde_round_trip() {
     assert_eq!(json, format!("\"{DEST_NUMBER}\""), "serde mismatch");
     let back: MsisdnE164 = serde_json::from_str(&json).unwrap_or_else(|_| unreachable!());
     assert_eq!(back.as_str(), DEST_NUMBER, "round trip mismatch");
+}
+
+/// Pins that `Line`'s `Serialize` masks every number it emits: `msisdn`
+/// goes through `MaskedNumber` and `allowlist_to` through `masked_numbers`,
+/// so a serialized line prints no full phone number (§R11.3).
+#[test]
+fn line_serialize_masks_every_number() {
+    let line = Line {
+        id: line_id(),
+        port: "0".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Personal SIM".to_owned(),
+        msisdn: Some(DEST_NUMBER.to_owned()),
+        routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
+        owner: owner_id(),
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+        allowlist_to: vec![DEST_NUMBER.to_owned()],
+    };
+    let json = serde_json::to_string(&line).unwrap_or_else(|_| unreachable!());
+    assert!(
+        json.contains(&format!("\"msisdn\":\"{DEST_MASKED}\"")),
+        "msisdn must be masked: {json}"
+    );
+    assert!(
+        json.contains(&format!("\"allowlist_to\":[\"{DEST_MASKED}\"]")),
+        "allowlist_to must be masked: {json}"
+    );
+    assert!(
+        !json.contains(DEST_NUMBER),
+        "no full number may appear: {json}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -7149,6 +7247,7 @@ async fn two_lines_do_not_share_a_topic() {
         send_enabled: true,
         daily_send_cap: 200,
         national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
     });
     fixture.config.destinations.push(Destination {
         user: owner_id(),
@@ -9040,6 +9139,7 @@ async fn pipeline_isolation_two_lines() {
         send_enabled: true,
         daily_send_cap: 200,
         national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
     });
     fixture.config.users.push(TelegramUser {
         id: second_id,

@@ -815,6 +815,9 @@ pub struct LineConfig {
     pub daily_send_cap: u32,
     /// The national-8 to `+7` knob.
     pub national_prefix_8_to_plus7: bool,
+    /// The starts of the numbers this line may send to.
+    #[serde(default)]
+    pub allowlist_to: Vec<String>,
 }
 
 /// The `[[telegram.users]]` entry (§R12).
@@ -1507,6 +1510,14 @@ pub enum ConfigViolation {
         /// The offending value.
         value: String,
     },
+    /// An `allowlist_to` entry is not a `+` digit prefix.
+    #[error("line {line} allowlist_to entry {value:?} is not a + digit prefix")]
+    BadLineAllowlistEntry {
+        /// The line id.
+        line: String,
+        /// The offending value.
+        value: String,
+    },
     /// The `dest_plus` form has no room for the `routing_prefix` that chooses
     /// the SIM.
     #[error("line {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
@@ -1679,6 +1690,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     send_enabled: line.send_enabled,
                     daily_send_cap: line.daily_send_cap,
                     national_prefix_8_to_plus7: line.national_prefix_8_to_plus7,
+                    allowlist_to: line.allowlist_to.clone(),
                 })
                 .collect(),
             users: config
@@ -1975,6 +1987,14 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 line: first.id.to_string(),
                 value: first.daily_send_cap,
             });
+        }
+        for entry in &first.allowlist_to {
+            if !dest_prefix_valid(entry) {
+                violations.push(ConfigViolation::BadLineAllowlistEntry {
+                    line: first.id.to_string(),
+                    value: entry.clone(),
+                });
+            }
         }
         for second in config
             .lines
