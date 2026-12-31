@@ -2216,7 +2216,7 @@ Source: findings F6 (DWG SMS API v1.4).
 
 ### Wave 7 - guidelines, toolchain, final gate
 
-- [ ] 45. OWNER GATE: overlay review in `andrico21/rust-guidelines`, then pin the pointer
+- [x] 45. OWNER GATE: overlay review in `andrico21/rust-guidelines`, then pin the pointer
   What to do / Must NOT do:
   - STOP and ask the owner (question tool) to review the uncommitted overlay drafts on branch `dinstar-smpp-gw-overlays` in `/home/andrico/rust-guidelines`:
     - `overlays/domains/binary-wire-protocols.md`;
