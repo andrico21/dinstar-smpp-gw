@@ -346,11 +346,12 @@ fn line_id_or_empty(line: Option<&LineId>) -> &str {
 /// Resolves the line an inbound PDU arrived on (decision 0001).
 ///
 /// `only-line` when exactly one line is configured, `destination-addr`
-/// matches `line.msisdn`, `port` matches `line.port`, `tlv` matches the
-/// configured vendor TLV tag.
+/// matches `line.msisdn`, `port` matches `line.port`, `imsi` matches
+/// `line.imsi`, `tlv` matches the configured vendor TLV tag.
 ///
-/// For `port` the address must be exactly the decimal port: a gateway that
-/// names no port, or one without a line, must not reach any line.
+/// For `port` and `imsi` the address must be exactly the decimal port or the
+/// digits of the IMSI: a gateway that names no SIM, or one without a line,
+/// must not reach any line.
 ///
 /// For `destination-addr` a leading plus sign is ignored on both sides,
 /// everything else must be equal.
@@ -382,6 +383,11 @@ pub fn resolve_line(config: &ValidConfig, pdu: &DeliverSm) -> Option<LineId> {
             .lines
             .iter()
             .find(|line| line.port.to_string() == destination)
+            .map(|line| line.id.clone()),
+        InboundLineResolution::Imsi => config
+            .lines
+            .iter()
+            .find(|line| line.imsi.as_deref() == Some(destination.as_str()))
             .map(|line| line.id.clone()),
         InboundLineResolution::Tlv => {
             let tag = config.gateway.inbound_line_tlv?;
@@ -800,6 +806,7 @@ impl InboundPipeline {
             InboundLineResolution::OnlyLine => self.config.lines.first().map(|line| &line.id),
             InboundLineResolution::DestinationAddr
             | InboundLineResolution::Port
+            | InboundLineResolution::Imsi
             | InboundLineResolution::Tlv => None,
         };
         let request = DeliverRequest {

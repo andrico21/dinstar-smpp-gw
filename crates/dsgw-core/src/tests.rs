@@ -1392,6 +1392,76 @@ fn port_resolution_is_parsed_and_valid() {
     assert_eq!(violations(&config), Vec::new());
 }
 
+/// `inbound_line_resolution = "imsi"` needs the IMSI of every line, each of
+/// them once and with 6 to 15 digits, and no message shows one.
+#[test]
+fn imsi_resolution_needs_one_imsi_for_each_line() {
+    let line = LINE_ID.to_owned();
+    let found = |imsi: Option<&str>| {
+        base_violations(|config| {
+            config.gateway.inbound_line_resolution = InboundLineResolution::Imsi;
+            config.lines[0].imsi = imsi.map(str::to_owned);
+        })
+    };
+    assert_eq!(found(Some("001010123456789")), Vec::new());
+    assert_eq!(found(Some("001010")), Vec::new());
+    assert_eq!(
+        found(None),
+        vec![ConfigViolation::MissingLineImsi { line: line.clone() }]
+    );
+    for wrong in [
+        "",
+        "00101",
+        "0010101234567890",
+        "00101012345678x",
+        "+01010123456789",
+    ] {
+        let problems = found(Some(wrong));
+        assert_eq!(
+            problems,
+            vec![ConfigViolation::BadLineImsi { line: line.clone() }],
+            "{wrong}"
+        );
+        assert_eq!(
+            problems[0].to_string(),
+            "line personal imsi is not 6 to 15 digits"
+        );
+    }
+    let doubled = base_violations(|config| {
+        config.lines[0].imsi = Some("001010123456789".to_owned());
+        let mut second = config.lines[0].clone();
+        second.id = "second"
+            .parse::<LineId>()
+            .unwrap_or_else(|_| unreachable!());
+        config.lines.push(second);
+    });
+    let conflict = ConfigViolation::LineImsiConflict {
+        first: line,
+        second: "second".to_owned(),
+    };
+    assert!(doubled.contains(&conflict), "{doubled:?}");
+    assert!(!conflict.to_string().contains("00101"), "{conflict}");
+}
+
+/// The TOML value `inbound_line_resolution = "imsi"` parses into
+/// `InboundLineResolution::Imsi` (the serde rename is exercised), and a
+/// line that carries an IMSI then validates.
+#[test]
+fn imsi_resolution_is_parsed_and_valid() {
+    let base = Base::new();
+    let document = base.document.replace(
+        "inbound_line_resolution = \"only-line\"",
+        "inbound_line_resolution = \"imsi\"",
+    );
+    let mut config = parse_config(&document);
+    assert_eq!(
+        config.gateway.inbound_line_resolution,
+        InboundLineResolution::Imsi
+    );
+    config.lines[0].imsi = Some("001010123456789".to_owned());
+    assert_eq!(violations(&config), Vec::new());
+}
+
 /// The serialized line masks the IMSI: `None` stays `null`, and `Some`
 /// prints the exact masked form (`+`, first digit, one `*` per digit in
 /// between, last two digits), never the full IMSI.
@@ -11421,6 +11491,51 @@ fn pipeline_resolve_line_methods() {
         Some(line_id()),
         "tlv resolves the line from the vendor TLV"
     );
+}
+
+/// `resolve_line` with `imsi` accepts exactly the IMSI of a line; a line
+/// without one is never chosen, also when it is the only one.
+#[test]
+fn resolve_line_by_imsi_is_exact() {
+    let mut config = base_valid();
+    config.gateway.inbound_line_resolution = InboundLineResolution::Imsi;
+    let resolve = |valid: &ValidConfig, destination: &[u8]| {
+        resolve_line(
+            valid,
+            deliver_command(
+                1_u32,
+                b"56982337484",
+                destination,
+                0_u8,
+                0_u8,
+                &gsm7("Hello"),
+                Vec::new(),
+            )
+            .pdu
+            .deliver()
+            .unwrap_or_else(|| unreachable!("the PDU is a deliver_sm")),
+        )
+    };
+    assert_eq!(resolve(&config, b""), None, "no IMSI is configured");
+    config.lines[0].imsi = Some("001010123456789".to_owned());
+    let mut second = config.lines[0].clone();
+    second.id = "second"
+        .parse::<LineId>()
+        .unwrap_or_else(|_| unreachable!());
+    second.imsi = Some("001010123456780".to_owned());
+    let second_id = second.id.clone();
+    config.lines.push(second);
+    assert_eq!(resolve(&config, b"001010123456789"), Some(line_id()));
+    assert_eq!(resolve(&config, b"001010123456780"), Some(second_id));
+    for unknown in [
+        b"".as_slice(),
+        b"0",
+        b"00101012345678",
+        b"+001010123456789",
+        b"0010101234567891",
+    ] {
+        assert_eq!(resolve(&config, unknown), None, "{unknown:?}");
+    }
 }
 
 /// `resolve_line` with `port` accepts exactly the decimal port of a line, as

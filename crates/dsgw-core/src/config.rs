@@ -604,6 +604,8 @@ pub enum InboundLineResolution {
     DestinationAddr,
     /// `destination_addr` == `line.port`, in decimal digits.
     Port,
+    /// `destination_addr` == `line.imsi`, the number of the SIM card.
+    Imsi,
     /// A vendor TLV (`gateway.inbound_line_tlv`).
     Tlv,
 }
@@ -1263,6 +1265,12 @@ pub enum ConfigViolation {
         /// The line id.
         line: String,
     },
+    /// The `inbound_line_resolution = "imsi"` but a line has no IMSI.
+    #[error("inbound_line_resolution = \"imsi\" requires line {line} imsi")]
+    MissingLineImsi {
+        /// The line id.
+        line: String,
+    },
     /// The `inbound_line_resolution = "only-line"` but more than one line.
     #[error("inbound_line_resolution = \"only-line\" requires exactly one line, got {count}")]
     OnlyLineMultiple {
@@ -1885,6 +1893,43 @@ fn validate_gateway_supported(config: &Config, violations: &mut Vec<ConfigViolat
     }
 }
 
+/// Validates that every line has what `inbound_line_resolution` compares.
+fn validate_line_resolution(config: &Config, violations: &mut Vec<ConfigViolation>) {
+    match config.gateway.inbound_line_resolution {
+        InboundLineResolution::OnlyLine => {
+            if config.lines.len() != 1 {
+                violations.push(ConfigViolation::OnlyLineMultiple {
+                    count: config.lines.len(),
+                });
+            }
+        }
+        InboundLineResolution::DestinationAddr => {
+            for line in &config.lines {
+                if line.msisdn.is_none() {
+                    violations.push(ConfigViolation::MissingLineMsisdn {
+                        line: line.id.to_string(),
+                    });
+                }
+            }
+        }
+        InboundLineResolution::Imsi => {
+            for line in &config.lines {
+                if line.imsi.is_none() {
+                    violations.push(ConfigViolation::MissingLineImsi {
+                        line: line.id.to_string(),
+                    });
+                }
+            }
+        }
+        InboundLineResolution::Port => {}
+        InboundLineResolution::Tlv => {
+            if config.gateway.inbound_line_tlv.is_none() {
+                violations.push(ConfigViolation::MissingInboundLineTlv);
+            }
+        }
+    }
+}
+
 /// Validates the `[gateway]` section, including the forbidden keys.
 fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
     validate_gateway_supported(config, violations);
@@ -1949,30 +1994,7 @@ fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
             response: config.gateway.response_timeout.as_secs(),
         });
     }
-    match config.gateway.inbound_line_resolution {
-        InboundLineResolution::OnlyLine => {
-            if config.lines.len() != 1 {
-                violations.push(ConfigViolation::OnlyLineMultiple {
-                    count: config.lines.len(),
-                });
-            }
-        }
-        InboundLineResolution::DestinationAddr => {
-            for line in &config.lines {
-                if line.msisdn.is_none() {
-                    violations.push(ConfigViolation::MissingLineMsisdn {
-                        line: line.id.to_string(),
-                    });
-                }
-            }
-        }
-        InboundLineResolution::Port => {}
-        InboundLineResolution::Tlv => {
-            if config.gateway.inbound_line_tlv.is_none() {
-                violations.push(ConfigViolation::MissingInboundLineTlv);
-            }
-        }
-    }
+    validate_line_resolution(config, violations);
     if config.gateway.dest_plus {
         for line in &config.lines {
             if !line.routing_prefix.as_str().is_empty() {
