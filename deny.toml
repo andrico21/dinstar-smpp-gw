@@ -1,7 +1,7 @@
 # deny.toml - workspace root
 #
 # Starts from the RUST_GUIDELINES.md section 10 sample (guidelines commit
-# 65dd1ab8e040995bbc55c60617e524dcacb50d28, "DO: Configure cargo deny with a
+# 96f21355dcb71de39a830c360865962a26a75831, "DO: Configure cargo deny with a
 # deny.toml"), plus the project additions of plan §R2/§R3.7:
 #   - [graph] targets: the deployment targets (musl containers + native);
 #   - licence allowlist additions: "Apache-2.0 WITH LLVM-exception" (rustix),

@@ -1,7 +1,7 @@
 # clippy.toml - workspace root
 #
 # Core sample from RUST_GUIDELINES.md section 9 (guidelines commit
-# 65dd1ab8e040995bbc55c60617e524dcacb50d28), plus the project additions
+# 96f21355dcb71de39a830c360865962a26a75831), plus the project additions
 # required by plan .omo/plans/dinstar-smpp-gw.md §R3.2:
 #   - doc-valid-idents proper nouns used in this project's docs;
 #   - disallowed-methods from the hardened-linux-daemons overlay (no exec);

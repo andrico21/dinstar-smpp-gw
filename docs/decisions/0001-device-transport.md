@@ -35,6 +35,11 @@ together with the owner, gave these facts:
 line, `dest_plus = false`.** The gateway needs the settings of gate G3 in
 `docs/device-runbook.md`. The legacy transport (todos 42-43) stays inactive.
 
+Since 2026-12-31 the config has one `[sim.<name>]` block per SIM instead of
+`[[lines]]`, `[[telegram.users]]` and `[[telegram.destinations]]`.
+`inbound_line_resolution` is now `sim_identity`, `inbound_line_tlv` is
+`sim_identity_tlv`. This record keeps the old names.
+
 Open: `SMPP States Config` of the gateway reports a *sent* message as
 `DELIVRD` and one *received by peer* as `ACCEPTD`. Until a real receipt shows
 the order, `Delivered` may mean only that the network took the SMS.

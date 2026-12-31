@@ -43,6 +43,6 @@ pinned; the rfc-editor.org texts are versioned by the RFC itself).
 | Work plan | `.omo/plans/dinstar-smpp-gw.md` | Normative design (§R) and todos. |
 | Planner digest | `docs/research/dinstar-smpp-findings.md` | Device findings F1-F9. |
 | Hindsight bank | `opencode::dinstar-smpp-gw` | Recall of all of the above. |
-| Rust guidelines | `andrico21/rust-guidelines` @ `65dd1ab8e040995bbc55c60617e524dcacb50d28` + branch `dinstar-smpp-gw-overlays` | Lint profile and domain overlays (load order: core → binary-wire-protocols → hardened-linux-daemons → http-services → dinstar-smpp-gw). |
+| Rust guidelines | `andrico21/rust-guidelines` @ `96f21355dcb71de39a830c360865962a26a75831` + branch `dinstar-smpp-gw-overlays` | Lint profile and domain overlays (load order: core → binary-wire-protocols → hardened-linux-daemons → http-services → dinstar-smpp-gw). |
 
 `docs/research/agent-raw/**` is never evidence.
