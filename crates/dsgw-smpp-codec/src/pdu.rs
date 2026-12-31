@@ -3,6 +3,8 @@
 //! Typed PDU bodies land here in todos 8-10; the dispatch matches on
 //! [`CommandId`] so new variants slot in without touching the framing.
 
+use core::fmt;
+
 use bytes::{Bytes, BytesMut};
 
 use crate::{
@@ -193,7 +195,7 @@ impl Pdu {
 /// ancillary bodies land in todos 9-10. Every other command id with a valid
 /// length decodes to [`Pdu::Unknown`], preserving the raw body for later
 /// dispatch.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Pdu {
     /// `generic_nack` (`0x8000_0000`): header only, no body (S5 section 4.1.4.1).
@@ -298,6 +300,14 @@ pub enum Pdu {
         /// The PDU body after the 16-octet header, verbatim.
         body: Bytes,
     },
+}
+
+/// Shows the wire id only: the body holds numbers and message text.
+impl fmt::Debug for Pdu {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Pdu({:#010x})", self.command_id_raw())
+    }
 }
 
 /// Encoder options (§R4.1).

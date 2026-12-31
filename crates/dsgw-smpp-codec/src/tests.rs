@@ -210,6 +210,53 @@ fn command_id_raw_message_cases() -> Vec<(Pdu, u32)> {
     ]
 }
 
+/// The debug output of a message, a bind and a TLV shows no number, no text
+/// and no password; bytes would be printed as `b"..."`.
+#[test]
+fn debug_output_hides_private_fields() {
+    let mut fields = sample_deliver_sm().fields;
+    fields.source_addr = bytes::Bytes::from_static(b"79991234512");
+    fields.destination_addr = bytes::Bytes::from_static(b"79991234513");
+    fields.short_message = bytes::Bytes::from_static(b"secret text");
+    let message = format!("{fields:?}");
+    assert!(
+        message.starts_with("MessageFields { service_type: "),
+        "{message}"
+    );
+    assert!(message.ends_with(", .. }"), "{message}");
+    for private in [
+        "7999",
+        "secret",
+        "source_addr:",
+        "destination_addr:",
+        "short_message:",
+    ] {
+        assert!(!message.contains(private), "{private} in {message}");
+    }
+    let bind = BindRequest::new(
+        bytes::Bytes::from_static(b"user"),
+        bytes::Bytes::from_static(b"hunter22"),
+        bytes::Bytes::new(),
+        0x34,
+        0,
+        0,
+        bytes::Bytes::new(),
+    );
+    let shown = format!("{bind:?}");
+    assert!(shown.contains("system_id: b\"user\""), "{shown}");
+    assert!(!shown.contains("hunter22"), "{shown}");
+    let tlv = Tlv::new(
+        TlvTag::Other(0x0424),
+        bytes::Bytes::from_static(b"secret text"),
+    );
+    assert_eq!(format!("{tlv:?}"), "Tlv { tag: Other(1060), .. }");
+    let pdu = Pdu::Unknown {
+        command_id: 0x0001_0203,
+        body: bytes::Bytes::from_static(b"secret text"),
+    };
+    assert_eq!(format!("{pdu:?}"), "Pdu(0x00010203)");
+}
+
 /// Pins `Pdu::command_id_raw` against the exact wire id of every PDU
 /// variant: request ids verbatim, response ids with bit 31 set, and the
 /// verbatim id of `Pdu::Unknown` (S5 section 3.2.1.2).

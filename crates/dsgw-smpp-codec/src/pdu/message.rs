@@ -10,6 +10,8 @@
 //! `deliver_sm`) or max 65 (`data_sm`), `message_id` max 65, `short_message`
 //! 0-255 octets (all C-Octet maxima include the NUL, §R4.6).
 
+use core::fmt;
+
 use bytes::Bytes;
 
 use crate::{
@@ -90,7 +92,7 @@ impl DestFlag {
 
 /// One `submit_multi` destination entry (S5 section 4.2.3.1, Table 4-18):
 /// the composite `dest_address` field.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct DestAddress {
     /// `dest_flag`: SME address or distribution list name
@@ -105,6 +107,18 @@ pub struct DestAddress {
     /// `destination_addr` for an SME entry (S5 section 4.7.8); `dl_name`
     /// (S5 section 4.7.10) for a distribution list entry.
     pub address: Bytes,
+}
+
+/// Leaves out `address`: private data never reaches a log.
+impl fmt::Debug for DestAddress {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DestAddress")
+            .field("dest_flag", &self.dest_flag)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DestAddress {
@@ -128,7 +142,7 @@ impl DestAddress {
 
 /// One `unsuccess_sme` entry of a `submit_multi_resp` (S5 section 4.2.3.2,
 /// Table 4-19): the composite field reporting one failed destination.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct UnsuccessSme {
     /// `dest_addr_ton`: type of number for the destination
@@ -143,6 +157,18 @@ pub struct UnsuccessSme {
     /// `error_status_code`: outcome of this destination
     /// (S5 section 4.7.6).
     pub error_status_code: CommandStatus,
+}
+
+/// Leaves out `destination_addr`: private data never reaches a log.
+impl fmt::Debug for UnsuccessSme {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnsuccessSme")
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .field("error_status_code", &self.error_status_code)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UnsuccessSme {
@@ -170,7 +196,7 @@ impl UnsuccessSme {
 /// `data_sm` carries a reduced field set: `protocol_id`, `priority_flag`,
 /// the time fields, `replace_if_present_flag` and `sm_default_msg_id` are
 /// `submit_sm`/`deliver_sm` fields only.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct MessageFields {
     /// `service_type`: the SMS application service (S5 section 4.7.25).
@@ -226,6 +252,30 @@ pub struct MessageFields {
     /// `short_message`: up to 255 octets of user data, carried verbatim
     /// (S5 section 4.7.26).
     pub short_message: Bytes,
+}
+
+/// Leaves out `source_addr`, `destination_addr` and `short_message`: private data never reaches a log.
+impl fmt::Debug for MessageFields {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageFields")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .field("esm_class", &self.esm_class)
+            .field("protocol_id", &self.protocol_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("replace_if_present_flag", &self.replace_if_present_flag)
+            .field("data_coding", &self.data_coding)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("sm_length", &self.sm_length)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The `submit_sm`-specific fields of [`MessageFields`]: the fields
@@ -316,7 +366,7 @@ pub struct DataSm {
 }
 
 /// A decoded `submit_multi` body (S5 section 4.2.3.1).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct SubmitMulti {
     /// `service_type`: the SMS application service
@@ -372,6 +422,31 @@ pub struct SubmitMulti {
     /// The optional message submission TLVs, in wire order
     /// (S5 section 4.2.4).
     pub tlvs: Vec<Tlv>,
+}
+
+/// Leaves out `source_addr` and `short_message`: private data never reaches a log.
+impl fmt::Debug for SubmitMulti {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmitMulti")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("number_of_dests", &self.number_of_dests)
+            .field("destinations", &self.destinations)
+            .field("esm_class", &self.esm_class)
+            .field("protocol_id", &self.protocol_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("schedule_delivery_time", &self.schedule_delivery_time)
+            .field("validity_period", &self.validity_period)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("replace_if_present_flag", &self.replace_if_present_flag)
+            .field("data_coding", &self.data_coding)
+            .field("sm_default_msg_id", &self.sm_default_msg_id)
+            .field("sm_length", &self.sm_length)
+            .field("tlvs", &self.tlvs)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A decoded `submit_sm_resp` / `data_sm_resp` body (S5 sections 4.2.1.2 and

@@ -1,6 +1,6 @@
 //! SMPP TLV parameters (§R4.4, S5 section 4.8).
 
-use core::str;
+use core::{fmt, str};
 
 use bytes::{Bytes, BytesMut};
 
@@ -324,13 +324,23 @@ impl TlvTag {
 }
 
 /// One TLV parameter: the tag and the raw value bytes, in wire order (§R4.4).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Tlv {
     /// The TLV tag.
     pub tag: TlvTag,
     /// The TLV value, verbatim.
     pub value: Bytes,
+}
+
+/// Leaves out `value`: private data never reaches a log.
+impl fmt::Debug for Tlv {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tlv")
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tlv {
