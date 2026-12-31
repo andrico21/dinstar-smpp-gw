@@ -23,6 +23,7 @@ use std::{
 
 use config::{Config as ConfigCrate, ConfigError, Environment, File, FileFormat};
 use dsgw_core::{Config, TelegramConfig, ValidConfig, validate};
+use dsgw_store::{BackupError, check_recipients};
 use toml::de::Error as TomlError;
 
 use crate::{
@@ -300,13 +301,26 @@ fn collect_warnings(config: &ValidConfig) -> Vec<StartupWarning> {
             path: proxy.display().to_string(),
         });
     }
-    if !config
-        .crypto
-        .export_recipients
-        .iter()
-        .any(|recipient| recipient.starts_with("age1pq"))
-    {
-        warnings.push(StartupWarning::NoPqRecipient);
+    // `export` refuses an empty list with `NoRecipient` as well; the
+    // operator must see it at the start, at the place of the first
+    // recipient.
+    if let Err(backup_error) = check_recipients(&config.crypto.export_recipients) {
+        let index = match backup_error {
+            BackupError::Recipient { index } => index,
+            // `export` refuses an empty list with `NoRecipient` too; the
+            // operator must see it at the place of the first recipient.
+            BackupError::NoRecipient => 1_usize,
+            BackupError::OutputExists
+            | BackupError::Identity
+            | BackupError::NoMatchingIdentity
+            | BackupError::Damaged
+            | BackupError::Io(_)
+            | BackupError::Store(_)
+            | _ => 0_usize,
+        };
+        if index > 0_usize {
+            warnings.push(StartupWarning::BadRecipient { index });
+        }
     }
     warnings
 }
@@ -447,6 +461,9 @@ mod tests {
     use super::{LoadedConfig, collect_warnings, is_world_readable, load_config, load_valid};
     use crate::{StartupWarning, secrets::Secrets};
 
+    /// A valid public key, the one of the container test.
+    const RECIPIENT: &str = include_str!("../../../scripts/smoke-recipient.txt");
+
     /// Pins that `is_world_readable` looks at mode bit `0o004` only: a
     /// world-readable file is true, a private file is false and a missing
     /// file is false.
@@ -544,7 +561,14 @@ mod tests {
             0o600_u32,
         )?;
         let path = dir.path().join("config.toml");
-        let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
+        let document = config_document(
+            dir.path(),
+            &password,
+            &token,
+            &keys,
+            &proxy,
+            RECIPIENT.trim(),
+        )?;
         fs::write(&path, &document)?;
         let mut valid = load_config(&path, None)?.valid().clone();
         assert!(
@@ -552,12 +576,20 @@ mod tests {
             "a pq recipient and private secret files warn nothing"
         );
 
-        valid.crypto.export_recipients = vec!["age1...".to_owned()];
-        assert_eq!(
-            collect_warnings(&valid),
-            vec![StartupWarning::NoPqRecipient],
-            "a non-pq recipient warns NoPqRecipient"
-        );
+        let good = RECIPIENT.trim().to_owned();
+        for (recipients, index) in [
+            (vec!["age1...".to_owned()], 1_usize),
+            (vec!["age1pq...".to_owned()], 1_usize),
+            (vec![good.clone(), format!("{good}x")], 2_usize),
+            (Vec::new(), 1_usize),
+        ] {
+            valid.crypto.export_recipients = recipients;
+            assert_eq!(
+                collect_warnings(&valid),
+                vec![StartupWarning::BadRecipient { index }],
+                "a recipient that `export` refuses warns with its place"
+            );
+        }
 
         let readable_keys = secret_file(dir.path(), "readable_keys", "keys\n", 0o600_u32)?;
         let readable_password = secret_file(dir.path(), "readable_password", "pw\n", 0o600_u32)?;
@@ -574,7 +606,7 @@ mod tests {
             &readable_token,
             &readable_keys,
             &readable_proxy,
-            "age1pq...",
+            RECIPIENT.trim(),
         )?;
         fs::write(&path, &readable_document)?;
         let readable_valid = load_valid(&path)?;
@@ -624,7 +656,14 @@ mod tests {
             0o600_u32,
         )?;
         let path = dir.path().join("config.toml");
-        let document = config_document(dir.path(), &password, &token, &keys, &proxy, "age1pq...")?;
+        let document = config_document(
+            dir.path(),
+            &password,
+            &token,
+            &keys,
+            &proxy,
+            RECIPIENT.trim(),
+        )?;
         fs::write(&path, &document)?;
         let loaded = load_config(&path, None)?;
         let mut non_pq_valid = loaded.valid().clone();
@@ -643,7 +682,7 @@ mod tests {
         };
         assert_eq!(
             rebuilt.warnings(),
-            &[StartupWarning::NoPqRecipient],
+            &[StartupWarning::BadRecipient { index: 1_usize }],
             "the accessor must return the collected warnings"
         );
         Ok(())

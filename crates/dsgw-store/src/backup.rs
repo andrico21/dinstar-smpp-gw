@@ -83,6 +83,21 @@ fn decrypt_error(err: DecryptError) -> BackupError {
     }
 }
 
+/// Checks that every recipient is a post-quantum age recipient, so that
+/// `export` can write a backup for them.
+///
+/// # Errors
+///
+/// [`BackupError::NoRecipient`] when no recipient is configured;
+/// [`BackupError::Recipient`] with the 1-based index of the first bad one.
+#[inline]
+pub fn check_recipients(recipients: &[String]) -> Result<(), BackupError> {
+    if recipients.is_empty() {
+        return Err(BackupError::NoRecipient);
+    }
+    parse_recipients(recipients).map(drop)
+}
+
 /// Parses every recipient as a post-quantum age recipient.
 ///
 /// # Errors

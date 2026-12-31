@@ -1,8 +1,8 @@
 //! The startup warnings emitted during config loading (plan §R12).
 //!
 //! A [`StartupWarning`] is a non-fatal observation the operator should see:
-//! a world-readable secret file, a missing `age1pq` export recipient, and so
-//! on. Warnings are printed by `check-config` and logged at WARN by `run`.
+//! a world-readable secret file, an export recipient that is no `age1pq` key, and
+//! so on. Warnings are printed by `check-config` and logged at WARN by `run`.
 
 use core::fmt::{Display, Formatter, Result as FmtResult};
 
@@ -16,8 +16,12 @@ pub enum StartupWarning {
         path: String,
     },
 
-    /// No `age1pq` export recipient is configured.
-    NoPqRecipient,
+    /// An export recipient is no valid `age1pq` key: `export` will refuse to
+    /// write a backup.
+    BadRecipient {
+        /// The place in `crypto.export_recipients`, counted from 1.
+        index: usize,
+    },
 }
 
 impl Display for StartupWarning {
@@ -27,7 +31,10 @@ impl Display for StartupWarning {
             Self::WorldReadableSecret { path } => {
                 write!(f, "secret file {path} is world-readable")
             }
-            Self::NoPqRecipient => f.write_str("no age1pq export recipient"),
+            Self::BadRecipient { index } => write!(
+                f,
+                "export recipient {index} is not a valid age1pq key: `export` cannot write a backup"
+            ),
         }
     }
 }
