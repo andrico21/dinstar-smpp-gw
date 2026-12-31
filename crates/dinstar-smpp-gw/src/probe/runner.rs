@@ -1109,7 +1109,7 @@ history = []
     /// # Panics
     ///
     /// When the line vanishes or the record is silent.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn send_phase_records_a_bad_destination() -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
         let line = valid.lines.first().ok_or("no line")?;
@@ -1161,7 +1161,7 @@ history = []
     ///
     /// When the destination is lost, the record is silent or the number is
     /// no longer the daemon form.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn send_phase_records_the_configured_destination() -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
         let line = valid.lines.first().ok_or("no line")?;
@@ -1301,7 +1301,7 @@ history = []
     /// # Panics
     ///
     /// When a bind attempt is lost or an accepted bind is dropped.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bind_phase_keeps_an_accepted_bind_when_a_later_connect_fails()
     -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
@@ -1357,7 +1357,7 @@ history = []
     /// # Panics
     ///
     /// When the reopened attempt vanishes from the report.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn bind_phase_records_an_attempt_whose_reopen_fails() -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
         let (client, server) = duplex(64 * 1024);
@@ -1448,7 +1448,7 @@ history = []
     /// # Panics
     ///
     /// When another sequence is sent.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unbind_has_an_allowed_sequence() -> Result<(), Box<dyn Error>> {
         let valid = valid_config()?;
         let (client, server) = duplex(64 * 1024);

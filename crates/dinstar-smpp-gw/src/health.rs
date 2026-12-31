@@ -289,7 +289,7 @@ mod tests {
 
     use super::*;
 
-    /// The hang guard of every real-time test (10 s).
+    /// The hang guard of every test (10 s).
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Sends one raw HTTP/1.1 request to `addr` and reads the whole
@@ -345,7 +345,7 @@ mod tests {
 
     /// Pins that GET `/healthz` answers 200 with the exact body, all twelve
     /// security headers with their exact values, and no `server` header.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn healthz_returns_ok_with_every_header() -> Result<(), Box<dyn Error>> {
         let (addr, _state) = spawn_server().await?;
         let request = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -362,7 +362,7 @@ mod tests {
 
     /// Pins that an unknown path answers 404 with the exact body and the
     /// twelve security headers.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unknown_path_is_not_found() -> Result<(), Box<dyn Error>> {
         let (addr, _state) = spawn_server().await?;
         let request = "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -377,7 +377,7 @@ mod tests {
     }
 
     /// Pins that POST `/healthz` answers 404 (the method-router fallback).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn post_healthz_is_not_found() -> Result<(), Box<dyn Error>> {
         let (addr, _state) = spawn_server().await?;
         let request = "POST /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -391,7 +391,7 @@ mod tests {
     /// Pins that `/readyz` needs the store open AND a fresh poll, never the
     /// SMPP session: 503 initially, still 503 with the store open but no
     /// poll, 200 after a poll.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn readyz_needs_store_and_poll() -> Result<(), Box<dyn Error>> {
         let (addr, state) = spawn_server().await?;
         state.set_session("bound");
@@ -434,7 +434,7 @@ mod tests {
     /// Pins that `alive` is true for a fresh beat, false when the beat is 31 s
     /// old, and false at the exact [`BEAT_WINDOW`] boundary (a beat exactly
     /// 30 s old is stale, so the comparison is `<`, not `<=`).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn alive_is_false_when_the_beat_is_old() -> Result<(), Box<dyn Error>> {
         let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
         let now = Instant::now();
@@ -459,7 +459,7 @@ mod tests {
     /// After the clock has passed the construction instant, a beat recorded
     /// later keeps `alive` true at the exact `BEAT_WINDOW` boundary, which a
     /// `beat()` that does nothing (the beat frozen at construction) fails.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn beat_moves_the_beat_forward() -> Result<(), Box<dyn Error>> {
         let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
         let born = Instant::now();
@@ -485,7 +485,7 @@ mod tests {
     ///
     /// A poll exactly 120 s old is not ready, so the comparison is `<`, not
     /// `<=`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ready_is_false_when_the_poll_is_old() -> Result<(), Box<dyn Error>> {
         let state = HealthState::new(Arc::new(Metrics::new("0.1.0-test")));
         let now = Instant::now();
@@ -520,7 +520,7 @@ mod tests {
 
     /// Pins that GET `/metrics` serves the Prometheus exposition with
     /// `dsgw_build_info` and the metrics content type.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn metrics_serves_the_exposition() -> Result<(), Box<dyn Error>> {
         let (addr, _state) = spawn_server().await?;
         let request = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";

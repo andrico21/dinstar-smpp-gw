@@ -162,7 +162,7 @@ mod tests {
         signals::{ChannelSignals, Signal, Signals as _},
     };
 
-    /// The hang guard of every real-time test (10 s).
+    /// The hang guard of every test (10 s).
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The canonical example config, with the three `*_file` secret paths
@@ -415,7 +415,7 @@ mod tests {
     }
 
     /// Pins that `ChannelSignals` keeps the order of the signals.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn channel_signals_keeps_order() -> Result<(), Box<dyn Error>> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut signals = ChannelSignals::new(receiver);
@@ -429,7 +429,7 @@ mod tests {
     }
 
     /// Pins that a dropped sender yields `None`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn channel_signals_dropped_sender_is_none() -> Result<(), Box<dyn Error>> {
         let (sender, receiver) = mpsc::unbounded_channel();
         let mut signals = ChannelSignals::new(receiver);

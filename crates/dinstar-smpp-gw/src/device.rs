@@ -273,7 +273,7 @@ mod tests {
     use super::{DeviceError, DeviceStatus, session_config};
     use crate::{config_load::load_valid, health::HealthState};
 
-    /// The hang guard of every real-time test (10 s).
+    /// The hang guard of every test (10 s).
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Waits until `condition` holds, polling every 10 ms; panics with
@@ -456,7 +456,7 @@ mod tests {
 
     /// Pins that [`super::start_device`] refuses a config without any
     /// `[sim.<name>]` block with [`DeviceError::NoLine`].
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn start_device_without_a_line_is_refused() -> Result<(), Box<dyn Error>> {
         let mut config = base_config()?;
         config.lines.clear();
@@ -477,7 +477,7 @@ mod tests {
     /// state becomes [`TransportState::Bound`] with `tlvs_allowed` and a
     /// bound time, the `/readyz` label is the bound state name for every
     /// line, and the graceful stop sends the unbind.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn device_binds_reports_and_unbinds() -> Result<(), Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
