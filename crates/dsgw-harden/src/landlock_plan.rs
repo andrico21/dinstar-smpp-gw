@@ -44,6 +44,8 @@ pub enum Subcommand {
     Export,
     /// Import an `age` file into the store.
     Import,
+    /// Show the saved texts of the store or of a backup.
+    History,
     /// Validate the configuration and exit.
     CheckConfig,
     /// The container health check: no filesystem access at all.
@@ -109,7 +111,9 @@ pub struct LandlockPlan {
 impl LandlockPlan {
     /// `run`: read-only on the config file, the secret files, the CA files,
     /// `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` (where they
-    /// exist); read-write on `instance.data_dir`.
+    /// exist); read-write on `instance.data_dir`. `history` uses the same
+    /// plan: it reads the store or the backup files it was given and writes
+    /// only to the data directory.
     #[inline]
     #[must_use]
     pub fn for_run<I>(read_only: I, data_dir: PathBuf) -> Self
@@ -151,21 +155,21 @@ impl LandlockPlan {
     }
 
     /// `import`: as [`LandlockPlan::for_run`], plus read on `--in` and
-    /// `--identity-file`.
+    /// `--private-key-file`.
     #[inline]
     #[must_use]
     pub fn for_import<I>(
         read_only: I,
         data_dir: PathBuf,
         input: PathBuf,
-        identity_file: PathBuf,
+        private_key_file: PathBuf,
     ) -> Self
     where
         I: IntoIterator<Item = PathBuf>,
     {
         let mut plan = Self::for_run(read_only, data_dir);
         plan.read_only.push(input);
-        plan.read_only.push(identity_file);
+        plan.read_only.push(private_key_file);
         plan
     }
 
@@ -214,7 +218,7 @@ impl LandlockPlan {
         probe_config: Option<PathBuf>,
         out: Option<PathBuf>,
         input: Option<PathBuf>,
-        identity_file: Option<PathBuf>,
+        private_key_file: Option<PathBuf>,
     ) -> Self
     where
         I: IntoIterator<Item = PathBuf>,
@@ -223,7 +227,7 @@ impl LandlockPlan {
         let dir = data_dir.unwrap_or_else(|| PathBuf::from("."));
         match subcommand {
             Subcommand::Healthcheck => Self::healthcheck(),
-            Subcommand::Run => Self::for_run(paths, dir),
+            Subcommand::Run | Subcommand::History => Self::for_run(paths, dir),
             Subcommand::Probe => Self::for_probe(
                 paths,
                 dir,
@@ -237,7 +241,7 @@ impl LandlockPlan {
                 paths,
                 dir,
                 input.unwrap_or_default(),
-                identity_file.unwrap_or_default(),
+                private_key_file.unwrap_or_default(),
             ),
             Subcommand::CheckConfig => Self::for_check_config(paths, out),
         }

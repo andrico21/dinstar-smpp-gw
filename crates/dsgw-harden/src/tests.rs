@@ -745,6 +745,50 @@ fn check_gid_refuses_gid_zero() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// `history` reads the files it was given and writes only to the `data_dir`,
+/// like `run`: the rules are real filesystem rules, not the empty
+/// `no_filesystem` ruleset of `healthcheck`.
+#[test]
+fn history_reads_only_the_given_files() {
+    let input = Path::new("/in/store.age").to_path_buf();
+    let data = Path::new("/data").to_path_buf();
+    let history = LandlockPlan::build(
+        Subcommand::History,
+        [input.clone()],
+        Some(data.clone()),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(history.read_only, vec![input], "only the given files");
+    assert_eq!(
+        history.read_write,
+        vec![data],
+        "history writes only the data dir"
+    );
+    assert!(
+        !history.no_filesystem,
+        "history has real filesystem rules, not the empty ruleset"
+    );
+}
+
+/// `history` without a `data_dir` falls back to the working directory, like
+/// every other filesystem subcommand.
+#[test]
+fn history_without_a_data_dir_writes_the_working_directory() {
+    let history = LandlockPlan::build(Subcommand::History, [], None, None, None, None, None);
+    assert_eq!(
+        history.read_write,
+        vec![Path::new(".").to_path_buf()],
+        "history falls back to the working directory"
+    );
+    assert!(
+        !history.no_filesystem,
+        "history has real filesystem rules, not the empty ruleset"
+    );
+}
+
 /// Pins the per-subcommand Landlock plan builders (plan §R10.2).
 #[test]
 fn landlock_plans_match_the_subcommand_table() {
@@ -809,7 +853,7 @@ fn landlock_plans_match_the_subcommand_table() {
         None,
         None,
         Some(Path::new("/in/store.age").to_path_buf()),
-        Some(Path::new("/run/secrets/identity").to_path_buf()),
+        Some(Path::new("/run/secrets/private-key").to_path_buf()),
     );
     assert!(
         import
@@ -820,8 +864,8 @@ fn landlock_plans_match_the_subcommand_table() {
     assert!(
         import
             .read_only
-            .contains(&Path::new("/run/secrets/identity").to_path_buf()),
-        "import reads the identity file"
+            .contains(&Path::new("/run/secrets/private-key").to_path_buf()),
+        "import reads the private key file"
     );
 
     let check_config = LandlockPlan::build(
