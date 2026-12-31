@@ -602,7 +602,7 @@ pub fn encode_pdu(
 ) -> Result<(), EncodeError> {
     let mut writer = Writer::new(out);
     writer.u32(command.header.command_length);
-    writer.u32(raw_command_id(&command.pdu));
+    writer.u32(command.pdu.command_id_raw());
     writer.u32(command.header.command_status.raw());
     writer.u32(command.header.sequence_number);
     match &command.pdu {
@@ -681,52 +681,6 @@ pub fn encode_pdu(
         return Err(EncodeError::FrameTooLarge { need: declared });
     }
     Ok(())
-}
-
-/// The raw wire `command_id` of a PDU body: response variants carry bit 31
-/// (S5 section 3.2.1.2), [`Pdu::Unknown`] carries the verbatim wire id.
-#[must_use]
-#[inline]
-const fn raw_command_id(pdu: &Pdu) -> u32 {
-    match pdu {
-        Pdu::GenericNack => KnownCommand::GenericNack.raw(),
-        Pdu::BindTransmitter(_) => KnownCommand::BindTransmitter.raw(),
-        Pdu::BindReceiver(_) => KnownCommand::BindReceiver.raw(),
-        Pdu::BindTransceiver(_) => KnownCommand::BindTransceiver.raw(),
-        Pdu::BindTransmitterResp(_) => KnownCommand::BindTransmitter.raw() | 0x8000_0000,
-        Pdu::BindReceiverResp(_) => KnownCommand::BindReceiver.raw() | 0x8000_0000,
-        Pdu::BindTransceiverResp(_) => KnownCommand::BindTransceiver.raw() | 0x8000_0000,
-        Pdu::Outbind(_) => KnownCommand::Outbind.raw(),
-        Pdu::Unbind => KnownCommand::Unbind.raw(),
-        Pdu::UnbindResp => KnownCommand::Unbind.raw() | 0x8000_0000,
-        Pdu::EnquireLink => KnownCommand::EnquireLink.raw(),
-        Pdu::EnquireLinkResp => KnownCommand::EnquireLink.raw() | 0x8000_0000,
-        Pdu::AlertNotification(_) => KnownCommand::AlertNotification.raw(),
-        Pdu::SubmitSm(_) => KnownCommand::SubmitSm.raw(),
-        Pdu::SubmitSmResp(_) => KnownCommand::SubmitSm.raw() | 0x8000_0000,
-        Pdu::SubmitMulti(_) => KnownCommand::SubmitMulti.raw(),
-        Pdu::SubmitMultiResp(_) => KnownCommand::SubmitMulti.raw() | 0x8000_0000,
-        Pdu::DeliverSm(_) => KnownCommand::DeliverSm.raw(),
-        Pdu::DeliverSmResp(_) => KnownCommand::DeliverSm.raw() | 0x8000_0000,
-        Pdu::DataSm(_) => KnownCommand::DataSm.raw(),
-        Pdu::DataSmResp(_) => KnownCommand::DataSm.raw() | 0x8000_0000,
-        Pdu::QuerySm(_) => KnownCommand::QuerySm.raw(),
-        Pdu::QuerySmResp(_) => KnownCommand::QuerySm.raw() | 0x8000_0000,
-        Pdu::CancelSm(_) => KnownCommand::CancelSm.raw(),
-        Pdu::CancelSmResp(_) => KnownCommand::CancelSm.raw() | 0x8000_0000,
-        Pdu::ReplaceSm(_) => KnownCommand::ReplaceSm.raw(),
-        Pdu::ReplaceSmResp(_) => KnownCommand::ReplaceSm.raw() | 0x8000_0000,
-        Pdu::BroadcastSm(_) => KnownCommand::BroadcastSm.raw(),
-        Pdu::BroadcastSmResp(_) => KnownCommand::BroadcastSm.raw() | 0x8000_0000,
-        Pdu::QueryBroadcastSm(_) => KnownCommand::QueryBroadcastSm.raw(),
-        Pdu::QueryBroadcastSmResp(_) => KnownCommand::QueryBroadcastSm.raw() | 0x8000_0000,
-        Pdu::CancelBroadcastSm(_) => KnownCommand::CancelBroadcastSm.raw(),
-        Pdu::CancelBroadcastSmResp(_) => KnownCommand::CancelBroadcastSm.raw() | 0x8000_0000,
-        Pdu::Unknown {
-            command_id,
-            body: _,
-        } => *command_id,
-    }
 }
 
 /// Encodes a TLV stream after the standard fields of a PDU body (§R4.1).
