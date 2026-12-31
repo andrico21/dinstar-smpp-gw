@@ -21,10 +21,12 @@ use dsgw_core::ConfigViolation;
 use crate::{
     config_load::{EXIT_INVALID_CONFIG, LoadedConfig},
     env::Env,
+    gateway_setup::gateway_setup,
     warnings::StartupWarning,
 };
 
-/// The maximum number of stdout lines (§R12).
+/// The maximum number of stdout lines (§R12), without the lists of the SIMs,
+/// which are never cut: a missing rule would send from the wrong SIM.
 const MAX_OUTPUT_LINES: usize = 24_usize;
 
 /// Runs the `check-config` subcommand on the valid config `loaded`.
@@ -58,7 +60,13 @@ pub(crate) fn run_check_config(
             return ExitCode::from(1_u8);
         }
     };
-    if print_screen(lines, report.as_deref(), out_path, env) {
+    if print_screen(
+        lines,
+        &gateway_setup(loaded.valid()),
+        report.as_deref(),
+        out_path,
+        env,
+    ) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1_u8)
@@ -83,7 +91,7 @@ pub(crate) fn print_invalid(
     for violation in violations {
         let _w2 = writeln!(report, "  {violation}");
     }
-    if print_screen(lines, Some(&report), out_path, env) {
+    if print_screen(lines, &[], Some(&report), out_path, env) {
         ExitCode::from(EXIT_INVALID_CONFIG)
     } else {
         ExitCode::from(1_u8)
@@ -91,12 +99,14 @@ pub(crate) fn print_invalid(
 }
 
 /// Writes `report` to `out_path` when given, then prints `lines` and the hint
-/// to the report, together at most [`MAX_OUTPUT_LINES`] lines.
+/// to the report, together at most [`MAX_OUTPUT_LINES`] lines, and then all
+/// of `setup`.
 ///
 /// Returns `false` when the report could not be written; stderr names the
 /// reason and the hint is left out.
 fn print_screen(
     mut lines: Vec<String>,
+    setup: &[String],
     report: Option<&str>,
     out_path: Option<&Path>,
     env: &dyn Env,
@@ -120,7 +130,7 @@ fn print_screen(
     }
     lines.extend(hint);
     let mut stdout = env.stdout();
-    for line in &lines {
+    for line in lines.iter().chain(setup) {
         let _w2 = stdout.write_all(line.as_bytes());
         let _w3 = stdout.write_all(b"\n");
     }
@@ -161,6 +171,10 @@ fn build_report(
     for warning in warnings {
         let _w2 = writeln!(report, "  {warning}");
     }
+    for line in gateway_setup(valid) {
+        report.push_str(&line);
+        report.push('\n');
+    }
     report.push_str("\n# effective config\n");
     report.push_str(&serde_json::to_string_pretty(valid)?);
     report.push('\n');
@@ -199,14 +213,6 @@ fn effective_diff_keys(valid: &dsgw_core::ValidConfig) -> Vec<(String, String)> 
         valid.gateway.window.to_string(),
     ));
     keys.push((
-        "telegram.users".to_owned(),
-        format!("{} user(s)", valid.users.len()),
-    ));
-    keys.push((
-        "telegram.destinations".to_owned(),
-        format!("{} destination(s)", valid.destinations.len()),
-    ));
-    keys.push((
         "crypto.storage_keys_file".to_owned(),
         format!("<from file: {}>", valid.crypto.storage_keys_file.display()),
     ));
@@ -217,12 +223,5 @@ fn effective_diff_keys(valid: &dsgw_core::ValidConfig) -> Vec<(String, String)> 
     ));
     keys.push(("logging.filter".to_owned(), valid.logging.filter.clone()));
     keys.push(("logging.pii".to_owned(), format!("{:?}", valid.logging.pii)));
-    for line in &valid.lines {
-        keys.push((format!("lines[{}].id", line.id), line.id.to_string()));
-        keys.push((
-            format!("lines[{}].port", line.id),
-            line.port.get().to_string(),
-        ));
-    }
     keys
 }

@@ -26,6 +26,7 @@ mod config_load;
 mod device;
 mod env;
 mod export;
+mod gateway_setup;
 mod health;
 mod healthcheck;
 mod import;

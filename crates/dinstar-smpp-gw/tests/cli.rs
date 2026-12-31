@@ -1000,7 +1000,8 @@ fn the_real_delegate_refuses_a_zero_in_every_id_field() -> Result<(), Box<dyn Er
     Ok(())
 }
 
-/// The `check-config` transcript is at most 24 lines.
+/// The `check-config` transcript is at most 24 lines, without the lists of
+/// the SIMs, which are never cut.
 #[test]
 fn check_config_transcript_max_24_lines() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
@@ -1010,10 +1011,92 @@ fn check_config_transcript_max_24_lines() -> Result<(), Box<dyn Error>> {
         &["check-config", "--config", &config.display().to_string()],
     );
     let stdout = String::from_utf8_lossy(&out);
-    let line_count = stdout.lines().count();
+    let (status, _setup) = stdout
+        .split_once("\nGATEWAY SETUP")
+        .ok_or("the lists of the SIMs are missing")?;
+    let line_count = status.lines().count();
     assert!(
         line_count <= 24_usize,
         "transcript must be <= 24 lines: {line_count}"
+    );
+    Ok(())
+}
+
+/// The lists of the SIMs: what belongs on the pages of the gateway and who
+/// gets what. They are complete on the screen and in the report.
+#[test]
+fn check_config_prints_the_setup_of_the_gateway() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let text = fs::read_to_string(&config)?.replacen(
+        "[telegram]\n",
+        "[sim.work]\nport = 11\nrouting_prefix = \"0011\"\nallowlist_to = [\"+7\", \"+971\"]\n\
+         telegram = { user = 222222222, chat = -1001234567890 }\n\
+         [sim.listen]\nport = 2\nrouting_prefix = \"00002\"\nallowlist_to = [\"+\"]\n\
+         can_send = false\ntelegram = { user = 333333333 }\n\n[telegram]\n",
+        1_usize,
+    );
+    fs::write(&config, text)?;
+    let report = dir.path().join("report.txt");
+    let (code, out, err) = run_cli_capture(
+        BARE_HOST,
+        &[
+            "check-config",
+            "--config",
+            &config.display().to_string(),
+            "--out",
+            &report.display().to_string(),
+        ],
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    let expected = "
+GATEWAY SETUP: enter this on the pages of the gateway. The program cannot check it.
+  Destination Address in Deliver_sm: Port
+  SMS Routing, one rule for each SIM:
+    Source  Destination Number  Destination Port  Digits to be Deleted  Prefix to Add
+    SMPP    00000               port-0            5                     +
+    SMPP    00002               port-2            5                     +
+    SMPP    0011                port-11           4                     +
+
+WHO GETS WHAT
+    SIM       Port  Telegram user  Chat                  May send to
+    personal  0     111111111      private chat          +7
+    listen    2     333333333      private chat          nobody (can_send = false)
+    work      11    222222222      group -1001234567890  +7, +971
+    Telegram user  Sims
+    111111111      personal
+    333333333      listen
+    222222222      work
+";
+    let screen = String::from_utf8(out)?;
+    assert!(screen.ends_with(expected), "{screen}");
+    let written = fs::read_to_string(&report)?;
+    assert!(written.contains(expected), "{written}");
+    Ok(())
+}
+
+/// An empty `allowlist_to` with `can_send = true` reads as `nobody
+/// (allowlist_to = [])`, the text of the empty allowlist, and not as the
+/// text of a disabled send.
+#[test]
+fn check_config_names_an_empty_allowlist() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let config = example_config(&dir);
+    let text = fs::read_to_string(&config)?.replace("allowlist_to = [\"+7\"]", "allowlist_to = []");
+    fs::write(&config, text)?;
+    let (code, out, err) = run_cli_capture(
+        BARE_HOST,
+        &["check-config", "--config", &config.display().to_string()],
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{}", String::from_utf8_lossy(&err));
+    let screen = String::from_utf8(out)?;
+    assert!(
+        screen.contains("nobody (allowlist_to = [])"),
+        "the empty allowlist must be named: {screen}"
+    );
+    assert!(
+        !screen.contains("nobody (can_send = false)"),
+        "can_send = true must not read as disabled: {screen}"
     );
     Ok(())
 }
