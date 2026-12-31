@@ -301,6 +301,8 @@ mod tests {
 
     use core::error::Error;
 
+    use proptest::prelude::*;
+
     use super::{
         ConcatElement, ConcatRef, IEI_CONCAT_8BIT, UdhError, build, encode, encode_with_length,
         parse,
@@ -503,5 +505,77 @@ mod tests {
             parse(&[IEI_CONCAT_8BIT, 0x02, 0x01, 0x02]).is_err(),
             "wrong element length must be an error"
         );
+    }
+
+    /// Pins that the real header starts parse and read back byte-identical:
+    /// the "read completely" half of `a_header_is_refused_or_read_completely`
+    /// must not pass on a parser that refuses everything.
+    ///
+    /// # Panics
+    ///
+    /// Fails if a valid header stops parsing or re-encodes differently.
+    #[test]
+    fn parse_accepts_real_header_starts() -> Result<(), Box<dyn Error>> {
+        for wire in [
+            vec![0x00, 0x03, 0x0A, 0x02, 0x01],
+            vec![0x08, 0x04, 0x01, 0x0A, 0x02, 0x01],
+        ] {
+            let udh = parse(&wire)?;
+            assert_eq!(
+                encode(&udh),
+                wire,
+                "a real header must read back byte-identical"
+            );
+        }
+        Ok(())
+    }
+
+    /// Any octets, four times out of five behind the start of a real header.
+    fn header_like() -> impl Strategy<Value = Vec<u8>> {
+        let start = prop::sample::select(vec![
+            Vec::new(),
+            vec![0x00, 0x03, 0x0A, 0x02, 0x01],
+            vec![0x08, 0x04, 0x01, 0x0A, 0x02, 0x01],
+            vec![0x00, 0x03],
+            vec![0x08],
+        ]);
+        (start, prop::collection::vec(any::<u8>(), 0..140)).prop_map(|(mut bytes, tail)| {
+            bytes.extend(tail);
+            bytes
+        })
+    }
+
+    proptest! {
+        /// Pins that a header is either refused or read completely: written
+        /// again it has the same octets.
+        #[test]
+        fn a_header_is_refused_or_read_completely(bytes in header_like()) {
+            if let Ok(udh) = parse(&bytes) {
+                prop_assert_eq!(encode(&udh), bytes);
+            }
+        }
+
+        /// Pins that a header with any elements behind the first one is read
+        /// back unchanged.
+        #[test]
+        fn a_written_header_is_read_back(
+            wide in any::<bool>(),
+            reference in any::<u16>(),
+            total in any::<u8>(),
+            sequence in any::<u8>(),
+            trailing in prop::collection::vec(
+                (any::<u8>(), prop::collection::vec(any::<u8>(), 0..20)),
+                1..5,
+            ),
+        ) {
+            let [_, low] = reference.to_be_bytes();
+            let number = if wide {
+                ConcatRef::Sixteen(reference)
+            } else {
+                ConcatRef::Eight(low)
+            };
+            let udh = build(number, total, sequence, &trailing);
+            prop_assert_eq!(parse(&encode(&udh)), Ok(udh));
+        }
     }
 }
