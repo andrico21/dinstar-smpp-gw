@@ -691,18 +691,14 @@ fn allow_shared_chat_false_in_the_file_is_reported() {
     );
 }
 
-/// Pins that `name` and `may_select_line` of a `[sim.<name>.telegram]` block
-/// reach the collected user: the name is the file's, and the flag enables
-/// `/sms @<line-id> ...`.
+/// Pins that `name` of a `[sim.<name>.telegram]` block reaches the
+/// collected user: the name is the file's.
 #[test]
-fn telegram_name_and_may_select_line_reach_the_user() -> Result<(), Box<dyn core::error::Error>> {
+fn telegram_name_reaches_the_user() -> Result<(), Box<dyn core::error::Error>> {
     let base = Base::new();
     let document = base.document.replace(
         &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
-        &format!(
-            "[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nname = \"owner\"\n\
-             may_select_line = true\n"
-        ),
+        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nname = \"owner\"\n"),
     );
     let config = parse_config(&document);
     let user = config
@@ -712,7 +708,6 @@ fn telegram_name_and_may_select_line_reach_the_user() -> Result<(), Box<dyn core
         .find(|user| user.id == owner_id())
         .ok_or("the example config has a user")?;
     assert_eq!(user.name, "owner");
-    assert!(user.may_select_line);
     assert!(validate(&config).is_ok(), "the config must validate");
     Ok(())
 }
@@ -1088,7 +1083,6 @@ fn bad_dest_prefix_on_the_second_line() {
         id: second_id,
         name: "second".to_owned(),
         lines: vec![work_line.clone()],
-        may_select_line: false,
     });
     config.telegram.destinations.push(DestinationConfig {
         user: second_id,
@@ -2569,7 +2563,6 @@ fn the_sms_limits_reach_every_user() -> Result<(), Box<dyn core::error::Error>> 
         id: second_id,
         name: "second".to_owned(),
         lines: vec![work_line.clone()],
-        may_select_line: false,
     });
     config.telegram.destinations.push(DestinationConfig {
         user: second_id,
@@ -3041,8 +3034,10 @@ fn authorize_outbound_line_not_bound() {
     let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
     assert_eq!(
         result.err(),
-        Some(Denial::LineSelectionDisabled),
-        "must deny LineSelectionDisabled"
+        Some(Denial::LineNotAvailableInChat {
+            line: "second".to_owned(),
+        }),
+        "must deny LineNotAvailableInChat"
     );
 }
 
@@ -3235,17 +3230,13 @@ fn authorize_outbound_too_many_segments_long() {
     }
 }
 
-/// `/sms @<line>` with `may_select_line = false` is denied.
+/// `/sms @<line>` with an own line needs no permission.
 #[test]
-fn authorize_outbound_line_selection_disabled() {
+fn authorize_outbound_own_line_is_selected() {
     let valid = base_valid();
     let context = sms_context_line(LINE_ID, "hello");
     let result = authorize_outbound(&valid, owner_id(), OWNER, &context, zero_counters());
-    assert_eq!(
-        result.err(),
-        Some(Denial::LineSelectionDisabled),
-        "must deny LineSelectionDisabled"
-    );
+    assert_eq!(result.map(|authorized| authorized.line), Ok(line_id()));
 }
 
 /// The `NotReplyable` variant is pinned (unit-level; the conversation
@@ -3413,24 +3404,45 @@ fn resolve_target_user_not_configured() {
     );
 }
 
-/// `/sms @<line>` with `may_select_line = false` is denied.
+/// `/sms @<line>` with the line of another user is denied, even when the
+/// line is bound to this chat: only own SIMs may be selected. The owner's
+/// own destination for "work" keeps the chat-binding check satisfied, so
+/// only the ownership check can deny.
 #[test]
-fn resolve_target_line_selection_disabled() {
-    let valid = base_valid();
-    let context = sms_context_line(LINE_ID, "hello");
-    let result = resolve_target(&valid, &context);
+fn resolve_target_line_of_another_user() {
+    let mut valid = base_valid();
+    let other: TgUserId = "222222222".parse().unwrap_or_else(|_| unreachable!());
+    let work: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
+    let mut line = valid.lines[0].clone();
+    line.id = work.clone();
+    line.owner = other;
+    valid.lines.push(line);
+    let mut user = valid.users[0].clone();
+    user.id = other;
+    user.lines = vec![work.clone()];
+    valid.users.push(user);
+    valid.destinations.push(Destination {
+        user: owner_id(),
+        line: work,
+        chat_id: OWNER,
+        mode: ChatMode::Direct,
+        default_for_chat: false,
+        allow_shared_chat: true,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let result = resolve_target(&valid, &sms_context_line("work", "hello"));
     assert_eq!(
         result.err(),
-        Some(Denial::LineSelectionDisabled),
-        "must deny LineSelectionDisabled"
+        Some(Denial::LineNotAvailableInChat {
+            line: "work".to_owned(),
+        })
     );
 }
 
 /// `/sms @<line>` with an unbound line is denied.
 #[test]
 fn resolve_target_line_not_available_in_chat() {
-    let mut valid = base_valid();
-    valid.users[0].may_select_line = true;
+    let valid = base_valid();
     let context = sms_context_line("second", "hello");
     let result = resolve_target(&valid, &context);
     assert_eq!(
@@ -3445,8 +3457,7 @@ fn resolve_target_line_not_available_in_chat() {
 /// `/sms @<line>` with a valid line resolves.
 #[test]
 fn resolve_target_line_selection_ok() {
-    let mut valid = base_valid();
-    valid.users[0].may_select_line = true;
+    let valid = base_valid();
     let context = sms_context_line(LINE_ID, "hello");
     let result = resolve_target(&valid, &context);
     match result {
@@ -3460,6 +3471,41 @@ fn resolve_target_line_selection_ok() {
         }
         Err(denial) => {
             panic!("valid line selection must resolve, got {denial:?}");
+        }
+    }
+}
+
+/// `/sms @<line>` with a second own line bound to this chat selects the
+/// requested line, not the line of the chat.
+#[test]
+fn resolve_target_own_second_line_is_selected() {
+    let mut valid = base_valid();
+    let work: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
+    let mut line = valid.lines[0].clone();
+    line.id = work.clone();
+    valid.lines.push(line);
+    valid.users[0].lines.push(work.clone());
+    valid.destinations.push(Destination {
+        user: owner_id(),
+        line: work.clone(),
+        chat_id: OWNER,
+        mode: ChatMode::Direct,
+        default_for_chat: false,
+        allow_shared_chat: true,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let result = resolve_target(&valid, &sms_context_line("work", "hello"));
+    match result {
+        Ok(target) => {
+            assert_eq!(target.line, work, "line mismatch");
+            assert_eq!(
+                target.destination.as_str(),
+                DEST_NUMBER,
+                "destination mismatch"
+            );
+        }
+        Err(denial) => {
+            panic!("the own second line must resolve, got {denial:?}");
         }
     }
 }
@@ -3682,7 +3728,6 @@ fn resolve_target_shared_chat_default_second() {
 fn resolve_target_line_bound_to_another_chat() {
     let mut valid = base_valid();
     let work_line: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
-    valid.users[0].may_select_line = true;
     valid.users[0].lines.push(work_line.clone());
     valid.destinations.push(Destination {
         user: owner_id(),
@@ -9808,7 +9853,6 @@ async fn pipeline_isolation_two_lines() {
         id: second_id,
         name: "second".to_owned(),
         lines: vec![work_line.clone()],
-        may_select_line: false,
         per_minute: 5,
         per_day: 50,
     });
@@ -9918,7 +9962,6 @@ async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Err
         id: second_id,
         name: "second".to_owned(),
         lines: vec![base_line.clone()],
-        may_select_line: false,
         per_minute: 5,
         per_day: 50,
     });

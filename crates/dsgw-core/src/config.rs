@@ -836,8 +836,6 @@ pub struct TelegramUserConfig {
     pub name: String,
     /// The lines bound to this user.
     pub lines: Vec<LineId>,
-    /// Whether the user may select a line.
-    pub may_select_line: bool,
 }
 
 /// The chat of one SIM, from its `[sim.<name>.telegram]` block (§R12).
@@ -974,9 +972,6 @@ struct SimTelegramFile {
     /// The name of that user in Telegram; without it the name of the SIM
     /// block that creates the user.
     name: Option<String>,
-    /// Whether `/sms @<line-id> ...` is allowed for this user.
-    #[serde(default)]
-    may_select_line: bool,
     /// The group with topics; without it the private chat with the bot.
     chat: Option<i64>,
     /// Whether several SIMs of this user may share one chat.
@@ -1100,13 +1095,11 @@ impl From<FileConfig> for Config {
             });
             if let Some(user) = telegram.users.iter_mut().find(|user| user.id == owner) {
                 user.lines.push(id.clone());
-                user.may_select_line |= sim.telegram.may_select_line;
             } else {
                 telegram.users.push(TelegramUserConfig {
                     id: owner,
                     name: sim.telegram.name.unwrap_or_else(|| id.to_string()),
                     lines: vec![id.clone()],
-                    may_select_line: sim.telegram.may_select_line,
                 });
             }
             lines.push(LineConfig {
@@ -1904,7 +1897,6 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     id: user.id,
                     name: user.name.clone(),
                     lines: user.lines.clone(),
-                    may_select_line: user.may_select_line,
                     per_minute: config.limits.sms_per_minute,
                     per_day: config.limits.sms_per_day,
                 })

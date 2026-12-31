@@ -4,7 +4,7 @@
 //! conversation it targets: forum topics and direct replies are sticky to
 //! their conversation; `/sms` uses the chat's line (or the
 //! `default_for_chat` destination when the chat is shared); `/sms @<line-id>`
-//! needs `may_select_line` and a line bound to the chat. Pure: no I/O.
+//! needs a line of the user that is bound to the chat. Pure: no I/O.
 
 use dsgw_sms::SmsText;
 
@@ -119,9 +119,6 @@ pub enum Denial {
     /// The text has characters this gateway cannot send (GSM 7-bit).
     #[error("Not sent: the text has characters that this gateway cannot send")]
     NotEncodable,
-    /// `/sms @<line-id>` but `may_select_line = false`.
-    #[error("Line selection is not enabled for you")]
-    LineSelectionDisabled,
     /// `/sms @<line-id>` but the line is not bound to this chat.
     #[error("Line {line} is not available in this chat")]
     LineNotAvailableInChat {
@@ -179,7 +176,6 @@ impl Denial {
             Self::EmptyText => "EmptyText",
             Self::TooManySegments { max: _ } => "TooManySegments",
             Self::NotEncodable => "NotEncodable",
-            Self::LineSelectionDisabled => "LineSelectionDisabled",
             Self::LineNotAvailableInChat { line: _ } => "LineNotAvailableInChat",
             Self::ConversationOwnerMismatch => "ConversationOwnerMismatch",
             Self::NotReplyable => "NotReplyable",
@@ -254,9 +250,6 @@ pub fn resolve_target(
     let arg_index = if let Some(first) = context.args.first()
         && let Some(line_id) = first.strip_prefix('@')
     {
-        if !user_config.may_select_line {
-            return Err(Denial::LineSelectionDisabled);
-        }
         let requested: LineId = line_id
             .parse()
             .map_err(|_parse_error| Denial::UnknownLine {

@@ -325,7 +325,6 @@ async fn bridge_reply_by_a_user_without_this_chat_is_denied() -> Result<(), Box<
             id: second_user,
             name: "second".to_owned(),
             lines: vec![line_id()],
-            may_select_line: false,
             per_minute: 5,
             per_day: 50,
         });

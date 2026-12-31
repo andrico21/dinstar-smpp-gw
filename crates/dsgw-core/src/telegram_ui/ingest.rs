@@ -52,7 +52,7 @@ struct BatchContext<'ctx> {
 
 /// The `/help` and `/start` usage text (plan §R6.6).
 const USAGE: &str = "/sms <number> <text> - send an SMS\n\
-/sms @<line-id> <number> <text> - send on another line\n\
+/sms @<line-id> <number> <text> - send from this line\n\
 /lines - lines of this chat\n\
 /whoami - your settings\n\
 /help - this text";
@@ -1243,13 +1243,7 @@ fn command_word(text: &str) -> &str {
 /// numbers it may send to.
 #[must_use]
 fn whoami_text(config: &ValidConfig, user: &TelegramUser) -> String {
-    let mut rows = vec![
-        format!("User id: {}", user.id),
-        format!(
-            "May select a line: {}",
-            if user.may_select_line { "yes" } else { "no" }
-        ),
-    ];
+    let mut rows = vec![format!("User id: {}", user.id)];
     for line in user.lines.iter().filter_map(|id| config.line(id)) {
         let allowed = if line.allowlist_to.is_empty() {
             "nobody".to_owned()

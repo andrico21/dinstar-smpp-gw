@@ -772,7 +772,6 @@ async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> 
         id: second_id,
         name: "second".to_owned(),
         lines: vec![line_id()],
-        may_select_line: false,
         per_minute: 5,
         per_day: 50,
     });
@@ -1216,7 +1215,7 @@ async fn ingest_whoami_answers_the_settings() -> Result<(), Box<dyn Error>> {
     let row = rows.first().ok_or("the whoami reply is missing")?;
     assert_eq!(
         row.text,
-        "User id: 111111111\nMay select a line: no\nLine personal may send to: +7"
+        "User id: 111111111\nLine personal may send to: +7"
     );
     assert_eq!(row.reply_to, Some(100));
     assert_eq!(row.chat, OWNER);
@@ -1320,7 +1319,7 @@ async fn ingest_commands_and_plain_text() -> Result<(), Box<dyn Error>> {
     assert_eq!(
         help_row.text,
         "/sms <number> <text> - send an SMS\n\
-/sms @<line-id> <number> <text> - send on another line\n\
+/sms @<line-id> <number> <text> - send from this line\n\
 /lines - lines of this chat\n\
 /whoami - your settings\n\
 /help - this text"
@@ -1478,17 +1477,43 @@ async fn ingest_sms_duplicate_is_not_inserted_twice() -> Result<(), Box<dyn Erro
     Ok(())
 }
 
-/// Pins that `/sms @work ...` without `may_select_line` answers
-/// `LineSelectionDisabled` with the exact text and inserts no row.
+/// Pins that `/sms @work ...` on a line of another user answers
+/// `LineNotAvailableInChat` with the exact text and inserts no row: the
+/// line is configured and bound to this chat, but it is not the owner's.
 #[tokio::test]
-async fn ingest_sms_line_selection_disabled() -> Result<(), Box<dyn Error>> {
-    let fixture = PipelineFixture::new();
+async fn ingest_sms_line_selection_of_a_foreign_line() -> Result<(), Box<dyn Error>> {
+    let mut fixture = PipelineFixture::new();
+    let other: TgUserId = SECOND
+        .to_string()
+        .parse()
+        .unwrap_or_else(|_| unreachable!());
+    let work: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
+    let mut line = fixture.config.lines[0].clone();
+    line.id = work.clone();
+    line.owner = other;
+    fixture.config.lines.push(line);
+    fixture.config.users.push(TelegramUser {
+        id: other,
+        name: "second".to_owned(),
+        lines: vec![work.clone()],
+        per_minute: 5,
+        per_day: 50,
+    });
+    fixture.config.destinations.push(Destination {
+        user: other,
+        line: work.clone(),
+        chat_id: OWNER,
+        mode: ChatMode::Direct,
+        default_for_chat: false,
+        allow_shared_chat: true,
+        allowed_extra_member_ids: Vec::new(),
+    });
     let update = text_update(105, 44, "/sms @work +79991234567 hi");
     let outcome = ingest(&fixture).process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
     let replies = outbox(&fixture).await?;
     let reply = replies.first().ok_or("the denial reply is missing")?;
-    assert_eq!(reply.text, "Line selection is not enabled for you");
+    assert_eq!(reply.text, "Line work is not available in this chat");
     assert!(rows(&fixture).await?.is_empty(), "no row");
     Ok(())
 }
@@ -1500,18 +1525,7 @@ async fn ingest_sms_line_selection_disabled() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let mut config = fixture.config.clone();
-    config.users[0].may_select_line = true;
-    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
-        state: TransportState::Bound { tlvs_allowed: true },
-        bound: None,
-    });
-    let ingester = UpdateIngest::new(
-        fixture.port(),
-        Arc::new(Shared::new(config)),
-        status,
-        fixture.time_source(),
-    );
+    let ingester = ingest(&fixture);
     let update = text_update(521, 520, "/sms @personal");
     let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Done);
@@ -1525,7 +1539,7 @@ async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<d
 }
 
 /// Pins the positive path of the `@`-prefix parsing: `/sms @personal
-/// +79991234567 hi there` with `may_select_line = true` inserts exactly one
+/// +79991234567 hi there` inserts exactly one
 /// row on line "personal" with the exact number and text, an empty outbox
 /// and the moved offset. Deleting the `!` at ingest.rs:1214 makes
 /// `@personal` the number word, so the row is never inserted and the
@@ -1533,18 +1547,7 @@ async fn ingest_sms_line_selection_without_number_is_usage() -> Result<(), Box<d
 #[tokio::test]
 async fn ingest_sms_line_selection_inserts_the_selected_line() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
-    let mut config = fixture.config.clone();
-    config.users[0].may_select_line = true;
-    let status: Arc<dyn LineStatus> = Arc::new(FixedStatus {
-        state: TransportState::Bound { tlvs_allowed: true },
-        bound: None,
-    });
-    let ingester = UpdateIngest::new(
-        fixture.port(),
-        Arc::new(Shared::new(config)),
-        status,
-        fixture.time_source(),
-    );
+    let ingester = ingest(&fixture);
     let update = text_update(531, 530, "/sms @personal +79991234567 hi there");
     let outcome = ingester.process(&update).await?.outcome;
     assert_eq!(outcome, IngestOutcome::Inserted);
@@ -2189,7 +2192,6 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
         id: second_id,
         name: "second".to_owned(),
         lines: vec![line_id()],
-        may_select_line: false,
         per_minute: 5,
         per_day: 50,
     });

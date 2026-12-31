@@ -81,7 +81,6 @@ label = "Personal SIM"              # the name in Telegram
 [sim.personal.telegram]
 user = 111111111                    # who gets the SMS and may answer
 # name = "owner"                     # the name of that user in Telegram
-# may_select_line = true             # allows /sms @personal ...
 # chat = -1001234567890              # a group with topics; without it the private chat with the bot
 # allow_shared_chat = true           # several SIMs of this user may share one chat
 # default = true                     # when several SIMs share the chat: /sms uses this one

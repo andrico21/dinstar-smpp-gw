@@ -96,8 +96,6 @@ pub struct TelegramUser {
     pub name: String,
     /// The lines bound to this user.
     pub lines: Vec<LineId>,
-    /// Whether the user may select a line with `/sms @<line-id>`.
-    pub may_select_line: bool,
     /// The per-minute send rate limit.
     pub per_minute: u32,
     /// The per-day send cap.
