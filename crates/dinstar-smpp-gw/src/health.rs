@@ -191,6 +191,7 @@ fn with_headers(router: Router) -> Router {
 
 /// GET `/healthz`: 200 `{"status":"ok"}` while the beat is fresh, 503
 /// `{"status":"stale"}` when it is stale.
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn healthz(State(state): State<Arc<HealthState>>) -> (StatusCode, &'static str) {
     if state.alive(Instant::now()) {
         (StatusCode::OK, HEALTHZ_OK)
@@ -201,6 +202,7 @@ async fn healthz(State(state): State<Arc<HealthState>>) -> (StatusCode, &'static
 
 /// GET `/readyz`: 200 `{"status":"ready","smpp":"<session>"}` when the store
 /// is open and a poll is fresh, 503 `{"status":"not-ready",...}` otherwise.
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn readyz(State(state): State<Arc<HealthState>>) -> (StatusCode, String) {
     let session = state.session();
     if state.ready(Instant::now()) {
@@ -215,6 +217,7 @@ async fn readyz(State(state): State<Arc<HealthState>>) -> (StatusCode, String) {
 
 /// GET `/metrics`: the Prometheus text exposition, or 500
 /// `{"status":"error"}` with a log line when it fails to render.
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn metrics(
     State(state): State<Arc<HealthState>>,
 ) -> (StatusCode, [(HeaderName, HeaderValue); 1], String) {
@@ -237,6 +240,7 @@ async fn metrics(
 
 /// The 404 `{"status":"not-found"}` fallback of the router and of every
 /// method router (unknown paths and every other method).
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn not_found() -> (StatusCode, &'static str) {
     (StatusCode::NOT_FOUND, NOT_FOUND_BODY)
 }
@@ -259,6 +263,7 @@ pub fn router(state: Arc<HealthState>) -> Router {
 /// # Errors
 ///
 /// Propagates the listener and server I/O errors.
+// cancel-safe: a cancelled call drops the listener; no state is kept.
 #[inline]
 pub async fn serve(
     listener: TcpListener,

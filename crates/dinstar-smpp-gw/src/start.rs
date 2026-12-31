@@ -120,6 +120,7 @@ fn log_start(facts: &StartFacts, warnings: &[StartupWarning], filter: &str) {
 ///
 /// [`StartError::Signals`] when a signal receiver cannot be registered and
 /// [`StartError::Run`] when the daemon stops with an error.
+// NOT cancel-safe: it runs to its end; a stop goes through the cancel token.
 async fn run_signalled(
     config_path: PathBuf,
     loaded: LoadedConfig,

@@ -126,6 +126,7 @@ impl Supervisor {
     /// Waits for the next task to end and returns it with its name and
     /// stage; an id that is not in `names` is reported as `"unknown"` in
     /// [`Stage::Rest`].
+    // cancel-safe: `JoinSet::join_next_with_id` is cancel-safe.
     async fn next_ended(&mut self) -> Option<Ended> {
         let joined = self.tasks.join_next_with_id().await?;
         let (id, result) = match joined {
@@ -150,6 +151,8 @@ impl Supervisor {
     /// Stops every stage in [`ORDER`]: cancels the token of a stage, then
     /// waits for its tasks to end. Tasks of other stages that end meanwhile
     /// are taken out in the same way.
+    // NOT cancel-safe: the stages that are left are not stopped; the caller
+    // aborts their tasks.
     async fn stop(&mut self) {
         for stage in ORDER {
             self.token(stage).cancel();
@@ -178,6 +181,8 @@ impl Supervisor {
     ///
     /// [`SuperviseError::Task`] when a supervised task ends with a failure
     /// (an `Err` result, a panic or an abort).
+    // NOT cancel-safe: it runs to its end; dropped earlier, it aborts every
+    // task.
     #[inline]
     pub async fn run(mut self, grace: Duration) -> Result<(), SuperviseError> {
         let root = self.root.clone();

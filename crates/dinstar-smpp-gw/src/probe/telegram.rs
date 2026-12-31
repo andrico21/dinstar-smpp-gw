@@ -54,6 +54,7 @@ pub(crate) enum TlsProbeError {
 ///
 /// [`TlsProbeError`] when the TLS policy or the Bot API server name cannot
 /// be built.
+// cancel-safe: it only opens connections and closes them.
 pub(crate) async fn probe(
     telegram: &TelegramConfig,
     proxy: Option<&str>,
@@ -113,6 +114,7 @@ pub(crate) async fn probe(
 /// # Errors
 ///
 /// The reason as text when there is no complete handshake.
+// cancel-safe: a cancelled call drops the unfinished connection.
 async fn connect_directly(
     name: ServerName<'static>,
     host: &str,
@@ -138,6 +140,7 @@ async fn connect_directly(
 /// # Errors
 ///
 /// The reason as text, without the proxy URL, when there is no answer.
+// cancel-safe: a cancelled call drops the unfinished connection.
 async fn connect_through(
     proxy: Option<&str>,
     scheme: &str,
