@@ -1151,7 +1151,7 @@ pub struct Config {
     pub crypto: CryptoConfig,
     /// The `[gateway]` section.
     pub gateway: GatewayConfig,
-    /// The `[[lines]]` entries.
+    /// The `[sim.<name>]` entries.
     pub lines: Vec<LineConfig>,
     /// The `[telegram]` section.
     pub telegram: TelegramConfig,

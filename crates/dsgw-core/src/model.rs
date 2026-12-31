@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::config::{DigitString, LineId, PortIndex, TgUserId};
 
-/// A SIM line as configured (`[[lines]]`, plan §R6.1).
+/// A SIM line as configured (`[sim.<name>]`, plan §R6.1).
 ///
 /// Serialized, the MSISDN and the IMSI are masked (§R11.3) and `None` stays
 /// `null`, so a line without a number is not confused with an empty list of
@@ -86,7 +86,7 @@ impl Serialize for Line {
     }
 }
 
-/// A configured Telegram user (`[[telegram.users]]`, plan §R6.1).
+/// A configured Telegram user (`[sim.<name>.telegram]`, plan §R6.1).
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct TelegramUser {

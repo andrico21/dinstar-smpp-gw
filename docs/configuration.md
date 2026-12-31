@@ -6,13 +6,15 @@ The program reads one TOML file, by default `/etc/dinstar-smpp-gw/config.toml`. 
 dinstar-smpp-gw check-config --config config.toml
 ```
 
+The answer ends with two lists: what to enter on the pages of the gateway, and which Telegram user gets the SMS of which SIM.
+
 Exit code 0 means valid, 2 invalid, 3 a problem with a secret file. With `--out <file>`, the whole result goes to a file.
 
 - **Every key is required** unless the table says "optional". An unknown key is an error.
 - **Secrets** are never in this file. A key marked "secret" names a file. It must be a regular file that is not readable or writable for everyone.
 - **Durations** are texts such as `"30s"`, `"10m"`, `"48h"`, `"7d"`.
 - **Environment.** `DSGW__<SECTION>__<KEY>` overrides a single value, for example `DSGW__GATEWAY__PORT=2776`.
-- **Reload.** SIGHUP reads the file again, also when an editor has replaced it. Only keys marked "yes" change then. For the others the log says "restart required", and the old value stays. A new or removed user or line needs a restart too. A file with an error changes nothing.
+- **Reload.** SIGHUP reads the file again, also when an editor has replaced it. Only keys marked "yes" change then. For the others the log says "restart required", and the old value stays. A new or removed SIM needs a restart too. A file with an error changes nothing.
 
 The column "Example" shows the value in `deploy/config.example.toml`. The test `every_setting_is_documented` compares this page with that file.
 

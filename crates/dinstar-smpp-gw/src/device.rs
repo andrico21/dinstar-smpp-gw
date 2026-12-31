@@ -52,7 +52,7 @@ pub struct Device {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DeviceError {
-    /// No `[[lines]]` entry is configured: the session needs the id of
+    /// No `[sim.<name>]` block is configured: the session needs the id of
     /// the first line as its metrics label.
     #[error("no line is configured")]
     NoLine,
@@ -141,7 +141,7 @@ pub(crate) fn connector(
 ///
 /// # Errors
 ///
-/// [`DeviceError::NoLine`] when no `[[lines]]` entry is configured,
+/// [`DeviceError::NoLine`] when no `[sim.<name>]` block is configured,
 /// [`DeviceError::Tls`] when the TLS client config cannot be built.
 #[inline]
 pub fn start_device(
@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// Pins that [`super::start_device`] refuses a config without any
-    /// `[[lines]]` entry with [`DeviceError::NoLine`].
+    /// `[sim.<name>]` block with [`DeviceError::NoLine`].
     #[tokio::test]
     async fn start_device_without_a_line_is_refused() -> Result<(), Box<dyn Error>> {
         let mut config = base_config()?;

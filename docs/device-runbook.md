@@ -144,7 +144,7 @@ receiving port is signalled over SMPP).
 The executor writes `docs/decisions/0001-device-transport.md` from the
 report. The decision table (plan §R14 G2):
 
-| Condition | Transport | `inbound_line_resolution` | Conditional todos |
+| Condition | Transport | `sim_identity` | Conditional todos |
 |---|---|---|---|
 | (a) inbound PDUs carry a field that distinguishes the SIM (`destination_addr` = the port or the msisdn, or a vendor TLV) | **SMPP** | that method | 42-43 skipped |
 | (b) only one line is configured **and** the gateway holds one SIM | **SMPP** | `only-line` | 42-43 skipped |
@@ -195,9 +195,19 @@ the config: the gateway may hold more SIMs than the bridge uses.
    | SMPP | `00001` | `port-1` | 5 | `+` |
    | SMPP | `00015` | `port-15` | 5 | `+` |
 
-3. In the config of the bridge: `inbound_line_resolution = "port"`,
-   `dest_plus = false`, and one `[[lines]]` entry per SIM with its `port` and
-   the `routing_prefix` of its rule.
+3. In the config of the bridge: `sim_identity = "port"`, `dest_plus = false`,
+   and one `[sim.<name>]` block per SIM with its `port` and the
+   `routing_prefix` of its rule.
+4. Run `dinstar-smpp-gw check-config --config <file>`. Under `GATEWAY SETUP`
+   it prints this table for **your** config. Compare it with the page of the
+   gateway line by line: the program cannot check the gateway.
+
+**Other gateways.** Another firmware may name the SIM by its card:
+`Destination Address in Deliver_sm` = `IMSI`, `sim_identity = "imsi"` and the
+`imsi` of every SIM. Nobody has tried this with a real gateway; run the probe
+first. When two cards are swapped, the inbound SMS follow the card, but the
+rules above still belong to the port: a reply would leave from the other SIM.
+Change `port` and `routing_prefix` before the program runs again.
 
 Then run the probe **with send tests**. Copy `deploy/probe.example.toml` to
 `probe-send.toml`, remove the `#` before `send_tests` and
@@ -226,7 +236,7 @@ While the probe waits, send `probe-port-<n>` to every SIM.
   sent the SMS.
 
 **Moving a SIM to another port** changes the line it belongs to, in both
-directions. Change the `port` and the `routing_prefix` of the lines with it.
+directions. Change the `port` and the `routing_prefix` of its block with it.
 
 **Revert.**
 

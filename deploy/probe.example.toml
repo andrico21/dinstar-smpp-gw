@@ -33,7 +33,7 @@ inbound_wait = "10m"
 expected_inbound_markers = ["probe-port-0", "probe-port-1"]
 
 # The owner-owned test destinations: one per SIM line the probe should send to.
-# `line` is the `[[lines]]` id from the main config; `number` is the E.164
+# `line` is the name of a `[sim.<name>]` block of the main config; `number` is the E.164
 # destination the probe submits the send tests to (the owner's own number).
 # MUST be last: TOML arrays-of-tables swallow every following bare key until
 # the next table header, so `send_tests`/`inbound_wait`/`expected_inbound_markers`
