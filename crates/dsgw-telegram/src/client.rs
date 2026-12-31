@@ -172,6 +172,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // cancel-safe: it only asks Telegram; a cancelled call changes nothing.
     #[inline]
     pub async fn get_me(&self) -> Result<User, TelegramError> {
         self.call("getMe", &GetMe, self.request_limit).await
@@ -182,6 +183,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn delete_webhook(&self, drop_pending_updates: bool) -> Result<(), TelegramError> {
         let request = DeleteWebhook {
@@ -202,6 +204,7 @@ impl BotClient {
     ///
     /// Propagates [`TelegramError`] from the request; a 409 becomes
     /// [`TelegramError::Conflict409`].
+    // cancel-safe: an update stays at Telegram until a later call confirms it.
     #[inline]
     pub async fn get_updates(
         &self,
@@ -252,6 +255,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn send_message(&self, request: &SendMessage) -> Result<Message, TelegramError> {
         self.call("sendMessage", request, self.request_limit).await
@@ -262,6 +266,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn set_message_reaction(
         &self,
@@ -276,6 +281,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn answer_callback_query(
         &self,
@@ -290,6 +296,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn edit_message_reply_markup(
         &self,
@@ -304,6 +311,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn create_forum_topic(
         &self,
@@ -318,6 +326,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // cancel-safe: it only asks Telegram; a cancelled call changes nothing.
     #[inline]
     pub async fn get_chat(&self, request: &GetChat) -> Result<Chat, TelegramError> {
         self.call("getChat", request, self.request_limit).await
@@ -328,6 +337,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // cancel-safe: it only asks Telegram; a cancelled call changes nothing.
     #[inline]
     pub async fn get_chat_member(
         &self,
@@ -342,6 +352,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // cancel-safe: it only asks Telegram; a cancelled call changes nothing.
     #[inline]
     pub async fn get_chat_member_count(
         &self,
@@ -356,6 +367,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn ban_chat_member(&self, request: &BanChatMember) -> Result<bool, TelegramError> {
         self.call("banChatMember", request, self.request_limit)
@@ -367,6 +379,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn unban_chat_member(
         &self,
@@ -381,6 +394,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates [`TelegramError`] from the request.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     #[inline]
     pub async fn set_my_commands(&self, request: &SetMyCommands) -> Result<bool, TelegramError> {
         self.call("setMyCommands", request, self.request_limit)
@@ -393,6 +407,7 @@ impl BotClient {
     ///
     /// Propagates [`TelegramError`] from the request, the 429 retry and
     /// the decode.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     async fn call<T, R>(
         &self,
         method: &str,
@@ -433,6 +448,7 @@ impl BotClient {
     }
 
     /// Waits for the rate limiter (per-chat and global buckets).
+    // cancel-safe: the limiter counts the call only after the wait.
     async fn wait_rate(&self, method: &str, chat_id: Option<i64>) {
         if MEMBERSHIP_METHODS.contains(&method) {
             let deadline = self.limiter.wait_until_global();
@@ -457,6 +473,7 @@ impl BotClient {
     /// # Errors
     ///
     /// Propagates the reqwest send errors.
+    // NOT cancel-safe: Telegram may have carried out the request already.
     async fn send_request(&self, url: &str, body: &Value) -> reqwest::Result<reqwest::Response> {
         let client = match &self.off {
             Some(off) if self.pq.is_downgraded() => off,
@@ -494,6 +511,7 @@ impl BotClient {
     }
 
     /// Waits `retry_after` seconds via the clock.
+    // cancel-safe: it only sleeps.
     async fn wait_retry_after(&self, retry_after: Option<u64>) {
         let seconds = retry_after.unwrap_or(1_u64);
         let now = self.clock.now();
@@ -607,6 +625,7 @@ fn build_client(proxy_url: Option<&str>, tls: &Arc<ClientConfig>) -> reqwest::Re
 ///
 /// Returns [`TelegramError::Network`] when the client cannot be built or
 /// no answer arrives within `limit`.
+// cancel-safe: a cancelled call drops the unfinished connection.
 #[inline]
 pub async fn try_connection(
     origin: &str,

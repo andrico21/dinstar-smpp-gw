@@ -533,6 +533,7 @@ pub fn next_backoff(current: Duration, connected: bool) -> (Duration, Duration) 
 /// Connects per `config.transport`, forwards every received frame, and
 /// reconnects with backoff 1s..60s. `tls` is the `dsgw-tls` client config for
 /// [`SyslogTransport::Tls`]. Cancels when `cancel` fires.
+// NOT cancel-safe: it runs as its own task and ends through the cancel token.
 #[inline]
 pub async fn run_syslog_sender(
     config: &SyslogConfig,
@@ -579,6 +580,7 @@ pub async fn run_syslog_sender(
 
 /// Writes every frame `rx` still holds, with octet counting, at most
 /// [`FLUSH_TIMEOUT`] in total (the last lines of the program matter most).
+// NOT cancel-safe: the line that was taken from the queue is lost.
 async fn flush_queued<S>(mut stream: S, rx: &mut mpsc::Receiver<Vec<u8>>)
 where
     S: AsyncWrite + Unpin,
@@ -601,6 +603,7 @@ where
 /// # Errors
 ///
 /// The lookup, bind or connect failure, or an empty resolution.
+// cancel-safe: a cancelled call drops the unfinished connection.
 async fn open_udp(address: &str) -> Result<UdpSocket, IoError> {
     let resolved: Vec<SocketAddr> = lookup_host(address).await?.collect();
     let Some(target) = resolved.first() else {
@@ -623,6 +626,7 @@ async fn open_udp(address: &str) -> Result<UdpSocket, IoError> {
 ///
 /// Resolves `address` first and binds the matching family, so a host name
 /// works like an IP literal.
+// NOT cancel-safe: the line that was taken from the queue is lost.
 async fn run_udp(
     address: &str,
     rx: &mut mpsc::Receiver<Vec<u8>>,
@@ -665,6 +669,7 @@ async fn run_udp(
 }
 
 /// The TCP sender: octet counting (RFC 6587 section 3.4.1).
+// NOT cancel-safe: the line that was taken from the queue is lost.
 async fn run_tcp(
     address: &str,
     rx: &mut mpsc::Receiver<Vec<u8>>,
@@ -685,6 +690,7 @@ async fn run_tcp(
 ///
 /// The certificate is checked against `config.server_name` when set, else
 /// the host part of `address`.
+// NOT cancel-safe: the line that was taken from the queue is lost.
 async fn run_tls(
     address: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
@@ -711,6 +717,7 @@ async fn run_tls(
 ///
 /// The connect, name or handshake failure, or a [`IoErrorKind::TimedOut`]
 /// after 10 s.
+// cancel-safe: a cancelled call drops the unfinished connection.
 async fn open_tls(
     address: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
@@ -750,6 +757,7 @@ async fn open_tls(
 /// # Errors
 ///
 /// The connect failure, or a [`IoErrorKind::TimedOut`] after 10 s.
+// cancel-safe: a cancelled call drops the unfinished connection.
 async fn connect_stream(address: &str) -> Result<TcpStream, IoError> {
     timeout(CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
@@ -775,6 +783,8 @@ fn tls_server_name(address: &str, server_name: Option<&str>) -> Option<ServerNam
 /// # Errors
 ///
 /// The write or flush failure, or a [`IoErrorKind::TimedOut`] after 10 s.
+// NOT cancel-safe: half a frame may be on the wire; the caller drops the
+// connection.
 async fn write_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), IoError>
 where
     S: AsyncWrite + Unpin,
@@ -798,6 +808,8 @@ where
 ///
 /// The write or flush failure, or a [`IoErrorKind::TimedOut`] when a
 /// cancelled write does not finish within [`FLUSH_TIMEOUT`].
+// NOT cancel-safe: half a frame may be on the wire; the caller drops the
+// connection.
 async fn send_frame<S>(
     stream: &mut S,
     frame: &[u8],
@@ -829,6 +841,7 @@ where
 ///
 /// The read branch detects a peer close (EOF) even when the next write would
 /// still buffer, so the caller reconnects instead of blocking on `rx.recv()`.
+// NOT cancel-safe: the line that was taken from the queue is lost.
 async fn forward<S>(
     mut stream: S,
     rx: &mut mpsc::Receiver<Vec<u8>>,

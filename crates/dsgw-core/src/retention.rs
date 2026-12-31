@@ -74,6 +74,8 @@ impl RetentionSweeper {
     /// Every round builds the policy from `config.load()` fresh, sends one
     /// `Command::Sweep` and logs the report counts when at least one is not
     /// zero; a failed round is logged and the next round tries again.
+    // cancel-safe: every sweep is one store command, and the writer carries it
+    // out whole.
     #[inline]
     pub async fn run(
         store: Arc<dyn StorePort>,

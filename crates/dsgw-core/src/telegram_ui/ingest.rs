@@ -291,6 +291,8 @@ impl UpdateIngest {
     /// Propagates the store errors; the offset does not move on a store
     /// error, so the update is retried. A conversation owner mismatch is
     /// planned and committed once more; a second mismatch is an error.
+    // NOT cancel-safe: the SMS may count for the limits without being sent;
+    // Telegram offers the update again.
     #[inline]
     pub async fn process(&self, update: &Update) -> Result<Processed, StoreError> {
         let config = Arc::clone(&self.config.load());
@@ -333,6 +335,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors of the rate check.
+    // NOT cancel-safe: the SMS may count for the limits without being sent.
     async fn plan(&self, update: &Update, config: &ValidConfig) -> Result<Planned, StoreError> {
         if let Some(query) = update.callback_query.as_ref() {
             return self.plan_callback(config, query).await;
@@ -425,6 +428,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors of the row lookup and the rate check.
+    // NOT cancel-safe: the retry may count for the limits without being sent.
     async fn plan_callback(
         &self,
         config: &ValidConfig,
@@ -535,6 +539,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors of the rate check.
+    // NOT cancel-safe: the retry may count for the limits without being sent.
     async fn plan_retry(
         &self,
         config: &ValidConfig,
@@ -622,6 +627,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors of the lookups and the rate check.
+    // NOT cancel-safe: the SMS may count for the limits without being sent.
     async fn plan_reply(
         &self,
         config: &ValidConfig,
@@ -673,6 +679,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     async fn conversation_of(
         &self,
         command: Command,
@@ -691,6 +698,7 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors of the rate check.
+    // NOT cancel-safe: the SMS may count for the limits without being sent.
     async fn plan_send(
         &self,
         config: &ValidConfig,
@@ -744,6 +752,8 @@ impl UpdateIngest {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // NOT cancel-safe: the SMS may be counted although the caller never learns
+    // it.
     async fn check_and_increment(
         &self,
         config: &ValidConfig,
@@ -804,6 +814,8 @@ impl UpdateIngest {
     /// Runs the polling loop until `cancel` (plan todo 31): registers the
     /// commands, reads the offset, then polls `getUpdates` and ingests every
     /// update.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(
         self,
@@ -830,6 +842,8 @@ impl UpdateIngest {
     }
 
     /// The polling loop with injected waits (plan todo 31, tests).
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     pub(crate) async fn run_with(
         self,
         bot: Arc<BotClient>,
@@ -890,6 +904,7 @@ impl UpdateIngest {
     /// Reads the stored offset (plan todo 31): a store error logs, waits
     /// `waits.store` and reads again; `None` counts as 0. Returns `None`
     /// when `cancel` fires first.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     async fn load_offset(&self, waits: &Waits, cancel: &CancellationToken) -> Option<i64> {
         loop {
             if cancel.is_cancelled() {
@@ -913,6 +928,8 @@ impl UpdateIngest {
     /// order of the answer, `update_id < offset` skipped; a `process` error
     /// logs, waits `waits.store` and returns the old offset so the batch is
     /// asked again. Returns `None` when `cancel` fires between two updates.
+    // NOT cancel-safe: the answer to a button or a member change may get lost;
+    // Telegram offers the other updates again.
     async fn process_batch(
         &self,
         context: &BatchContext<'_>,
@@ -960,6 +977,7 @@ impl UpdateIngest {
 
 /// Registers the bot commands (plan todo 31); an error is logged and does
 /// not stop anything.
+// NOT cancel-safe: Telegram may have carried out the request already.
 async fn set_my_commands(bot: &BotClient) {
     let commands = vec![
         BotCommand::new("start".to_owned(), "Start the bot".to_owned()),
@@ -977,6 +995,7 @@ async fn set_my_commands(bot: &BotClient) {
 /// Answers one callback (plan todo 31): `answerCallbackQuery`, and when the
 /// button is removed, `editMessageReplyMarkup` with an empty markup. Errors
 /// are only logged as a warning.
+// NOT cancel-safe: the button may stay although the press is answered.
 async fn answer_callback(bot: &BotClient, callback: Option<&CallbackAnswer>) {
     let Some(answer) = callback else {
         return;
@@ -998,6 +1017,7 @@ async fn answer_callback(bot: &BotClient, callback: Option<&CallbackAnswer>) {
 }
 
 /// Waits `duration`, ending early when `cancel` fires (plan todo 31).
+// cancel-safe: it only sleeps.
 async fn wait_cancel(cancel: &CancellationToken, duration: Duration) {
     tokio::select! {
         biased;
