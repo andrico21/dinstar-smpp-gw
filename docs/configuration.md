@@ -133,9 +133,7 @@ in `/sms @personal ...` and in the stored data, so do not change it later.
 | Key | Type or values | Example | Reload | Rules and meaning |
 | --- | --- | --- | --- | --- |
 | `user` | Telegram user id | `111111111` | no | who gets the SMS of this SIM and may answer |
-| `name` | text | `"owner"` | no | optional; the name of that user in Telegram; without it the name of the SIM block that creates the user |
 | `chat` | chat id | `-1001234567890` | no | optional; a group with topics, a negative number; without it the private chat of the user with the bot. Different users never share a chat |
-| `allow_shared_chat` | true/false | `true` | no | optional; several SIMs of this user may share one chat; `false` only receives |
 | `default` | true/false | `true` | no | optional; when several SIMs of the user share one chat, exactly one of them needs `true`: `/sms` without a name uses it |
 | `extra_members` | list of user ids | `[222222222]` | no | optional; who else may be in the group |
 

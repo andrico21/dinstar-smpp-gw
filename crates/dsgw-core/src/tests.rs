@@ -39,6 +39,7 @@
     reason = "test helper docs carry the full rationale up front"
 )]
 
+use core::fmt::Write as _;
 use std::{
     fs::File,
     io::Write as _,
@@ -644,72 +645,87 @@ fn shared_chat_different_users() {
     );
 }
 
-/// Pins that `allow_shared_chat = false` in a `[sim.<name>.telegram]` block
-/// reaches the destination and a shared chat then reports
-/// `SharedChatNotAllowed`.
+/// Two SIMs of one user may share a chat when one of them is the default:
+/// no `allow_shared_chat` is needed anywhere.
 #[test]
-fn allow_shared_chat_false_in_the_file_is_reported() {
+fn two_sims_of_one_user_share_a_chat() {
     let base = Base::new();
     let mut document = base
         .document
-        .replace("sim_identity = \"only-line\"", "sim_identity = \"port\"");
-    document = document.replace("routing_prefix = \"\"", "routing_prefix = \"00000000\"");
-    document = document.replace(
-        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
-        &format!(
-            "[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n\
-             allow_shared_chat = false\n"
-        ),
-    );
-    document.push_str(
-        format!(
-            "\n[sim.second]\nport = 1\nrouting_prefix = \"00000001\"\n\
-         allowlist_to = [\"+7\"]\nlabel = \"Second SIM\"\n\
-         [sim.second.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n\
-         allow_shared_chat = false\ndefault = true\n"
-        )
-        .as_str(),
+        .replace("sim_identity = \"only-line\"", "sim_identity = \"port\"")
+        .replace("routing_prefix = \"\"", "routing_prefix = \"00000\"")
+        .replace(
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n"),
+        );
+    let _unused = write!(
+        document,
+        "\n[sim.second]\nport = 1\nrouting_prefix = \"00001\"\nallowlist_to = [\"+7\"]\n\
+         [sim.second.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\ndefault = true\n"
     );
     let config = parse_config(&document);
-    let destinations: Vec<i64> = config
+    assert_eq!(violations(&config), Vec::new());
+    let chats: Vec<i64> = config
         .telegram
         .destinations
         .iter()
         .map(|dest| dest.chat_id)
         .collect();
-    assert_eq!(
-        destinations,
-        vec![-1_001_234_567_890, -1_001_234_567_890],
-        "both SIMs share the group chat"
-    );
-    let violations = violations(&config);
-    assert!(
-        violations.contains(&ConfigViolation::SharedChatNotAllowed {
-            chat_id: -1_001_234_567_890,
-        }),
-        "must report SharedChatNotAllowed: {violations:?}"
-    );
+    assert_eq!(chats, vec![-1_001_234_567_890, -1_001_234_567_890]);
 }
 
-/// Pins that `name` of a `[sim.<name>.telegram]` block reaches the
-/// collected user: the name is the file's.
+/// The `[sim.<name>.telegram]` block takes only the settings that do
+/// something: `name` and `allow_shared_chat` are refused as unknown.
 #[test]
-fn telegram_name_reaches_the_user() -> Result<(), Box<dyn core::error::Error>> {
+fn the_telegram_block_has_no_idle_settings() {
+    for setting in ["name = \"owner\"", "allow_shared_chat = true"] {
+        let document = Base::new().document.replace(
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n{setting}\n"),
+        );
+        assert!(
+            document.contains(setting),
+            "the setting must be in the file"
+        );
+        assert!(
+            toml::from_str::<Config>(&document).is_err(),
+            "{setting} must be refused"
+        );
+    }
+}
+
+/// A file with two SIMs of one user in one chat needs no
+/// `allow_shared_chat` anywhere: every destination built from the file
+/// carries `allow_shared_chat = true`.
+#[test]
+fn a_shared_chat_of_a_file_needs_no_allow_shared_chat() {
     let base = Base::new();
-    let document = base.document.replace(
-        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
-        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nname = \"owner\"\n"),
+    let mut document = base
+        .document
+        .replace("sim_identity = \"only-line\"", "sim_identity = \"port\"")
+        .replace("routing_prefix = \"\"", "routing_prefix = \"00000\"")
+        .replace(
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
+            &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n"),
+        );
+    let _unused = write!(
+        document,
+        "\n[sim.second]\nport = 1\nrouting_prefix = \"00001\"\nallowlist_to = [\"+7\"]\n\
+         [sim.second.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\ndefault = true\n"
+    );
+    assert!(
+        !document.contains("allow_shared_chat"),
+        "the file must not mention allow_shared_chat"
     );
     let config = parse_config(&document);
-    let user = config
+    assert_eq!(violations(&config), Vec::new());
+    let allowed: Vec<bool> = config
         .telegram
-        .users
+        .destinations
         .iter()
-        .find(|user| user.id == owner_id())
-        .ok_or("the example config has a user")?;
-    assert_eq!(user.name, "owner");
-    assert!(validate(&config).is_ok(), "the config must validate");
-    Ok(())
+        .map(|dest| dest.allow_shared_chat)
+        .collect();
+    assert_eq!(allowed, vec![true, true]);
 }
 
 /// A shared chat without `allow_shared_chat`.

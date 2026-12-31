@@ -969,14 +969,8 @@ pub struct LimitsConfig {
 struct SimTelegramFile {
     /// The Telegram user who owns the SIM.
     user: TgUserId,
-    /// The name of that user in Telegram; without it the name of the SIM
-    /// block that creates the user.
-    name: Option<String>,
     /// The group with topics; without it the private chat with the bot.
     chat: Option<i64>,
-    /// Whether several SIMs of this user may share one chat.
-    #[serde(default = "allow_shared_chat_default")]
-    allow_shared_chat: bool,
     /// Whether `/sms` without a SIM name uses this SIM, when several SIMs
     /// share one chat.
     #[serde(default)]
@@ -1033,11 +1027,6 @@ const fn daily_sms_default() -> u32 {
     200_u32
 }
 
-/// The default of `allow_shared_chat`.
-const fn allow_shared_chat_default() -> bool {
-    true
-}
-
 /// The configuration as it is written in the file: one block for each SIM.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1090,7 +1079,7 @@ impl From<FileConfig> for Config {
                     ChatMode::Direct
                 },
                 default_for_chat: sim.telegram.default || !shared,
-                allow_shared_chat: sim.telegram.allow_shared_chat,
+                allow_shared_chat: true,
                 allowed_extra_member_ids: sim.telegram.extra_members,
             });
             if let Some(user) = telegram.users.iter_mut().find(|user| user.id == owner) {
@@ -1098,7 +1087,7 @@ impl From<FileConfig> for Config {
             } else {
                 telegram.users.push(TelegramUserConfig {
                     id: owner,
-                    name: sim.telegram.name.unwrap_or_else(|| id.to_string()),
+                    name: id.to_string(),
                     lines: vec![id.clone()],
                 });
             }

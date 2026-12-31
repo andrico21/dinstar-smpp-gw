@@ -80,9 +80,7 @@ label = "Personal SIM"              # the name in Telegram
 # national_prefix_8_to_plus7 = false
 [sim.personal.telegram]
 user = 111111111                    # who gets the SMS and may answer
-# name = "owner"                     # the name of that user in Telegram
 # chat = -1001234567890              # a group with topics; without it the private chat with the bot
-# allow_shared_chat = true           # several SIMs of this user may share one chat
 # default = true                     # when several SIMs share the chat: /sms uses this one
 # extra_members = [222222222]        # who else may be in the group
 
