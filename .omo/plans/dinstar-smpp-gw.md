@@ -2254,7 +2254,7 @@ Source: findings F6 (DWG SMS API v1.4).
   Commit: Y | chore(toolchain): move to Rust 1.101 and drop 1.100 expectations
   Recommended task executor category: quick.
 
-- [ ] 47. Final full gate and evidence bundle
+- [x] 47. Final full gate and evidence bundle
   What to do / Must NOT do:
   - Run, in order, and save the transcripts:
     - `scripts/ci-local.sh --ci --container`;

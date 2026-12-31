@@ -1,40 +1,52 @@
-# Final check (todo 47)
+# /home/andrico/dinstar-smpp-gw/.git/qrun/tasks/todo47.md: DONE
 
-Checked on 2026-12-31, version `dbbe7c7`. The first call of the gate left out the container leg, because the script read only its first option. The script is repaired in this todo, and the gate ran again with the repaired script. The transcripts are in `final-gate.txt`.
+model: omp default
+steps: 2 done of 2, attempts: 3, minutes: 12, sessions cut by loop-breaker: 0
 
-| Check | Result |
-| --- | --- |
-| `scripts/ci-local.sh --ci --container` | all 16 legs pass, exit 0 |
-| The same checks on GitHub | green for `a197013`: https://github.com/andrico21/dinstar-smpp-gw/actions/runs/52949478912, https://github.com/andrico21/dinstar-smpp-gw/actions/runs/52949478839. The run for `dbbe7c7` was still waiting for a machine when this file was written |
-| Random input, 300 s for each of the 4 targets | no crash in 119 million runs. `decode-pdu` ran on `eb0cc77` and again on `dbbe7c7`, because `pdu.rs` changed in between; the other three ran on `eb0cc77` |
-| `cargo mutants` on `dsgw-smpp-codec` and `dsgw-sms` | 876 changes: 545 noticed, 278 do not compile, 53 not noticed |
-| Line coverage | 90.07 % of the lines, 88.77 % of the functions; 1433 tests, all pass |
+1. [done] the check script reads all options 1c14438 (1 attempts)
+2. [done] the evidence of the final check 45fc502 (2 attempts)
+   - reviewer said: .omo/evidence/final-summary.md:26: The IS-6 row attributes `kx_observer_records_group` to task-15 (dsgw-tls), but that test lives in dsgw-observe: task-18-dinstar-smpp-gw.txt lists it under `crates/dsgw-observe/src/tests.rs` ("kx_observer_records_group (named + Unknown group)") and task-18 records `impl dsgw_tls::KxObserver` in dsgw-observe/src/metrics.rs. Task-15 is the file this step adds for the TLS policy and it contains no such test.
+   - reviewer said: .omo/evidence/task-15-dinstar-smpp-gw.txt:12: The file claims "mutants: 16 noticed by tests, 1 not noticed before the extra tests", but the only step recorded under it is "1. [skipped] Tests that notice broken code in policy.rs (2 attempts)" and the run reports "steps: 0 done of 0". No extra test is recorded anywhere in this file, so the claim that the 1 missed mutant was noticed by extra tests has no source; a skipped step with 0 done steps cannot have added tests.
+   - reviewer said: .omo/evidence/final-summary.md:13: The breakdown of the 6 mutants that led to 536cf42 does not match final-gate.txt. The transcript's 6 non-"change nothing" misses are render.rs:168 (delete `!` in split_labelled), render.rs:188 and render.rs:192 (`>`→`>=` in count_chunks) and segment.rs:330 three times (`&&`→`||`, `!=`→`==`, `==`→`!=` in split_cluster). That is 2 count_chunks mutants, 1 split_labelled mutant and 3 split_cluster mutants all on the single line 330 — not "three lines could never run", and no transcript entry shows a line that could never run.
 
-The mutation test ran on `eb0cc77`. None of the 53 changes that no test noticed is in a length or bound check of the codec. 47 of them change nothing (`|` and `^` with a bit that is free, a condition that the line above has already decided). The other 6 led to `536cf42`: two mutants in `count_chunks` (`>` to `>=` at render.rs:188 and render.rs:192, the count one too low at the limit), one in `split_labelled` (the `!` deleted at render.rs:168), and three on the single line segment.rs:330 (`&&` to `||`, `!=` to `==`, `==` to `!=` in `split_cluster`). Repeated on `dbbe7c7` for the three functions concerned: 31 changes, 23 noticed, 7 do not compile, 1 harmless one left.
-
-## The goals and their evidence
-
-"task-N" is the file `task-N-dinstar-smpp-gw.txt` in this folder.
-
-| Goal | Proven by | Evidence |
-| --- | --- | --- |
-| IS-1 incoming SMS only to the owner, once | `inbound_unicode_sms_reaches_the_owner_once`, `two_lines_two_users_never_cross`, `three_parts_over_reconnects_arrive_once`, `two_ports_are_kept_apart_both_ways`, the container test | task-48, task-28, task-38 |
-| IS-2 sending from Telegram, never twice | `outbound_sms_is_submitted_and_audited`, `the_same_update_twice_sends_one_sms`, `a_dropped_answer_is_unknown_and_not_sent_again`, `a_stop_during_a_submit_is_never_sent_again`, `retry_after_a_restart_sends_once` | task-48, task-29, task-31 |
-| IS-3 the SIM of an answer is fixed, another one only if allowed | `each_answer_goes_to_its_own_correspondent`, `authorize_outbound_line_not_bound`, `ingest_sms_line_selection_of_a_foreign_line`; with the real gateway the probe sent an SMS from the right port for both SIMs | task-29, task-22, task-27, `docs/decisions/0001-device-transport.md` |
-| IS-4 only allowed users, numbers and amounts | `authorize_outbound_prefix_not_allowed`, `authorize_outbound_rate_limit_per_minute`, `authorize_outbound_rate_limit_per_day_line`, `rate_counter_denied_writes_nothing` | task-22, task-29, task-31, task-19 |
-| IS-5 no root, no rights, locked container | `root_with_euid_zero_is_refused_naming_effective`, `gid_zero_exits_4`, `apply_landlock_denies_reads_outside_the_plan`, `seccomp_accounting_closes`, the container test. Stricter than planned: GID 0 is never allowed | task-16, task-38, task-39 |
-| IS-6 TLS 1.3 with a post-quantum key exchange, encrypted store and backups | `prefer_client_with_mlkem_server_negotiates_hybrid`, `require_client_with_hybrid_server_completes`, `kx_observer_records_group`, `raw_scan_finds_no_plaintext`, `the_file_shows_no_fixture_text` | task-15, task-18, task-19, task-34, task-6 |
-| IS-7 flexible logs without private data | `golden_rfc5424_line_is_exact_bytes`, `a_reload_changes_the_filter_and_names_the_gateway`, `a_broken_reload_logs_no_text_and_the_daemon_goes_on`, the log check of every e2e test | task-17, task-33, task-48 |
-| IS-8 health and metrics | `daemon_answers_healthz_and_stops`, `readyz_waits_for_the_first_good_poll`, `metrics_are_served`, `metrics_encode_every_family`, `kx_observer_records_group`, the health check in the container test | task-18, task-33, task-38 |
-| IS-9 runbook and probe | `probe_smpp_full_run`, `probe_smpp_reports_a_refused_bind`, `probe_smpp_keeps_an_existing_report`; ran against the real gateway, the owner approved the decision | task-25, task-26, task-27 |
-| IS-10 the device behind one interface | the probe chose SMPP, so the old transport was not built (todos 42 to 44 are skipped by decision 0001); all tests of the rules run on a fake `DeviceTransport` | task-28, `docs/decisions/0001-device-transport.md` |
-| IS-11 the strictest profile, checked by one script | the table above; the negative tests of `crates/xtask` | task-2, `final-gate.txt` |
-| IS-12 container images | build, start and update in the container test (amd64). The release workflow for amd64 and arm64 is only checked by linters: it runs on the first version tag, so no arm64 image has been built yet | task-37, task-38, task-40 |
-| IS-13 room for other channels | the traits `Messenger` and `DeviceTransport` with fakes; `docs/future-channels.md`, `docs/ha.md`; nothing beyond that is built | task-22, task-41 |
-| IS-14 the project's own rules | `RUST_GUIDELINES.md` names commit `4b02a79`, which holds the overlays | task-45 |
-| IS-15 newest stable Rust | `rust-version = "1.101"`, no `dead_code_pub_in_binary` exception | task-46 |
-
-## Not proven here
-
-- The whole program has not yet run against the real gateway and the real bot. Only the probe has. The owner starts that test.
-- Whether `DELIVRD` of the gateway means "delivered" or only "sent" is open. A test with a phone that is switched off will show it.
+cargo test --workspace --no-fail-fast: 10 runs passed. Last run:
+test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.26s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.20s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.71s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+test result: ok. 569 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 52 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 119 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 98 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
