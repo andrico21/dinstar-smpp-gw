@@ -33,6 +33,7 @@ use crate::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
         OutboundState, ReassemblyPart, ReceiptRecord, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
     },
+    sweep::default_sweep_policy,
     tables::{
         DB_FILE, HISTORY_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK,
         META_SCHEMA, META_TABLE, open_all_tables, open_key_check, seal_key_check,
@@ -514,16 +515,7 @@ pub struct SweepPolicy {
 
 impl Default for SweepPolicy {
     fn default() -> Self {
-        Self {
-            unknown_body_ttl_secs: 604_800_u64,
-            metadata_ttl_secs: 604_800_u64,
-            conversation_ttl_secs: 2_592_000_u64,
-            dedup_ttl_secs: 600_u64,
-            pending_dlr_ttl_secs: 3600_u64,
-            quarantine_ttl_secs: 604_800_u64,
-            rate_counter_ttl_days: 2_u32,
-            history: Vec::new(),
-        }
+        default_sweep_policy()
     }
 }
 
