@@ -754,8 +754,8 @@ async fn connect_with_timeout(
 /// The task that owns the bound connection runs this: the `unbind` is
 /// written on the bound connection itself, the in-flight submits are
 /// awaited during the grace, and the `unbind_resp` ends the stop.
-// cancel-safe: the stop is idempotent; a cancelled stop leaves the session
-// unbound and the connection task parked on its queue.
+// NOT cancel-safe: a cancelled stop may leave half a frame on the wire and
+// open submits without an answer; the caller drops the connection.
 async fn graceful_stop(
     shared: &Arc<SessionShared>,
     config: &SessionConfig,

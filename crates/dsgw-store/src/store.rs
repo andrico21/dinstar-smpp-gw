@@ -1026,6 +1026,8 @@ impl StoreHandle {
     /// # Errors
     ///
     /// [`StoreError::Writer`] when the writer actor is gone.
+    // cancel-safe: the writer carries out a queued command also when nobody
+    // waits for the answer.
     pub async fn send(&self, command: Command) -> Result<CommandResult, StoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -1070,6 +1072,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn due_inbound(
         &self,
         now: jiff::Timestamp,
@@ -1131,6 +1134,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn inbound_backlog(&self) -> Result<u64, StoreError> {
         let db = Arc::clone(&self.db);
         spawn_blocking(move || {
@@ -1151,6 +1155,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn inbound_rows(&self) -> Result<Vec<InboundRecord>, StoreError> {
         read_all_rows::<InboundRecord>(
             Arc::clone(&self.db),
@@ -1166,6 +1171,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn history_rows(&self) -> Result<Vec<HistoryRecord>, StoreError> {
         read_all_rows::<HistoryRecord>(
             Arc::clone(&self.db),
@@ -1178,6 +1184,7 @@ impl StoreHandle {
 }
 
 /// Reads and decodes every sealed row of `table` (§R8.5).
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn read_all_rows<T>(
     db: Arc<Mutex<Database>>,
     keyring: Arc<KeyRing>,

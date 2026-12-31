@@ -200,6 +200,7 @@ impl DeviceStatus {
     /// Follows the session state until `cancel` fires or the watch closes:
     /// the current value first, then every change. Bound stamps
     /// `last_bound`; every state feeds [`HealthState::set_session`].
+    // cancel-safe: `watch::Receiver::changed` is cancel-safe.
     #[inline]
     pub async fn follow(&self, health: &HealthState, cancel: CancellationToken) {
         let mut state = self.transport.session().state();

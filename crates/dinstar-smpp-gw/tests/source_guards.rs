@@ -347,6 +347,98 @@ struct F {
         );
     }
 
+    /// The async functions of a program file without a cancel note, as
+    /// `file:line`.
+    ///
+    /// The note is a `//` comment between the doc comment and the function:
+    /// `cancel-safe:` or `NOT cancel-safe:` and what a cancelled call does.
+    /// The tests at the end of a file need none.
+    fn async_without_note(rel: &Path, text: &str) -> Vec<Violation> {
+        let mut out = Vec::new();
+        let mut noted = false;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if line == "mod tests {" {
+                break;
+            }
+            if trimmed.is_empty() {
+                noted = false;
+            } else if trimmed.starts_with("// cancel-safe: ")
+                || trimmed.starts_with("// NOT cancel-safe: ")
+            {
+                noted = true;
+            } else if is_code(line)
+                && (trimmed.starts_with("async fn ")
+                    || (trimmed.starts_with("pub") && trimmed.contains(" async fn ")))
+            {
+                if !noted {
+                    out.push(format!("{}:{}", rel.display(), index.saturating_add(1)));
+                }
+                noted = false;
+            } else {
+                // An attribute or a doc line may stand between the two.
+            }
+        }
+        out
+    }
+
+    /// Every async function says what happens when a `select!`, a timeout or
+    /// an abort drops it in the middle (guidelines, section 5).
+    #[test]
+    fn async_functions_have_a_cancel_note() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let mut violations = Vec::new();
+        for path in &source_files(root)? {
+            let rel = relative(root, path)?;
+            if is_test_file(&rel) || rel.starts_with("crates/dsgw-testkit") {
+                continue;
+            }
+            violations.extend(async_without_note(&rel, &fs::read_to_string(path)?));
+        }
+        assert!(
+            violations.is_empty(),
+            "async functions without a cancel-safe note: {}",
+            violations.join(", ")
+        );
+        Ok(())
+    }
+
+    /// The note check finds a missing note, a note of another function and a
+    /// note without a reason, and accepts both forms of a note.
+    #[test]
+    fn a_missing_cancel_note_is_found() {
+        let rel = Path::new("a.rs");
+        for text in [
+            "async fn one() {}",
+            "    pub async fn one() {}",
+            "pub(crate) async fn one() {}",
+            "// cancel-safe: it only reads.\nasync fn zero() {}\nasync fn one() {}",
+            "// cancel-safe: it only reads.\n\nasync fn one() {}",
+            "// cancel-safe\nasync fn one() {}",
+            "/// It is cancel-safe: really.\nasync fn one() {}",
+        ] {
+            let last = text.lines().count();
+            assert_eq!(
+                async_without_note(rel, text),
+                vec![format!("a.rs:{last}")],
+                "{text}"
+            );
+        }
+        for text in [
+            "/// Reads.\n// cancel-safe: it only reads.\nasync fn one() {}",
+            "// NOT cancel-safe: it\n// writes.\n#[inline]\npub async fn one() {}",
+            "// async fn one() {}",
+            "fn one() {}",
+            "mod tests {\n    async fn one() {}",
+        ] {
+            assert_eq!(
+                async_without_note(rel, text),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+    }
+
     /// `caps::`, `prctl`, `setrlimit` and `umask(` appear only in
     /// `crates/dsgw-harden` code lines.
     #[test]
