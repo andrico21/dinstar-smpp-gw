@@ -31,6 +31,32 @@ mod tests {
     /// The needles the TLS-builder check looks for.
     const TLS_NEEDLES: [&str; 2] = ["ClientConfig::builder", "ServerConfig::builder"];
 
+    /// Names of fields that hold message text, numbers or passwords.
+    const PRIVATE_FIELDS: [&str; 19] = [
+        "allowlist_to",
+        "destination",
+        "destination_addr",
+        "esme_addr",
+        "first_name",
+        "imsi",
+        "message_payload",
+        "msisdn",
+        "msisdns",
+        "number",
+        "numbers",
+        "password",
+        "raw_pdu",
+        "remote",
+        "short_message",
+        "source",
+        "source_addr",
+        "text",
+        "user_data",
+    ];
+
+    /// Types that hold readable content.
+    const READABLE_TYPES: [&str; 4] = ["String", "str", "Bytes", "Vec<u8>"];
+
     /// The guard file itself: its needle literals belong to the checker,
     /// not to the checked code, so the tree walks skip it.
     const GUARD_FILE: &str = "tests/source_guards.rs";
@@ -198,6 +224,127 @@ mod tests {
     /// `dsgw-testkit`"), which is not a test file by its name.
     fn tls_server_allowed(rel: &Path) -> bool {
         tls_allowed(rel) || rel == Path::new("crates/dsgw-testkit/src/syslogserver.rs")
+    }
+
+    /// Whether a line declares a private field with readable content.
+    fn is_private_field(text: &str) -> bool {
+        let Some((left, kind)) = text.trim().split_once(": ") else {
+            return false;
+        };
+        let name = left.rsplit(' ').next().unwrap_or(left);
+        PRIVATE_FIELDS.contains(&name) && READABLE_TYPES.iter().any(|part| kind.contains(part))
+    }
+
+    /// The private fields of every type with a derived `Debug`, as
+    /// `file:line`. It relies on the layout of rustfmt.
+    fn derived_debug_fields(rel: &Path, text: &str) -> Vec<Violation> {
+        let mut out = Vec::new();
+        let mut in_derive = false;
+        let mut has_debug = false;
+        let mut end_of_type: Option<String> = None;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if is_comment(line) {
+                continue;
+            }
+            if let Some(end) = &end_of_type {
+                if is_private_field(line) {
+                    out.push(format!("{}:{}", rel.display(), index.saturating_add(1)));
+                }
+                if line == end.as_str() {
+                    end_of_type = None;
+                }
+                continue;
+            }
+            in_derive = in_derive || trimmed.starts_with("#[derive(");
+            if in_derive {
+                has_debug = has_debug || line.contains("Debug");
+                in_derive = !line.contains(")]");
+                continue;
+            }
+            let is_type = ["struct ", "enum "].iter().any(|word| {
+                trimmed.starts_with(word)
+                    || (trimmed.starts_with("pub") && trimmed.contains(&format!(" {word}")))
+            });
+            if is_type {
+                if has_debug && line.ends_with('{') {
+                    let indent = line.len().saturating_sub(trimmed.len());
+                    end_of_type = Some(format!("{}}}", " ".repeat(indent)));
+                }
+                has_debug = false;
+            }
+        }
+        out
+    }
+
+    /// No type with message text, numbers or passwords derives `Debug`: one
+    /// careless log line would print them (plan, Must NOT have: PII).
+    #[test]
+    fn private_fields_have_no_derived_debug() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let mut violations = Vec::new();
+        for path in &source_files(root)? {
+            let rel = relative(root, path)?;
+            if is_test_file(&rel) || rel.starts_with("crates/dsgw-testkit") {
+                continue;
+            }
+            violations.extend(derived_debug_fields(&rel, &fs::read_to_string(path)?));
+        }
+        assert!(
+            violations.is_empty(),
+            "private fields in a derived Debug: {}",
+            violations.join(", ")
+        );
+        Ok(())
+    }
+
+    /// The check finds a private field behind a derive of one or several
+    /// lines, and accepts a harmless field, a harmless type and a type
+    /// without `Debug`.
+    #[test]
+    fn a_derived_debug_with_a_private_field_is_found() {
+        let text = concat!(
+            "#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct A {
+",
+            "    /// text: String
+    pub text: String,
+    pub line: String,
+}
+",
+            "#[derive(
+    Clone,
+    Debug,
+)]
+pub(crate) enum B {
+",
+            "    Wrong {
+        number: Option<String>,
+    },
+}
+",
+            "#[derive(Debug)]
+struct C {
+    text: SmsText,
+}
+",
+            "#[derive(Clone)]
+struct D {
+    password: Bytes,
+}
+",
+            "#[derive(Debug)]
+struct E;
+struct F {
+    password: Bytes,
+}
+",
+        );
+        assert_eq!(
+            derived_debug_fields(Path::new("a.rs"), text),
+            vec!["a.rs:5".to_owned(), "a.rs:14".to_owned()]
+        );
     }
 
     /// `caps::`, `prctl`, `setrlimit` and `umask(` appear only in

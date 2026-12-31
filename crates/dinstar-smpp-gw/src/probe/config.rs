@@ -4,7 +4,7 @@
 //! The probe refuses send tests without `[[test_destinations]]` (§R14: the
 //! probe "refuses send tests without it").
 
-use core::{str::FromStr as _, time::Duration};
+use core::{fmt, str::FromStr as _, time::Duration};
 use std::{
     fs,
     io::Error as IoError,
@@ -42,7 +42,7 @@ pub(crate) struct ProbeConfig {
 }
 
 /// One `[[test_destinations]]` entry (§R14).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub(crate) struct TestDestination {
@@ -50,6 +50,16 @@ pub(crate) struct TestDestination {
     pub line: String,
     /// The owner-owned destination number.
     pub number: String,
+}
+
+/// Leaves out `number`: private data never reaches a log.
+impl fmt::Debug for TestDestination {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestDestination")
+            .field("line", &self.line)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProbeConfig {

@@ -3,7 +3,7 @@
 //! There is one receive path: whatever the gateway sends while the probe
 //! waits, for an answer or for inbound SMS, is recorded and answered.
 
-use core::time::Duration;
+use core::{fmt, time::Duration};
 
 use dsgw_smpp::{BoxedStream, Connector, SmppFrameCodec};
 use dsgw_smpp_codec::{
@@ -29,12 +29,21 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30_u64);
 const RESPONSE_BIT: u32 = 0x8000_0000_u32;
 
 /// What the probe needs to record an inbound PDU (§R14).
-#[derive(Debug)]
 pub(crate) struct Recorder {
     /// The redaction of this report.
     pub redactor: Redactor,
     /// The numbers of the configured lines.
     pub msisdns: Vec<String>,
+}
+
+/// Leaves out `msisdns`: private data never reaches a log.
+impl fmt::Debug for Recorder {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorder")
+            .field("redactor", &self.redactor)
+            .finish_non_exhaustive()
+    }
 }
 
 /// One connection to the gateway.

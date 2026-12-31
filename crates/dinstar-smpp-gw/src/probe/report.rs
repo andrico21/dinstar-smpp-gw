@@ -7,6 +7,7 @@
 //! `"<len, ton/npi, sha256-8 salted>"` and the user-data bytes become their
 //! length unless the decoded text is a probe marker or a probe-sent test text.
 
+use core::fmt;
 use std::collections::HashMap;
 
 use serde::Serialize;
@@ -78,7 +79,7 @@ pub(crate) struct InboundRecord {
 }
 
 /// The mandatory fields of an inbound PDU (§R14).
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 #[non_exhaustive]
 pub(crate) struct InboundFields {
     /// The `service_type`.
@@ -115,6 +116,26 @@ pub(crate) struct InboundFields {
     pub message_payload: Option<String>,
 }
 
+/// Leaves out `source_addr`, `destination_addr`, `short_message` and `message_payload`: private data never reaches a log.
+impl fmt::Debug for InboundFields {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InboundFields")
+            .field("service_type", &self.service_type)
+            .field("source_addr_ton", &self.source_addr_ton)
+            .field("source_addr_npi", &self.source_addr_npi)
+            .field("dest_addr_ton", &self.dest_addr_ton)
+            .field("dest_addr_npi", &self.dest_addr_npi)
+            .field("esm_class", &self.esm_class)
+            .field("protocol_id", &self.protocol_id)
+            .field("priority_flag", &self.priority_flag)
+            .field("registered_delivery", &self.registered_delivery)
+            .field("data_coding", &self.data_coding)
+            .field("sm_length", &self.sm_length)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One TLV record (§R14).
 #[derive(Clone, Debug, Serialize)]
 #[non_exhaustive]
@@ -131,7 +152,7 @@ pub(crate) struct TlvRecord {
 }
 
 /// One send-test submission (§R14).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[non_exhaustive]
 pub(crate) struct SendRecord {
     /// The line id.
@@ -155,8 +176,25 @@ pub(crate) struct SendRecord {
     pub error: Option<String>,
 }
 
+/// Leaves out `destination`: private data never reaches a log.
+impl fmt::Debug for SendRecord {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendRecord")
+            .field("line", &self.line)
+            .field("test", &self.test)
+            .field("part", &self.part)
+            .field("parts", &self.parts)
+            .field("status", &self.status)
+            .field("message_id", &self.message_id)
+            .field("elapsed_ms", &self.elapsed_ms)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One delivery receipt (§R14).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 #[non_exhaustive]
 pub(crate) struct ReceiptRecord {
     /// The line id.
@@ -176,6 +214,22 @@ pub(crate) struct ReceiptRecord {
     pub is_final: bool,
     /// The receipt text (redacted).
     pub text: String,
+}
+
+/// Leaves out `text`: private data never reaches a log.
+impl fmt::Debug for ReceiptRecord {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReceiptRecord")
+            .field("line", &self.line)
+            .field("receipted_message_id", &self.receipted_message_id)
+            .field("message_state", &self.message_state)
+            .field("state", &self.state)
+            .field("stat", &self.stat)
+            .field("err", &self.err)
+            .field("is_final", &self.is_final)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The computed observations (§R14).

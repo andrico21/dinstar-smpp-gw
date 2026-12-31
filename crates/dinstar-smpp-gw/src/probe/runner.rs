@@ -9,7 +9,10 @@
 //! marker or a probe-sent test text.
 
 use alloc::sync::Arc;
-use core::{fmt::Write as _, time::Duration};
+use core::{
+    fmt::{self, Write as _},
+    time::Duration,
+};
 use std::{
     io::{Error as IoError, Write as _},
     time::Instant,
@@ -227,7 +230,6 @@ fn say(env: &dyn Env, text: &str) {
 }
 
 /// The redactor: a per-report random salt and the SHA-256-8 hash (§R14).
-#[derive(Debug)]
 pub(crate) struct Redactor {
     /// The per-report salt.
     salt: [u8; 16],
@@ -235,6 +237,16 @@ pub(crate) struct Redactor {
     test_texts: Vec<String>,
     /// The expected inbound markers (kept in the report).
     markers: Vec<String>,
+}
+
+/// Leaves out `salt` and `test_texts`: private data never reaches a log.
+impl fmt::Debug for Redactor {
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Redactor")
+            .field("markers", &self.markers)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Redactor {
