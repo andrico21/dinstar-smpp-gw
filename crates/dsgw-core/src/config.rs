@@ -1,9 +1,9 @@
 //! Configuration model and validation (plan §R6.2, §R12).
 //!
 //! The TOML schema (`deploy/config.example.toml` is the canonical example):
-//! every struct carries `#[serde(deny_unknown_fields)]`, and
-//! [`validate`] implements §R6.2 plus the §R12 checks (forbidden keys
-//! included). Pure: no I/O, no env vars.
+//! every struct the file is read through carries
+//! `#[serde(deny_unknown_fields)]`, and [`validate`] implements §R6.2 plus
+//! the §R12 checks (forbidden keys included). Pure: no I/O, no env vars.
 //!
 //! # Forbidden keys (Must NOT have)
 //!
@@ -11,6 +11,7 @@
 //! `http_api*`, `admin*` or `ui_*`: the Dinstar web-UI credentials never
 //! enter the configuration (owner constraint, brief section 3).
 
+use alloc::collections::BTreeMap;
 use core::{fmt, net::IpAddr, str::FromStr};
 use std::{
     fs,
@@ -796,9 +797,8 @@ pub struct GatewayConfig {
     pub tls: Option<GatewayTlsConfig>,
 }
 
-/// The `[[lines]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+/// One SIM, from its `[sim.<name>]` block (§R12).
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct LineConfig {
     /// The line identifier.
@@ -825,9 +825,9 @@ pub struct LineConfig {
     pub allowlist_to: Vec<String>,
 }
 
-/// The `[[telegram.users]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// One Telegram user, collected from the `[sim.<name>.telegram]` blocks
+/// (§R12).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct TelegramUserConfig {
     /// The Telegram user id.
@@ -840,9 +840,8 @@ pub struct TelegramUserConfig {
     pub may_select_line: bool,
 }
 
-/// The `[[telegram.destinations]]` entry (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The chat of one SIM, from its `[sim.<name>.telegram]` block (§R12).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct DestinationConfig {
     /// The owning Telegram user.
@@ -882,9 +881,11 @@ pub struct TelegramConfig {
     pub pq_fallback_cooldown: DurationStr,
     /// The minimum TLS version.
     pub min_tls: Tls12,
-    /// The configured users.
+    /// The users of all `[sim.<name>.telegram]` blocks.
+    #[serde(skip_deserializing)]
     pub users: Vec<TelegramUserConfig>,
-    /// The configured destinations.
+    /// The chats of all `[sim.<name>.telegram]` blocks.
+    #[serde(skip_deserializing)]
     pub destinations: Vec<DestinationConfig>,
 }
 
@@ -964,16 +965,188 @@ pub struct LimitsConfig {
     pub daily_cap_time_zone: CapTimeZone,
 }
 
-/// The full configuration (§R12).
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+/// The `[sim.<name>.telegram]` block: who gets the SMS of this SIM.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SimTelegramFile {
+    /// The Telegram user who owns the SIM.
+    user: TgUserId,
+    /// The name of that user in Telegram; without it the name of the SIM
+    /// block that creates the user.
+    name: Option<String>,
+    /// Whether `/sms @<line-id> ...` is allowed for this user.
+    #[serde(default)]
+    may_select_line: bool,
+    /// The group with topics; without it the private chat with the bot.
+    chat: Option<i64>,
+    /// Whether several SIMs of this user may share one chat.
+    #[serde(default = "allow_shared_chat_default")]
+    allow_shared_chat: bool,
+    /// Whether `/sms` without a SIM name uses this SIM, when several SIMs
+    /// share one chat.
+    #[serde(default)]
+    default: bool,
+    /// Who else may be a member of the group.
+    #[serde(default)]
+    extra_members: Vec<TgUserId>,
+}
+
+impl SimTelegramFile {
+    /// The chat of the SIM: the group, or the private chat with the user.
+    fn chat_id(&self) -> i64 {
+        self.chat.unwrap_or_else(|| self.user.get())
+    }
+}
+
+/// The `[sim.<name>]` block: everything about one SIM in one place.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SimFile {
+    /// The port of the SIM in the gateway.
+    port: PortIndex,
+    /// The prefix of the SMS Routing rule of this port. It has no default:
+    /// it depends on the rules in the gateway.
+    routing_prefix: DigitString,
+    /// The starts of the numbers this SIM may send to.
+    allowlist_to: Vec<String>,
+    /// The name in Telegram; without it the name of the block.
+    label: Option<String>,
+    /// The phone number of the SIM.
+    msisdn: Option<String>,
+    /// The IMSI of the SIM.
+    imsi: Option<String>,
+    /// Whether the SIM may send.
+    #[serde(default = "can_send_default")]
+    can_send: bool,
+    /// The SMS this SIM may send in one day.
+    #[serde(default = "daily_sms_default")]
+    daily_sms: u32,
+    /// The national-8 to `+7` knob.
+    #[serde(default)]
+    national_prefix_8_to_plus7: bool,
+    /// Who gets the SMS.
+    telegram: SimTelegramFile,
+}
+
+/// The default of `can_send`.
+const fn can_send_default() -> bool {
+    true
+}
+
+/// The default of `daily_sms`.
+const fn daily_sms_default() -> u32 {
+    200_u32
+}
+
+/// The default of `allow_shared_chat`.
+const fn allow_shared_chat_default() -> bool {
+    true
+}
+
+/// The configuration as it is written in the file: one block for each SIM.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    /// The `[instance]` section.
+    instance: InstanceConfig,
+    /// The `[logging]` section.
+    logging: LoggingConfig,
+    /// The `[health]` section.
+    health: HealthConfig,
+    /// The `[crypto]` section.
+    crypto: CryptoConfig,
+    /// The `[gateway]` section.
+    gateway: GatewayConfig,
+    /// The `[sim.<name>]` blocks.
+    sim: BTreeMap<LineId, SimFile>,
+    /// The `[telegram]` section.
+    telegram: TelegramConfig,
+    /// The `[limits]` section.
+    limits: LimitsConfig,
+    /// The `[retention]` section.
+    retention: RetentionConfig,
+}
+
+impl From<FileConfig> for Config {
+    /// Splits the SIM blocks into lines, users and chats, in the order of the
+    /// ports. A user of several SIMs becomes one user with several lines, and
+    /// the only SIM of a chat is its default.
+    #[inline]
+    fn from(file: FileConfig) -> Self {
+        let mut sims: Vec<(LineId, SimFile)> = file.sim.into_iter().collect();
+        sims.sort_by_key(|(_name, sim)| sim.port.get());
+        let chats: Vec<i64> = sims
+            .iter()
+            .map(|(_name, sim)| sim.telegram.chat_id())
+            .collect();
+        let mut telegram = file.telegram;
+        let mut lines = Vec::new();
+        for (id, sim) in sims {
+            let chat_id = sim.telegram.chat_id();
+            let owner = sim.telegram.user;
+            let shared = chats.iter().filter(|chat| **chat == chat_id).count() > 1_usize;
+            telegram.destinations.push(DestinationConfig {
+                user: owner,
+                line: id.clone(),
+                chat_id,
+                mode: if sim.telegram.chat.is_some() {
+                    ChatMode::Forum
+                } else {
+                    ChatMode::Direct
+                },
+                default_for_chat: sim.telegram.default || !shared,
+                allow_shared_chat: sim.telegram.allow_shared_chat,
+                allowed_extra_member_ids: sim.telegram.extra_members,
+            });
+            if let Some(user) = telegram.users.iter_mut().find(|user| user.id == owner) {
+                user.lines.push(id.clone());
+                user.may_select_line |= sim.telegram.may_select_line;
+            } else {
+                telegram.users.push(TelegramUserConfig {
+                    id: owner,
+                    name: sim.telegram.name.unwrap_or_else(|| id.to_string()),
+                    lines: vec![id.clone()],
+                    may_select_line: sim.telegram.may_select_line,
+                });
+            }
+            lines.push(LineConfig {
+                port: sim.port,
+                label: sim.label.unwrap_or_else(|| id.to_string()),
+                msisdn: sim.msisdn,
+                imsi: sim.imsi,
+                routing_prefix: sim.routing_prefix,
+                owner,
+                send_enabled: sim.can_send,
+                daily_send_cap: sim.daily_sms,
+                national_prefix_8_to_plus7: sim.national_prefix_8_to_plus7,
+                allowlist_to: sim.allowlist_to,
+                id,
+            });
+        }
+        Self {
+            raw: String::new(),
+            instance: file.instance,
+            logging: file.logging,
+            health: file.health,
+            crypto: file.crypto,
+            gateway: file.gateway,
+            lines,
+            telegram,
+            limits: file.limits,
+            retention: file.retention,
+        }
+    }
+}
+
+/// The full configuration (§R12), read through `FileConfig`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(from = "FileConfig")]
 #[non_exhaustive]
 pub struct Config {
     /// The raw TOML document the config was parsed from (set by the
     /// loader, todo 24; empty when built programmatically). Used for the
     /// forbidden-key scan (Must NOT have), which `deny_unknown_fields`
     /// cannot express.
-    #[serde(skip, default)]
     pub raw: String,
     /// The `[instance]` section.
     pub instance: InstanceConfig,
@@ -1066,7 +1239,7 @@ pub enum ConfigViolation {
         line: String,
     },
     /// A chat is shared by different users.
-    #[error("chat {chat_id} is shared by different users")]
+    #[error("chat {chat_id} is used by sims of different users")]
     SharedChatDifferentUsers {
         /// The chat id.
         chat_id: i64,
@@ -1078,13 +1251,13 @@ pub enum ConfigViolation {
         chat_id: i64,
     },
     /// A shared chat has no `default_for_chat` destination.
-    #[error("shared chat {chat_id} has no default_for_chat destination")]
+    #[error("chat {chat_id} has several sims, one of them needs default = true")]
     SharedChatNoDefault {
         /// The chat id.
         chat_id: i64,
     },
     /// A shared chat has more than one `default_for_chat` destination.
-    #[error("shared chat {chat_id} has more than one default_for_chat destination")]
+    #[error("chat {chat_id} has more than one sim with default = true")]
     SharedChatMultipleDefaults {
         /// The chat id.
         chat_id: i64,
@@ -1098,7 +1271,9 @@ pub enum ConfigViolation {
         chat_id: i64,
     },
     /// A Forum destination has `chat_id >= 0`.
-    #[error("forum destination has chat {chat_id} >= 0")]
+    #[error(
+        "chat {chat_id} is not the id of a group, which is negative; without chat the private chat is used"
+    )]
     ForumChatNotNegative {
         /// The chat id.
         chat_id: i64,
@@ -1439,7 +1614,7 @@ pub enum ConfigViolation {
         value: u32,
     },
     /// The `daily_send_cap` is 0.
-    #[error("sim {line} daily_send_cap {value} is 0")]
+    #[error("sim {line} daily_sms {value} is 0")]
     DailyCapZero {
         /// The line id.
         line: String,
@@ -2012,7 +2187,7 @@ fn imsi_valid(imsi: &str) -> bool {
     (6_usize..=15_usize).contains(&imsi.len()) && imsi.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Validates the `[[lines]]` entries (§R6.2).
+/// Validates the `[sim.<name>]` blocks (§R6.2).
 fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
     for (first_index, first) in config.lines.iter().enumerate() {
         if first.label.is_empty() {
@@ -2228,7 +2403,7 @@ fn validate_unique_keys(config: &Config, violations: &mut Vec<ConfigViolation>) 
     }
 }
 
-/// Validates the `[[telegram.destinations]]` entries (§R6.2).
+/// Validates the chats of the `[sim.<name>.telegram]` blocks (§R6.2).
 fn validate_destinations(config: &Config, violations: &mut Vec<ConfigViolation>) {
     for dest in &config.telegram.destinations {
         match dest.mode {

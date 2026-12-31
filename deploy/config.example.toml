@@ -65,18 +65,27 @@ sim_identity = "port"               # port | imsi | only-line | destination-addr
 [gateway.tls]
 enabled = false
 
-[[lines]]
-id = "personal"
-port = 0
-label = "Personal SIM"
+# One block for each SIM: its port, its rule in the gateway, whom it may write
+# to and who gets its SMS. "personal" is a name of your choice. Then run
+# "check-config": it prints what to enter on the pages of the gateway.
+[sim.personal]
+port = 0                            # the port of the SIM in the gateway
+routing_prefix = "00000"            # the prefix of the SMS Routing rule for this port
+allowlist_to = ["+7"]               # who may get SMS from this SIM; "+" = everybody
+label = "Personal SIM"              # the name in Telegram
 # msisdn = "+79990000001"
 # imsi = "001010123456789"           # when sim_identity = "imsi"
-routing_prefix = "00000"            # chooses the SIM: 000 and the port in two digits, see docs/device-runbook.md G3
-owner = 111111111
-send_enabled = true
-daily_send_cap = 200
-national_prefix_8_to_plus7 = false
-allowlist_to = ["+7"]               # who may get SMS from this SIM; "+" = everybody
+# can_send = true
+# daily_sms = 200
+# national_prefix_8_to_plus7 = false
+[sim.personal.telegram]
+user = 111111111                    # who gets the SMS and may answer
+# name = "owner"                     # the name of that user in Telegram
+# may_select_line = true             # allows /sms @personal ...
+# chat = -1001234567890              # a group with topics; without it the private chat with the bot
+# allow_shared_chat = true           # several SIMs of this user may share one chat
+# default = true                     # when several SIMs share the chat: /sms uses this one
+# extra_members = [222222222]        # who else may be in the group
 
 [telegram]
 bot_token_file = "/run/secrets/dsgw_telegram_bot_token"
@@ -88,21 +97,6 @@ pq_mode = "prefer"
 pq_fallback_cooldown = "1h"
 min_tls = "1.3"
 
-[[telegram.users]]
-id = 111111111
-name = "owner"
-lines = ["personal"]
-may_select_line = false
-
-[[telegram.destinations]]
-user = 111111111
-line = "personal"
-chat_id = 111111111
-mode = "direct"                     # direct | forum
-default_for_chat = true
-allow_shared_chat = false
-allowed_extra_member_ids = []
-
 [limits]
 max_segments = 6
 inbound_backlog_max = 10000
@@ -113,7 +107,7 @@ dedup_ttl = "10m"
 # How much one Telegram user may send, from all of their SIMs together.
 sms_per_minute = 5
 sms_per_day = 50
-# daily_send_cap and sms_per_day start again at midnight in this time zone.
+# daily_sms and sms_per_day start again at midnight in this time zone.
 daily_cap_time_zone = "UTC"
 
 [retention]

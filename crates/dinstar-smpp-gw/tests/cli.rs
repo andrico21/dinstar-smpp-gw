@@ -461,8 +461,8 @@ fn the_report_masks_phone_numbers() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
     let config = example_config(&dir);
     let mut text = fs::read_to_string(&config)?.replacen(
-        "[[lines]]\n",
-        "[[lines]]\nmsisdn = \"+79990000001\"\n",
+        "[sim.personal]\n",
+        "[sim.personal]\nmsisdn = \"+79990000001\"\n",
         1,
     );
     text.push_str("\n[[retention.history]]\nsim = \"personal\"\nnumbers = [\"+79990000002\"]\nkeep_days = 90\n");
@@ -804,7 +804,7 @@ fn a_broken_config_is_reported_without_its_text() -> Result<(), Box<dyn Error>> 
         (
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback",
             "api_base_url = \"https://api.telegram.org\"   # https required unless host is loopback\napi_base_url = \"http://127.0.0.1:1\"",
-            "is not valid TOML at line 84, column 1",
+            "is not valid TOML at line 93, column 1",
         ),
     ];
     for (old, new, expected) in cases {
@@ -1262,6 +1262,15 @@ fn healthcheck_reads_status_line_across_two_writes() -> Result<(), Box<dyn Error
     Ok(())
 }
 
+/// A `[sim.*]` block with an empty label, which is a violation.
+fn unnamed_sim(number: u32) -> String {
+    let port = number.saturating_add(1_u32);
+    format!(
+        "\n[sim.extra{number}]\nport = {port}\nrouting_prefix = \"{port:05}\"\n\
+         allowlist_to = []\nlabel = \"\"\ntelegram = {{ user = {port} }}\n"
+    )
+}
+
 /// An invalid config with `--out`: every violation is in the report, which
 /// only its owner can read, and the screen keeps its 24 lines.
 #[test]
@@ -1269,17 +1278,8 @@ fn check_config_reports_an_invalid_config() -> Result<(), Box<dyn Error>> {
     let dir = TempDir::new()?;
     let config = example_config(&dir);
     let mut text = fs::read_to_string(&config)?.replace("window = 1\n", "window = 99\n");
-    let user = text
-        .split_once("[[telegram.users]]")
-        .and_then(|(_, rest)| rest.split("\n[").next())
-        .ok_or("the example config has a user")?
-        .to_owned();
     for number in 0_u32..30_u32 {
-        text.push_str("\n[[telegram.users]]");
-        text.push_str(&user.replace(
-            "\"personal\"",
-            &["\"missing", &number.to_string(), "\""].concat(),
-        ));
+        text.push_str(&unnamed_sim(number));
     }
     fs::write(&config, text)?;
     let report = dir.path().join("report.txt");
@@ -1306,8 +1306,8 @@ fn check_config_reports_an_invalid_config() -> Result<(), Box<dyn Error>> {
     let written = fs::read_to_string(&report)?;
     for number in 0_u32..30_u32 {
         assert!(
-            written.contains(&format!("missing{number}")),
-            "the report must name missing{number}: {written}"
+            written.contains(&format!("sim extra{number} label is empty")),
+            "the report must name extra{number}: {written}"
         );
     }
     let mode = fs::metadata(&report)?.permissions().mode() & 0o777_u32;
@@ -1322,13 +1322,7 @@ fn check_config_invalid_config_with_unwritable_report_exits_1() -> Result<(), Bo
     let dir = TempDir::new()?;
     let config = example_config(&dir);
     let mut text = fs::read_to_string(&config)?.replace("window = 1\n", "window = 99\n");
-    let user = text
-        .split_once("[[telegram.users]]")
-        .and_then(|(_, rest)| rest.split("\n[").next())
-        .ok_or("the example config has a user")?
-        .to_owned();
-    text.push_str("\n[[telegram.users]]");
-    text.push_str(&user.replace("\"personal\"", "\"missing0\""));
+    text.push_str(&unnamed_sim(0_u32));
     fs::write(&config, text)?;
     let report = dir.path().join("missing").join("report.txt");
     let (code, out, err) = run_cli_capture(

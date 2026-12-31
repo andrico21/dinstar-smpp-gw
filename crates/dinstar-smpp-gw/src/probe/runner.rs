@@ -922,16 +922,14 @@ sim_identity = "only-line"
 [gateway.tls]
 enabled = false
 
-[[lines]]
-id = "personal"
+[sim.personal]
 port = 0
 label = "Personal SIM"
 routing_prefix = ""
-owner = 111111111
-send_enabled = true
-daily_send_cap = 200
-national_prefix_8_to_plus7 = false
 allowlist_to = ["+7"]
+
+[sim.personal.telegram]
+user = 111111111
 
 [telegram]
 bot_token_file = "@BOT_TOKEN@"
@@ -941,21 +939,6 @@ display_time_zone = "UTC"
 pq_mode = "prefer"
 pq_fallback_cooldown = "1h"
 min_tls = "1.3"
-
-[[telegram.users]]
-id = 111111111
-name = "owner"
-lines = ["personal"]
-may_select_line = false
-
-[[telegram.destinations]]
-user = 111111111
-line = "personal"
-chat_id = 111111111
-mode = "direct"
-default_for_chat = true
-allow_shared_chat = false
-allowed_extra_member_ids = []
 
 [limits]
 max_segments = 6

@@ -347,16 +347,17 @@ sim_identity = "only-line"
 [gateway.tls]
 enabled = false
 
-[[lines]]
-id = "{LINE_ID}"
+[sim.{LINE_ID}]
 port = 0
 label = "Personal SIM"
 routing_prefix = ""
-owner = {OWNER}
-send_enabled = true
-daily_send_cap = 200
-national_prefix_8_to_plus7 = false
 allowlist_to = ["+7"]
+can_send = true
+daily_sms = 200
+national_prefix_8_to_plus7 = false
+
+[sim.{LINE_ID}.telegram]
+user = {OWNER}
 
 [telegram]
 bot_token_file = "{}"
@@ -366,21 +367,6 @@ display_time_zone = "UTC"
 pq_mode = "prefer"
 pq_fallback_cooldown = "1h"
 min_tls = "1.3"
-
-[[telegram.users]]
-id = {OWNER}
-name = "owner"
-lines = ["{LINE_ID}"]
-may_select_line = false
-
-[[telegram.destinations]]
-user = {OWNER}
-line = "{LINE_ID}"
-chat_id = {OWNER}
-mode = "direct"
-default_for_chat = true
-allow_shared_chat = false
-allowed_extra_member_ids = []
 
 [limits]
 max_segments = 6
@@ -656,6 +642,79 @@ fn shared_chat_different_users() {
         violations.contains(&ConfigViolation::SharedChatDifferentUsers { chat_id: 42 }),
         "must report SharedChatDifferentUsers: {violations:?}"
     );
+}
+
+/// Pins that `allow_shared_chat = false` in a `[sim.<name>.telegram]` block
+/// reaches the destination and a shared chat then reports
+/// `SharedChatNotAllowed`.
+#[test]
+fn allow_shared_chat_false_in_the_file_is_reported() {
+    let base = Base::new();
+    let mut document = base
+        .document
+        .replace("sim_identity = \"only-line\"", "sim_identity = \"port\"");
+    document = document.replace("routing_prefix = \"\"", "routing_prefix = \"00000000\"");
+    document = document.replace(
+        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
+        &format!(
+            "[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n\
+             allow_shared_chat = false\n"
+        ),
+    );
+    document.push_str(
+        format!(
+            "\n[sim.second]\nport = 1\nrouting_prefix = \"00000001\"\n\
+         allowlist_to = [\"+7\"]\nlabel = \"Second SIM\"\n\
+         [sim.second.telegram]\nuser = {OWNER}\nchat = -1_001_234_567_890\n\
+         allow_shared_chat = false\ndefault = true\n"
+        )
+        .as_str(),
+    );
+    let config = parse_config(&document);
+    let destinations: Vec<i64> = config
+        .telegram
+        .destinations
+        .iter()
+        .map(|dest| dest.chat_id)
+        .collect();
+    assert_eq!(
+        destinations,
+        vec![-1_001_234_567_890, -1_001_234_567_890],
+        "both SIMs share the group chat"
+    );
+    let violations = violations(&config);
+    assert!(
+        violations.contains(&ConfigViolation::SharedChatNotAllowed {
+            chat_id: -1_001_234_567_890,
+        }),
+        "must report SharedChatNotAllowed: {violations:?}"
+    );
+}
+
+/// Pins that `name` and `may_select_line` of a `[sim.<name>.telegram]` block
+/// reach the collected user: the name is the file's, and the flag enables
+/// `/sms @<line-id> ...`.
+#[test]
+fn telegram_name_and_may_select_line_reach_the_user() -> Result<(), Box<dyn core::error::Error>> {
+    let base = Base::new();
+    let document = base.document.replace(
+        &format!("[sim.{LINE_ID}.telegram]\nuser = {OWNER}\n"),
+        &format!(
+            "[sim.{LINE_ID}.telegram]\nuser = {OWNER}\nname = \"owner\"\n\
+             may_select_line = true\n"
+        ),
+    );
+    let config = parse_config(&document);
+    let user = config
+        .telegram
+        .users
+        .iter()
+        .find(|user| user.id == owner_id())
+        .ok_or("the example config has a user")?;
+    assert_eq!(user.name, "owner");
+    assert!(user.may_select_line);
+    assert!(validate(&config).is_ok(), "the config must validate");
+    Ok(())
 }
 
 /// A shared chat without `allow_shared_chat`.

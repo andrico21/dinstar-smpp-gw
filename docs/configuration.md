@@ -108,21 +108,56 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | --- | --- | --- | --- | --- |
 | `enabled` | true/false | `false` | no | optional section; the Dinstar gateway has no documented TLS |
 
-## `[[lines]]`
+## `[sim.personal]`
+
+One block for each SIM, with everything about it in one place. `personal` is a
+name of your choice: 1 to 32 characters `a-z`, `0-9`, `-`. It is also the name
+in `/sms @personal ...` and in the stored data, so do not change it later.
 
 | Key | Type or values | Example | Reload | Rules and meaning |
 | --- | --- | --- | --- | --- |
-| `id` | text | `"personal"` | no | 1 to 32 characters `a-z`, `0-9`, `-`; unique |
-| `port` | number | `0` | no | 0 to 31; unique |
-| `label` | text | `"Personal SIM"` | no | not empty; shown in Telegram |
+| `port` | number | `0` | no | 0 to 31; unique; the port of the SIM in the gateway |
+| `routing_prefix` | digits | `"00000"` | no | 0 to 8 digits; no prefix may be the start of another one; exactly the prefix of the SMS Routing rule for this port, see [G3](device-runbook.md#g3---one-rule-per-sim); not with `dest_plus` |
+| `allowlist_to` | list | `["+7"]` | yes | who may get SMS from this SIM: `+` and 0 to 15 digits, the start of the number; `"+"` allows every number, an empty list none |
+| `label` | text | `"Personal SIM"` | no | optional; not empty; shown in Telegram; without it the name of the block |
 | `msisdn` | phone number | `"+79990000001"` | no | optional; `+` and digits; unique |
 | `imsi` | digits | `"001010123456789"` | no | optional; 6 to 15 digits; unique; needed with `sim_identity = "imsi"` |
-| `routing_prefix` | digits | `"00000"` | no | 0 to 8 digits; no prefix may be the start of another one; chooses the SIM together with a rule on the gateway, see [G3](device-runbook.md#g3---one-rule-per-sim); not with `dest_plus` |
-| `owner` | Telegram user id | `111111111` | no | a configured user who lists this line |
-| `send_enabled` | true/false | `true` | no |  |
-| `daily_send_cap` | number | `200` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
-| `national_prefix_8_to_plus7` | true/false | `false` | no | reads `8` and ten digits as a Russian number |
-| `allowlist_to` | list | `["+7"]` | yes | who may get SMS from this line: `+` and 0 to 15 digits, the start of the number; `"+"` allows every number, an empty list none |
+| `can_send` | true/false | `true` | no | optional; `false` only receives |
+| `daily_sms` | number | `200` | yes | optional; at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
+| `national_prefix_8_to_plus7` | true/false | `false` | no | optional; reads `8` and ten digits as a Russian number |
+
+## `[sim.personal.telegram]`
+
+| Key | Type or values | Example | Reload | Rules and meaning |
+| --- | --- | --- | --- | --- |
+| `user` | Telegram user id | `111111111` | no | who gets the SMS of this SIM and may answer |
+| `name` | text | `"owner"` | no | optional; the name of that user in Telegram; without it the name of the SIM block that creates the user |
+| `may_select_line` | true/false | `true` | no | optional; allows `/sms @<line-id> ...` for this user |
+| `chat` | chat id | `-1001234567890` | no | optional; a group with topics, a negative number; without it the private chat of the user with the bot. Different users never share a chat |
+| `allow_shared_chat` | true/false | `true` | no | optional; several SIMs of this user may share one chat; `false` only receives |
+| `default` | true/false | `true` | no | optional; when several SIMs of the user share one chat, exactly one of them needs `true`: `/sms` without a name uses it |
+| `extra_members` | list of user ids | `[222222222]` | no | optional; who else may be in the group |
+
+### Several SIMs
+
+```toml
+[sim.personal]
+port = 0
+routing_prefix = "00000"
+allowlist_to = ["+7", "+971"]
+[sim.personal.telegram]
+user = 111111111
+
+[sim.work]
+port = 1
+routing_prefix = "00001"
+allowlist_to = ["+7"]
+[sim.work.telegram]
+user = 222222222
+```
+
+The SMS of port 0 go to the first user and those of port 1 to the second one,
+and each of them sends from their own SIM.
 
 ## `[telegram]`
 
@@ -136,27 +171,6 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `pq_mode` | `prefer`, `require`, `off` | `"prefer"` | no | see [security.md](security.md#encryption) |
 | `pq_fallback_cooldown` | duration | `"1h"` | no |  |
 | `min_tls` | `1.2`, `1.3` | `"1.3"` | no |  |
-
-## `[[telegram.users]]`
-
-| Key | Type or values | Example | Reload | Rules and meaning |
-| --- | --- | --- | --- | --- |
-| `id` | Telegram user id | `111111111` | no | unique |
-| `name` | text | `"owner"` | no | not empty |
-| `lines` | list of line ids | `["personal"]` | no | exactly the lines this user owns |
-| `may_select_line` | true/false | `false` | no | allows `/sms @<line-id> ...` |
-
-## `[[telegram.destinations]]`
-
-| Key | Type or values | Example | Reload | Rules and meaning |
-| --- | --- | --- | --- | --- |
-| `user` | Telegram user id | `111111111` | no | one entry for each user and line |
-| `line` | line id | `"personal"` | no |  |
-| `chat_id` | chat id | `111111111` | no | `direct`: the user id; `forum`: a negative number |
-| `mode` | `direct`, `forum` | `"direct"` | no |  |
-| `default_for_chat` | true/false | `true` | no | exactly one `true` in a shared chat |
-| `allow_shared_chat` | true/false | `false` | no | several lines of the same user in one chat; needed on all of them. Different users never share a chat |
-| `allowed_extra_member_ids` | list of user ids | `[]` | no | who else may be in the forum |
 
 ## `[limits]`
 
@@ -174,7 +188,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 
 ### The day of the daily caps
 
-`daily_send_cap` and `sms_per_day` start again at midnight in
+`daily_sms` and `sms_per_day` start again at midnight in
 `daily_cap_time_zone`. The setting changes nothing else: logs and stored times
 stay in UTC, and the times in Telegram follow `display_time_zone`. The time
 zone rules are part of the program, so a new rule needs a new version.
