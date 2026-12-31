@@ -73,7 +73,7 @@ owner = 111111111
 send_enabled = true
 daily_send_cap = 200
 national_prefix_8_to_plus7 = false
-allowlist_to = ["+7"]
+allowlist_to = ["+7"]               # who may get SMS from this SIM; "+" = everybody
 
 [telegram]
 bot_token_file = "/run/secrets/dsgw_telegram_bot_token"

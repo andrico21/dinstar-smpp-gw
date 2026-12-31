@@ -931,6 +931,7 @@ owner = 111111111
 send_enabled = true
 daily_send_cap = 200
 national_prefix_8_to_plus7 = false
+allowlist_to = ["+7"]
 
 [telegram]
 bot_token_file = "@BOT_TOKEN@"

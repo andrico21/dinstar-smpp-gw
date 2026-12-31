@@ -121,6 +121,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `send_enabled` | true/false | `true` | no |  |
 | `daily_send_cap` | number | `200` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 | `national_prefix_8_to_plus7` | true/false | `false` | no | reads `8` and ten digits as a Russian number |
+| `allowlist_to` | list | `["+7"]` | yes | who may get SMS from this line: `+` and 0 to 15 digits, the start of the number; `"+"` allows every number, an empty list none |
 
 ## `[telegram]`
 

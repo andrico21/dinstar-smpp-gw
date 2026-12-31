@@ -816,7 +816,6 @@ pub struct LineConfig {
     /// The national-8 to `+7` knob.
     pub national_prefix_8_to_plus7: bool,
     /// The starts of the numbers this line may send to.
-    #[serde(default)]
     pub allowlist_to: Vec<String>,
 }
 
