@@ -18,8 +18,9 @@ use crate::config::{DigitString, LineId, PortIndex, TgUserId};
 
 /// A SIM line as configured (`[[lines]]`, plan §R6.1).
 ///
-/// Serialized, the MSISDN is masked (§R11.3) and `None` stays `null`, so a
-/// line without a number is not confused with an empty list of numbers.
+/// Serialized, the MSISDN and the IMSI are masked (§R11.3) and `None` stays
+/// `null`, so a line without a number is not confused with an empty list of
+/// numbers.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Line {
@@ -32,6 +33,8 @@ pub struct Line {
     /// The line MSISDN, when the device reports one (inbound line
     /// resolution `destination-addr`).
     pub msisdn: Option<String>,
+    /// The IMSI of the SIM card (inbound line resolution `imsi`).
+    pub imsi: Option<String>,
     /// The SMS Routing prefix steering prefix (0..=8 digits).
     pub routing_prefix: DigitString,
     /// The owning Telegram user.
@@ -54,17 +57,17 @@ impl Serialize for Line {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct as _;
-        let mut line = serializer.serialize_struct("Line", 10_usize)?;
+        let mut line = serializer.serialize_struct("Line", 11_usize)?;
         line.serialize_field("id", &self.id)?;
         line.serialize_field("port", &self.port)?;
         line.serialize_field("label", &self.label)?;
-        match self.msisdn.as_deref() {
-            Some(msisdn) => line.serialize_field(
-                "msisdn",
-                &format!("{:?}", dsgw_observe::MaskedNumber::new(msisdn)),
-            )?,
-            None => line.serialize_field("msisdn", &None::<String>)?,
-        }
+        let masked = |number: &Option<String>| {
+            number
+                .as_deref()
+                .map(|digits| format!("{:?}", dsgw_observe::MaskedNumber::new(digits)))
+        };
+        line.serialize_field("msisdn", &masked(&self.msisdn))?;
+        line.serialize_field("imsi", &masked(&self.imsi))?;
         line.serialize_field("routing_prefix", &self.routing_prefix)?;
         line.serialize_field("owner", &self.owner)?;
         line.serialize_field("send_enabled", &self.send_enabled)?;

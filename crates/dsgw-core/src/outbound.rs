@@ -1038,6 +1038,7 @@ fn test_line(prefix: &str) -> Line {
             .unwrap_or_else(|_err| unreachable!()),
         label: "Personal SIM".to_owned(),
         msisdn: None,
+        imsi: None,
         routing_prefix: prefix
             .parse::<DigitString>()
             .unwrap_or_else(|_err| unreachable!()),

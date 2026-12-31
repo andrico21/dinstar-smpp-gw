@@ -768,6 +768,7 @@ fn port_conflict() {
             port: "0".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: None,
+            imsi: None,
             routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -855,6 +856,7 @@ fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {
             port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: Some("+79991234567".to_owned()),
+            imsi: None,
             routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -901,6 +903,7 @@ fn lines_without_msisdn_do_not_conflict() {
             port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: None,
+            imsi: None,
             routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -935,6 +938,7 @@ fn routing_prefix_conflict() {
             port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: None,
+            imsi: None,
             routing_prefix: "91".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -965,6 +969,7 @@ fn routing_prefix_ambiguous() {
             port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: None,
+            imsi: None,
             routing_prefix: "912".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -1012,6 +1017,7 @@ fn bad_dest_prefix_on_the_second_line() {
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
         msisdn: None,
+        imsi: None,
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: second_id,
         send_enabled: true,
@@ -1386,6 +1392,171 @@ fn port_resolution_is_parsed_and_valid() {
     assert_eq!(violations(&config), Vec::new());
 }
 
+/// The serialized line masks the IMSI: `None` stays `null`, and `Some`
+/// prints the exact masked form (`+`, first digit, one `*` per digit in
+/// between, last two digits), never the full IMSI.
+#[test]
+fn a_serialized_line_masks_the_imsi() -> Result<(), Box<dyn core::error::Error>> {
+    let mut line = base_valid().lines[0].clone();
+    assert!(serde_json::to_value(&line)?["imsi"].is_null());
+    line.imsi = Some("001010123456789".to_owned());
+    let shown = serde_json::to_value(&line)?["imsi"].clone();
+    assert_eq!(
+        shown,
+        serde_json::Value::String("+0************89".to_owned()),
+        "imsi must be masked exactly"
+    );
+    Ok(())
+}
+
+/// An `imsi` that is not 6 to 15 digits (too short, too long, non-digit) is
+/// a violation, and the value stays out of the error text.
+#[test]
+fn bad_line_imsi() {
+    let violations = base_violations(|config| {
+        config.lines[0].imsi = Some("12345".to_owned());
+    });
+    assert!(
+        violations.contains(&ConfigViolation::BadLineImsi {
+            line: LINE_ID.to_owned(),
+        }),
+        "must report BadLineImsi: {violations:?}"
+    );
+    let shown = ConfigViolation::BadLineImsi {
+        line: LINE_ID.to_owned(),
+    }
+    .to_string();
+    assert_eq!(shown, format!("line {LINE_ID} imsi is not 6 to 15 digits"));
+    assert!(
+        !shown.contains("12345"),
+        "the imsi must not appear in the message: {shown}"
+    );
+}
+
+/// The IMSI bounds: 6 and 15 digits are valid, 5 and 16 are not, and a
+/// non-digit is not.
+#[test]
+fn bad_line_imsi_boundaries() {
+    let six_digits = base_violations(|config| {
+        config.lines[0].imsi = Some("123456".to_owned());
+    });
+    assert!(
+        !six_digits
+            .iter()
+            .any(|violation| { matches!(violation, ConfigViolation::BadLineImsi { line: _ }) }),
+        "6 digits must be valid: {six_digits:?}"
+    );
+    let fifteen_digits = base_violations(|config| {
+        config.lines[0].imsi = Some("123456789012345".to_owned());
+    });
+    assert!(
+        !fifteen_digits
+            .iter()
+            .any(|violation| { matches!(violation, ConfigViolation::BadLineImsi { line: _ }) }),
+        "15 digits must be valid: {fifteen_digits:?}"
+    );
+    let sixteen_digits = base_violations(|config| {
+        config.lines[0].imsi = Some("1234567890123456".to_owned());
+    });
+    assert!(
+        sixteen_digits.contains(&ConfigViolation::BadLineImsi {
+            line: LINE_ID.to_owned(),
+        }),
+        "16 digits must be invalid: {sixteen_digits:?}"
+    );
+    let non_digit = base_violations(|config| {
+        config.lines[0].imsi = Some("12a456".to_owned());
+    });
+    assert!(
+        non_digit.contains(&ConfigViolation::BadLineImsi {
+            line: LINE_ID.to_owned(),
+        }),
+        "a non-digit must be invalid: {non_digit:?}"
+    );
+}
+
+/// Two lines with the same IMSI conflict; the error text carries no IMSI.
+#[test]
+fn line_imsi_conflict() -> Result<(), Box<dyn core::error::Error>> {
+    let violations = base_violations(|config| {
+        config.lines[0].imsi = Some("001010123456789".to_owned());
+        config.lines.push(LineConfig {
+            id: "second"
+                .parse::<LineId>()
+                .unwrap_or_else(|_| unreachable!()),
+            port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+            label: "Second SIM".to_owned(),
+            msisdn: None,
+            imsi: Some("001010123456789".to_owned()),
+            routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
+            owner: owner_id(),
+            send_enabled: true,
+            daily_send_cap: 100,
+            national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
+        });
+    });
+    assert!(
+        violations.contains(&ConfigViolation::LineImsiConflict {
+            first: LINE_ID.to_owned(),
+            second: "second".to_owned(),
+        }),
+        "must report LineImsiConflict: {violations:?}"
+    );
+    let conflict = violations
+        .iter()
+        .find(|violation| {
+            matches!(
+                violation,
+                ConfigViolation::LineImsiConflict {
+                    first: _,
+                    second: _
+                }
+            )
+        })
+        .ok_or("LineImsiConflict is missing")?;
+    assert!(
+        !conflict.to_string().contains("001010123456789"),
+        "the imsi must not appear in the message: {conflict}"
+    );
+    Ok(())
+}
+
+/// Two lines without any IMSI do not conflict.
+#[test]
+fn lines_without_imsi_do_not_conflict() {
+    let violations = base_violations(|config| {
+        config.lines[0].imsi = None;
+        config.lines.push(LineConfig {
+            id: "second"
+                .parse::<LineId>()
+                .unwrap_or_else(|_| unreachable!()),
+            port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+            label: "Second SIM".to_owned(),
+            msisdn: None,
+            imsi: None,
+            routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
+            owner: owner_id(),
+            send_enabled: true,
+            daily_send_cap: 100,
+            national_prefix_8_to_plus7: false,
+            allowlist_to: vec!["+7".to_owned()],
+        });
+    });
+    assert!(
+        !violations.iter().any(|violation| {
+            matches!(
+                violation,
+                ConfigViolation::LineImsiConflict {
+                    first: _,
+                    second: _
+                }
+            )
+        }),
+        "no LineImsiConflict expected: {violations:?}"
+    );
+}
+
 /// `inbound_line_resolution = "only-line"` but more than one line.
 #[test]
 fn only_line_multiple() {
@@ -1397,6 +1568,7 @@ fn only_line_multiple() {
             port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
             label: "Second SIM".to_owned(),
             msisdn: None,
+            imsi: None,
             routing_prefix: "2".parse().unwrap_or_else(|_| unreachable!()),
             owner: owner_id(),
             send_enabled: true,
@@ -3482,6 +3654,7 @@ fn line_serialize_masks_every_number() {
         port: "0".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Personal SIM".to_owned(),
         msisdn: Some(DEST_NUMBER.to_owned()),
+        imsi: None,
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: owner_id(),
         send_enabled: true,
@@ -7327,6 +7500,7 @@ async fn two_lines_do_not_share_a_topic() {
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
         msisdn: Some("+79997654321".to_owned()),
+        imsi: None,
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: owner_id(),
         send_enabled: true,
@@ -9219,6 +9393,7 @@ async fn pipeline_isolation_two_lines() {
         port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
         label: "Work SIM".to_owned(),
         msisdn: Some("+79997654321".to_owned()),
+        imsi: None,
         routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
         owner: second_id,
         send_enabled: true,

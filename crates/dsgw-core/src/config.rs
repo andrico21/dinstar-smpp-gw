@@ -805,6 +805,8 @@ pub struct LineConfig {
     pub label: String,
     /// The line MSISDN.
     pub msisdn: Option<String>,
+    /// The IMSI of the SIM card.
+    pub imsi: Option<String>,
     /// The routing prefix.
     pub routing_prefix: DigitString,
     /// The owning Telegram user.
@@ -1129,6 +1131,14 @@ pub enum ConfigViolation {
     /// Two lines have the same MSISDN.
     #[error("lines {first} and {second} have the same msisdn")]
     LineMsisdnConflict {
+        /// The first line id.
+        first: String,
+        /// The second line id.
+        second: String,
+    },
+    /// Two lines have the same IMSI.
+    #[error("lines {first} and {second} have the same imsi")]
+    LineImsiConflict {
         /// The first line id.
         first: String,
         /// The second line id.
@@ -1520,6 +1530,12 @@ pub enum ConfigViolation {
         /// The offending value.
         value: String,
     },
+    /// The `imsi` is not 6 to 15 digits. The value is private and stays out.
+    #[error("line {line} imsi is not 6 to 15 digits")]
+    BadLineImsi {
+        /// The line id.
+        line: String,
+    },
     /// The `dest_plus` form has no room for the `routing_prefix` that chooses
     /// the SIM.
     #[error("line {line} has a routing_prefix, which gateway dest_plus = true would ignore")]
@@ -1687,6 +1703,7 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     port: line.port,
                     label: line.label.clone(),
                     msisdn: line.msisdn.clone(),
+                    imsi: line.imsi.clone(),
                     routing_prefix: line.routing_prefix.clone(),
                     owner: line.owner,
                     send_enabled: line.send_enabled,
@@ -1967,6 +1984,11 @@ fn validate_gateway(config: &Config, violations: &mut Vec<ConfigViolation>) {
     }
 }
 
+/// Whether `imsi` is 6 to 15 digits (ITU-T E.212 allows at most 15).
+fn imsi_valid(imsi: &str) -> bool {
+    (6_usize..=15_usize).contains(&imsi.len()) && imsi.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Validates the `[[lines]]` entries (§R6.2).
 fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
     for (first_index, first) in config.lines.iter().enumerate() {
@@ -1981,6 +2003,11 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
             violations.push(ConfigViolation::BadLineMsisdn {
                 line: first.id.to_string(),
                 value: msisdn.to_owned(),
+            });
+        }
+        if first.imsi.as_deref().is_some_and(|imsi| !imsi_valid(imsi)) {
+            violations.push(ConfigViolation::BadLineImsi {
+                line: first.id.to_string(),
             });
         }
         for prefix in &first.allowlist_to {
@@ -2019,6 +2046,12 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
             }
             if first.msisdn.is_some() && first.msisdn == second.msisdn {
                 violations.push(ConfigViolation::LineMsisdnConflict {
+                    first: first.id.to_string(),
+                    second: second.id.to_string(),
+                });
+            }
+            if first.imsi.is_some() && first.imsi == second.imsi {
+                violations.push(ConfigViolation::LineImsiConflict {
                     first: first.id.to_string(),
                     second: second.id.to_string(),
                 });
