@@ -1242,6 +1242,211 @@ fn system_id_too_long() {
     );
 }
 
+/// The `[sim.*]` blocks `text` in the place of the block of the base config.
+fn with_sims(text: &str) -> Result<Config, toml::de::Error> {
+    let document = Base::new().document;
+    let (before, rest) = document
+        .split_once("[sim.")
+        .unwrap_or_else(|| unreachable!("the base config has a SIM"));
+    let (_sim, after) = rest
+        .split_once("[telegram]")
+        .unwrap_or_else(|| unreachable!("the base config has [telegram]"));
+    toml::from_str(&format!("{before}{text}\n[telegram]{after}"))
+}
+
+/// One `[sim.*]` block says everything: the lines, the users and the chats
+/// come out of it in the order of the ports, with the defaults.
+#[test]
+fn one_block_binds_the_sim_to_its_chat() -> Result<(), Box<dyn core::error::Error>> {
+    let config = with_sims(
+        r#"
+[sim.a-work]
+port = 1
+routing_prefix = "00001"
+allowlist_to = []
+can_send = false
+daily_sms = 7
+label = "Work SIM"
+[sim.a-work.telegram]
+user = 222222222
+chat = -1001234567890
+extra_members = [333333333]
+
+[sim.personal]
+port = 0
+routing_prefix = "00000"
+allowlist_to = ["+7", "+971"]
+[sim.personal.telegram]
+user = 111111111
+"#,
+    )?;
+    let first = LineConfig {
+        id: line_id(),
+        port: "0".parse()?,
+        label: "personal".to_owned(),
+        msisdn: None,
+        imsi: None,
+        routing_prefix: "00000".parse()?,
+        owner: owner_id(),
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned(), "+971".to_owned()],
+    };
+    let second = LineConfig {
+        id: "a-work".parse()?,
+        port: "1".parse()?,
+        label: "Work SIM".to_owned(),
+        routing_prefix: "00001".parse()?,
+        owner: "222222222".parse()?,
+        send_enabled: false,
+        daily_send_cap: 7,
+        allowlist_to: Vec::new(),
+        ..first.clone()
+    };
+    assert_eq!(config.lines, vec![first, second]);
+    let users: Vec<(i64, Vec<String>)> = config
+        .telegram
+        .users
+        .iter()
+        .map(|user| {
+            let lines = user.lines.iter().map(ToString::to_string).collect();
+            (user.id.get(), lines)
+        })
+        .collect();
+    assert_eq!(
+        users,
+        vec![
+            (111_111_111, vec!["personal".to_owned()]),
+            (222_222_222, vec!["a-work".to_owned()]),
+        ]
+    );
+    let chats: Vec<(i64, &str, i64, ChatMode, bool)> = config
+        .telegram
+        .destinations
+        .iter()
+        .map(|dest| {
+            (
+                dest.user.get(),
+                dest.line.as_str(),
+                dest.chat_id,
+                dest.mode,
+                dest.default_for_chat,
+            )
+        })
+        .collect();
+    assert_eq!(
+        chats,
+        vec![
+            (111_111_111, "personal", 111_111_111, ChatMode::Direct, true),
+            (
+                222_222_222,
+                "a-work",
+                -1_001_234_567_890,
+                ChatMode::Forum,
+                true
+            ),
+        ]
+    );
+    assert_eq!(
+        config.telegram.destinations[1].allowed_extra_member_ids,
+        vec!["333333333".parse::<TgUserId>()?]
+    );
+    Ok(())
+}
+
+/// Two SIMs of one user in the private chat: one user with two lines, and
+/// exactly one of the SIMs must be the default.
+#[test]
+fn two_sims_in_one_chat_need_one_default() -> Result<(), Box<dyn core::error::Error>> {
+    let sims = |first: &str, second: &str| {
+        with_sims(&format!(
+            r#"
+[sim.one]
+port = 0
+routing_prefix = "00000"
+allowlist_to = ["+7"]
+telegram = {{ user = {OWNER}, default = {first} }}
+[sim.two]
+port = 1
+routing_prefix = "00001"
+allowlist_to = ["+7"]
+telegram = {{ user = {OWNER}, default = {second} }}
+"#
+        ))
+        .map(|mut config| {
+            config.gateway.inbound_line_resolution = InboundLineResolution::Port;
+            config
+        })
+    };
+    let chosen = sims("false", "true")?;
+    assert_eq!(chosen.telegram.users.len(), 1);
+    assert_eq!(chosen.telegram.users[0].lines.len(), 2);
+    let defaults: Vec<bool> = chosen
+        .telegram
+        .destinations
+        .iter()
+        .map(|dest| dest.default_for_chat)
+        .collect();
+    assert_eq!(defaults, vec![false, true]);
+    assert_eq!(without_files(&chosen), Vec::new());
+    assert_eq!(
+        without_files(&sims("false", "false")?),
+        vec![ConfigViolation::SharedChatNoDefault { chat_id: OWNER }]
+    );
+    assert_eq!(
+        without_files(&sims("true", "true")?),
+        vec![ConfigViolation::SharedChatMultipleDefaults { chat_id: OWNER }]
+    );
+    Ok(())
+}
+
+/// The violations of `config` without those about its secret files, which are
+/// gone when the [`Base`] of the document is dropped.
+fn without_files(config: &Config) -> Vec<ConfigViolation> {
+    violations(config)
+        .into_iter()
+        .filter(|found| !matches!(found, ConfigViolation::SecretFileMissing { path: _ }))
+        .collect()
+}
+
+/// What is missing or unknown in a block is refused: a missing prefix would
+/// send from the wrong SIM, and a setting of another program or of the old
+/// format would silently do nothing.
+#[test]
+fn a_sim_block_is_strict() {
+    let block = "[sim.one]\nport = 0\nrouting_prefix = \"\"\nallowlist_to = []\n\
+                 telegram = { user = 1 }\n";
+    assert!(with_sims(block).is_ok(), "the block is complete");
+    for (old, new, expected) in [
+        ("port = 0\n", "", "missing field `port`"),
+        (
+            "routing_prefix = \"\"\n",
+            "",
+            "missing field `routing_prefix`",
+        ),
+        ("allowlist_to = []\n", "", "missing field `allowlist_to`"),
+        ("telegram = { user = 1 }\n", "", "missing field `telegram`"),
+        ("user = 1", "chat = -1", "missing field `user`"),
+        ("port = 0", "port = 0\nowner = 1", "unknown field `owner`"),
+        ("user = 1", "user = 1, email = 1", "unknown field `email`"),
+        ("[sim.one]", "[sim.One]", "invalid sim name"),
+        ("[sim.one]", "[[lines]]", "unknown field `lines`"),
+        (
+            "[sim.one]",
+            "[[telegram.users]]\nid = 1\n[sim.one]",
+            "unknown field `users`",
+        ),
+    ] {
+        let broken = block.replacen(old, new, 1);
+        assert_ne!(broken, block, "{old}");
+        let text = with_sims(&broken)
+            .err()
+            .map_or_else(String::new, |error| error.to_string());
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+}
+
 /// A forbidden `[gateway]` key (Must NOT have).
 #[test]
 fn forbidden_key() {
