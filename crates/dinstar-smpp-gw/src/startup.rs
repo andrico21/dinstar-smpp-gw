@@ -107,7 +107,7 @@ where
                     probe_kind: Some(kind),
                     out: Some(out),
                     input: None,
-                    identity_file: None,
+                    private_key_file: None,
                     history: None,
                 },
                 env,
@@ -124,7 +124,7 @@ where
                     probe_kind: Some(kind),
                     out: Some(out),
                     input: None,
-                    identity_file: None,
+                    private_key_file: None,
                     history: None,
                 },
                 env,
@@ -138,7 +138,7 @@ where
                 probe_kind: None,
                 out: Some(out),
                 input: None,
-                identity_file: None,
+                private_key_file: None,
                 history: None,
             },
             env,
@@ -147,7 +147,7 @@ where
         Command::Import {
             config,
             input,
-            identity_file,
+            private_key_file,
         } => run_subcommand(
             config,
             ExtraPaths {
@@ -155,7 +155,7 @@ where
                 probe_kind: None,
                 out: None,
                 input: Some(input),
-                identity_file: Some(identity_file),
+                private_key_file: Some(private_key_file),
                 history: None,
             },
             env,
@@ -209,8 +209,8 @@ struct ExtraPaths<'paths> {
     out: Option<&'paths Path>,
     /// The `--input` file of import.
     input: Option<&'paths Path>,
-    /// The `--identity-file` of import.
-    identity_file: Option<&'paths Path>,
+    /// The `--private-key-file` of import.
+    private_key_file: Option<&'paths Path>,
     /// The arguments of history.
     history: Option<&'paths HistoryArgs>,
 }
@@ -288,7 +288,7 @@ fn run_subcommand(
         extra.probe_config,
         extra.out,
         extra.input,
-        extra.identity_file,
+        extra.private_key_file,
     );
     let landlock = match enforce_landlock(env, loaded.valid().instance.landlock, &plan) {
         Ok(outcome) => outcome,
@@ -352,10 +352,10 @@ fn run_body(
             let Some(input) = extra.input else {
                 return ExitCode::from(1_u8);
             };
-            let Some(identity_file) = extra.identity_file else {
+            let Some(private_key_file) = extra.private_key_file else {
                 return ExitCode::from(1_u8);
             };
-            run_import(&loaded, input, identity_file, env)
+            run_import(&loaded, input, private_key_file, env)
         }
         HardenSubcommand::History => extra.history.map_or_else(
             || ExitCode::from(1_u8),
@@ -466,7 +466,7 @@ fn build_landlock_plan(
     probe_config: Option<&Path>,
     out: Option<&Path>,
     input: Option<&Path>,
-    identity_file: Option<&Path>,
+    private_key_file: Option<&Path>,
 ) -> LandlockPlan {
     let mut read_only: Vec<PathBuf> = vec![config_path.to_path_buf()];
     if harden_subcommand == HardenSubcommand::Run {
@@ -485,7 +485,7 @@ fn build_landlock_plan(
         probe_config.map(PathBuf::from),
         out.map(PathBuf::from),
         input.map(PathBuf::from),
-        identity_file.map(PathBuf::from),
+        private_key_file.map(PathBuf::from),
     )
 }
 

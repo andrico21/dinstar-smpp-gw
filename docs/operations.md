@@ -26,7 +26,7 @@ To change the token or the password: `podman secret rm <name>`, `podman secret c
 
 ## Backup and restore
 
-Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the secret half there. With `age` 1.3 or newer this should be `age-keygen -pq -o identity.txt` (unverified: `age` was not installed where this was written). The public half begins with `age1pq1`.
+Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the private key there. With `age` 1.3 or newer this should be `age-keygen -pq -o backup.key` (unverified: `age` was not installed where this was written). The public key begins with `age1pq1`.
 
 A backup needs the data directory for itself, so the daemon stops for a moment:
 
@@ -57,13 +57,13 @@ systemctl --user start dinstar-smpp-gw
 A restore works only into an empty data directory:
 
 ```sh
-podman secret create dsgw_identity identity.txt
+podman secret create dsgw_backup_key backup.key
 chmod 0644 "$name"   # it is encrypted; the user in the container has to read it
 dsgw dinstar-smpp-gw-new dsgw_storage_keys \
   -v "$PWD/$name:/backup.age:ro,Z" \
-  --secret dsgw_identity,target=/run/secrets/identity,uid=65532,gid=65532,mode=0400 \
-  "$IMAGE" import --input /backup.age --identity-file /run/secrets/identity
-podman secret rm dsgw_identity
+  --secret dsgw_backup_key,target=/run/secrets/backup_key,uid=65532,gid=65532,mode=0400 \
+  "$IMAGE" import --input /backup.age --private-key-file /run/secrets/backup_key
+podman secret rm dsgw_backup_key
 ```
 
 Then set `VolumeName=dinstar-smpp-gw-new` in `dinstar-smpp-gw-data.volume`, run `systemctl --user daemon-reload` and start the unit.

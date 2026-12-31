@@ -87,9 +87,9 @@ pub(crate) enum Command {
         #[arg(long)]
         input: PathBuf,
 
-        /// The age identity file.
+        /// The file with the private key (age) that opens the backup.
         #[arg(long)]
-        identity_file: PathBuf,
+        private_key_file: PathBuf,
     },
 
     /// Show the saved texts of the stopped daemon or of a backup.
