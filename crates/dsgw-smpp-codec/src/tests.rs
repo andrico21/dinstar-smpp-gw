@@ -30,6 +30,7 @@ use crate::{
     tlv::{KnownTag, Tlv, TlvTag, decode_tlvs, encode_tlv, tlv_to_bytes},
 };
 
+mod limits;
 mod samples;
 mod tables;
 
@@ -1126,8 +1127,8 @@ fn the_tlvs_of_a_refusal_are_read() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Pins the 9-octet password boundary: 9 characters fit, 10 characters are
-/// `EncodeError::FieldTooLong { field: "password", max: 8 }` (§R4.6).
+/// Pins the 9-octet password boundary: 8 characters fit, 9 characters are
+/// `EncodeError::FieldTooLong { field: "password", max: 9 }` (§R4.6).
 #[test]
 fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
     let command = Command {
@@ -1154,7 +1155,7 @@ fn password_over_eight_chars_is_rejected() -> Result<(), Box<dyn Error>> {
         Err(EncodeError::FieldTooLong {
             field: "password",
             have: 10_usize,
-            max: 8_usize,
+            max: 9_usize,
         }),
         "a 10-character password exceeds the 8-character maximum"
     );

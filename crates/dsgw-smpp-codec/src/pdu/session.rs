@@ -22,8 +22,6 @@ use crate::{
 const SYSTEM_ID_MAX: usize = 16;
 /// The `password` field maximum, including the NUL (S5 section 4.7.18).
 const PASSWORD_MAX: usize = 9;
-/// The `password` character limit: at most 8 characters (§R4.6).
-const PASSWORD_MAX_CHARS: usize = 8;
 /// The `system_type` field maximum, including the NUL (S5 section 4.7.31).
 const SYSTEM_TYPE_MAX: usize = 13;
 /// The `address_range` field maximum, including the NUL (S5 section 4.7.3).
@@ -367,15 +365,15 @@ fn encode_c_octet(
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError::FieldTooLong`] with `max: 8` when the password
+/// Returns [`EncodeError::FieldTooLong`] with `max: 9` when the password
 /// exceeds 8 characters; nothing is written in that case.
 #[inline]
 fn encode_password(writer: &mut Writer<'_>, value: &[u8]) -> Result<(), EncodeError> {
-    if value.len() > PASSWORD_MAX_CHARS {
+    if value.len() > PASSWORD_MAX.saturating_sub(1) {
         return Err(EncodeError::FieldTooLong {
             field: "password",
             have: value.len(),
-            max: PASSWORD_MAX_CHARS,
+            max: PASSWORD_MAX,
         });
     }
     writer.c_octet_string(value);
