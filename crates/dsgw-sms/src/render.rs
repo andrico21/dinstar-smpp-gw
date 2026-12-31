@@ -165,9 +165,6 @@ fn split_labelled(graphemes: &[&str], max_units: usize, total: usize) -> Vec<Str
             index = index.saturating_add(1);
             continue;
         }
-        if !is_first && current.is_empty() {
-            current.push_str(&continuation_prefix(chunks.len(), total));
-        }
         chunks.push(take(&mut current));
         current_units = 0;
         current.clear();
@@ -187,11 +184,13 @@ fn count_chunks(graphemes: &[&str], max_units: usize) -> usize {
         let width = grapheme.encode_utf16().count();
         if current_units.saturating_add(width) > max_units {
             chunks = chunks.saturating_add(1);
-            current_units = 0;
-            // A grapheme wider than the budget still occupies its own chunk.
-            if width > max_units {
-                current_units = width.saturating_sub(max_units);
-            }
+            // The grapheme starts the next chunk; one wider than the budget
+            // also fills a chunk of its own.
+            current_units = if width > max_units {
+                width.saturating_sub(max_units)
+            } else {
+                width
+            };
         } else {
             current_units = current_units.saturating_add(width);
         }
@@ -493,11 +492,9 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that `count_chunks` carries the overflow of a grapheme wider
-    /// than the budget into the running units: a 6-unit grapheme followed
-    /// by two `aaa` graphemes at budget 4 counts 3 chunks (the carry
-    /// pushes the first `aaa` over the budget and the second `aaa` fits
-    /// the fresh chunk), not 2.
+    /// Pins that a wide grapheme's overflow carries into the count: 6 units
+    /// at budget 4 fill one chunk and leave 2 units, and neither `aaa` fits
+    /// behind another one, so the chunks hold 4, 2, 3 and 3 units.
     ///
     /// # Panics
     ///
@@ -505,7 +502,7 @@ mod tests {
     #[test]
     fn count_chunks_carries_wide_grapheme_overflow() {
         let graphemes = ["e\u{0301}\u{0301}\u{0301}\u{0301}\u{0301}", "aaa", "aaa"];
-        assert_eq!(count_chunks(&graphemes, 4), 3, "overflow must carry");
+        assert_eq!(count_chunks(&graphemes, 4), 4, "overflow must carry");
     }
 
     /// Pins that a wide grapheme's overflow carries into the continuation
@@ -544,5 +541,48 @@ mod tests {
             chunks[4], "(cont. 5/5) a",
             "fifth chunk must carry the (cont. 5/5) prefix"
         );
+    }
+
+    /// Pins that the count is exact where a chunk is full: a grapheme that
+    /// does not fit starts the next chunk and is counted there.
+    ///
+    /// # Panics
+    ///
+    /// Fails when a count is wrong.
+    #[test]
+    fn count_chunks_is_exact_at_the_limit() {
+        assert_eq!(count_chunks(&["ab"], 2), 1, "one full chunk");
+        assert_eq!(count_chunks(&["ab", "c"], 2), 2, "one unit more");
+        assert_eq!(count_chunks(&["a", "bb"], 2), 2, "a full second chunk");
+        assert_eq!(count_chunks(&["a", "bb", "c"], 2), 3, "and one unit more");
+    }
+
+    /// Pins that nothing of a text is lost when one grapheme is wider than a
+    /// chunk: without the labels the chunks are the text.
+    ///
+    /// # Panics
+    ///
+    /// Fails when a part of the text is missing.
+    #[test]
+    fn split_keeps_every_scalar_of_a_wide_grapheme() {
+        let wide = format!("e{}", "\u{301}".repeat(45));
+        for text in [
+            wide.clone(),
+            format!("a{wide}"),
+            format!("{wide}b"),
+            format!("a{wide}b"),
+        ] {
+            let chunks = split_for_telegram(&text, 20);
+            let joined: String = chunks
+                .iter()
+                .map(|chunk| {
+                    chunk
+                        .strip_prefix("(cont. ")
+                        .and_then(|rest| rest.split_once(") "))
+                        .map_or(chunk.as_str(), |(_label, rest)| rest)
+                })
+                .collect();
+            assert_eq!(joined, text, "the chunks hold the whole text: {chunks:?}");
+        }
     }
 }

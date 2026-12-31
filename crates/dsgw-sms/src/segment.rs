@@ -488,7 +488,9 @@ mod tests {
 
     use proptest::prelude::*;
 
-    use super::{ConcatMode, Encoding, SegmentError, capacity_for, plan_segments};
+    use super::{
+        Cluster, ConcatMode, Encoding, SegmentError, capacity_for, plan_segments, split_cluster,
+    };
     use crate::{
         gsm7::{decode_unpacked, encode_unpacked, pack, septet_len, unpack},
         ucs2::decode_utf16be,
@@ -1349,5 +1351,39 @@ mod tests {
                 "segment count must be minimal for ASCII"
             );
         }
+    }
+
+    /// Pins that a wide cluster falls apart into scalars, and that only the
+    /// GSM alphabet keeps an `ESC` with the character behind it.
+    ///
+    /// # Panics
+    ///
+    /// Fails when a cluster falls apart in another way.
+    #[test]
+    fn a_wide_cluster_keeps_only_escape_pairs_together() {
+        let scalars = |text: &str| text.chars().map(Cluster::Scalar).collect::<Vec<_>>();
+        let plain = Cluster::Grapheme("ab".to_owned());
+        let escaped = Cluster::Grapheme("a\u{1b}eb".to_owned());
+        for encoding in [Encoding::Gsm7Unpacked, Encoding::Ucs2] {
+            assert_eq!(
+                split_cluster(&plain, encoding),
+                scalars("ab"),
+                "{encoding:?}"
+            );
+        }
+        assert_eq!(
+            split_cluster(&escaped, Encoding::Gsm7Unpacked),
+            vec![
+                Cluster::Scalar('a'),
+                Cluster::Grapheme("\u{1b}e".to_owned()),
+                Cluster::Scalar('b'),
+            ],
+            "the escape pair stays together"
+        );
+        assert_eq!(
+            split_cluster(&escaped, Encoding::Ucs2),
+            scalars("a\u{1b}eb"),
+            "UCS-2 has no escape pairs"
+        );
     }
 }
