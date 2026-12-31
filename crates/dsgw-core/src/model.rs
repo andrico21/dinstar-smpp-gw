@@ -95,8 +95,6 @@ pub struct TelegramUser {
     pub lines: Vec<LineId>,
     /// Whether the user may select a line with `/sms @<line-id>`.
     pub may_select_line: bool,
-    /// The allowed destination prefixes (`+` digits; empty = may not send).
-    pub allowed_destination_prefixes: Vec<String>,
     /// The per-minute send rate limit.
     pub per_minute: u32,
     /// The per-day send cap.

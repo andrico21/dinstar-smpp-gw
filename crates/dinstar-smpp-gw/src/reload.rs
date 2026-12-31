@@ -58,7 +58,6 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
     }
     for user in &mut merged.users {
         if let Some(new_user) = new.users.iter().find(|candidate| candidate.id == user.id) {
-            user.allowed_destination_prefixes = new_user.allowed_destination_prefixes.clone();
             user.per_minute = new_user.per_minute;
             user.per_day = new_user.per_day;
         }
@@ -70,7 +69,6 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
             .iter()
             .find(|candidate| candidate.id == user.id)
         {
-            user.allowed_destination_prefixes = new_user.allowed_destination_prefixes.clone();
             user.per_minute = new_user.per_minute;
             user.per_day = new_user.per_day;
         }
@@ -373,32 +371,46 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that the per-user `allowed_destination_prefixes` is copied by
-    /// `merge` (the code copies it, the docs say only `per_minute`/`per_day`
-    /// are reloadable) and that it does NOT put `telegram` on the restart
-    /// list.
+    /// Pins that the per-user `per_minute` / `per_day` are copied by `merge`
+    /// for both `users` and `telegram.users`, and that this does NOT put
+    /// `telegram` on the restart list.
     #[test]
-    fn merge_copies_allowed_destination_prefixes() -> Result<(), Box<dyn Error>> {
+    fn merge_copies_per_user_limits() -> Result<(), Box<dyn Error>> {
         let old = base_config()?;
         let mut new = old.clone();
-        new.users
-            .first_mut()
-            .ok_or("no user")?
-            .allowed_destination_prefixes = vec!["+56".to_owned()];
+        new.users.first_mut().ok_or("no user")?.per_minute = 9;
+        new.users.first_mut().ok_or("no user")?.per_day = 77;
         new.telegram
             .users
             .first_mut()
             .ok_or("no tg user")?
-            .allowed_destination_prefixes = vec!["+56".to_owned()];
+            .per_minute = 9;
+        new.telegram.users.first_mut().ok_or("no tg user")?.per_day = 77;
         let (merged, restart) = merge(&old, &new);
         assert_eq!(
+            merged.users.first().ok_or("no user")?.per_minute,
+            9,
+            "user per_minute not applied"
+        );
+        assert_eq!(
+            merged.users.first().ok_or("no user")?.per_day,
+            77,
+            "user per_day not applied"
+        );
+        assert_eq!(
             merged
+                .telegram
                 .users
                 .first()
-                .ok_or("no user")?
-                .allowed_destination_prefixes,
-            vec!["+56".to_owned()],
-            "allowed_destination_prefixes not applied"
+                .ok_or("no tg user")?
+                .per_minute,
+            9,
+            "telegram user per_minute not applied"
+        );
+        assert_eq!(
+            merged.telegram.users.first().ok_or("no tg user")?.per_day,
+            77,
+            "telegram user per_day not applied"
         );
         assert!(restart.is_empty(), "restart list not empty: {restart:?}");
         Ok(())

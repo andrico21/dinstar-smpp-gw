@@ -832,9 +832,6 @@ pub struct TelegramUserConfig {
     pub lines: Vec<LineId>,
     /// Whether the user may select a line.
     pub may_select_line: bool,
-    /// The allowed destination prefixes.
-    #[serde(default)]
-    pub allowed_destination_prefixes: Vec<String>,
     /// The per-minute limit.
     pub per_minute: u32,
     /// The per-day cap.
@@ -1156,8 +1153,13 @@ pub enum ConfigViolation {
         other: String,
     },
     /// A destination prefix is not `+` followed by 0..=15 digits.
-    #[error("invalid destination prefix {prefix:?}")]
+    #[error(
+        "line {line} allowlist_to {:?} is not + and up to 15 digits",
+        MaskedNumber::new(prefix)
+    )]
     BadDestPrefix {
+        /// The line id.
+        line: String,
         /// The offending prefix.
         prefix: String,
     },
@@ -1702,7 +1704,6 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     name: user.name.clone(),
                     lines: user.lines.clone(),
                     may_select_line: user.may_select_line,
-                    allowed_destination_prefixes: user.allowed_destination_prefixes.clone(),
                     per_minute: user.per_minute,
                     per_day: user.per_day,
                 })
@@ -1982,6 +1983,14 @@ fn validate_lines(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 value: msisdn.to_owned(),
             });
         }
+        for prefix in &first.allowlist_to {
+            if !dest_prefix_valid(prefix) {
+                violations.push(ConfigViolation::BadDestPrefix {
+                    line: first.id.to_string(),
+                    prefix: prefix.clone(),
+                });
+            }
+        }
         if first.daily_send_cap == 0_u32 {
             violations.push(ConfigViolation::DailyCapZero {
                 line: first.id.to_string(),
@@ -2076,13 +2085,6 @@ fn validate_telegram(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 per_minute: user.per_minute,
                 per_day: user.per_day,
             });
-        }
-        for prefix in &user.allowed_destination_prefixes {
-            if !dest_prefix_valid(prefix) {
-                violations.push(ConfigViolation::BadDestPrefix {
-                    prefix: prefix.clone(),
-                });
-            }
         }
         for line_id in &user.lines {
             let Some(line) = config.lines.iter().find(|line| line.id == *line_id) else {

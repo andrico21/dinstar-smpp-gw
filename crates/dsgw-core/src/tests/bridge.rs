@@ -326,7 +326,6 @@ async fn bridge_reply_by_a_user_without_this_chat_is_denied() -> Result<(), Box<
             name: "second".to_owned(),
             lines: vec![line_id()],
             may_select_line: false,
-            allowed_destination_prefixes: vec!["+7".to_owned(), "+56".to_owned()],
             per_minute: 5,
             per_day: 50,
         });

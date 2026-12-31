@@ -773,7 +773,6 @@ async fn ingest_poll_callback_answers_and_edits() -> Result<(), Box<dyn Error>> 
         name: "second".to_owned(),
         lines: vec![line_id()],
         may_select_line: false,
-        allowed_destination_prefixes: vec!["+7".to_owned()],
         per_minute: 5,
         per_day: 50,
     });
@@ -2191,7 +2190,6 @@ async fn ingest_retry_by_another_user_is_not_allowed() -> Result<(), Box<dyn Err
         name: "second".to_owned(),
         lines: vec![line_id()],
         may_select_line: false,
-        allowed_destination_prefixes: vec!["+7".to_owned()],
         per_minute: 5,
         per_day: 50,
     });

@@ -68,10 +68,10 @@ use crate::{
     },
     authz::{CountersView, authorize_outbound, denial_message},
     config::{
-        BindMode, Config, ConfigViolation, GatewayTransport, InboundLineResolution, LineId,
-        PortIndex, RootsMode, SyslogFacility, SyslogTransport, TgUserId, ValidConfig,
-        api_base_url_is_https, dest_prefix_valid, forbidden_keys_in, is_forbidden_key, listen_port,
-        validate,
+        BindMode, Config, ConfigViolation, DestinationConfig, GatewayTransport,
+        InboundLineResolution, LineConfig, LineId, PortIndex, RootsMode, SyslogFacility,
+        SyslogTransport, TelegramUserConfig, TgUserId, ValidConfig, api_base_url_is_https,
+        dest_prefix_valid, forbidden_keys_in, is_forbidden_key, listen_port, validate,
     },
     fakes::{DeliverScript, FakeMessenger, FakeTransport, MessengerCall, SubmitScript},
     inbound::{QuarantineReason, Routing, canonical_sender, route_inbound},
@@ -639,21 +639,18 @@ fn shared_chat_different_users() {
     let violations = base_violations(|config| {
         config.telegram.destinations[0].chat_id = 42;
         config.telegram.destinations[0].mode = ChatMode::Forum;
-        config
-            .telegram
-            .destinations
-            .push(crate::config::DestinationConfig {
-                user: SECOND
-                    .to_string()
-                    .parse::<TgUserId>()
-                    .unwrap_or_else(|_| unreachable!()),
-                line: line_id(),
-                chat_id: 42,
-                mode: ChatMode::Forum,
-                default_for_chat: true,
-                allow_shared_chat: true,
-                allowed_extra_member_ids: Vec::new(),
-            });
+        config.telegram.destinations.push(DestinationConfig {
+            user: SECOND
+                .to_string()
+                .parse::<TgUserId>()
+                .unwrap_or_else(|_| unreachable!()),
+            line: line_id(),
+            chat_id: 42,
+            mode: ChatMode::Forum,
+            default_for_chat: true,
+            allow_shared_chat: true,
+            allowed_extra_member_ids: Vec::new(),
+        });
     });
     assert!(
         violations.contains(&ConfigViolation::SharedChatDifferentUsers { chat_id: 42 }),
@@ -668,18 +665,15 @@ fn shared_chat_not_allowed() {
         config.telegram.destinations[0].chat_id = 42;
         config.telegram.destinations[0].mode = ChatMode::Forum;
         config.telegram.destinations[0].allow_shared_chat = false;
-        config
-            .telegram
-            .destinations
-            .push(crate::config::DestinationConfig {
-                user: owner_id(),
-                line: line_id(),
-                chat_id: 42,
-                mode: ChatMode::Forum,
-                default_for_chat: true,
-                allow_shared_chat: false,
-                allowed_extra_member_ids: Vec::new(),
-            });
+        config.telegram.destinations.push(DestinationConfig {
+            user: owner_id(),
+            line: line_id(),
+            chat_id: 42,
+            mode: ChatMode::Forum,
+            default_for_chat: true,
+            allow_shared_chat: false,
+            allowed_extra_member_ids: Vec::new(),
+        });
     });
     assert!(
         violations.contains(&ConfigViolation::SharedChatNotAllowed { chat_id: 42 }),
@@ -695,18 +689,15 @@ fn shared_chat_no_default() {
         config.telegram.destinations[0].mode = ChatMode::Forum;
         config.telegram.destinations[0].allow_shared_chat = true;
         config.telegram.destinations[0].default_for_chat = false;
-        config
-            .telegram
-            .destinations
-            .push(crate::config::DestinationConfig {
-                user: owner_id(),
-                line: line_id(),
-                chat_id: 42,
-                mode: ChatMode::Forum,
-                default_for_chat: false,
-                allow_shared_chat: true,
-                allowed_extra_member_ids: Vec::new(),
-            });
+        config.telegram.destinations.push(DestinationConfig {
+            user: owner_id(),
+            line: line_id(),
+            chat_id: 42,
+            mode: ChatMode::Forum,
+            default_for_chat: false,
+            allow_shared_chat: true,
+            allowed_extra_member_ids: Vec::new(),
+        });
     });
     assert!(
         violations.contains(&ConfigViolation::SharedChatNoDefault { chat_id: 42 }),
@@ -722,18 +713,15 @@ fn shared_chat_multiple_defaults() {
         config.telegram.destinations[0].mode = ChatMode::Forum;
         config.telegram.destinations[0].allow_shared_chat = true;
         config.telegram.destinations[0].default_for_chat = true;
-        config
-            .telegram
-            .destinations
-            .push(crate::config::DestinationConfig {
-                user: owner_id(),
-                line: line_id(),
-                chat_id: 42,
-                mode: ChatMode::Forum,
-                default_for_chat: true,
-                allow_shared_chat: true,
-                allowed_extra_member_ids: Vec::new(),
-            });
+        config.telegram.destinations.push(DestinationConfig {
+            user: owner_id(),
+            line: line_id(),
+            chat_id: 42,
+            mode: ChatMode::Forum,
+            default_for_chat: true,
+            allow_shared_chat: true,
+            allowed_extra_member_ids: Vec::new(),
+        });
     });
     assert!(
         violations.contains(&ConfigViolation::SharedChatMultipleDefaults { chat_id: 42 }),
@@ -773,7 +761,7 @@ fn forum_chat_not_negative() {
 #[test]
 fn port_conflict() {
     let violations = base_violations(|config| {
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -826,7 +814,7 @@ fn line_id_conflict() {
 fn user_id_conflict() {
     let violations = base_violations(|config| {
         let mut second = config.telegram.users[0].clone();
-        second.allowed_destination_prefixes = vec!["+".to_owned()];
+        second.per_day = 7;
         config.telegram.users.push(second);
     });
     assert_eq!(
@@ -860,7 +848,7 @@ fn destination_conflict() {
 fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {
     let violations = base_violations(|config| {
         config.lines[0].msisdn = Some("+79991234567".to_owned());
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -906,7 +894,7 @@ fn line_msisdn_conflict() -> Result<(), Box<dyn core::error::Error>> {
 fn lines_without_msisdn_do_not_conflict() {
     let violations = base_violations(|config| {
         config.lines[0].msisdn = None;
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -940,7 +928,7 @@ fn lines_without_msisdn_do_not_conflict() {
 fn routing_prefix_conflict() {
     let violations = base_violations(|config| {
         config.lines[0].routing_prefix = "91".parse().unwrap_or_else(|_| unreachable!());
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -970,7 +958,7 @@ fn routing_prefix_conflict() {
 fn routing_prefix_ambiguous() {
     let violations = base_violations(|config| {
         config.lines[0].routing_prefix = "91".parse().unwrap_or_else(|_| unreachable!());
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -998,13 +986,89 @@ fn routing_prefix_ambiguous() {
 #[test]
 fn bad_dest_prefix() {
     let violations = base_violations(|config| {
-        config.telegram.users[0].allowed_destination_prefixes = vec!["7".to_owned()];
+        config.lines[0].allowlist_to = vec!["7".to_owned()];
     });
     assert!(
         violations.contains(&ConfigViolation::BadDestPrefix {
+            line: LINE_ID.to_owned(),
             prefix: "7".to_owned(),
         }),
         "must report BadDestPrefix: {violations:?}"
+    );
+}
+
+/// Pins that EVERY line is checked, not only the first: a bad `allowlist_to`
+/// on the second line names that line, and the first line stays clean.
+#[test]
+fn bad_dest_prefix_on_the_second_line() {
+    let mut config = Base::new().config();
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
+    config.lines.push(LineConfig {
+        id: work_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: None,
+        routing_prefix: "".parse().unwrap_or_else(|_| unreachable!()),
+        owner: second_id,
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["7".to_owned()],
+    });
+    config.telegram.users.push(TelegramUserConfig {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![work_line.clone()],
+        may_select_line: false,
+        per_minute: 5,
+        per_day: 50,
+    });
+    config.telegram.destinations.push(DestinationConfig {
+        user: second_id,
+        line: work_line,
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    let violations = violations(&config);
+    assert!(
+        violations.contains(&ConfigViolation::BadDestPrefix {
+            line: "work".to_owned(),
+            prefix: "7".to_owned(),
+        }),
+        "must report BadDestPrefix on the second line: {violations:?}"
+    );
+    assert!(
+        !violations
+            .iter()
+            .any(|violation| matches!(violation, ConfigViolation::BadDestPrefix { line, prefix: _ } if line == LINE_ID)),
+        "the first line must stay clean: {violations:?}"
+    );
+}
+
+/// Pins that the `BadDestPrefix` error text carries the masked number only
+/// (§R11.3): the full number never reaches the log or `check-config`.
+#[test]
+fn bad_dest_prefix_error_text_masks_the_number() {
+    let violation = ConfigViolation::BadDestPrefix {
+        line: LINE_ID.to_owned(),
+        prefix: "+79991234512".to_owned(),
+    };
+    let shown = violation.to_string();
+    assert_eq!(
+        shown,
+        format!("line {LINE_ID} allowlist_to {DEST_MASKED} is not + and up to 15 digits"),
+        "error text mismatch"
+    );
+    assert!(
+        !shown.contains("9991234512"),
+        "error text leaks the full number: {shown}"
     );
 }
 
@@ -1326,7 +1390,7 @@ fn port_resolution_is_parsed_and_valid() {
 #[test]
 fn only_line_multiple() {
     let violations = base_violations(|config| {
-        config.lines.push(crate::config::LineConfig {
+        config.lines.push(LineConfig {
             id: "second"
                 .parse::<LineId>()
                 .unwrap_or_else(|_| unreachable!()),
@@ -9167,7 +9231,6 @@ async fn pipeline_isolation_two_lines() {
         name: "second".to_owned(),
         lines: vec![work_line.clone()],
         may_select_line: false,
-        allowed_destination_prefixes: vec!["+7".to_owned()],
         per_minute: 5,
         per_day: 50,
     });
@@ -9278,7 +9341,6 @@ async fn worker_never_guesses_the_owner() -> Result<(), Box<dyn core::error::Err
         name: "second".to_owned(),
         lines: vec![base_line.clone()],
         may_select_line: false,
-        allowed_destination_prefixes: vec!["+7".to_owned()],
         per_minute: 5,
         per_day: 50,
     });
