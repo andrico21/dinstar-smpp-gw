@@ -174,8 +174,8 @@ where
     /// The startup scan: every Submitting row becomes Unknown (plan §R7.1).
     ///
     /// Returns `false` when cancelled.
-    // cancel-safe: every row is finished whole by one store command; the next
-    // start takes the rest.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn startup_scan(&self, cancel: CancellationToken) -> bool {
         loop {
             if cancel.is_cancelled() {
@@ -248,8 +248,8 @@ where
     }
 
     /// One outbound pass (plan §R7.1).
-    // cancel-safe: every row is changed whole by one store command; the next
-    // pass takes the rest.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn pass(self: &Arc<Self>, tasks: &mut JoinSet<()>, cancel: &CancellationToken) {
         while tasks.try_join_next().is_some() {}
         let now = self.time.now();
@@ -312,8 +312,8 @@ where
     /// every Submitting row whose throttle pause started before
     /// `now - outbound_pending_ttl` and that is not active becomes Unknown
     /// with the Retry reply (never Expired).
-    // cancel-safe: every row is finished whole by one store command; the next
-    // pass takes the rest.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn throttle_watchdog(&self, cancel: &CancellationToken) {
         let now = self.time.now();
         let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
@@ -361,8 +361,8 @@ where
     /// compare-and-set, so a row that was started meanwhile is not touched.
     /// Returns the ids of the expired rows; an expired row is not submitted
     /// in the same pass.
-    // cancel-safe: every row is finished whole by one store command; the next
-    // pass takes the rest.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn expire_pending(&self, rows: &[OutboundRecord], now: Timestamp) -> Vec<Uuid> {
         let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
         let expired: Vec<Uuid> = {
@@ -815,8 +815,8 @@ where
     }
 
     /// Refuses `record` from Pending with `notice` (plan §R7.1).
-    // cancel-safe: it sends one store command, and the writer carries it out
-    // whole.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn refuse(&self, record: &OutboundRecord, notice: &str) {
         let verdict = Verdict {
             to: OutboundState::Rejected,

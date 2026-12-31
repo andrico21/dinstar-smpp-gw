@@ -2310,7 +2310,7 @@ async fn deliver_partial(
 /// # Errors
 ///
 /// Propagates the messenger errors.
-// cancel-safe: it only reads; a cancelled call changes nothing.
+// cancel-safe: it never waits.
 #[inline]
 pub async fn quarantine_notice(
     messenger: Arc<dyn Messenger>,

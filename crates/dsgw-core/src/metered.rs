@@ -78,7 +78,7 @@ impl MeteredStore {
 
     /// Reads the row `id` back and counts its [`FinalState`]; an error or
     /// a missing row counts nothing (todo 33).
-    // cancel-safe: a cancelled call only leaves the metric out.
+    // NOT cancel-safe: the metric may be missing.
     async fn count_final(&self, id: Uuid, state: FinalState) {
         let row = self
             .handle

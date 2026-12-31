@@ -222,7 +222,7 @@ impl Guard {
     /// # Errors
     ///
     /// The named error of the first fatal destination violation.
-    // cancel-safe: it only reads; a cancelled call changes nothing.
+    // cancel-safe: it changes the pause only after the last wait.
     async fn start_check(&self) -> Result<(), GuardError> {
         let config = self.config.load();
         let facts = self.read_facts(&config, None).await;
@@ -522,7 +522,7 @@ impl Guard {
     /// Checks one chat again like [`Guard::check_all`]: a good destination
     /// that was paused is resumed, a violated destination stays paused with
     /// one notice, an unclear answer changes nothing.
-    // cancel-safe: it only reads; a cancelled call changes nothing.
+    // cancel-safe: it changes the pause only after the last wait.
     async fn check_chat(&self, chat_id: i64) {
         let config = self.config.load();
         let facts = self.read_facts(&config, Some(chat_id)).await;
