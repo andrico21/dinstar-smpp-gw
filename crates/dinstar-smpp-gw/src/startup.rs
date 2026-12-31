@@ -34,11 +34,12 @@ use dsgw_harden::{
 
 use crate::{
     check_config::{print_invalid, run_check_config},
-    cli::{Command, ProbeKind, parse_args},
+    cli::{Command, HistoryArgs, ProbeKind, parse_args},
     config_load::{EXIT_INVALID_CONFIG, LoadError, LoadedConfig, load_config},
     env::{Env, HardenError, HardenLandlock},
     export::run_export,
     healthcheck::run_healthcheck,
+    history::{run_backup_history, run_history},
     import::run_import,
     probe::run_probe_dispatch,
     start::{StartFacts, start_run},
@@ -107,6 +108,7 @@ where
                     out: Some(out),
                     input: None,
                     identity_file: None,
+                    history: None,
                 },
                 env,
                 HardenSubcommand::Probe,
@@ -123,6 +125,7 @@ where
                     out: Some(out),
                     input: None,
                     identity_file: None,
+                    history: None,
                 },
                 env,
                 HardenSubcommand::Probe,
@@ -136,6 +139,7 @@ where
                 out: Some(out),
                 input: None,
                 identity_file: None,
+                history: None,
             },
             env,
             HardenSubcommand::Export,
@@ -152,10 +156,12 @@ where
                 out: None,
                 input: Some(input),
                 identity_file: Some(identity_file),
+                history: None,
             },
             env,
             HardenSubcommand::Import,
         ),
+        Command::History(wanted) => run_history_subcommand(wanted, env),
     };
     env.flush();
     code
@@ -205,6 +211,8 @@ struct ExtraPaths<'paths> {
     input: Option<&'paths Path>,
     /// The `--identity-file` of import.
     identity_file: Option<&'paths Path>,
+    /// The arguments of history.
+    history: Option<&'paths HistoryArgs>,
 }
 
 /// Runs a config-taking subcommand through steps 3-7 (§R10.1).
@@ -255,8 +263,11 @@ fn run_subcommand(
         }
     }
 
-    // Export reads an existing data_dir and never creates it.
-    if matches!(harden_subcommand, HardenSubcommand::Export) {
+    // Export and history read an existing data_dir and never create it.
+    if matches!(
+        harden_subcommand,
+        HardenSubcommand::Export | HardenSubcommand::History
+    ) {
         let data_dir = &loaded.valid().instance.data_dir;
         if !data_dir.exists() {
             let _write = env
@@ -346,6 +357,10 @@ fn run_body(
             };
             run_import(&loaded, input, identity_file, env)
         }
+        HardenSubcommand::History => extra.history.map_or_else(
+            || ExitCode::from(1_u8),
+            |args| run_history(&loaded, args, env),
+        ),
         HardenSubcommand::CheckConfig | HardenSubcommand::Healthcheck | _ => ExitCode::SUCCESS,
     }
 }
@@ -392,6 +407,39 @@ fn run_check_config_subcommand(
 
     // Steps 5-7: the check-config output.
     run_check_config(&loaded, out_path, env)
+}
+
+/// Runs the `history` subcommand. A backup needs no config, so its Landlock
+/// plan has only the two given files.
+fn run_history_subcommand(args: &HistoryArgs, env: &dyn Env) -> ExitCode {
+    let (Some(input), Some(private_key_file)) = (&args.input, &args.private_key_file) else {
+        return run_subcommand(
+            &args.config,
+            ExtraPaths {
+                history: Some(args),
+                ..ExtraPaths::default()
+            },
+            env,
+            HardenSubcommand::History,
+        );
+    };
+    let plan = LandlockPlan::build(
+        HardenSubcommand::History,
+        [input.clone(), private_key_file.clone()],
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    if let Err(error) = env
+        .harden()
+        .apply_landlock(&plan, HardenLandlockMode::BestEffort)
+    {
+        let _write = env.stderr().write_all(format!("{error}\n").as_bytes());
+        return ExitCode::from(EXIT_PRIVILEGE);
+    }
+    run_backup_history(input, private_key_file, args, env)
 }
 
 /// Runs the `healthcheck` subcommand through step 4 (§R10.1).
@@ -669,6 +717,7 @@ mod tests {
             HardenSubcommand::Probe,
             HardenSubcommand::Export,
             HardenSubcommand::Import,
+            HardenSubcommand::History,
             HardenSubcommand::CheckConfig,
             HardenSubcommand::Healthcheck,
         ] {

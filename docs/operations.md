@@ -70,6 +70,33 @@ Then set `VolumeName=dinstar-smpp-gw-new` in `dinstar-smpp-gw-data.volume`, run 
 
 **A restored store is older than the world.** SMS that were waiting to be sent are not sent: you get "Outcome unknown" with a Retry button. A `/sms` that Telegram still offers can be handled a second time if it was handled after the backup. Look at what was sent since the backup before you press Retry.
 
+## Reading the saved texts
+
+`history` shows the texts that `[sim.<name>.history]` keeps, one SMS in a line, with the time in UTC. It writes them to the screen and never to the log.
+
+From a backup, on any machine, with the private key of the pair above. No configuration is needed and the daemon keeps running:
+
+```sh
+dinstar-smpp-gw history --input backup.age --private-key-file backup.key
+```
+
+From the stored data, with the storage key. The daemon has the store for itself, so it stops for a moment; `dsgw` is the function from [Backup and restore](#backup-and-restore):
+
+```sh
+systemctl --user stop dinstar-smpp-gw
+dsgw dinstar-smpp-gw-data dsgw_storage_keys "$IMAGE" history --sim port-0
+systemctl --user start dinstar-smpp-gw
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--sim port-0` | only this SIM |
+| `--number +7999` | only this other side: `+` and the start of a number, or the whole sender such as `900` or `MyBank` |
+| `--since 2026-12-01` | from this day on |
+| `--until 2026-12-31` | up to and with this day |
+
+Control characters in a text are shown as escapes such as `\n`: a stranger wrote it.
+
 ## Changing the storage key
 
 1. Make a backup as above.

@@ -713,6 +713,7 @@ dependencies = [
  "getrandom 0.4.4",
  "jiff",
  "rcgen",
+ "redb",
  "rustls",
  "secrecy",
  "serde",

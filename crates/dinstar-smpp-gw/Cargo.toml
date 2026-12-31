@@ -55,6 +55,7 @@ tracing = { workspace = true }
 [dev-dependencies]
 age = { version = "0.13.0", default-features = false }
 dsgw-testkit = { version = "0.1.0", path = "../dsgw-testkit" }
+redb = { version = "5.0.1", default-features = false, features = ["std", "uuid"] }
 rcgen = { workspace = true }
 tempfile = { version = "3.27.0", default-features = false }
 tracing-subscriber = { workspace = true }

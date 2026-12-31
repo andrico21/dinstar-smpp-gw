@@ -4,9 +4,10 @@
 //! `cli_main` parses argv with clap (no file I/O), then runs the §R10.1
 //! startup order for the selected subcommand.
 
+use core::fmt::{Debug, Formatter, Result as FmtResult};
 use std::{ffi::OsString, path::PathBuf};
 
-use clap::{Error as ClapError, Parser, Subcommand};
+use clap::{Args, Error as ClapError, Parser, Subcommand};
 
 /// The dinstar-smpp-gw command line (§R13).
 #[derive(Debug, Parser)]
@@ -91,8 +92,50 @@ pub(crate) enum Command {
         identity_file: PathBuf,
     },
 
+    /// Show the saved texts of the stopped daemon or of a backup.
+    History(HistoryArgs),
+
     /// Print the version, git sha and rustc version.
     Version,
+}
+
+/// The arguments of `history`: where the texts come from and which ones.
+#[derive(Args)]
+pub(crate) struct HistoryArgs {
+    /// The configuration file; not needed for a backup.
+    #[arg(long, default_value = "/etc/dinstar-smpp-gw/config.toml")]
+    pub config: PathBuf,
+
+    /// Read this backup instead of the store.
+    #[arg(long, requires = "private_key_file", conflicts_with = "config")]
+    pub input: Option<PathBuf>,
+
+    /// The file with the private key (age) that opens the backup.
+    #[arg(long, requires = "input")]
+    pub private_key_file: Option<PathBuf>,
+
+    /// Only this SIM, by its name in the configuration.
+    #[arg(long)]
+    pub sim: Option<String>,
+
+    /// Only this other side: + and the start of a number, or a whole sender.
+    #[arg(long)]
+    pub number: Option<String>,
+
+    /// The first day, like 2026-12-01, in UTC.
+    #[arg(long)]
+    pub since: Option<String>,
+
+    /// The last day, like 2026-12-31, in UTC.
+    #[arg(long)]
+    pub until: Option<String>,
+}
+
+/// Leaves out `number`: private data never reaches a log.
+impl Debug for HistoryArgs {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("HistoryArgs").finish_non_exhaustive()
+    }
 }
 
 /// The probe kind (§R13).
