@@ -90,7 +90,6 @@ id = 111111111
 name = "owner"
 lines = ["personal"]
 may_select_line = false
-allowed_destination_prefixes = ["+7"]
 per_minute = 5
 per_day = 50
 

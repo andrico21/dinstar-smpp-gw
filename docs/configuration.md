@@ -144,7 +144,6 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `name` | text | `"owner"` | no | not empty |
 | `lines` | list of line ids | `["personal"]` | no | exactly the lines this user owns |
 | `may_select_line` | true/false | `false` | no | allows `/sms @<line-id> ...` |
-| `allowed_destination_prefixes` | list | `["+7"]` | yes | `+` and 0 to 15 digits; `"+"` allows every number, an empty list none |
 | `per_minute` | number | `5` | yes | at least 1 |
 | `per_day` | number | `50` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 

@@ -6,7 +6,7 @@
 | --- | --- |
 | A stranger writes to the bot | only configured users in configured chats are heard; everything else is ignored or refused, and no text is logged |
 | A user sends through another owner's SIM | each line has one owner; the check runs before anything is stored |
-| Mass or premium SMS through a stolen Telegram account | `allowed_destination_prefixes`, limits per minute, per day and per line |
+| Mass or premium SMS through a stolen Telegram account | `allowlist_to`, limits per minute, per day and per line |
 | A stranger joins the forum | delivery pauses and the bot removes the stranger. Between the joining and the check, a message may already have been posted |
 | Private data in logs | texts are never logged; numbers are masked or hashed; tests search the whole log for them |
 | A copied disk | the store is encrypted. The keys file is not: keep it apart from the backups |

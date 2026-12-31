@@ -833,6 +833,7 @@ pub struct TelegramUserConfig {
     /// Whether the user may select a line.
     pub may_select_line: bool,
     /// The allowed destination prefixes.
+    #[serde(default)]
     pub allowed_destination_prefixes: Vec<String>,
     /// The per-minute limit.
     pub per_minute: u32,

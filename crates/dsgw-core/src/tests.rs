@@ -372,7 +372,6 @@ id = {OWNER}
 name = "owner"
 lines = ["{LINE_ID}"]
 may_select_line = false
-allowed_destination_prefixes = ["+7"]
 per_minute = 5
 per_day = 50
 
