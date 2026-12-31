@@ -372,8 +372,6 @@ id = {OWNER}
 name = "owner"
 lines = ["{LINE_ID}"]
 may_select_line = false
-per_minute = 5
-per_day = 50
 
 [[telegram.destinations]]
 user = {OWNER}
@@ -390,6 +388,8 @@ inbound_backlog_max = 10000
 outbound_pending_ttl = "30m"
 dlr_wait = "48h"
 reassembly_timeout = "10m"
+sms_per_minute = 5
+sms_per_day = 50
 dedup_ttl = "10m"
 
 [retention]
@@ -815,7 +815,7 @@ fn line_id_conflict() {
 fn user_id_conflict() {
     let violations = base_violations(|config| {
         let mut second = config.telegram.users[0].clone();
-        second.per_day = 7;
+        second.name = "second".to_owned();
         config.telegram.users.push(second);
     });
     assert_eq!(
@@ -1030,8 +1030,6 @@ fn bad_dest_prefix_on_the_second_line() {
         name: "second".to_owned(),
         lines: vec![work_line.clone()],
         may_select_line: false,
-        per_minute: 5,
-        per_day: 50,
     });
     config.telegram.destinations.push(DestinationConfig {
         user: second_id,
@@ -2254,20 +2252,81 @@ fn daily_cap_zero() {
     );
 }
 
-/// The `per_minute` or `per_day` is 0.
+/// The `sms_per_minute` or `sms_per_day` is 0.
 #[test]
 fn user_rate_zero() {
-    let violations = base_violations(|config| {
-        config.telegram.users[0].per_minute = 0;
-    });
-    assert!(
-        violations.contains(&ConfigViolation::UserRateZero {
-            owner: OWNER,
+    let minute = base_violations(|config| config.limits.sms_per_minute = 0);
+    assert_eq!(
+        minute,
+        vec![ConfigViolation::UserRateZero {
             per_minute: 0,
             per_day: 50,
-        }),
-        "must report UserRateZero: {violations:?}"
+        }]
     );
+    let day = base_violations(|config| config.limits.sms_per_day = 0);
+    assert_eq!(
+        day,
+        vec![ConfigViolation::UserRateZero {
+            per_minute: 5,
+            per_day: 0,
+        }]
+    );
+}
+
+/// The limits of `[limits]` reach EVERY Telegram user: the test adds a
+/// second user and sets the limits to values the base config never holds,
+/// so a `validate` that hardcodes 5/50 or fills only the first user fails.
+#[test]
+fn the_sms_limits_reach_every_user() -> Result<(), Box<dyn core::error::Error>> {
+    let base = Base::new();
+    let mut config = base.config();
+    let second_id = SECOND
+        .to_string()
+        .parse::<TgUserId>()
+        .unwrap_or_else(|_| unreachable!());
+    let work_line = "work".parse::<LineId>().unwrap_or_else(|_| unreachable!());
+    config.gateway.inbound_line_resolution = InboundLineResolution::Port;
+    config.lines.first_mut().ok_or("no line")?.routing_prefix =
+        "0".parse().unwrap_or_else(|_| unreachable!());
+    config.lines.push(LineConfig {
+        id: work_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: None,
+        imsi: None,
+        routing_prefix: "1".parse().unwrap_or_else(|_| unreachable!()),
+        owner: second_id,
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
+    });
+    config.telegram.users.push(TelegramUserConfig {
+        id: second_id,
+        name: "second".to_owned(),
+        lines: vec![work_line.clone()],
+        may_select_line: false,
+    });
+    config.telegram.destinations.push(DestinationConfig {
+        user: second_id,
+        line: work_line,
+        chat_id: SECOND,
+        mode: ChatMode::Direct,
+        default_for_chat: true,
+        allow_shared_chat: false,
+        allowed_extra_member_ids: Vec::new(),
+    });
+    config.limits.sms_per_minute = 7;
+    config.limits.sms_per_day = 70;
+    let valid = validate(&config)
+        .unwrap_or_else(|violations| panic!("the two-user config must validate: {violations:?}"));
+    let found: Vec<(u32, u32)> = valid
+        .users
+        .iter()
+        .map(|user| (user.per_minute, user.per_day))
+        .collect();
+    assert_eq!(found, vec![(7, 70), (7, 70)]);
+    Ok(())
 }
 
 /// The `max_message_len` is 0.

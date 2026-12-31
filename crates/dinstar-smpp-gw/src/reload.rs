@@ -1,16 +1,16 @@
 //! Config reload on SIGHUP (plan §R10.3, §R12).
 //!
 //! [`reload`] re-reads the config file, applies only the reloadable parts
-//! (`logging.filter`, `logging.pii`, `[retention]`, the per-user
-//! `per_minute` / `per_day`, in both `users` and `telegram.users`, and the
-//! per-line `daily_send_cap` / `allowlist_to`), swaps the result through the [`Shared`] `ArcSwap`, reloads the log filter and
-//! the PII mode, and logs a WARN listing the non-reloadable sections that
+//! (`logging.filter`, `logging.pii`, `[retention]`, `sms_per_minute` /
+//! `sms_per_day` of `[limits]` and the per-line `daily_send_cap` /
+//! `allowlist_to`), swaps the result through the [`Shared`] `ArcSwap`,
+//! reloads the log filter and the PII mode, and logs a WARN listing the non-reloadable sections that
 //! changed ("restart required").
 //!
 //! [`merge`] is pure: it clones `old` and copies only the reloadable parts
 //! of `new` into it. A difference is found by comparing the merged result
 //! with `new` section by section, so a changed reloadable value is never
-//! listed, and an added user or line is listed as `telegram` / `lines`.
+//! listed, and an added user or line is listed as `telegram` / `sim`.
 
 use std::path::Path;
 
@@ -28,7 +28,7 @@ const RESTART_SECTIONS: [&str; 9] = [
     "health",
     "crypto",
     "gateway",
-    "lines",
+    "sim",
     "telegram",
     "limits",
 ];
@@ -36,9 +36,10 @@ const RESTART_SECTIONS: [&str; 9] = [
 /// Merges the reloadable parts of `new` into a clone of `old` (§R10.3).
 ///
 /// The result is a clone of `old` with only the reloadable parts of `new`:
-/// `logging.filter`, `logging.pii`, `retention`; for every user that exists
-/// in both: `per_minute`, `per_day`, also inside `telegram.users`; for every
-/// line that exists in both: `daily_send_cap`, `allowlist_to`. A new or removed user or line is NOT applied.
+/// `logging.filter`, `logging.pii`, `retention`, the two SMS limits of
+/// `limits` with their copy in every user, and `daily_send_cap` and
+/// `allowlist_to` of every line that exists in both. A new or removed user
+/// or line is NOT applied.
 ///
 /// The returned list names all other sections that differ, each once, in
 /// the order of [`RESTART_SECTIONS`]. A difference is found by comparing
@@ -50,6 +51,8 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
     merged.logging.filter.clone_from(&new.logging.filter);
     merged.logging.pii = new.logging.pii;
     merged.retention = new.retention.clone();
+    merged.limits.sms_per_minute = new.limits.sms_per_minute;
+    merged.limits.sms_per_day = new.limits.sms_per_day;
     for line in &mut merged.lines {
         if let Some(new_line) = new.lines.iter().find(|candidate| candidate.id == line.id) {
             line.daily_send_cap = new_line.daily_send_cap;
@@ -58,17 +61,6 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
     }
     for user in &mut merged.users {
         if let Some(new_user) = new.users.iter().find(|candidate| candidate.id == user.id) {
-            user.per_minute = new_user.per_minute;
-            user.per_day = new_user.per_day;
-        }
-    }
-    for user in &mut merged.telegram.users {
-        if let Some(new_user) = new
-            .telegram
-            .users
-            .iter()
-            .find(|candidate| candidate.id == user.id)
-        {
             user.per_minute = new_user.per_minute;
             user.per_day = new_user.per_day;
         }
@@ -93,7 +85,7 @@ pub(crate) fn merge(old: &ValidConfig, new: &ValidConfig) -> (ValidConfig, Vec<S
         restart.push("gateway".to_owned());
     }
     if merged.lines != new.lines {
-        restart.push("lines".to_owned());
+        restart.push("sim".to_owned());
     }
     if merged.telegram != new.telegram {
         restart.push("telegram".to_owned());
@@ -266,6 +258,7 @@ mod tests {
         let old = base_config()?;
         let mut new = old.clone();
         new.lines.first_mut().ok_or("no line")?.allowlist_to = vec!["+7999".to_owned()];
+        new.limits.sms_per_minute = 9;
         new.users.first_mut().ok_or("no user")?.per_minute = 9;
         new.lines.first_mut().ok_or("no line")?.daily_send_cap = 500;
         new.retention.metadata_ttl = "9d".parse::<dsgw_core::DurationStr>()?;
@@ -309,6 +302,23 @@ mod tests {
         Ok(())
     }
 
+    /// Pins that a changed SIM line (`send_enabled`) is not applied and is
+    /// listed as `["sim"]`: the pushed name must be in `RESTART_SECTIONS`,
+    /// or the `ordered` filter drops it and the list stays empty.
+    #[test]
+    fn merge_lists_changed_sim() -> Result<(), Box<dyn Error>> {
+        let old = base_config()?;
+        let mut new = old.clone();
+        new.lines.first_mut().ok_or("no line")?.send_enabled = false;
+        let (merged, restart) = merge(&old, &new);
+        assert!(
+            merged.lines.first().ok_or("no line")?.send_enabled,
+            "the line was applied"
+        );
+        assert_eq!(restart, vec!["sim".to_owned()], "restart list");
+        Ok(())
+    }
+
     /// Pins that a new telegram user is not applied and is listed as
     /// `["telegram"]`.
     #[test]
@@ -325,94 +335,36 @@ mod tests {
         Ok(())
     }
 
-    /// Pins that the reloadable parts of every telegram user are applied to
-    /// the user with the SAME id: with two users and changed values the
-    /// values must land on the right user.
-    ///
-    /// A `!=` in the `find` predicate would swap them and list `telegram`
-    /// as restart-required.
+    /// Pins that the reloadable parts are applied to the line and the user
+    /// with the SAME id, also when the new file has another order: a wrong
+    /// match would let one SIM send to the numbers of another one.
     #[test]
-    fn merge_applies_telegram_user_parts_by_id() -> Result<(), Box<dyn Error>> {
+    fn merge_applies_the_parts_by_id() -> Result<(), Box<dyn Error>> {
         let mut old = base_config()?;
-        let mut second = old.telegram.users.first().ok_or("no tg user")?.clone();
-        second.id = "222222222".parse::<dsgw_core::TgUserId>()?;
-        second.name = "second".to_owned();
-        second.per_minute = 5;
-        old.telegram.users.push(second);
-        let mut new = old.clone();
-        new.telegram
-            .users
-            .first_mut()
-            .ok_or("no tg user")?
-            .per_minute = 9;
-        let (merged, restart) = merge(&old, &new);
-        assert_eq!(merged.telegram.users.len(), 2, "user count");
-        assert_eq!(
-            merged
-                .telegram
-                .users
-                .first()
-                .ok_or("no tg user")?
-                .per_minute,
-            9,
-            "first user per_minute not applied"
-        );
-        assert_eq!(
-            merged
-                .telegram
-                .users
-                .get(1)
-                .ok_or("no second tg user")?
-                .per_minute,
-            5,
-            "second user per_minute not applied"
-        );
-        assert!(restart.is_empty(), "restart list not empty: {restart:?}");
-        Ok(())
-    }
-
-    /// Pins that the per-user `per_minute` / `per_day` are copied by `merge`
-    /// for both `users` and `telegram.users`, and that this does NOT put
-    /// `telegram` on the restart list.
-    #[test]
-    fn merge_copies_per_user_limits() -> Result<(), Box<dyn Error>> {
-        let old = base_config()?;
+        let mut second_user = old.users.first().ok_or("no user")?.clone();
+        second_user.id = "222222222".parse::<dsgw_core::TgUserId>()?;
+        old.users.push(second_user);
+        let mut second_line = old.lines.first().ok_or("no line")?.clone();
+        second_line.id = "work".parse()?;
+        old.lines.push(second_line);
         let mut new = old.clone();
         new.users.first_mut().ok_or("no user")?.per_minute = 9;
-        new.users.first_mut().ok_or("no user")?.per_day = 77;
-        new.telegram
-            .users
-            .first_mut()
-            .ok_or("no tg user")?
-            .per_minute = 9;
-        new.telegram.users.first_mut().ok_or("no tg user")?.per_day = 77;
-        let (merged, restart) = merge(&old, &new);
+        new.lines.first_mut().ok_or("no line")?.allowlist_to = vec!["+7999".to_owned()];
+        new.users.reverse();
+        new.lines.reverse();
+        let (merged, _restart) = merge(&old, &new);
+        let rates: Vec<u32> = merged.users.iter().map(|user| user.per_minute).collect();
+        assert_eq!(rates, vec![9, 5], "per_minute of the users");
+        let allowed: Vec<Vec<String>> = merged
+            .lines
+            .iter()
+            .map(|line| line.allowlist_to.clone())
+            .collect();
         assert_eq!(
-            merged.users.first().ok_or("no user")?.per_minute,
-            9,
-            "user per_minute not applied"
+            allowed,
+            vec![vec!["+7999".to_owned()], vec!["+7".to_owned()]],
+            "allowlist_to of the lines"
         );
-        assert_eq!(
-            merged.users.first().ok_or("no user")?.per_day,
-            77,
-            "user per_day not applied"
-        );
-        assert_eq!(
-            merged
-                .telegram
-                .users
-                .first()
-                .ok_or("no tg user")?
-                .per_minute,
-            9,
-            "telegram user per_minute not applied"
-        );
-        assert_eq!(
-            merged.telegram.users.first().ok_or("no tg user")?.per_day,
-            77,
-            "telegram user per_day not applied"
-        );
-        assert!(restart.is_empty(), "restart list not empty: {restart:?}");
         Ok(())
     }
 
@@ -422,6 +374,7 @@ mod tests {
     fn merge_applies_and_lists_at_once() -> Result<(), Box<dyn Error>> {
         let old = base_config()?;
         let mut new = old.clone();
+        new.limits.sms_per_day = 77;
         new.users.first_mut().ok_or("no user")?.per_day = 77;
         new.gateway.host = "198.51.100.7".to_owned();
         let (merged, restart) = merge(&old, &new);

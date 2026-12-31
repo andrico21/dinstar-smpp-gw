@@ -947,8 +947,6 @@ id = 111111111
 name = "owner"
 lines = ["personal"]
 may_select_line = false
-per_minute = 5
-per_day = 50
 
 [[telegram.destinations]]
 user = 111111111
@@ -966,6 +964,8 @@ outbound_pending_ttl = "30m"
 dlr_wait = "48h"
 reassembly_timeout = "10m"
 dedup_ttl = "10m"
+sms_per_minute = 5
+sms_per_day = 50
 
 [retention]
 metadata_ttl = "7d"

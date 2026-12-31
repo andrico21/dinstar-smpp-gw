@@ -1645,7 +1645,7 @@ async fn ingest_sms_rate_limit_per_minute() -> Result<(), Box<dyn Error>> {
 async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     fixture.config.lines[0].daily_send_cap = 1;
-    fixture.config.telegram.users[0].per_minute = 100;
+    fixture.config.users[0].per_minute = 100;
     fixture.config.limits.daily_cap_time_zone = "Asia/Kolkata".parse()?;
     let ingester = ingest(&fixture);
     let now = fixture.time_source().now();
@@ -1684,7 +1684,7 @@ async fn ingest_sms_daily_cap_ends_at_local_midnight() -> Result<(), Box<dyn Err
 async fn ingest_sms_daily_cap_is_not_the_minute_cap() -> Result<(), Box<dyn Error>> {
     let mut fixture = PipelineFixture::new();
     fixture.config.lines[0].daily_send_cap = 1;
-    fixture.config.telegram.users[0].per_minute = 1;
+    fixture.config.users[0].per_minute = 1;
     fixture.config.limits.daily_cap_time_zone = "Asia/Kolkata".parse()?;
     let ingester = ingest(&fixture);
     let now = fixture.time_source().now();

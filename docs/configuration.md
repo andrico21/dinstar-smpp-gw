@@ -145,8 +145,6 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `name` | text | `"owner"` | no | not empty |
 | `lines` | list of line ids | `["personal"]` | no | exactly the lines this user owns |
 | `may_select_line` | true/false | `false` | no | allows `/sms @<line-id> ...` |
-| `per_minute` | number | `5` | yes | at least 1 |
-| `per_day` | number | `50` | yes | at least 1; SMS per day, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 
 ## `[[telegram.destinations]]`
 
@@ -170,11 +168,13 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | `dlr_wait` | duration | `"48h"` | no | how long a final receipt is awaited |
 | `reassembly_timeout` | duration | `"10m"` | no | not longer than `dedup_ttl` |
 | `dedup_ttl` | duration | `"10m"` | no | the same SMS within this time is shown once |
+| `sms_per_minute` | number | `5` | yes | at least 1; for each Telegram user |
+| `sms_per_day` | number | `50` | yes | at least 1; for each Telegram user, from all of their SIMs together, see [the day of the daily caps](#the-day-of-the-daily-caps) |
 | `daily_cap_time_zone` | text | `"UTC"` | no | an IANA name such as `Europe/Moscow`; `UTC` when missing |
 
 ### The day of the daily caps
 
-`daily_send_cap` and `per_day` start again at midnight in
+`daily_send_cap` and `sms_per_day` start again at midnight in
 `daily_cap_time_zone`. The setting changes nothing else: logs and stored times
 stay in UTC, and the times in Telegram follow `display_time_zone`. The time
 zone rules are part of the program, so a new rule needs a new version.

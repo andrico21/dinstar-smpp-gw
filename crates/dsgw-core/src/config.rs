@@ -838,10 +838,6 @@ pub struct TelegramUserConfig {
     pub lines: Vec<LineId>,
     /// Whether the user may select a line.
     pub may_select_line: bool,
-    /// The per-minute limit.
-    pub per_minute: u32,
-    /// The per-day cap.
-    pub per_day: u32,
 }
 
 /// The `[[telegram.destinations]]` entry (§R12).
@@ -959,6 +955,10 @@ pub struct LimitsConfig {
     pub reassembly_timeout: DurationStr,
     /// The dedup TTL.
     pub dedup_ttl: DurationStr,
+    /// The SMS each Telegram user may send in one minute.
+    pub sms_per_minute: u32,
+    /// The SMS each Telegram user may send in one day, from all SIMs.
+    pub sms_per_day: u32,
     /// The time zone in which the daily caps start again.
     #[serde(default)]
     pub daily_cap_time_zone: CapTimeZone,
@@ -1446,11 +1446,9 @@ pub enum ConfigViolation {
         /// The value.
         value: u32,
     },
-    /// The `per_minute` or `per_day` is 0.
-    #[error("user {owner} per_minute {per_minute} or per_day {per_day} is 0")]
+    /// The `sms_per_minute` or `sms_per_day` is 0.
+    #[error("limits sms_per_minute {per_minute} or sms_per_day {per_day} is 0")]
     UserRateZero {
-        /// The owner id.
-        owner: i64,
         /// The per-minute limit.
         per_minute: u32,
         /// The per-day cap.
@@ -1732,8 +1730,8 @@ pub fn validate(config: &Config) -> Result<ValidConfig, Vec<ConfigViolation>> {
                     name: user.name.clone(),
                     lines: user.lines.clone(),
                     may_select_line: user.may_select_line,
-                    per_minute: user.per_minute,
-                    per_day: user.per_day,
+                    per_minute: config.limits.sms_per_minute,
+                    per_day: config.limits.sms_per_day,
                 })
                 .collect(),
             destinations: config
@@ -2137,13 +2135,6 @@ fn validate_telegram(config: &Config, violations: &mut Vec<ConfigViolation>) {
                 owner: user.id.get(),
             });
         }
-        if user.per_minute == 0_u32 || user.per_day == 0_u32 {
-            violations.push(ConfigViolation::UserRateZero {
-                owner: user.id.get(),
-                per_minute: user.per_minute,
-                per_day: user.per_day,
-            });
-        }
         for line_id in &user.lines {
             let Some(line) = config.lines.iter().find(|line| line.id == *line_id) else {
                 violations.push(ConfigViolation::LineOwnerUnknown {
@@ -2308,6 +2299,12 @@ fn validate_limits(config: &Config, violations: &mut Vec<ConfigViolation>) {
     if config.limits.inbound_backlog_max == 0_u32 {
         violations.push(ConfigViolation::BacklogZero {
             value: config.limits.inbound_backlog_max,
+        });
+    }
+    if config.limits.sms_per_minute == 0_u32 || config.limits.sms_per_day == 0_u32 {
+        violations.push(ConfigViolation::UserRateZero {
+            per_minute: config.limits.sms_per_minute,
+            per_day: config.limits.sms_per_day,
         });
     }
     if config.limits.outbound_pending_ttl.as_secs() > config.limits.dlr_wait.as_secs() {

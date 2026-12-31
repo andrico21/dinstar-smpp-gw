@@ -93,8 +93,6 @@ id = 111111111
 name = "owner"
 lines = ["personal"]
 may_select_line = false
-per_minute = 5
-per_day = 50
 
 [[telegram.destinations]]
 user = 111111111
@@ -112,7 +110,10 @@ outbound_pending_ttl = "30m"
 dlr_wait = "48h"
 reassembly_timeout = "10m"
 dedup_ttl = "10m"
-# daily_send_cap and per_day start again at midnight in this time zone.
+# How much one Telegram user may send, from all of their SIMs together.
+sms_per_minute = 5
+sms_per_day = 50
+# daily_send_cap and sms_per_day start again at midnight in this time zone.
 daily_cap_time_zone = "UTC"
 
 [retention]
