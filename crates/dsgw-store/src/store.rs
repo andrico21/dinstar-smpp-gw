@@ -424,43 +424,69 @@ fn digits(number: &str) -> &str {
     trimmed
 }
 
-/// The history retention policy (§R8.7).
+/// The fewest digits of a full phone number; a shorter sender is a service
+/// number such as `900`.
+const FULL_NUMBER_DIGITS: usize = 7;
+
+/// Whether `entry` of a history list names `remote`.
+///
+/// An entry with `+` or `00` is the start of a phone number. Every other
+/// entry is the whole sender: a service number or a name, upper and lower
+/// case alike.
+fn names_sender(entry: &str, remote: &str) -> bool {
+    let wanted = entry.trim();
+    let number = digits(remote);
+    let start = digits(wanted);
+    if start != wanted {
+        return number.len() >= FULL_NUMBER_DIGITS
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && number.starts_with(start);
+    }
+    wanted == number || wanted.to_lowercase() == remote.trim().to_lowercase()
+}
+
+/// The history rule of one SIM (§R8.7).
 #[derive(Clone, Eq, PartialEq)]
 pub struct HistoryPolicy {
-    /// The line to match.
+    /// The line to match (empty = every line).
     pub line: String,
-    /// The numbers to match (empty = all).
-    pub numbers: Vec<String>,
+    /// Whether new texts are saved; saved ones stay until `keep_days`.
+    pub enabled: bool,
+    /// The correspondents to save (empty = all).
+    pub allowlist: Vec<String>,
+    /// The correspondents never to save, even when `allowlist` names them.
+    pub denylist: Vec<String>,
     /// The keep duration in days.
     pub keep_days: u32,
 }
 
-/// Leaves out `numbers`: private data never reaches a log.
+/// Leaves out `allowlist` and `denylist`: private data never reaches a log.
 impl Debug for HistoryPolicy {
     #[inline]
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("HistoryPolicy")
             .field("line", &self.line)
+            .field("enabled", &self.enabled)
             .field("keep_days", &self.keep_days)
             .finish_non_exhaustive()
     }
 }
 
 impl HistoryPolicy {
-    /// Whether this rule matches a history row: the line is empty or
-    /// equal, and `numbers` is empty or contains the number. Numbers are
-    /// compared by `digits`: one leading `+` or `00` is removed.
+    /// Whether the rule is for `line`.
     #[must_use]
-    pub fn matches(&self, line: &str, remote: &str) -> bool {
-        if !self.line.is_empty() && self.line != line {
-            return false;
-        }
-        if self.numbers.is_empty() {
-            return true;
-        }
-        self.numbers
-            .iter()
-            .any(|number| digits(number) == digits(remote))
+    pub fn covers(&self, line: &str) -> bool {
+        self.line.is_empty() || self.line == line
+    }
+
+    /// Whether a new text of `line` with `remote` is saved.
+    #[must_use]
+    pub fn saves(&self, line: &str, remote: &str) -> bool {
+        let named = |list: &[String]| list.iter().any(|entry| names_sender(entry, remote));
+        self.enabled
+            && self.covers(line)
+            && !named(&self.denylist)
+            && (self.allowlist.is_empty() || named(&self.allowlist))
     }
 }
 

@@ -1031,7 +1031,9 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
             record: history,
             policy: HistoryPolicy {
                 line: String::new(),
-                numbers: Vec::new(),
+                enabled: true,
+                allowlist: Vec::new(),
+                denylist: Vec::new(),
                 keep_days: 1_u32,
             },
         })
@@ -1044,7 +1046,9 @@ async fn sweep_deletes_per_class() -> Result<(), Box<dyn Error>> {
     let policy = SweepPolicy {
         history: vec![HistoryPolicy {
             line: String::new(),
-            numbers: Vec::new(),
+            enabled: true,
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
             keep_days: 1_u32,
         }],
         ..Default::default()
@@ -1454,7 +1458,9 @@ async fn mark_inbound_writes_history_only_for_delivered() -> Result<(), Box<dyn 
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let now = Timestamp::from_second(1_700_000_000_i64)?;
@@ -4820,7 +4826,9 @@ async fn history_is_kept_only_for_its_line() -> Result<(), Box<dyn Error>> {
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: "work".to_owned(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;
@@ -4954,7 +4962,9 @@ fn work_history_policy() -> SweepPolicy {
     SweepPolicy {
         history: vec![HistoryPolicy {
             line: "work".to_owned(),
-            numbers: Vec::new(),
+            enabled: true,
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
             keep_days: 90_u32,
         }],
         ..SweepPolicy::default()
@@ -4977,7 +4987,9 @@ async fn history_rule_with_numbers() -> Result<(), Box<dyn Error>> {
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: vec!["+79990000001".to_owned()],
+        enabled: true,
+        allowlist: vec!["+79990000001".to_owned()],
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;
@@ -5034,7 +5046,9 @@ async fn history_without_a_rule_is_removed() -> Result<(), Box<dyn Error>> {
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;
@@ -5061,6 +5075,151 @@ async fn history_without_a_rule_is_removed() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins which correspondents a rule saves: the denylist wins, an entry with
+/// `+` is the start of a full number, every other entry is the whole sender.
+#[test]
+fn history_lists_name_the_correspondents() {
+    let rule = |allow: &[&str], deny: &[&str]| HistoryPolicy {
+        line: "personal".to_owned(),
+        enabled: true,
+        allowlist: allow.iter().map(|&entry| entry.to_owned()).collect(),
+        denylist: deny.iter().map(|&entry| entry.to_owned()).collect(),
+        keep_days: 90_u32,
+    };
+    let none: &[&str] = &[];
+    for (allow, deny, remote, saved) in [
+        (none, none, "+79990000001", true),
+        (none, &["+7999"], "+79990000001", false),
+        (none, &["+7999"], "79990000001", false),
+        (none, &["+7999"], "+79980000001", true),
+        (none, &["+7999"], "+17999000000", true),
+        (none, &["900"], "900", false),
+        (none, &["900"], "9001", true),
+        (none, &["+900"], "900", true),
+        (none, &["mybank"], "MyBank", false),
+        (
+            none,
+            &["\u{411}\u{430}\u{43d}\u{43a}"],
+            "\u{411}\u{410}\u{41d}\u{41a}",
+            false,
+        ),
+        (none, &["MyBank"], "MyBank2", true),
+        (&["+7999"], none, "+79990000001", true),
+        (&["+7999"], none, "+79980000001", false),
+        (&["+7999"], none, "MyBank", false),
+        (&["+7999"], &["+79990000001"], "+79990000001", false),
+        (&["+7999"], &["+79990000001"], "+79990000002", true),
+        (none, &["+"], "+79990000001", false),
+        (none, &["+"], "900", true),
+    ] {
+        assert_eq!(
+            rule(allow, deny).saves("personal", remote),
+            saved,
+            "allowlist {allow:?}, denylist {deny:?}, sender {remote}"
+        );
+    }
+    assert!(
+        !rule(none, none).saves("work", "+79990000001"),
+        "another SIM"
+    );
+    let mut off = rule(none, none);
+    off.enabled = false;
+    assert!(!off.saves("personal", "+79990000001"), "switched off");
+}
+
+/// Pins that a rule that saves no more leaves the saved rows until the end
+/// of `keep_days`: neither the switch nor a new denylist entry deletes them.
+///
+/// The first half pins the switch alone: `enabled = false` with an empty
+/// denylist still saves nothing, and the row stays until the end of
+/// `keep_days`. The second half pins a new denylist entry alone: the switch
+/// stays on, the denylist names the sender, the row still stays. Every sweep
+/// instant is a fixed offset of the saved row's own `created_at`, never of
+/// the host clock.
+#[tokio::test]
+async fn saved_history_stays_when_the_rule_saves_no_more() -> Result<(), Box<dyn Error>> {
+    let (_data, store) = open_store(&TempDir::new()?)?;
+    let handle = store.handle();
+    let mut rule = HistoryPolicy {
+        line: String::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
+        keep_days: 90_u32,
+    };
+    handle.set_history_rules(vec![rule.clone()]);
+    let base = Timestamp::from_second(1_700_000_000_i64)?;
+
+    // The switch alone stops the saving; the saved row must stay.
+    let row_id = store_source_row(&handle, base, "+79990000001", b"KEEP-ME").await?;
+    deliver_row(&handle, row_id, 51_i64, true).await?;
+    let rows = read_history(&handle).await?;
+    assert_eq!(rows.len(), 1_usize, "the row must be written: {rows:?}");
+    let Some(saved) = rows.first() else {
+        panic!("the saved row is required, got {rows:?}");
+    };
+    let written = saved.created_at;
+    rule.enabled = false;
+    for (days, deleted) in [(89_i64, 0_u64), (91_i64, 1_u64)] {
+        let later = written
+            .as_second()
+            .saturating_add(days.saturating_mul(86_400_i64));
+        let result = handle
+            .send(StoreCommand::Sweep {
+                now: Timestamp::from_second(later)?,
+                policy: SweepPolicy {
+                    history: vec![rule.clone()],
+                    ..SweepPolicy::default()
+                },
+            })
+            .await?;
+        let CommandResult::Sweep(report) = result else {
+            panic!("expected a sweep report, got {result:?}");
+        };
+        assert_eq!(report.history_deleted, deleted, "after {days} days");
+    }
+
+    // The switch is on again; a new denylist entry alone stops the saving.
+    rule.enabled = true;
+    rule.denylist = vec!["+7999".to_owned()];
+    handle.set_history_rules(vec![rule.clone()]);
+    let denied_id = store_source_row(&handle, base, "+79990000002", b"DENY-ME").await?;
+    deliver_row(&handle, denied_id, 52_i64, true).await?;
+    let rows = read_history(&handle).await?;
+    assert!(
+        rows.is_empty(),
+        "the denied row must not be saved: {rows:?}"
+    );
+    let denied_row = store_source_row(&handle, base, "+79980000001", b"SAVE-ME").await?;
+    deliver_row(&handle, denied_row, 53_i64, true).await?;
+    let rows = read_history(&handle).await?;
+    assert_eq!(
+        rows.len(),
+        1_usize,
+        "the allowed row must be saved: {rows:?} denied={denied_id:?}"
+    );
+    let later = written
+        .as_second()
+        .saturating_add(89_i64.saturating_mul(86_400_i64));
+    let result = handle
+        .send(StoreCommand::Sweep {
+            now: Timestamp::from_second(later)?,
+            policy: SweepPolicy {
+                history: vec![rule.clone()],
+                ..SweepPolicy::default()
+            },
+        })
+        .await?;
+    let CommandResult::Sweep(report) = result else {
+        panic!("expected a sweep report, got {result:?}");
+    };
+    assert_eq!(
+        report.history_deleted, 0_u64,
+        "the saved row must not be deleted by a new denylist entry"
+    );
+    Ok(())
+}
+
 /// Pins that an `Unknown` row writes its history only at its end.
 ///
 /// The rule matches every line: Submitting -> Unknown writes no history
@@ -5072,7 +5231,9 @@ async fn unknown_writes_history_only_at_its_end() -> Result<(), Box<dyn Error>> 
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let id = Uuid::now_v7();
@@ -5104,7 +5265,9 @@ async fn unknown_writes_history_only_at_its_end() -> Result<(), Box<dyn Error>> 
             policy: SweepPolicy {
                 history: vec![HistoryPolicy {
                     line: String::new(),
-                    numbers: Vec::new(),
+                    enabled: true,
+                    allowlist: Vec::new(),
+                    denylist: Vec::new(),
                     keep_days: 90_u32,
                 }],
                 ..SweepPolicy::default()
@@ -5140,7 +5303,9 @@ async fn record_history_if_opted_in_matches_by_digits() -> Result<(), Box<dyn Er
     let handle = store.handle();
     let policy = HistoryPolicy {
         line: String::new(),
-        numbers: vec!["+79990000001".to_owned()],
+        enabled: true,
+        allowlist: vec!["+79990000001".to_owned()],
+        denylist: Vec::new(),
         keep_days: 90_u32,
     };
     for (remote, text) in [("79990000001", "MATCH"), ("79990000002", "OTHER")] {
@@ -5227,7 +5392,9 @@ async fn undecryptable_history_row_stays() -> Result<(), Box<dyn Error>> {
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: Vec::new(),
+        enabled: true,
+        allowlist: Vec::new(),
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;
@@ -5310,7 +5477,9 @@ async fn history_rule_with_numbers_matches_00_and_trims() -> Result<(), Box<dyn 
     let handle = store.handle();
     handle.set_history_rules(vec![HistoryPolicy {
         line: String::new(),
-        numbers: vec!["0079990000001".to_owned(), " 79990000001 ".to_owned()],
+        enabled: true,
+        allowlist: vec!["0079990000001".to_owned(), " 79990000001 ".to_owned()],
+        denylist: Vec::new(),
         keep_days: 90_u32,
     }]);
     let base = Timestamp::from_second(1_700_000_000_i64)?;

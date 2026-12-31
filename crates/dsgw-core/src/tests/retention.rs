@@ -250,7 +250,9 @@ async fn reloaded_values_apply_at_the_next_sweep() {
         first.history,
         vec![HistoryPolicy {
             line: LINE_ID.to_owned(),
-            numbers: vec![],
+            enabled: true,
+            allowlist: vec![],
+            denylist: Vec::new(),
             keep_days: 90,
         }],
         "the first policy must carry the configured history rule"
@@ -263,7 +265,9 @@ async fn reloaded_values_apply_at_the_next_sweep() {
         second.history,
         vec![HistoryPolicy {
             line: LINE_ID.to_owned(),
-            numbers: vec![],
+            enabled: true,
+            allowlist: vec![],
+            denylist: Vec::new(),
             keep_days: 90,
         }],
         "the second policy must carry the history rule"
@@ -443,7 +447,9 @@ fn sweep_policy_maps_every_config_field() {
         policy.history,
         vec![HistoryPolicy {
             line: LINE_ID.to_owned(),
-            numbers: vec![],
+            enabled: true,
+            allowlist: vec![],
+            denylist: Vec::new(),
             keep_days: 90,
         }],
         "the history rules must come from config.retention.history"

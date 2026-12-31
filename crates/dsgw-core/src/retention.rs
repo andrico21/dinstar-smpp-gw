@@ -54,7 +54,9 @@ pub fn history_rules(config: &ValidConfig) -> Vec<HistoryPolicy> {
         .iter()
         .map(|entry| HistoryPolicy {
             line: entry.line.to_string(),
-            numbers: entry.numbers.clone(),
+            enabled: true,
+            allowlist: entry.numbers.clone(),
+            denylist: Vec::new(),
             keep_days: entry.keep_days,
         })
         .collect()

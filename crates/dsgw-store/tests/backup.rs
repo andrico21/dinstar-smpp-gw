@@ -125,7 +125,9 @@ mod tests {
         let base = Timestamp::from_second(1_700_000_000_i64)?;
         handle.set_history_rules(vec![HistoryPolicy {
             line: String::new(),
-            numbers: Vec::new(),
+            enabled: true,
+            allowlist: Vec::new(),
+            denylist: Vec::new(),
             keep_days: 90_u32,
         }]);
 

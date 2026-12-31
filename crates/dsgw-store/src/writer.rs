@@ -1754,7 +1754,7 @@ impl StoreWriter {
             .history_rules
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let matched = rules.iter().any(|rule| rule.matches(line, remote));
+        let matched = rules.iter().any(|rule| rule.saves(line, remote));
         drop(rules);
         if !matched {
             return Ok(());
@@ -1782,7 +1782,7 @@ impl StoreWriter {
         policy: &HistoryPolicy,
     ) -> Result<CommandResult, StoreError> {
         let mut history = txn.open_table(HISTORY_TABLE)?;
-        if !policy.matches(&record.line, &record.remote) {
+        if !policy.saves(&record.line, &record.remote) {
             return Ok(CommandResult::RecordHistoryIfOptedIn);
         }
         let sealed = seal(self, "history", record.id.as_bytes(), &record)?;
@@ -1960,7 +1960,8 @@ impl StoreWriter {
     }
 
     /// Runs the retention sweep (§R8.7). A history row that cannot be
-    /// decrypted stays: another key may open it later.
+    /// decrypted stays: another key may open it later. A history row stays
+    /// for the `keep_days` of its line, also when the rule saves no more.
     fn sweep(
         &self,
         txn: &WriteTransaction,
@@ -2074,7 +2075,7 @@ impl StoreWriter {
         let mut history_keys: Vec<Uuid> = Vec::new();
         for (id, record) in &history_rows {
             let kept = policy.history.iter().any(|rule| {
-                rule.matches(&record.line, &record.remote)
+                rule.covers(&record.line)
                     && record.created_at.as_second()
                         >= now_secs
                             .saturating_sub(i64::from(rule.keep_days.saturating_mul(86_400_u32)))
