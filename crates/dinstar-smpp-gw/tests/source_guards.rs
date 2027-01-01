@@ -700,6 +700,382 @@ struct F {
         Ok(())
     }
 
+    /// Every line of `text` with its 1-based number.
+    fn numbered(text: &str) -> Vec<Line> {
+        text.lines()
+            .enumerate()
+            .map(|(index, line_text)| Line {
+                number: index.saturating_add(1),
+                text: line_text.to_owned(),
+            })
+            .collect()
+    }
+
+    /// The keyword of a Containerfile line, `#` comment lines skipped.
+    fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+        let trimmed = text.trim_start();
+        !trimmed.starts_with('#') && trimmed.starts_with(keyword)
+    }
+
+    /// The JSON array of the `ENTRYPOINT` line or of the `HEALTHCHECK ... CMD`
+    /// line of a Containerfile, as its arguments.
+    fn json_array_line(text: &str, keyword: &str) -> Result<Vec<String>, BoxError> {
+        let line = numbered(text)
+            .into_iter()
+            .find(|line| starts_with_keyword(&line.text, keyword))
+            .ok_or_else(|| -> BoxError { format!("no {keyword} line").into() })?;
+        let after_keyword = line
+            .text
+            .trim_start()
+            .strip_prefix(keyword)
+            .ok_or_else(|| -> BoxError { format!("the {keyword} line lost its keyword").into() })?
+            .trim();
+        // `HEALTHCHECK` carries its own options before the `CMD`.
+        let arguments = if let Some((_, after_cmd)) = after_keyword.rsplit_once("CMD ") {
+            after_cmd.trim()
+        } else if keyword == "ENTRYPOINT" {
+            after_keyword
+        } else {
+            return Err(format!("the {keyword} line carries no CMD").into());
+        };
+        let value: Value = serde_json::from_str(arguments).map_err(|error| -> BoxError {
+            format!("the {keyword} arguments are not a JSON array: {error}").into()
+        })?;
+        let Some(items) = value.as_array() else {
+            return Err(format!("the {keyword} arguments are not a JSON array").into());
+        };
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("the {keyword} arguments hold a non-string").into())
+            })
+            .collect()
+    }
+
+    /// The subcommand names clap derives from the `Command` enum of `cli.rs`.
+    fn cli_subcommands(text: &str) -> Result<Vec<String>, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| {
+                is_code(&line.text) && starts_with_keyword(&line.text, "pub(crate) enum Command")
+            })
+            .ok_or("the Command enum is missing")?;
+        let mut names = Vec::new();
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if !is_code(&line.text) {
+                continue;
+            }
+            if line.text == "}" {
+                break;
+            }
+            let trimmed = line.text.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            // A variant stands at the four spaces of the enum body.
+            if line.text.len().saturating_sub(trimmed.len()) != 4 {
+                continue;
+            }
+            let name = trimmed
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            names.push(kebab_case(name));
+        }
+        if names.is_empty() {
+            return Err("the Command enum holds no variant".into());
+        }
+        Ok(names)
+    }
+
+    /// `name` as clap spells a subcommand: lower case, `-` before every
+    /// upper-case letter.
+    fn kebab_case(name: &str) -> String {
+        let mut out = String::new();
+        for (index, ch) in name.chars().enumerate() {
+            if ch.is_ascii_uppercase() && index > 0 {
+                out.push('-');
+            }
+            out.extend(ch.to_lowercase());
+        }
+        out
+    }
+
+    /// The `default_value_t` of the `--port` of the `healthcheck` subcommand.
+    fn cli_healthcheck_default_port(text: &str) -> Result<u16, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| {
+                is_code(&line.text) && starts_with_keyword(&line.text, "Healthcheck {")
+            })
+            .ok_or("the Healthcheck variant is missing")?;
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if is_code(&line.text) && line.text.trim_start() == "}," {
+                break;
+            }
+            if let Some((_, value)) = line.text.trim_start().split_once("default_value_t = ") {
+                let digits: String = value
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit() || *ch == '_')
+                    .collect::<String>()
+                    .replace('_', "");
+                return digits.parse::<u16>().map_err(|error| -> BoxError {
+                    format!("the healthcheck port default: {error}").into()
+                });
+            }
+        }
+        Err("the healthcheck port has no default".into())
+    }
+
+    /// The port of `[health] listen` of the example config.
+    fn example_health_port(text: &str) -> Result<u16, BoxError> {
+        let doc: Table = toml::from_str(text)?;
+        let health = doc.get("health").ok_or("[health] listen is missing")?;
+        let listen = health
+            .get("listen")
+            .and_then(|value| value.as_str())
+            .ok_or("[health] listen is missing")?;
+        let (_, port) = listen
+            .rsplit_once(':')
+            .ok_or_else(|| -> BoxError { format!("no port in {listen}").into() })?;
+        port.parse::<u16>().map_err(|error| -> BoxError {
+            format!("the health port of the config: {error}").into()
+        })
+    }
+
+    /// The health check of the image: the program it runs is the entrypoint,
+    /// the subcommand it names exists in the CLI, and the port it probes is
+    /// the port of `[health] listen` (given or defaulted).
+    fn containerfile_healthcheck_violations(
+        containerfile: &str,
+        cli: &str,
+        config: &str,
+    ) -> Result<Vec<Violation>, BoxError> {
+        let mut out = Vec::new();
+        let entrypoint = json_array_line(containerfile, "ENTRYPOINT")?;
+        let program = entrypoint
+            .first()
+            .ok_or("the ENTRYPOINT names no program")?;
+        let healthcheck = json_array_line(containerfile, "HEALTHCHECK")?;
+        let check_program = healthcheck
+            .first()
+            .ok_or("the HEALTHCHECK CMD names no program")?;
+        if check_program != program {
+            out.push(format!(
+                "the health check runs {check_program}, the entrypoint runs {program}"
+            ));
+        }
+        let Some(subcommand) = healthcheck.get(1) else {
+            out.push("the health check names no subcommand".to_owned());
+            return Ok(out);
+        };
+        let names = cli_subcommands(cli)?;
+        if !names.iter().any(|name| name == subcommand) {
+            out.push(format!(
+                "the health check runs the subcommand {subcommand}, the CLI has {names:?}"
+            ));
+        }
+        let port = example_health_port(config)?;
+        let given = healthcheck
+            .iter()
+            .position(|argument| argument == "--port")
+            .and_then(|index| healthcheck.get(index.saturating_add(1)));
+        if let Some(value) = given {
+            let probed = value
+                .parse::<u16>()
+                .map_err(|error| format!("the health check port {value}: {error}"))?;
+            if probed != port {
+                out.push(format!(
+                    "the health check probes port {probed}, the config listens on {port}"
+                ));
+            }
+        } else {
+            let default = cli_healthcheck_default_port(cli)?;
+            if default != port {
+                out.push(format!(
+                    "the health check has no --port and the CLI defaults to {default}, the config listens on {port}"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pins that the `HEALTHCHECK` of the image runs a subcommand the CLI
+    /// really has and probes the port of `[health] listen`: Docker runs it,
+    /// Podman does not, so a wrong name or port would only show up there.
+    #[test]
+    fn the_image_health_check_matches_the_cli_and_the_config() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let containerfile = fs::read_to_string(root.join("deploy/Containerfile"))?;
+        let cli = fs::read_to_string(root.join("crates/dinstar-smpp-gw/src/cli.rs"))?;
+        let config = fs::read_to_string(root.join("deploy/config.example.toml"))?;
+        let violations = containerfile_healthcheck_violations(&containerfile, &cli, &config)?;
+        assert!(
+            violations.is_empty(),
+            "the image health check: {}",
+            violations.join(", ")
+        );
+        assert_eq!(
+            example_health_port(&config)?,
+            9_464_u16,
+            "the example config listens on the documented port"
+        );
+        assert_eq!(
+            cli_healthcheck_default_port(&cli)?,
+            9_464_u16,
+            "the CLI defaults to the documented port"
+        );
+        Ok(())
+    }
+
+    /// The self-test of the health check guard: a made-up image whose check
+    /// names a subcommand that does not exist and a port nothing listens on.
+    #[test]
+    fn a_made_up_image_health_check_is_found() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let cli = fs::read_to_string(root.join("crates/dinstar-smpp-gw/src/cli.rs"))?;
+        let config = fs::read_to_string(root.join("deploy/config.example.toml"))?;
+        let containerfile = concat!(
+            "ENTRYPOINT [\"/usr/local/bin/dinstar-smpp-gw\"]\n",
+            "CMD [\"run\", \"--config\", \"/etc/dinstar-smpp-gw/config.toml\"]\n",
+            "HEALTHCHECK CMD [\"/usr/local/bin/dinstar-smpp-gw\", \"healthy\", \"--port\", \"1\"]\n",
+        );
+        assert_eq!(
+            containerfile_healthcheck_violations(containerfile, &cli, &config)?,
+            vec![
+                "the health check runs the subcommand healthy, the CLI has [\"run\", \"check-config\", \"healthcheck\", \"probe\", \"export\", \"import\", \"history\", \"version\"]".to_owned(),
+                "the health check probes port 1, the config listens on 9464".to_owned(),
+            ],
+            "both faults of the made-up image"
+        );
+        // The same image with the real subcommand and no `--port` is clean,
+        // because the CLI default is the port of the config.
+        let fixed = concat!(
+            "ENTRYPOINT [\"/usr/local/bin/dinstar-smpp-gw\"]\n",
+            "HEALTHCHECK CMD [\"/usr/local/bin/dinstar-smpp-gw\", \"healthcheck\"]\n",
+        );
+        assert_eq!(
+            containerfile_healthcheck_violations(fixed, &cli, &config)?,
+            Vec::<Violation>::new(),
+            "the fixed image"
+        );
+        Ok(())
+    }
+
+    /// The body of `check_export` in the smoke script: from its definition to
+    /// the closing brace at column zero.
+    fn check_export_body(text: &str) -> Result<String, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| is_code(&line.text) && line.text.starts_with("check_export() {"))
+            .ok_or("check_export is missing")?;
+        let mut body = String::new();
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if line.text == "}" {
+                break;
+            }
+            body.push_str(&line.text);
+            body.push('\n');
+        }
+        if body.is_empty() {
+            return Err("check_export has no body".into());
+        }
+        Ok(body)
+    }
+
+    /// The violations of the export check of the smoke script: it reads the
+    /// volume through `podman unshare`, and it tells the exit status of
+    /// `podman unshare` apart from the exit status of `test`.
+    fn check_export_violations(text: &str) -> Result<Vec<Violation>, BoxError> {
+        let body = check_export_body(text)?;
+        let mut out = Vec::new();
+        if !body.contains("podman unshare test -s \"${mount}/smoke-$1.age\"") {
+            out.push("the check does not read the volume through `podman unshare`".to_owned());
+        }
+        if !body.contains("|| status=$?") {
+            out.push("the check does not keep the exit status".to_owned());
+        }
+        let mut missing_branch = true;
+        let mut other_branch = String::new();
+        for line in body.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("1)") && trimmed.contains("the export wrote no file") {
+                missing_branch = false;
+            }
+            if trimmed.starts_with("*)") {
+                other_branch = trimmed.to_owned();
+            }
+        }
+        if missing_branch {
+            out.push("no branch reports the export of status 1".to_owned());
+        }
+        if other_branch.is_empty() {
+            out.push("no branch reports a failure of `podman unshare` itself".to_owned());
+        } else if other_branch.contains("the export wrote no file") {
+            out.push("the `*)` branch reports the export instead of the check".to_owned());
+        } else {
+            // A branch of its own: nothing to report.
+        }
+        Ok(out)
+    }
+
+    /// Pins that the export check of the smoke script tells "the export wrote
+    /// no file" (status 1 of `test`) apart from a `podman unshare` that could
+    /// not run at all.
+    #[test]
+    fn the_smoke_export_check_reports_a_broken_check_apart() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let script = fs::read_to_string(root.join("scripts/container-smoke.sh"))?;
+        let violations = check_export_violations(&script)?;
+        assert!(
+            violations.is_empty(),
+            "the export check: {}",
+            violations.join(", ")
+        );
+        let body = check_export_body(&script)?;
+        assert_eq!(
+            check_export_violations(&format!("check_export() {{\n{body}\n}}\n"))?,
+            Vec::<Violation>::new(),
+            "the body of the real script"
+        );
+        Ok(())
+    }
+
+    /// The self-test of the export check guard: the old one-liner folds every
+    /// failure of `podman unshare` into the export message.
+    #[test]
+    fn a_made_up_smoke_export_check_is_found() -> Result<(), BoxError> {
+        let script = concat!(
+            "check_export() {\n",
+            "    local mount\n",
+            "    mount=\"$(podman volume inspect --format '{{.Mountpoint}}' \"${VOLUME}\")\" ||\n",
+            "        fail \"$1: podman volume inspect\"\n",
+            "    podman unshare test -s \"${mount}/smoke-$1.age\" || fail \"$1: the export wrote no file\"\n",
+            "}\n",
+            "\n",
+            "other() {\n",
+            "    return 0\n",
+            "}\n",
+        );
+        assert_eq!(
+            check_export_violations(script)?,
+            vec![
+                "the check does not keep the exit status".to_owned(),
+                "no branch reports the export of status 1".to_owned(),
+                "no branch reports a failure of `podman unshare` itself".to_owned(),
+            ],
+            "the three faults of the made-up check"
+        );
+        Ok(())
+    }
     /// The `CLONE_NEW*` flags of `clone` (linux/sched.h), including
     /// `CLONE_NEWTIME` (0x80).
     const CLONE_NEW_FLAGS: [u64; 8] = [

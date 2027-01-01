@@ -16,6 +16,8 @@ A binary built for `x86_64-unknown-linux-musl` with rustls 0.23.49
 - **small**: 3,843,024 bytes (3.7 MiB) with the §R16.1 release profile
   (`panic = "abort"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`).
 
+Since 2027-01-01 the image starts from `scratch` instead of distroless and is built with Rust 1.101. The binary needs nothing of distroless: the TLS root certificates and the time zones are inside it. The image went from 15.2 MB to 11.8 MB.
+
 ## Minimal packages
 
 minimal packages: **none** (empty set)
