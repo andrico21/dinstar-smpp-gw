@@ -8776,6 +8776,7 @@ async fn pipeline_concatenated_out_of_order() {
 /// nothing (one row, one delivery).
 #[tokio::test(start_paused = true)]
 async fn pipeline_repeated_last_part_completes_the_group() {
+    let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
     scripted.add_fail(|command| {
@@ -8918,6 +8919,9 @@ async fn pipeline_repeated_last_part_completes_the_group() {
         })
         .count();
     assert_eq!(still_delivers, 1, "still one delivery");
+    let log = captured_text();
+    assert_eq!(log.matches("inbound: stored").count(), 1, "{log}");
+    assert!(log.contains("parts=2"), "{log}");
     cancel.cancel();
     drop(pipeline);
     drop(worker);
@@ -12639,6 +12643,7 @@ async fn commit_parts(
 /// minutes of ticks still leave exactly one inbound row (§R5.5).
 #[tokio::test(start_paused = true)]
 async fn reassembly_commit_timeout_leaves_one_row() {
+    let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
     store_parts(&fixture, &[1_u16, 2_u16], fixture.time.now()).await;
     advance(&fixture, 601);
@@ -12693,6 +12698,10 @@ async fn reassembly_commit_timeout_leaves_one_row() {
             "the ticks must not add a row"
         );
     }
+    // The ticker logs after the commit; 30 rounds later it has.
+    let log = captured_text();
+    assert_eq!(log.matches("inbound: stored").count(), 1, "{log}");
+    assert!(log.contains("parts=2"), "{log}");
     counting_cancel.cancel();
     drop(counter);
     cancel.cancel();

@@ -1015,6 +1015,14 @@ impl InboundPipeline {
             })
             .await;
         match result {
+            Ok(CommandResult::Deliver(DeliverOutcome::Stored(row_id))) => {
+                tracing::info!(
+                    line = line.as_str(),
+                    %row_id,
+                    parts = expected_parts,
+                    "inbound: stored",
+                );
+            }
             Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
                 tracing::error!(
                     line = line.as_str(),
@@ -2278,6 +2286,14 @@ async fn deliver_partial(
         })
         .await;
     match result {
+        Ok(CommandResult::Deliver(DeliverOutcome::Stored(row_id))) => {
+            tracing::info!(
+                line = group.line.as_str(),
+                %row_id,
+                parts = group.parts.len(),
+                "inbound: stored",
+            );
+        }
         Ok(CommandResult::Deliver(DeliverOutcome::BacklogFull)) => {
             tracing::error!(
                 line = group.line.as_str(),
