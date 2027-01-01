@@ -13,6 +13,9 @@
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 mod tests {
+    extern crate alloc;
+
+    use alloc::collections::BTreeSet;
     use core::error::Error;
     use std::{
         fs,
@@ -1165,6 +1168,362 @@ struct F {
             .collect()
     }
 
+    /// The rules of the profile.
+    fn rules(profile: &Value) -> Result<&Vec<Value>, BoxError> {
+        profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "the profile has no syscalls list".into())
+    }
+
+    /// Every allowed call once, without `clone`, which the document counts
+    /// as a special rule.
+    fn allowed_names(profile: &Value) -> Result<BTreeSet<&str>, BoxError> {
+        Ok(rules(profile)?
+            .iter()
+            .filter(|rule| rule.get("action").and_then(Value::as_str) == Some("SCMP_ACT_ALLOW"))
+            .filter_map(|rule| rule.get("names").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| *name != "clone")
+            .collect())
+    }
+
+    /// The argument checks of every allowing rule for `name`: index,
+    /// operator, value and second value. A rule without a check gives an
+    /// empty string.
+    ///
+    /// The set drops the order of the rules, which seccomp evaluates in
+    /// any order, and a rule with another action.
+    fn argument_checks(profile: &Value, name: &str) -> Result<BTreeSet<String>, BoxError> {
+        let mut found = BTreeSet::new();
+        for rule in rules(profile)? {
+            if rule.get("action").and_then(Value::as_str) != Some("SCMP_ACT_ALLOW") {
+                continue;
+            }
+            let names = rule.get("names").and_then(Value::as_array);
+            if !names.is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(name))) {
+                continue;
+            }
+            let checks: String = rule
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|arg| {
+                    let number = |key: &str| arg.get(key).and_then(Value::as_u64);
+                    format!(
+                        "{:?} {:?} {:?} {:?}",
+                        number("index"),
+                        arg.get("op").and_then(Value::as_str),
+                        number("value"),
+                        number("valueTwo"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let _inserted: bool = found.insert(checks);
+        }
+        Ok(found)
+    }
+
+    /// The argument values the profile allows for `name` at `index`: the
+    /// `value` (or `valueTwo` for a masked comparison) of the arg at that
+    /// index of every allowing rule.
+    fn arg_values(
+        profile: &Value,
+        name: &str,
+        index: u64,
+        key: &str,
+    ) -> Result<BTreeSet<u64>, BoxError> {
+        let mut values = BTreeSet::new();
+        for rule in rules(profile)? {
+            if rule.get("action").and_then(Value::as_str) != Some("SCMP_ACT_ALLOW") {
+                continue;
+            }
+            let names = rule.get("names").and_then(Value::as_array);
+            if !names.is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(name))) {
+                continue;
+            }
+            for arg in rule
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let at_index = arg.get("index").and_then(Value::as_u64) == Some(index);
+                if let Some(value) = arg.get(key).and_then(Value::as_u64).filter(|_| at_index) {
+                    let _inserted: bool = values.insert(value);
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    /// The line of the document that starts with the bullet for `name`.
+    fn bullet<'doc>(doc: &'doc str, name: &str) -> Result<&'doc str, BoxError> {
+        let prefix = format!("- `{name}`");
+        doc.lines()
+            .find(|line| line.starts_with(prefix.as_str()))
+            .ok_or_else(|| format!("the document has no bullet for {name}").into())
+    }
+
+    /// A number the document names: decimal, or hexadecimal with a `0x`
+    /// prefix.
+    fn parse_number(text: &str) -> Result<u64, BoxError> {
+        text.strip_prefix("0x")
+            .map_or_else(|| text.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+            .map_err(|error| error.to_string())
+            .map_err(Into::into)
+    }
+
+    /// The numbers the document names on a bullet line, in brackets.
+    fn document_numbers(line: &str) -> Result<Vec<u64>, BoxError> {
+        let mut numbers = Vec::new();
+        let mut rest = line;
+        while let Some((_, tail)) = rest.split_once('(') {
+            let (value, after) = tail
+                .split_once(')')
+                .ok_or("the bullet has an open bracket")?;
+            numbers.push(parse_number(value.trim())?);
+            rest = after;
+        }
+        Ok(numbers)
+    }
+
+    /// The number a count word stands for.
+    fn count_number(word: &str) -> Result<u64, BoxError> {
+        match word {
+            "one" => Ok(1),
+            "two" => Ok(2),
+            "three" => Ok(3),
+            "four" => Ok(4),
+            "five" => Ok(5),
+            "six" => Ok(6),
+            "seven" => Ok(7),
+            "eight" => Ok(8),
+            "nine" => Ok(9),
+            "ten" => Ok(10),
+            _ => Err(format!("the document states the count as {word}").into()),
+        }
+    }
+
+    /// The count the document states for the operations of a call: the word
+    /// after "has " on the bullet line.
+    fn stated_count(line: &str) -> Result<u64, BoxError> {
+        let after_has = line
+            .split_once("has ")
+            .map(|(_, rest)| rest)
+            .ok_or("the bullet does not state a count")?;
+        let word = after_has
+            .split_whitespace()
+            .next()
+            .ok_or("the bullet states no count word")?
+            .trim_end_matches(|ch: char| !ch.is_alphanumeric());
+        count_number(word)
+    }
+
+    /// Pins the calls that are allowed with some arguments only: no socket
+    /// but TCP, UDP and a Unix pair, no executable memory, six operations
+    /// of `prctl` and three of `ioctl`.
+    #[test]
+    fn seccomp_arguments_stay_limited() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(ROOT).join("deploy/seccomp.json"),
+        )?)?;
+        let equal = |index: u64, value: u64| {
+            format!("Some({index}) Some(\"SCMP_CMP_EQ\") Some({value}) Some(0)")
+        };
+        let masked = |index: u64, mask: u64, value: u64| {
+            format!("Some({index}) Some(\"SCMP_CMP_MASKED_EQ\") Some({mask}) Some({value})")
+        };
+        let socket =
+            |family: u64, kind: u64| format!("{} and {}", equal(0, family), masked(1, 15, kind));
+        let expected: [(&str, BTreeSet<String>); 6] = [
+            (
+                "socket",
+                [socket(2, 1), socket(2, 2), socket(10, 1), socket(10, 2)].into(),
+            ),
+            ("socketpair", [equal(0, 1)].into()),
+            ("mmap", [masked(2, 4, 0)].into()),
+            ("mprotect", [masked(2, 4, 0)].into()),
+            (
+                "prctl",
+                [4, 15, 23, 24, 38, 47]
+                    .map(|value| equal(0, value))
+                    .into_iter()
+                    .collect(),
+            ),
+            (
+                "ioctl",
+                [0x5401, 0x5413, 0x5421]
+                    .map(|value| equal(1, value))
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        for (name, checks) in expected {
+            assert_eq!(argument_checks(&profile, name)?, checks, "{name}");
+        }
+        Ok(())
+    }
+
+    /// Pins that `argument_checks` reads only the allowing rules: a rule
+    /// with another action is invisible, even when the same name stays
+    /// allowed through another rule.
+    #[test]
+    fn an_errno_rule_is_invisible_to_the_argument_checks() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["socket"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 2, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["socket"],
+                        "action": "SCMP_ACT_ERRNO",
+                        "args": [{"index": 0, "value": 10, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        let expected: BTreeSet<String> =
+            [r#"Some(0) Some("SCMP_CMP_EQ") Some(2) Some(0)"#.to_owned()].into();
+        assert_eq!(argument_checks(&profile, "socket")?, expected);
+        Ok(())
+    }
+
+    /// Pins that the order of the rules does not matter: two profiles that
+    /// allow the same calls with the same arguments in a different rule
+    /// order give the same argument checks.
+    #[test]
+    fn the_rule_order_does_not_matter() -> Result<(), BoxError> {
+        let first: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 4, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 15, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        let second: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 15, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 4, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        assert_eq!(
+            argument_checks(&first, "prctl")?,
+            argument_checks(&second, "prctl")?
+        );
+        Ok(())
+    }
+
+    /// Pins that the special-rule bullets of `deploy/seccomp.md` describe
+    /// the profile.
+    ///
+    /// The operations and numbers the document names for `prctl` and
+    /// `ioctl` are the ones the profile allows, and the counts the
+    /// document states match the rule counts. The families, types and the
+    /// executable-memory claim of the `socket`, `socketpair`, `mmap` and
+    /// `mprotect` bullets match the profile too.
+    #[test]
+    fn seccomp_document_matches_the_profile() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let profile: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
+        let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
+
+        // The socket bullet names the families and the socket types.
+        let socket_line = bullet(&doc, "socket")?;
+        let families = arg_values(&profile, "socket", 0, "value")?;
+        let kinds = arg_values(&profile, "socket", 1, "valueTwo")?;
+        for (family, word) in [(2_u64, "IPv4"), (10_u64, "IPv6")] {
+            assert_eq!(
+                socket_line.contains(word),
+                families.contains(&family),
+                "the socket bullet and the profile disagree about {word}"
+            );
+        }
+        for (kind, word) in [(1_u64, "TCP"), (2_u64, "UDP")] {
+            assert_eq!(
+                socket_line.contains(word),
+                kinds.contains(&kind),
+                "the socket bullet and the profile disagree about {word}"
+            );
+        }
+
+        // The socketpair claim sits on the socket bullet.
+        let socketpair = arg_values(&profile, "socketpair", 0, "value")?;
+        assert_eq!(
+            socket_line.contains("Unix pair"),
+            socketpair.contains(&1_u64),
+            "the socket bullet and the profile disagree about the Unix pair"
+        );
+
+        // The mmap bullet covers mmap and mprotect: neither makes memory
+        // executable, which the profile enforces with the PROT_EXEC mask.
+        let mmap_line = bullet(&doc, "mmap")?;
+        for name in ["mmap", "mprotect"] {
+            let values = arg_values(&profile, name, 2, "value")?;
+            assert_eq!(
+                mmap_line.contains("executable"),
+                values.contains(&4_u64),
+                "the mmap bullet and the profile disagree about {name}"
+            );
+        }
+
+        // The prctl and ioctl bullets name every operation with its number,
+        // decimal for prctl and hexadecimal for ioctl, and state the count.
+        for (name, index, hex) in [("prctl", 0_u64, false), ("ioctl", 1_u64, true)] {
+            let line = bullet(&doc, name)?;
+            let values = arg_values(&profile, name, index, "value")?;
+            for value in &values {
+                let shown = if hex {
+                    format!("({value:#06x})")
+                } else {
+                    format!("({value})")
+                };
+                assert!(
+                    line.contains(&shown),
+                    "the {name} bullet does not name operation {value}"
+                );
+            }
+            for number in document_numbers(line)? {
+                assert!(
+                    values.contains(&number),
+                    "the {name} bullet names {number} but the profile does not allow it"
+                );
+            }
+            assert_eq!(
+                stated_count(line)?,
+                u64::try_from(values.len()).map_err(|error| error.to_string())?,
+                "the {name} bullet states the wrong count"
+            );
+        }
+        Ok(())
+    }
+
     /// Pins that the accounting closes: the profile holds 92 allowed names,
     /// the table lists 44 of them, the 48 that remain are the observed-only
     /// names, and 48 + 12 gives the 60 names the strace run reported.
@@ -1173,15 +1532,8 @@ struct F {
         let root = Path::new(ROOT);
         let profile: Value =
             serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
-        let allowed = profile
-            .get("syscalls")
-            .and_then(Value::as_array)
-            .and_then(|rules| rules.first())
-            .and_then(|rule| rule.get("names"))
-            .and_then(Value::as_array)
-            .ok_or("the profile has no allowed names")?;
-        assert_eq!(allowed.len(), 92, "the allowed name count drifted");
-        let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        let names = allowed_names(&profile)?;
+        assert_eq!(names.len(), 92, "the allowed name count drifted");
         let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
         let added = added_by_hand(&doc);
         assert_eq!(added.len(), 44, "the table name count drifted");

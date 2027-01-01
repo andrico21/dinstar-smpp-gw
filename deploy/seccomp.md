@@ -28,6 +28,10 @@ aarch64 was not measured: there is no such machine here. Run `scripts/container-
 
 - `clone` is allowed only without a `CLONE_NEW*` flag: the mask is `0x7E020080`. The mask now covers `CLONE_NEWTIME` (0x80) too, so the rule rejects every `CLONE_NEW*` flag.
 - `clone3` fails with `ENOSYS` (38), because a filter cannot look at its flags. A libc then uses `clone`.
+- `socket` opens only TCP and UDP over IPv4 and IPv6, and `socketpair` only a Unix pair, which the runtime uses for signals. Netlink, raw, packet and vsock sockets and new Unix sockets fail.
+- `mmap` and `mprotect` never make memory executable, so injected code cannot run. The program is static: no library is mapped.
+- `prctl` has six operations: `PR_SET_DUMPABLE` (4), `PR_SET_NAME` (15), `PR_CAPBSET_READ` (23), `PR_CAPBSET_DROP` (24), `PR_SET_NO_NEW_PRIVS` (38) and `PR_CAP_AMBIENT` (47). The program drops its rights with them and names its threads.
+- `ioctl` has three: `TCGETS` (0x5401) and `TIOCGWINSZ` (0x5413) ask whether the output is a terminal, `FIONBIO` (0x5421) makes a socket non-blocking.
 - `execve` is needed for the start of the container only. Afterwards the daemon starts no program: clippy forbids the process functions in all crates.
 - Never add: `ptrace`, `process_vm_*`, `kexec_*`, `*mount*`, `pivot_root`, `bpf`, `perf_event_open`, `keyctl`, `add_key`, `request_key`, `init_module`, `finit_module`, `delete_module`, `userfaultfd`, `unshare`, `setns`, `execveat`.
 
