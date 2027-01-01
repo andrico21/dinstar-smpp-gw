@@ -188,6 +188,7 @@ impl Guard {
     /// [`GuardError::GetMe`] or [`GuardError::DeleteWebhook`] when the
     /// startup calls fail, and the named error of the first fatal
     /// destination violation otherwise.
+    // NOT cancel-safe: Telegram may have deleted the webhook already.
     #[inline]
     pub async fn start(
         bot: Arc<BotClient>,
@@ -221,6 +222,7 @@ impl Guard {
     /// # Errors
     ///
     /// The named error of the first fatal destination violation.
+    // cancel-safe: it changes the pause only after the last wait.
     async fn start_check(&self) -> Result<(), GuardError> {
         let config = self.config.load();
         let facts = self.read_facts(&config, None).await;
@@ -256,6 +258,7 @@ impl Guard {
     /// Re-checks every destination: a good destination that was paused is
     /// resumed, a violated destination that was running is paused, an
     /// unclear answer changes nothing.
+    // NOT cancel-safe: a cancelled kick may leave the stranger banned.
     #[inline]
     pub async fn check_all(&self) {
         let config = self.config.load();
@@ -308,6 +311,7 @@ impl Guard {
 
     /// Reads the facts of every chat once; with `only` only that chat is
     /// read. Every user of a chat is checked (§R6.2 shared chats).
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     async fn read_facts(&self, config: &ValidConfig, only: Option<i64>) -> HashMap<i64, ChatFacts> {
         let mut facts: HashMap<i64, ChatFacts> = HashMap::new();
         for destination in &config.destinations {
@@ -438,6 +442,7 @@ impl Guard {
     /// forum destination is paused (silently, so nothing is shown to the
     /// stranger), banned and unbanned; every chat is checked again
     /// afterwards.
+    // NOT cancel-safe: a cancelled kick may leave the stranger banned.
     #[inline]
     pub async fn on_chat_member(&self, change: &ChatMemberUpdated) {
         let config = self.config.load();
@@ -470,6 +475,8 @@ impl Guard {
 
     /// Bans and unbans `user_id` in `chat_id`; on a successful ban the pair
     /// leaves `strangers` (also when the unban fails afterwards).
+    // NOT cancel-safe: cancelled between the two calls, the stranger stays
+    // banned.
     async fn kick(&self, chat_id: i64, user_id: i64) {
         let ban = BanChatMember::new(chat_id, user_id);
         if let Err(err) = self.bot.ban_chat_member(&ban).await {
@@ -515,6 +522,7 @@ impl Guard {
     /// Checks one chat again like [`Guard::check_all`]: a good destination
     /// that was paused is resumed, a violated destination stays paused with
     /// one notice, an unclear answer changes nothing.
+    // cancel-safe: it changes the pause only after the last wait.
     async fn check_chat(&self, chat_id: i64) {
         let config = self.config.load();
         let facts = self.read_facts(&config, Some(chat_id)).await;
@@ -535,6 +543,8 @@ impl Guard {
     ///
     /// Never fails; the loop ends with `cancel` or with the membership
     /// channel.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(
         self,
@@ -550,6 +560,8 @@ impl Guard {
     ///
     /// Never fails; the loop ends with `cancel` or with the membership
     /// channel.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     pub(crate) async fn run_with(
         self,
         mut changes: mpsc::UnboundedReceiver<ChatMemberUpdated>,
@@ -675,6 +687,7 @@ const fn classify_fail(error: &TelegramError) -> Fail {
 
 /// Reads the facts of one chat (the member reads of the bot and of every
 /// owner user, and the count).
+// cancel-safe: it only asks Telegram; a cancelled call changes nothing.
 async fn read_chat_facts(bot: &BotClient, chat_id: i64, bot_id: i64, members: &[i64]) -> ChatFacts {
     let chat = bot
         .get_chat(&GetChat::new(chat_id))

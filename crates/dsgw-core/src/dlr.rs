@@ -94,6 +94,8 @@ impl DlrProcessor {
     /// # Errors
     ///
     /// Propagates the processor errors (the store and the messenger).
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(
         dlr_wake: DlrWake,
@@ -113,6 +115,8 @@ impl DlrProcessor {
     /// # Errors
     ///
     /// Propagates the processor errors (the store and the messenger).
+    // NOT cancel-safe: the receipt is applied whole, but the reaction or the
+    // metric may be missing.
     #[inline]
     async fn run_loop(&self, dlr_wake: DlrWake, cancel: CancellationToken) -> Result<(), DlrError> {
         self.run_pass().await;
@@ -129,6 +133,8 @@ impl DlrProcessor {
 
     /// One pass (todo 30): list, apply, expire the receipts, expire the
     /// rows without a report.
+    // NOT cancel-safe: the receipt is applied whole, but the reaction or the
+    // metric may be missing.
     #[inline]
     async fn run_pass(&self) {
         let now = self.time.now();

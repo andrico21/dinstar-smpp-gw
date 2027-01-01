@@ -122,6 +122,7 @@ pub(crate) enum ProbeError {
 ///
 /// A failure ends the probe, not the report: what was seen until then stays
 /// in it, and [`SmppReport::error`] names the reason.
+// NOT cancel-safe: the probe runs it to its end.
 pub(crate) async fn run_smpp_probe(
     loaded: &LoadedConfig,
     probe_config: &ProbeConfig,
@@ -141,6 +142,7 @@ pub(crate) async fn run_smpp_probe(
 /// # Errors
 ///
 /// [`ProbeError`] when the transport, codec, store or bind fails.
+// NOT cancel-safe: the probe runs it to its end.
 async fn run_steps(
     loaded: &LoadedConfig,
     probe_config: &ProbeConfig,
@@ -321,6 +323,7 @@ const BIND_ATTEMPTS: [(BindKind, u8); 4] = [
 /// [`ProbeError::BindFailed`] when no attempt was accepted. A connection
 /// that cannot be opened or a refused bind is recorded in `report.bind` with
 /// `status` `0xFFFF_FFFF` and the attempt goes on.
+// NOT cancel-safe: the probe runs it to its end.
 async fn bind_phase(
     connector: &dyn Connector,
     valid: &ValidConfig,
@@ -489,6 +492,7 @@ fn bind_attempt_fields(resp: &BindResponse) -> (Option<u8>, String, bool) {
 /// # Errors
 ///
 /// [`ProbeError`] when the transport or codec fails.
+// NOT cancel-safe: the probe runs it to its end.
 async fn enquire_link_phase(
     link: &mut Link,
     recorder: &Recorder,
@@ -535,6 +539,7 @@ fn all_final(report: &SmppReport) -> bool {
 /// The send phase (§R14 step 5): every part of every enabled test.
 ///
 /// A send without an answer is recorded, it does not end the probe.
+// NOT cancel-safe: the probe runs it to its end.
 async fn send_phase(
     link: &mut Link,
     valid: &ValidConfig,
@@ -586,6 +591,7 @@ async fn send_phase(
 }
 
 /// Sends one part and records the answer in `record`.
+// NOT cancel-safe: the probe runs it to its end.
 async fn send_part(
     link: &mut Link,
     submit: SubmitSm,
@@ -707,6 +713,7 @@ fn build_submits(
 
 /// The unbind phase (§R14 step 6): best effort, the gateway may have closed
 /// the connection already.
+// NOT cancel-safe: the probe runs it to its end.
 async fn unbind_phase(link: &mut Link, recorder: &Recorder, report: &mut SmppReport) {
     let command = request_command(Pdu::Unbind, UNBIND_SEQUENCE);
     let _response = link.exchange(&command, recorder, report).await.ok();

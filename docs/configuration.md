@@ -68,7 +68,7 @@ The column "Example" shows the value in `deploy/config.example.toml`. The test `
 | Key | Type or values | Example | Reload | Rules and meaning |
 | --- | --- | --- | --- | --- |
 | `storage_keys_file` | path | `"/run/secrets/dsgw_storage_keys"` | no | secret; lines `<number> <base64 of 32 bytes>`, the first one is used for writing |
-| `export_recipients` | list of text | `["age1pq..."]` | no | at least one `age1pq...` key; other kinds are refused by `export` |
+| `export_recipients` | list of text | `["age1pq..."]` | no | at least one `age1pq...` key; `check-config` and the start warn when a key is not valid, and `export` then writes no backup |
 
 ## `[gateway]`
 

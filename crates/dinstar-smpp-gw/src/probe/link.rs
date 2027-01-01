@@ -61,6 +61,7 @@ impl Link {
     /// # Errors
     ///
     /// [`ProbeError::Io`] when the connection cannot be made.
+    // cancel-safe: a cancelled call drops the unfinished connection.
     pub(crate) async fn open(
         connector: &dyn Connector,
         max_pdu_len: u32,
@@ -86,6 +87,8 @@ impl Link {
     ///
     /// [`ProbeError`] when the transport or codec fails, the gateway closes
     /// the connection or does not answer in time.
+    // NOT cancel-safe: half a frame may be on the wire; the caller drops the
+    // connection.
     pub(crate) async fn exchange(
         &mut self,
         request: &Command,
@@ -115,6 +118,8 @@ impl Link {
     ///
     /// [`ProbeError`] when the transport or codec fails or the gateway closes
     /// the connection.
+    // NOT cancel-safe: an answer may be half written; the caller drops the
+    // connection.
     pub(crate) async fn listen(
         &mut self,
         wait: Duration,
@@ -138,6 +143,8 @@ impl Link {
     /// # Errors
     ///
     /// [`ProbeError`] when the answer cannot be sent.
+    // NOT cancel-safe: half a frame may be on the wire; the caller drops the
+    // connection.
     async fn accept(
         &mut self,
         frame: &Command,

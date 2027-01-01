@@ -367,6 +367,7 @@ impl OutboxSender {
     /// "Sent", `ThumbsUpDouble` "Delivered"; for the other two nothing, a
     /// reply with the reason comes anyway. Network, 429, 5xx: up to 3
     /// tries, 2 s apart, then a warning.
+    // NOT cancel-safe: the reaction is lost.
     async fn send_reaction(&self, chat: i64, message_id: i32, reaction: Reaction) {
         let emoji = reaction_emoji(reaction);
         let reactions: Vec<ReactionType> =
@@ -422,6 +423,8 @@ impl OutboxSender {
     /// that ended `Failed` doubles it, at most 5 min. If `AckTgOutbox`
     /// fails, the id is remembered in memory and not sent again in this
     /// process.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(mut self, cancel: CancellationToken) {
         let mut interval = OUTBOX_ROUND_INITIAL;
@@ -451,6 +454,7 @@ impl OutboxSender {
     }
 
     /// Runs one round of the outbox sender (plan todo 31).
+    // NOT cancel-safe: an answer that Telegram has already may be sent again.
     async fn run_outbox_round(&self, acked_ids: &mut Vec<Uuid>) -> Round {
         let rows = match self.store.send(Command::ListTgOutbox).await {
             Ok(CommandResult::TgOutbox(rows)) => rows,
@@ -484,6 +488,7 @@ impl OutboxSender {
     /// `AckTgOutbox`, a warning with the chat id and [`Round::Clean`].
     /// Any other error (429, 5xx, network, timeout) -> the row waits
     /// until the next round and the round ends [`Round::Failed`].
+    // NOT cancel-safe: an answer that Telegram has already may be sent again.
     async fn send_row(&self, record: &TgOutboxRecord, acked_ids: &mut Vec<Uuid>) -> Round {
         let request = outbox_request(record, record.reply_to);
         match self.bot.send_message(&request).await {
@@ -562,6 +567,8 @@ impl OutboxSender {
 
     /// Acks one outbox row; on failure the id is remembered in memory so
     /// it is not sent again in this process.
+    // cancel-safe: it sends one store command, and the writer carries it out
+    // whole.
     async fn ack_outbox(&self, id: Uuid, acked_ids: &mut Vec<Uuid>) {
         acked_ids.push(id);
         match self.store.send(Command::AckTgOutbox { id }).await {

@@ -207,7 +207,6 @@ reason = "SingleCertResolver is used by the dsgw-tls test server config only"
 owner_ruling_date = "2026-12-16"
 ruling = "dead_code on the test-only resolver approved 2026-12-16 (todo 15)"
 [entry.places]
-"crates/dinstar-smpp-gw/src/env.rs" = 5
 "crates/dsgw-core/src/tests.rs" = 1
 "crates/dsgw-smpp/src/tests.rs" = 1
 "crates/dsgw-testkit/src/fakesmsc.rs" = 1

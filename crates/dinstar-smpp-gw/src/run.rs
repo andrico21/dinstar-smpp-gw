@@ -185,6 +185,8 @@ fn install_pii(keyring: &Arc<KeyRing>, config: &ValidConfig) {
 /// # Errors
 ///
 /// Never: the task is infallible.
+// cancel-safe: the reload itself does not wait; only the wait for a signal is
+// dropped.
 async fn signals_task(
     core: Arc<Core>,
     mut signals: Box<dyn Signals>,
@@ -221,6 +223,8 @@ async fn signals_task(
 /// # Errors
 ///
 /// Never: the task is infallible.
+// cancel-safe: the beat and the backlog gauge are written before the next
+// wait; a cancelled call loses nothing.
 async fn heartbeat(core: Arc<Core>, token: CancellationToken) -> Result<(), Infallible> {
     let health = Arc::clone(&core.health);
     let metrics = Arc::clone(&core.metrics);
@@ -352,6 +356,8 @@ fn spawn_workers(core: &Core, messenger: &Arc<dyn Messenger>, supervisor: &mut S
 ///
 /// [`RunError::Tls`], [`RunError::Telegram`] and [`RunError::Guard`] when
 /// the client, the TLS config or the startup check fails.
+// cancel-safe: the program is stopping then; the supervisor stops the tasks
+// that run already.
 async fn start_telegram(
     core: &Core,
     secrets: &Secrets,
@@ -548,6 +554,7 @@ fn spawn_poller(
 /// [`RunError::Store`] when the store cannot be opened,
 /// [`RunError::Health`] when the health listener cannot be bound and
 /// [`RunError::Task`] when a supervised task fails.
+// NOT cancel-safe: it runs to its end; a stop goes through the cancel token.
 #[inline]
 pub async fn run_daemon(
     config: ValidConfig,
@@ -682,6 +689,7 @@ fn spawn_retention(supervisor: &mut Supervisor, core: &Arc<Core>) {
 
 /// Sends the store shutdown command and drops the store on a blocking
 /// thread; an `Err` answer and a timeout are both logged (plan todo 33).
+// NOT cancel-safe: the store may stay open until the program ends.
 async fn close_store(handle: StoreHandle, store: Store) {
     let shutdown = timeout(SHUTDOWN_TIMEOUT, handle.send(Command::Shutdown)).await;
     match shutdown {
@@ -702,22 +710,34 @@ mod tests {
     #![expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 
     use alloc::sync::Arc;
-    use core::error::Error;
+    use core::{
+        error::Error,
+        future::{pending, ready},
+        pin::Pin,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
     use std::{
         fs, io,
         path::PathBuf,
         sync::{Mutex, PoisonError},
+        time::Instant,
     };
 
-    use dsgw_core::{PiiMode, ValidConfig};
-    use dsgw_observe::set_number_hasher;
-    use dsgw_store::KeyRing;
+    use dsgw_core::{DlrWake, MeteredStore, PausedDestinations, PiiMode, Shared, ValidConfig};
+    use dsgw_observe::{Metrics, set_number_hasher};
+    use dsgw_store::{Command, CommandResult, DeliverOutcome, DeliverRequest, KeyRing, Store};
+    use dsgw_telegram::Clock;
+    use jiff::Timestamp;
+    use secrecy::SecretString;
     use tempfile::TempDir;
+    use tokio::time::{Instant as TokioInstant, sleep};
+    use tokio_util::sync::CancellationToken;
     use tracing::dispatcher::with_default;
     use tracing_subscriber::{fmt as tracing_fmt, fmt::MakeWriter};
 
-    use super::install_pii;
-    use crate::config_load::load_valid;
+    use super::{Core, heartbeat, install_pii};
+    use crate::{config_load::load_valid, health::HealthState, secrets::Secrets};
 
     /// The storage key line of these tests.
     const STORAGE_KEYS: &str = "1 qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo=";
@@ -844,6 +864,117 @@ mod tests {
             after_second.matches(ALREADY_INSTALLED).count(),
             2_usize,
             "the second call must log exactly once more: {after_second}"
+        );
+        Ok(())
+    }
+
+    /// A clock whose first wait ends at once and whose later waits pend:
+    /// the task reads the backlog once, then waits for ever, so the test
+    /// sees the gauge without a busy loop and without a real tick.
+    #[derive(Debug)]
+    struct OnceClock {
+        /// Whether the next wait still ends at once.
+        ready: AtomicBool,
+    }
+
+    impl OnceClock {
+        /// A clock whose first wait ends at once.
+        fn new() -> Self {
+            Self {
+                ready: AtomicBool::new(true),
+            }
+        }
+    }
+
+    impl Clock for OnceClock {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep(&self, _deadline: Instant) {}
+
+        fn sleep_async(&self, _deadline: Instant) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            if self.ready.swap(false, Ordering::Relaxed) {
+                Box::pin(ready(()))
+            } else {
+                Box::pin(pending::<()>())
+            }
+        }
+    }
+
+    /// Pins that [`heartbeat`] writes state: it sets the
+    /// `dsgw_inbound_backlog` gauge to the real backlog depth, so the task
+    /// is not read-only, and it ends with its token.
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_writes_the_backlog_gauge() -> Result<(), Box<dyn Error>> {
+        let dir = TempDir::new()?;
+        let keyring = Arc::new(KeyRing::parse(STORAGE_KEYS)?);
+        let store = Store::open(dir.path(), Arc::clone(&keyring))?;
+        let handle = store.handle();
+        let metrics = Arc::new(Metrics::new("0.1.0-test"));
+        let health = Arc::new(HealthState::new(Arc::clone(&metrics)));
+        let config = base_config()?;
+        let secrets = Secrets::new(
+            SecretString::from("pw".to_owned()),
+            SecretString::from("token".to_owned()),
+            SecretString::from(STORAGE_KEYS.to_owned()),
+            None,
+        );
+        let core = Arc::new(Core {
+            config: Arc::new(config.clone()),
+            shared: Arc::new(Shared::new(config)),
+            secrets,
+            clock: Arc::new(OnceClock::new()),
+            metrics: Arc::clone(&metrics),
+            health: Arc::clone(&health),
+            handle: handle.clone(),
+            store: Arc::new(MeteredStore::new(handle.clone(), Arc::clone(&metrics))),
+            paused: PausedDestinations::new(),
+            dlr_wake: DlrWake::new(),
+        });
+        let delivery = DeliverRequest {
+            line: "personal".to_owned(),
+            source: "+79991234567".to_owned(),
+            destination: "+79997654321".to_owned(),
+            data_coding: 0_u8,
+            esm_class: 8_u8,
+            udh_ref: None,
+            udh_total: None,
+            udh_seq: None,
+            user_data: b"hello".to_vec(),
+            text: Some("hello".to_owned()),
+            receipt: None,
+            raw_pdu: None,
+            quarantine_reason: None,
+            backlog_max: 100_u64,
+            dedup_ttl_secs: 60_u64,
+            received_at: Timestamp::now(),
+            segments_missing: None,
+        };
+        let stored = handle.send(Command::RecordDeliver { delivery }).await?;
+        assert!(
+            matches!(stored, CommandResult::Deliver(DeliverOutcome::Stored(_))),
+            "the inbound row must be stored: {stored:?}"
+        );
+        let token = CancellationToken::new();
+        let task = tokio::spawn(heartbeat(Arc::clone(&core), token.clone()));
+        let deadline = TokioInstant::now() + Duration::from_secs(10_u64);
+        loop {
+            let text = metrics.encode_text().map_err(|error| error.to_string())?;
+            if text.contains("dsgw_inbound_backlog 1") {
+                break;
+            }
+            assert!(
+                TokioInstant::now() < deadline,
+                "the backlog gauge was never set: {text}"
+            );
+            sleep(Duration::from_millis(10_u64)).await;
+        }
+        token.cancel();
+        let result = task.await.map_err(|error| error.to_string())?;
+        assert!(
+            matches!(result, Ok(())),
+            "the task ends with its token: {result:?}"
         );
         Ok(())
     }

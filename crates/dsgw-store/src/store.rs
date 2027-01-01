@@ -33,6 +33,7 @@ use crate::{
         ConversationRecord, HistoryRecord, InboundRecord, InboundState, OutboundRecord,
         OutboundState, ReassemblyPart, ReceiptRecord, SCHEMA_VERSION, StatusReply, TgOutboxRecord,
     },
+    sweep::default_sweep_policy,
     tables::{
         DB_FILE, HISTORY_TABLE, INBOUND_OPEN_TABLE, INBOUND_TABLE, LOCK_FILE, META_KEY_CHECK,
         META_SCHEMA, META_TABLE, open_all_tables, open_key_check, seal_key_check,
@@ -514,16 +515,7 @@ pub struct SweepPolicy {
 
 impl Default for SweepPolicy {
     fn default() -> Self {
-        Self {
-            unknown_body_ttl_secs: 604_800_u64,
-            metadata_ttl_secs: 604_800_u64,
-            conversation_ttl_secs: 2_592_000_u64,
-            dedup_ttl_secs: 600_u64,
-            pending_dlr_ttl_secs: 3600_u64,
-            quarantine_ttl_secs: 604_800_u64,
-            rate_counter_ttl_days: 2_u32,
-            history: Vec::new(),
-        }
+        default_sweep_policy()
     }
 }
 
@@ -1034,6 +1026,8 @@ impl StoreHandle {
     /// # Errors
     ///
     /// [`StoreError::Writer`] when the writer actor is gone.
+    // cancel-safe: the writer carries out a queued command also when nobody
+    // waits for the answer.
     pub async fn send(&self, command: Command) -> Result<CommandResult, StoreError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -1078,6 +1072,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn due_inbound(
         &self,
         now: jiff::Timestamp,
@@ -1139,6 +1134,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn inbound_backlog(&self) -> Result<u64, StoreError> {
         let db = Arc::clone(&self.db);
         spawn_blocking(move || {
@@ -1159,6 +1155,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn inbound_rows(&self) -> Result<Vec<InboundRecord>, StoreError> {
         read_all_rows::<InboundRecord>(
             Arc::clone(&self.db),
@@ -1174,6 +1171,7 @@ impl StoreHandle {
     /// # Errors
     ///
     /// Propagates the store errors.
+    // cancel-safe: it only reads; a cancelled call changes nothing.
     pub async fn history_rows(&self) -> Result<Vec<HistoryRecord>, StoreError> {
         read_all_rows::<HistoryRecord>(
             Arc::clone(&self.db),
@@ -1186,6 +1184,7 @@ impl StoreHandle {
 }
 
 /// Reads and decodes every sealed row of `table` (§R8.5).
+// cancel-safe: it only reads; a cancelled call changes nothing.
 async fn read_all_rows<T>(
     db: Arc<Mutex<Database>>,
     keyring: Arc<KeyRing>,

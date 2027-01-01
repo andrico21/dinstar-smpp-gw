@@ -123,6 +123,7 @@ impl SmppTransport {
     /// # Errors
     ///
     /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
+    // NOT cancel-safe: the PDU may be on the wire; the outcome is unknown.
     #[inline]
     pub async fn submit_pdu(&self, submit: SubmitSm) -> Result<SubmitReceipt, SubmitError> {
         let receipt = self.session.submit(submit).await.map_err(model_error)?;
@@ -476,6 +477,7 @@ impl DeviceTransport for SmppTransport {
     /// The addressing (§R4.9), the encoding and the concatenation (§R5.4)
     /// come from the config (`build_submit`); the session maps its outcome
     /// onto [`SubmitError`] 1:1.
+    // NOT cancel-safe: the PDU may be on the wire; the outcome is unknown.
     #[inline]
     async fn submit(&self, sms: OutboundSms) -> Result<SubmitReceipt, SubmitError> {
         let state = self.state();

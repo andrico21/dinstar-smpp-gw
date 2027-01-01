@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Write as _},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
@@ -517,39 +517,4 @@ impl Env for TestEnv {
             .unwrap_or_else(PoisonError::into_inner)
             .push(written);
     }
-}
-
-/// The default config path (`run`, §R13).
-#[expect(dead_code, reason = "used by later todos (33+)")]
-pub(crate) const DEFAULT_CONFIG_PATH: &str = "/etc/dinstar-smpp-gw/config.toml";
-
-/// The default health port (§R11.5).
-#[expect(dead_code, reason = "used by later todos (33+)")]
-pub(crate) const DEFAULT_HEALTH_PORT: u16 = 9_464_u16;
-
-/// Reads a file to a string, mapping the error to a one-line message.
-///
-/// # Errors
-///
-/// [`HardenError::StatusUnreadable`] when the file cannot be read.
-#[expect(dead_code, reason = "used by later todos (33+)")]
-pub(crate) fn read_file_to_string(path: &Path) -> Result<String, HardenError> {
-    fs::read_to_string(path).map_err(|source| HardenError::StatusUnreadable {
-        source: io::Error::new(source.kind(), format!("{}: {source}", path.display())),
-    })
-}
-
-/// The parent directory of `path`, for Landlock write rules.
-#[expect(dead_code, reason = "used by later todos (33+)")]
-pub(crate) fn parent_dir(path: &Path) -> PathBuf {
-    path.parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
-}
-
-/// Writes `text` to a writer, ignoring the error (pre-logging best effort).
-#[expect(dead_code, reason = "used by later todos (33+)")]
-pub(crate) fn write_line(writer: &mut MutexGuard<'_, Vec<u8>>, text: &str) {
-    let _w1 = writer.write_all(text.as_bytes());
-    let _w2 = writer.write_all(b"\n");
 }

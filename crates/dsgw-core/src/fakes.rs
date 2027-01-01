@@ -203,6 +203,7 @@ impl FakeTransport {
     /// Waits until every deferred receiver has been taken by `submit` (so a
     /// caller may release before the submit future is first polled), then
     /// sends `result` to each deferred sender.
+    // cancel-safe: it only waits, and changes the list after the wait.
     #[inline]
     pub async fn release_deferred(&self, result: &Result<SubmitReceipt, SubmitError>) {
         loop {
@@ -227,6 +228,7 @@ impl FakeTransport {
     /// Waits until the first deferred receiver has been taken by `submit`
     /// (so a caller may release before the submit future is first polled),
     /// then sends `result` to that sender only.
+    // cancel-safe: it only waits, and changes the list after the wait.
     #[inline]
     pub async fn release_deferred_one(&self, result: &Result<SubmitReceipt, SubmitError>) {
         loop {

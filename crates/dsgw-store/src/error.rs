@@ -7,6 +7,7 @@ use std::io;
 
 /// Every failure mode of `dsgw-store`.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// The keys file is missing, unreadable, malformed, empty or holds a
     /// bad kid or key length (§R8.3).

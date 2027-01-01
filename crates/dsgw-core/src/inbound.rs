@@ -479,6 +479,8 @@ impl InboundPipeline {
     /// # Errors
     ///
     /// Propagates the pipeline errors (the store and the messenger).
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     #[expect(
         clippy::too_many_arguments,
@@ -503,6 +505,8 @@ impl InboundPipeline {
     /// # Errors
     ///
     /// Propagates the pipeline errors (the store and the messenger).
+    // NOT cancel-safe: without an answer the gateway sends the SMS again; the
+    // dedup row keeps it single.
     #[inline]
     async fn run_loop(
         &self,
@@ -538,6 +542,8 @@ impl InboundPipeline {
     }
 
     /// Handles one inbound PDU (§R4.12, §R4.13).
+    // NOT cancel-safe: without an answer the gateway sends the SMS again; the
+    // dedup row keeps it single.
     #[inline]
     #[expect(
         clippy::too_many_lines,
@@ -766,6 +772,8 @@ impl InboundPipeline {
     }
 
     /// Quarantines an undecodable or unsupported PDU (§R7.3).
+    // NOT cancel-safe: without an answer the gateway sends the SMS again; the
+    // dedup row keeps it single.
     #[inline]
     async fn quarantine(
         &self,
@@ -800,6 +808,8 @@ impl InboundPipeline {
 
     /// Quarantines a PDU whose body cannot be decoded (§R4.13). Nothing in
     /// it can be trusted, so the line is known only when there is one line.
+    // NOT cancel-safe: without an answer the gateway sends the SMS again; the
+    // dedup row keeps it single.
     #[inline]
     async fn handle_malformed(&self, frame: &Bytes, ack: &AckHandle) {
         let line = match self.config.gateway.inbound_line_resolution {
@@ -833,6 +843,8 @@ impl InboundPipeline {
     }
 
     /// Stores one quarantine row, posts the owner notice and acknowledges.
+    // NOT cancel-safe: without an answer the gateway sends the SMS again; the
+    // dedup row keeps it single.
     #[inline]
     async fn record_quarantine(
         &self,
@@ -872,6 +884,8 @@ impl InboundPipeline {
     }
 
     /// Completes a reassembly group once every part has arrived (§R5.5).
+    // NOT cancel-safe: the parts stay in the store; the ticker puts them
+    // together later.
     #[inline]
     async fn complete_reassembly(
         &self,
@@ -922,6 +936,8 @@ impl InboundPipeline {
 
     /// Joins and decodes a reassembly group, then stores the joined message
     /// and deletes the parts in one transaction (§R5.5).
+    // cancel-safe: the group is stored whole by one store command, or its parts
+    // stay for the ticker.
     #[inline]
     async fn store_group(
         &self,
@@ -1380,6 +1396,8 @@ impl DeliveryWorker {
     /// # Errors
     ///
     /// Propagates the worker errors (the store and the messenger).
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(
         store: Arc<dyn StorePort>,
@@ -1398,6 +1416,8 @@ impl DeliveryWorker {
     /// # Errors
     ///
     /// Propagates the worker errors (the store and the messenger).
+    // NOT cancel-safe: cancelled between Telegram and the store, the SMS is
+    // shown again after the next start.
     #[inline]
     async fn run_loop(&self, cancel: CancellationToken) -> Result<(), InboundError> {
         // Startup recovery: rows left in `Delivering` go back to `Stored`
@@ -1419,6 +1439,8 @@ impl DeliveryWorker {
     }
 
     /// One delivery pass.
+    // NOT cancel-safe: cancelled between Telegram and the store, the SMS is
+    // shown again after the next start.
     #[inline]
     async fn drain_once(&self) {
         // Row changes that the store could not save are resent first
@@ -1451,6 +1473,8 @@ impl DeliveryWorker {
     }
 
     /// Delivers one inbound row.
+    // NOT cancel-safe: cancelled between Telegram and the store, the SMS is
+    // shown again after the next start.
     #[inline]
     async fn deliver_row(&self, id: Uuid, record: &InboundRecord) {
         // A row whose delivered state the store could not save: the
@@ -1484,6 +1508,8 @@ impl DeliveryWorker {
     /// The row state machine of `deliver_row` (the `Delivered` and `Held`
     /// rows, the retry backoff, the conversation, the forum topic and the
     /// delivery).
+    // NOT cancel-safe: cancelled between Telegram and the store, the SMS is
+    // shown again after the next start.
     #[expect(
         clippy::too_many_lines,
         reason = "the row state machine is one straight-line sequence per state"
@@ -1731,6 +1757,8 @@ impl DeliveryWorker {
     /// the topic id, or `None` when the topic could not be created or the
     /// conversation could not be saved (the row is retried; the next try
     /// creates one more topic, but the SMS is not lost in an unknown one).
+    // NOT cancel-safe: a topic that Telegram made already may stay empty; the
+    // next try makes another one.
     async fn ensure_forum_topic(
         &self,
         id: Uuid,
@@ -1776,6 +1804,8 @@ impl DeliveryWorker {
     }
 
     /// Delivers the rendered row and records the outcome (§R6.6).
+    // NOT cancel-safe: cancelled between Telegram and the store, the SMS is
+    // shown again after the next start.
     async fn deliver_and_record(
         &self,
         id: Uuid,
@@ -1913,6 +1943,7 @@ impl DeliveryWorker {
     /// the mark (it was saved before). An entry that fails again stays,
     /// and the pass ends (the store is down). An entry leaves `unsaved`
     /// when the mark answered `Transitioned` or `Conflict`.
+    // cancel-safe: an entry stays in memory until the store has saved it.
     async fn save_pending_marks(&self) {
         let entries: Vec<(Uuid, PendingMark)> = {
             let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2002,6 +2033,7 @@ impl DeliveryWorker {
     /// arms. Never waits here: the row carries its retry time, and the
     /// loop goes on with the other rows. The error detail is not logged:
     /// it may carry a request URL.
+    // NOT cancel-safe: the row stays `Delivering`; the next start delivers it.
     async fn mark_stored_with_backoff(&self, id: Uuid, line: &LineId, permanent: bool) {
         let backoff = if permanent {
             // The SMS is kept: a person has to fix the cause (for example
@@ -2136,6 +2168,7 @@ const WORKER_TICK: Duration = Duration::from_millis(20);
 /// # Errors
 ///
 /// Propagates the store errors.
+// cancel-safe: every group is committed whole by one store command.
 #[inline]
 pub async fn reassembly_timeout_ticker(
     store: Arc<dyn StorePort>,
@@ -2154,6 +2187,7 @@ pub async fn reassembly_timeout_ticker(
 /// # Errors
 ///
 /// Propagates the store errors.
+// cancel-safe: every group is committed whole by one store command.
 #[inline]
 pub async fn reassembly_timeout_ticker_with(
     store: Arc<dyn StorePort>,
@@ -2186,6 +2220,7 @@ pub async fn reassembly_timeout_ticker_with(
 }
 
 /// Delivers one timed-out partial group (§R5.5).
+// cancel-safe: it sends one store command, and the writer carries it out whole.
 #[inline]
 async fn deliver_partial(
     store: &Arc<dyn StorePort>,
@@ -2275,6 +2310,7 @@ async fn deliver_partial(
 /// # Errors
 ///
 /// Propagates the messenger errors.
+// cancel-safe: it never waits.
 #[inline]
 pub async fn quarantine_notice(
     messenger: Arc<dyn Messenger>,

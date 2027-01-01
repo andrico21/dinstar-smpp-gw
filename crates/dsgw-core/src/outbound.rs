@@ -144,6 +144,8 @@ where
     /// # Errors
     ///
     /// Propagates the store errors.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     #[inline]
     pub async fn run(
         store: Arc<dyn StorePort>,
@@ -172,6 +174,8 @@ where
     /// The startup scan: every Submitting row becomes Unknown (plan §R7.1).
     ///
     /// Returns `false` when cancelled.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn startup_scan(&self, cancel: CancellationToken) -> bool {
         loop {
             if cancel.is_cancelled() {
@@ -225,6 +229,8 @@ where
     /// # Errors
     ///
     /// Propagates the store errors.
+    // NOT cancel-safe: it runs as its own task and ends through the cancel
+    // token.
     async fn run_loop(self: &Arc<Self>, cancel: CancellationToken) -> Result<(), OutboundError> {
         let mut tasks: JoinSet<()> = JoinSet::new();
         loop {
@@ -242,6 +248,8 @@ where
     }
 
     /// One outbound pass (plan §R7.1).
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn pass(self: &Arc<Self>, tasks: &mut JoinSet<()>, cancel: &CancellationToken) {
         while tasks.try_join_next().is_some() {}
         let now = self.time.now();
@@ -304,6 +312,8 @@ where
     /// every Submitting row whose throttle pause started before
     /// `now - outbound_pending_ttl` and that is not active becomes Unknown
     /// with the Retry reply (never Expired).
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn throttle_watchdog(&self, cancel: &CancellationToken) {
         let now = self.time.now();
         let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
@@ -351,6 +361,8 @@ where
     /// compare-and-set, so a row that was started meanwhile is not touched.
     /// Returns the ids of the expired rows; an expired row is not submitted
     /// in the same pass.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn expire_pending(&self, rows: &[OutboundRecord], now: Timestamp) -> Vec<Uuid> {
         let ttl = Duration::from_secs(self.config.limits.outbound_pending_ttl.as_secs());
         let expired: Vec<Uuid> = {
@@ -430,6 +442,8 @@ where
     }
 
     /// Sends `record` as one or more segments (plan §R7.1).
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn send_message(self: Arc<Self>, record: OutboundRecord, cancel: CancellationToken) {
         let line_id = match record.line.parse::<LineId>() {
             Ok(line_id) => line_id,
@@ -512,6 +526,8 @@ where
     /// `ResumeSubmit`, then the same send loop with the row's reference and
     /// accepted ids. `total` is recomputed; a `next_segment` of 0 or above
     /// `total` finishes the row from Submitting to Unknown.
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn resume_message(
         self: Arc<Self>,
         record: &OutboundRecord,
@@ -565,6 +581,8 @@ where
     /// # Errors
     ///
     /// Propagates the store errors.
+    // NOT cancel-safe: the reference may be used up; the next message takes the
+    // next one.
     async fn udh_reference(&self) -> Result<Option<u16>, StoreError> {
         match outbound_concat(&self.config.gateway) {
             ConcatMode::Udh8 => {
@@ -591,6 +609,8 @@ where
     /// (plan §R7.1): no segment follows an unclear answer. A definite
     /// `Throttled` or `NotBound` answer pauses the row at the current
     /// segment instead of finishing it.
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn send_segments(
         &self,
         record: &OutboundRecord,
@@ -677,6 +697,8 @@ where
 
     /// Finishes `record` as Rejected after a definite reject at `segment`
     /// (plan §R7.1).
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn rejected_segment(
         &self,
         record: &OutboundRecord,
@@ -708,6 +730,8 @@ where
     /// Pauses `record` at `segment` after a definite `Throttled` or
     /// `NotBound` answer (plan §R7.1): the first segment goes back to
     /// Pending with a backoff, a later segment persists a throttle resume.
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn throttle_pause(
         &self,
         record: &OutboundRecord,
@@ -769,6 +793,8 @@ where
     }
 
     /// Finishes `record` as Submitted after its last segment (plan §R7.1).
+    // NOT cancel-safe: a cancelled send leaves the row `Submitting`; the next
+    // start turns it into `Unknown` and never sends it again.
     async fn submit_finished(&self, record: &OutboundRecord, total: u32) {
         let verdict = Verdict {
             to: OutboundState::Submitted,
@@ -789,6 +815,8 @@ where
     }
 
     /// Refuses `record` from Pending with `notice` (plan §R7.1).
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn refuse(&self, record: &OutboundRecord, notice: &str) {
         let verdict = Verdict {
             to: OutboundState::Rejected,
@@ -807,6 +835,8 @@ where
     /// # Errors
     ///
     /// Propagates the store errors.
+    // NOT cancel-safe: the state is saved whole, but the audit line or the
+    // metric may be missing.
     async fn finish(
         &self,
         record: &OutboundRecord,
