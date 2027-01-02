@@ -26,7 +26,26 @@ To change the token or the password: `podman secret rm <name>`, `podman secret c
 
 ## Backup and restore
 
-Backups are encrypted for the keys in `crypto.export_recipients`. Create the pair on another machine and keep the private key there. With `age` 1.3 or newer this should be `age-keygen -pq -o backup.key` (unverified: `age` was not installed where this was written). The public key begins with `age1pq1`.
+Backups are encrypted for the public keys in `crypto.export_recipients`. Only the private key opens them. To set this up once:
+
+1. Create the pair. It needs `age` 1.3 or newer; many distributions have an older one, so take it from a container. Best do it on another machine, because whoever has the private key can read every backup:
+
+   ```sh
+   umask 077
+   podman run --rm docker.io/library/alpine:3.25 \
+     sh -c 'apk add -q --no-cache age && age-keygen -pq' > backup.key
+   ```
+
+2. Put the public key into `config.toml`. It is the long line after `# public key:` and has almost 2000 characters, all of them needed:
+
+   ```sh
+   key="$(sed -n 's/^# public key: //p' backup.key)"
+   sed -i "s|^export_recipients = .*|export_recipients = [\"$key\"]|" ~/.config/dinstar-smpp-gw/config.toml
+   ```
+
+3. Keep `backup.key` in a safe place outside the gateway, for example in a password manager, and delete it here. Without it no backup can be read.
+
+`check-config` and the start warn when a key is not valid. A backup does not need the storage key: the restored store is encrypted with the storage key of its new place.
 
 A backup needs the data directory for itself, so the daemon stops for a moment:
 
