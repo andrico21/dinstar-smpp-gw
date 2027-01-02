@@ -22,7 +22,25 @@
 
 The profile holds 92 names: the 48 that only strace observed and the 44 added here. 12 of the added names, all in the first row, were observed too, so the strace run gave 48 + 12 = 60 names.
 
-aarch64 was not measured: there is no such machine here. Run `scripts/container-smoke.sh` on one before the image is used there.
+## Other processors
+
+The list above belongs to x86_64 and aarch64. `archMap` names five processors, and a container gets the rules of its own only. 32-bit ARM and MIPS have other system calls for the same work, so some rules are only for them (`includes`):
+
+| Calls | Processors | How they were found |
+| --- | --- | --- |
+| `mmap2` (never executable), `fcntl64`, `ftruncate64`, `clock_gettime64` | ARM, MIPS | seen in the run |
+| `futex_time64`, `clock_nanosleep_time64`, `ppoll_time64`, `fstat64`, `stat64`, `fstatat64`, `_llseek`, `send`, `recv`, `sigreturn` | ARM, MIPS | added by hand: the 32-bit forms of calls in the list above |
+| `set_tls` | ARM | sets the thread pointer at the start |
+| `set_thread_area` | MIPS | the same, seen in the run |
+| `ioctl` | MIPS | the three operations above have other numbers there; `RNDGETENTCNT` asks whether the kernel has enough random data |
+
+Podman calls little-endian MIPS `mipsel`; Go and the names of images say `mipsle`. Each rule for it has both: with the wrong name the rule is ignored without a message and the program crashes at its start.
+
+How it was tried on 2027-01-02:
+
+- ARMv7 and little-endian MIPS: a complete virtual machine with its own kernel and Podman ran the scenario of `scripts/container-smoke.sh` over TCP, with this profile and `landlock = "required"`. Without the extra rules the program crashes there.
+- aarch64 and big-endian MIPS: the system calls of the same scenario were recorded with QEMU and compared with the profile; none would be refused. No kernel has enforced the profile there.
+- No real device of these processors was tried.
 
 ## Special rules
 

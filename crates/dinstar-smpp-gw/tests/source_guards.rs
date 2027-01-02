@@ -1155,6 +1155,7 @@ struct F {
     /// The call names the "Added by hand" table of the document lists.
     fn added_by_hand(doc: &str) -> Vec<String> {
         doc.lines()
+            .take_while(|line| *line != "## Other processors")
             .filter(|line| line.starts_with("| `"))
             .flat_map(|line| {
                 line.split('|')
@@ -1168,12 +1169,17 @@ struct F {
             .collect()
     }
 
-    /// The rules of the profile.
-    fn rules(profile: &Value) -> Result<&Vec<Value>, BoxError> {
-        profile
+    /// The rules of the profile for every processor. The rules for routers,
+    /// which carry `includes`, have a test of their own.
+    fn rules(profile: &Value) -> Result<Vec<&Value>, BoxError> {
+        let list = profile
             .get("syscalls")
             .and_then(Value::as_array)
-            .ok_or_else(|| "the profile has no syscalls list".into())
+            .ok_or("the profile has no syscalls list")?;
+        Ok(list
+            .iter()
+            .filter(|rule| rule.get("includes").is_none())
+            .collect())
     }
 
     /// Every allowed call once, without `clone`, which the document counts
@@ -1365,6 +1371,75 @@ struct F {
         for (name, checks) in expected {
             assert_eq!(argument_checks(&profile, name)?, checks, "{name}");
         }
+        Ok(())
+    }
+
+    /// The rules the profile adds for 32-bit ARM and MIPS: the processors,
+    /// the calls and the compared argument.
+    fn router_rules(profile: &Value) -> Result<Vec<String>, BoxError> {
+        let list = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .ok_or("the profile has no syscalls list")?;
+        Ok(list
+            .iter()
+            .filter_map(|rule| {
+                let arches = rule.pointer("/includes/arches")?;
+                let (names, action) = (rule.get("names")?, rule.get("action")?);
+                let check = rule.get("args").map_or_else(String::new, |args| {
+                    format!(
+                        " {} {} {}",
+                        args.pointer("/0/index").unwrap_or(&Value::Null),
+                        args.pointer("/0/op").unwrap_or(&Value::Null),
+                        args.pointer("/0/value").unwrap_or(&Value::Null),
+                    )
+                });
+                Some(format!("{arches} {action} {names}{check}").replace('"', ""))
+            })
+            .collect())
+    }
+
+    /// Pins the rules for routers, each with both names of little-endian
+    /// MIPS: Podman says `mipsel`, Go and the images say `mipsle`.
+    #[test]
+    fn the_rules_for_routers_are_exact() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(ROOT).join("deploy/seccomp.json"),
+        )?)?;
+        assert_eq!(
+            router_rules(&profile)?,
+            [
+                "[arm,mips,mipsle,mipsel] SCMP_ACT_ALLOW [_llseek,clock_gettime64,clock_nanosleep_time64,fcntl64,fstat64,fstatat64,ftruncate64,futex_time64,ppoll_time64,recv,send,sigreturn,stat64]",
+                "[arm] SCMP_ACT_ALLOW [set_tls]",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [set_thread_area]",
+                "[arm,mips,mipsle,mipsel] SCMP_ACT_ALLOW [mmap2] 2 SCMP_CMP_MASKED_EQ 4",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 21517",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 1074295912",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 26238",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 1074024960",
+            ]
+        );
+        let processors: Vec<&str> = profile
+            .get("archMap")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("architecture").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            processors,
+            [
+                "SCMP_ARCH_X86_64",
+                "SCMP_ARCH_AARCH64",
+                "SCMP_ARCH_ARM",
+                "SCMP_ARCH_MIPS",
+                "SCMP_ARCH_MIPSEL",
+            ]
+        );
+        assert!(
+            profile.get("architectures").is_none(),
+            "Podman refuses a profile with both lists"
+        );
         Ok(())
     }
 
