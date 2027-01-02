@@ -315,6 +315,43 @@ impl InlineKeyboardMarkup {
     }
 }
 
+/// A request to reply: the app of the user opens the reply field.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ForceReply {
+    /// Always true: the Bot API needs the field.
+    #[serde(rename = "force_reply")]
+    pub enabled: bool,
+    /// Only the user the message answers sees the reply field.
+    pub selective: bool,
+    /// The hint inside the empty field, at most 64 characters.
+    pub input_field_placeholder: String,
+}
+
+impl ForceReply {
+    /// Asks the user the message answers to reply.
+    #[must_use]
+    #[inline]
+    pub const fn new(input_field_placeholder: String) -> Self {
+        Self {
+            enabled: true,
+            selective: true,
+            input_field_placeholder,
+        }
+    }
+}
+
+/// What a message shows below its text.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+#[serde(untagged)]
+pub enum ReplyMarkup {
+    /// Buttons.
+    Keyboard(InlineKeyboardMarkup),
+    /// The reply field.
+    ForceReply(ForceReply),
+}
+
 /// One inline-button.
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]

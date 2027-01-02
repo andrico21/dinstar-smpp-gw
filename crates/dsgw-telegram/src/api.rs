@@ -4,7 +4,10 @@ use core::fmt;
 
 use serde::Serialize;
 
-use crate::types::{InlineKeyboardMarkup, LinkPreviewOptions, ReactionType, ReplyParameters};
+use crate::types::{
+    ForceReply, InlineKeyboardMarkup, LinkPreviewOptions, ReactionType, ReplyMarkup,
+    ReplyParameters,
+};
 
 /// The `getMe` request (no parameters).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -89,8 +92,8 @@ pub struct SendMessage {
     pub reply_parameters: Option<ReplyParameters>,
     /// Link-preview options (always disabled).
     pub link_preview_options: Option<LinkPreviewOptions>,
-    /// The inline keyboard (the Retry button, §R6.7).
-    pub reply_markup: Option<InlineKeyboardMarkup>,
+    /// The inline keyboard (the Retry button, §R6.7) or the reply field.
+    pub reply_markup: Option<ReplyMarkup>,
 }
 
 /// Leaves out `text`: private data never reaches a log.
@@ -145,7 +148,17 @@ impl SendMessage {
     #[must_use]
     #[inline]
     pub fn with_keyboard(mut self, reply_markup: InlineKeyboardMarkup) -> Self {
-        self.reply_markup = Some(reply_markup);
+        self.reply_markup = Some(ReplyMarkup::Keyboard(reply_markup));
+        self
+    }
+
+    /// Asks the user to reply; `placeholder` is the hint in the empty field.
+    #[must_use]
+    #[inline]
+    pub fn asking_for_reply(mut self, placeholder: &str) -> Self {
+        self.reply_markup = Some(ReplyMarkup::ForceReply(ForceReply::new(
+            placeholder.to_owned(),
+        )));
         self
     }
 }

@@ -55,10 +55,10 @@ mod tests;
 pub use facade::{
     AnswerCallbackQuery, ApiError, ApiResponse, BanChatMember, BotClient, BotCommand,
     BotCommandScope, CallbackQuery, Chat, ChatMember, ChatMemberUpdated, Clock, CountingObserver,
-    CreateForumTopic, DEFAULT_PQ_COOLDOWN, DeleteWebhook, EditMessageReplyMarkup, ForumTopic,
-    GetChat, GetChatMember, GetChatMemberCount, GetMe, GetUpdates, InlineKeyboardButton,
-    InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageEntity, PqFallback, RateLimiter,
-    ReactionType, ReplyParameters, ResponseParameters, SendMessage, SetMessageReaction,
-    SetMyCommands, SystemClock, TELEGRAM_ENDPOINT, TelegramError, UnbanChatMember, Update, User,
-    try_connection,
+    CreateForumTopic, DEFAULT_PQ_COOLDOWN, DeleteWebhook, EditMessageReplyMarkup, ForceReply,
+    ForumTopic, GetChat, GetChatMember, GetChatMemberCount, GetMe, GetUpdates,
+    InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageEntity,
+    PqFallback, RateLimiter, ReactionType, ReplyMarkup, ReplyParameters, ResponseParameters,
+    SendMessage, SetMessageReaction, SetMyCommands, SystemClock, TELEGRAM_ENDPOINT, TelegramError,
+    UnbanChatMember, Update, User, try_connection,
 };
