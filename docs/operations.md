@@ -144,6 +144,32 @@ Suggested alerts:
 - **A reload needs the folder.** Many editors replace a file when they save it. The container therefore mounts the folder of `config.toml`. With only the file mounted, or with the file directly in `/`, the daemon keeps the old settings; then restart.
 - **Telegram is needed at the start.** Without it the daemon ends, and systemd tries again every 10 seconds. SMS wait on the gateway in the meantime (unverified how many it keeps, and for how long).
 
+## On a router
+
+The image exists for five processors: `linux/amd64`, `linux/arm64`, `linux/arm/v7`, `linux/mipsle` and `linux/mips`. Podman and Docker take the right one by themselves. The router needs one of the two, and a kernel with seccomp. The Quadlet unit needs systemd; most routers do not have it, so start the container there with a command:
+
+```sh
+podman run --detach --name dinstar-smpp-gw --restart on-failure \
+  --user 65532:65532 --read-only --cap-drop=all \
+  --security-opt no-new-privileges \
+  --security-opt seccomp=/mnt/usb/dinstar-smpp-gw/seccomp.json \
+  --volume dinstar-smpp-gw-data:/var/lib/dinstar-smpp-gw \
+  --volume /mnt/usb/dinstar-smpp-gw/config:/etc/dinstar-smpp-gw:ro \
+  --secret dsgw_telegram_bot_token,target=/run/secrets/dsgw_telegram_bot_token,uid=65532,gid=65532,mode=0400 \
+  --secret dsgw_smpp_password,target=/run/secrets/dsgw_smpp_password,uid=65532,gid=65532,mode=0400 \
+  --secret dsgw_storage_keys,target=/run/secrets/dsgw_storage_keys,uid=65532,gid=65532,mode=0400 \
+  --publish 127.0.0.1:9464:9464 --memory=256m --pids-limit=128 \
+  ghcr.io/andrico21/dinstar-smpp-gw:0.1.0
+```
+
+- Secrets and configuration are made as in [deploy/quadlet/README.md](../deploy/quadlet/README.md).
+- The `--secret` flags are Podman's. Docker's `run` has no `--secret`: on Docker, mount the three secret files with `--volume` instead.
+- The data is written with every SMS. Keep the storage of the containers on a USB drive or a disk, not on the flash memory of the router.
+- `landlock` needs Linux 5.13 or newer. With `best-effort` the program also runs on an older kernel and logs a warning.
+- A router has no clock battery. Let it set its time before the container starts, otherwise Telegram's certificate counts as not yet valid.
+- [deploy/seccomp.md](../deploy/seccomp.md) says what was tried on which processor. No real router was tried.
+- Until the first release, build the image on a PC: `scripts/build-target.sh` and `deploy/Containerfile.prebuilt`, whose first lines show the commands. `podman save` and `podman load` carry it to the router.
+
 ## Without a container
 
 Each release has one archive for each Linux target. `scripts/build-target.sh <target>` builds the same archive from the repository into `dist/`; it needs rootless Podman on an x86_64 host.

@@ -172,3 +172,8 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/build-target.sh "${TARGET}"
+      - name: The image for routers can be made from it
+        if: matrix.target == 'armv7-unknown-linux-musleabihf'
+        run: |
+          podman build --platform linux/arm/v7 -f deploy/Containerfile.prebuilt \
+            --build-arg TARGET="${TARGET}" -t router:test dist

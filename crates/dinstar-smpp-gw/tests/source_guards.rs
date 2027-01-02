@@ -654,9 +654,13 @@ struct F {
     }
 
     /// The last line of each deploy file, exactly as its step wrote it.
-    const DEPLOY_LAST_LINES: [(&str, &str); 7] = [
+    const DEPLOY_LAST_LINES: [(&str, &str); 8] = [
         (
             "deploy/Containerfile",
+            r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
+        ),
+        (
+            "deploy/Containerfile.prebuilt",
             r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
         ),
         (".containerignore", "**/*.bak"),
@@ -1439,6 +1443,94 @@ struct F {
         assert!(
             profile.get("architectures").is_none(),
             "Podman refuses a profile with both lists"
+        );
+        Ok(())
+    }
+
+    /// Pins that both images are the same but for the way the program gets
+    /// in: everything from `FROM scratch` on, and the user and data folder.
+    #[test]
+    fn the_image_for_routers_is_the_same() -> Result<(), BoxError> {
+        let read = |name: &str| fs::read_to_string(Path::new(ROOT).join("deploy").join(name));
+        let (image, router) = (read("Containerfile")?, read("Containerfile.prebuilt")?);
+        for start in ["    install -d -m 0755 /rootfs/etc", "FROM scratch\n"] {
+            let tail = |text: &str| text.split_once(start).map(|(_, rest)| rest.to_owned());
+            let expected = tail(&image).ok_or("the image lacks the line")?;
+            assert_eq!(tail(&router), Some(expected), "after {start}");
+        }
+        Ok(())
+    }
+
+    /// Pins that the publish job joins every image the workflow builds:
+    /// the join loop reads one digest file per architecture, and every
+    /// architecture of the `image` and `router-image` jobs is in the loop.
+    #[test]
+    fn publish_joins_every_image_the_workflow_builds() -> Result<(), BoxError> {
+        let workflow = fs::read_to_string(Path::new(ROOT).join(RELEASE_WORKFLOW))?;
+        let mut looped: Vec<&str> = Vec::new();
+        let mut loop_line = None;
+        for line in workflow.lines() {
+            if let Some(rest) = line.trim().strip_prefix("for arch in ") {
+                looped = rest
+                    .split_whitespace()
+                    .map(|word| word.trim_end_matches(';'))
+                    .take_while(|word| !word.is_empty() && !["do", "done"].contains(word))
+                    .collect();
+                loop_line = Some(line.to_owned());
+            }
+        }
+        if loop_line.is_none() {
+            return Err("the publish job has no join loop".into());
+        }
+        assert!(
+            workflow.contains(r#"$(cat "digest-${arch}")"#),
+            "the join loop does not read the digest of each architecture"
+        );
+        let mut built: Vec<String> = Vec::new();
+        for line in workflow.lines() {
+            let trimmed = line.trim();
+            let entry = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            if let Some(rest) = entry.strip_prefix("arch: ") {
+                built.push(rest.trim().to_owned());
+            }
+        }
+        built.sort();
+        let mut looped_sorted: Vec<&str> = looped.into_iter().collect();
+        looped_sorted.sort_unstable();
+        assert_eq!(
+            looped_sorted,
+            built.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the join loop and the image jobs disagree about the architectures"
+        );
+        assert_eq!(built.len(), 5, "the workflow builds five images");
+        Ok(())
+    }
+
+    /// Pins that the router section of the operations page offers both
+    /// runtimes and tells how each one gets the secrets.
+    ///
+    /// The section names Podman and Docker, its command uses Podman's
+    /// `--secret` flags, and the text says Docker's `run` has none of them.
+    #[test]
+    fn the_router_section_serves_both_runtimes() -> Result<(), BoxError> {
+        let page = fs::read_to_string(Path::new(ROOT).join("docs/operations.md"))?;
+        let (_before, section) = page
+            .split_once("## On a router\n")
+            .ok_or("the operations page has no router section")?;
+        let router_section = section
+            .split_once("\n## ")
+            .map_or(section, |(head, _rest)| head);
+        assert!(
+            router_section.contains("Podman") && router_section.contains("Docker"),
+            "the section does not offer both runtimes"
+        );
+        assert!(
+            router_section.contains("--secret dsgw_telegram_bot_token"),
+            "the command does not use Podman's --secret flags"
+        );
+        assert!(
+            router_section.contains("Docker's `run` has no `--secret`"),
+            "the section does not say how Docker gets the secrets"
         );
         Ok(())
     }
