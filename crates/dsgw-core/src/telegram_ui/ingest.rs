@@ -60,6 +60,11 @@ const USAGE: &str = "/sms <number> <text> - send an SMS\n\
 /whoami - your settings\n\
 /help - this text";
 
+/// The question after a bare `/sms`. A reply to exactly this text is read
+/// like the arguments of `/sms`.
+pub(super) const ASK_SMS: &str = "Reply to this message with the number and the text. \
+Write the number without spaces, for example:\n+79991234567 Hello";
+
 /// The answer of a plain text message (plan §R6.6).
 const USE_SMS: &str = "Use /sms <number> <text>, or reply to a message";
 
@@ -401,19 +406,12 @@ impl UpdateIngest {
                     origin,
                     &lines_text(config, origin.chat, user, &*self.status),
                 )),
-                "sms" => {
-                    let (args, sms_text) = parse_sms(rest);
-                    let context = MessageContext {
-                        user: origin.user,
-                        chat: origin.chat,
-                        topic_id: origin.thread,
-                        reply_to: None,
-                        conversation: None,
-                        args,
-                        text: SmsText::new(&sms_text),
-                    };
-                    self.plan_send(config, origin, context).await
+                // Not in a topic: a message there goes to the contact of the
+                // topic when the user closes the reply field.
+                "sms" if rest.trim().is_empty() && origin.thread.is_none() => {
+                    Ok(answer(config, origin, ASK_SMS))
                 }
+                "sms" => self.plan_sms(config, origin, rest).await,
                 _ => Ok(answer(config, origin, UNKNOWN_COMMAND)),
             }
         } else {
@@ -620,6 +618,32 @@ impl UpdateIngest {
         })
     }
 
+    /// Plans the send of `<number> <text>`, with `@<line-id>` in front when
+    /// given: behind `/sms`, or as the reply to [`ASK_SMS`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates the store errors of the lookup and the rate check.
+    // NOT cancel-safe: the SMS may count for the limits without being sent.
+    async fn plan_sms(
+        &self,
+        config: &ValidConfig,
+        origin: Origin,
+        rest: &str,
+    ) -> Result<Planned, StoreError> {
+        let (args, sms_text) = parse_sms(rest);
+        let context = MessageContext {
+            user: origin.user,
+            chat: origin.chat,
+            topic_id: origin.thread,
+            reply_to: None,
+            conversation: None,
+            args,
+            text: SmsText::new(&sms_text),
+        };
+        self.plan_send(config, origin, context).await
+    }
+
     /// Plans a plain text message (plan §R6.4): a topic message or a reply
     /// targets the conversation of its topic or replied-to message; when
     /// that conversation is found, the message is sent to its number.
@@ -635,6 +659,9 @@ impl UpdateIngest {
         message: &Message,
         text: &str,
     ) -> Result<Planned, StoreError> {
+        if origin.thread.is_none() && answers_the_question(message) {
+            return self.plan_sms(config, origin, text).await;
+        }
         let lookup = origin.thread.map_or_else(
             || {
                 message
@@ -1256,6 +1283,20 @@ fn take_word(text: &str) -> (&str, &str) {
     trimmed
         .split_once(char::is_whitespace)
         .unwrap_or((trimmed, ""))
+}
+
+/// Whether `message` replies to the question of a bot after a bare `/sms`.
+/// The question carries no number: number and text come from the reply alone,
+/// so nobody else can choose where the SMS goes.
+#[must_use]
+fn answers_the_question(message: &Message) -> bool {
+    message.reply_to_message.as_ref().is_some_and(|question| {
+        question.text.as_deref() == Some(ASK_SMS)
+            && question
+                .from
+                .as_ref()
+                .is_some_and(|sender| sender.is_bot == Some(true))
+    })
 }
 
 /// Parses the arguments of `/sms` (plan §R6.5).

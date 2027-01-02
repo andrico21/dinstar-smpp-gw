@@ -15,11 +15,14 @@ use std::{
 
 use dsgw_sms::SmsText;
 use dsgw_store::{
-    Command as StoreCommand, CommandResult, IngestAction, NewOutboundRequest, OutboundRecord,
-    OutboundState, SCHEMA_VERSION, StatusReply, StoreError, TG_OUTBOX_TABLE, TgOutboxRecord,
-    open_envelope_for_test,
+    Command as StoreCommand, CommandResult, IngestAction, IngestOutcome, NewOutboundRequest,
+    OutboundRecord, OutboundState, SCHEMA_VERSION, StatusReply, StoreError, TG_OUTBOX_TABLE,
+    TgOutboxRecord, open_envelope_for_test,
 };
-use dsgw_telegram::{ApiError, BotClient, Clock, CountingObserver, SendMessage, TelegramError};
+use dsgw_telegram::{
+    ApiError, BotClient, Chat, Clock, CountingObserver, Message, SendMessage, TelegramError,
+    Update, User,
+};
 use dsgw_testkit::{FakeBotApi, ScriptedResponse};
 use dsgw_tls::{KxObserver, PqMode, TlsPolicy, client_config};
 use jiff::Timestamp;
@@ -373,6 +376,58 @@ impl StorePort for LateWakeStore {
         let inner = &self.inner;
         Box::pin(async move { inner.due_inbound(now).await })
     }
+}
+
+/// Pins that the question after a bare `/sms` opens the reply field for the
+/// user who asked: it answers their message and carries `force_reply`. The
+/// row is queued by the real `UpdateIngest` (not written by the test), so
+/// the reply target is the `/sms` message the user sent.
+#[tokio::test(start_paused = true)]
+async fn the_sms_question_opens_the_reply_field() -> Result<(), Box<dyn Error>> {
+    let fixture = TgFixture::new().await?;
+    let (_messenger, sender) = fixture.messenger();
+    let cancel = CancellationToken::new();
+
+    // The real ingest queues the question after a bare `/sms` of the owner
+    // (message 42 in the owner's chat).
+    let mut update = Update::default();
+    update.update_id = 700;
+    let mut message = Message::default();
+    message.message_id = 42;
+    let mut chat = Chat::default();
+    chat.id = OWNER;
+    message.chat = chat;
+    let mut from = User::default();
+    from.id = OWNER;
+    message.from = Some(from);
+    message.text = Some("/sms".to_owned());
+    update.message = Some(message);
+    let outcome = super::ingest::ingest(&fixture.fixture)
+        .process(&update)
+        .await?
+        .outcome;
+    assert_eq!(outcome, IngestOutcome::Done);
+
+    let outbox = run_outbox(sender, cancel.clone());
+    fixture.wait_method_after(0, "sendMessage").await;
+    let requests = fixture.api.requests();
+    let sent = requests
+        .iter()
+        .find(|request| request.method == "sendMessage")
+        .ok_or("nothing was sent")?;
+    assert_eq!(sent.body["text"], super::ingest::ASK_SMS);
+    assert_eq!(
+        sent.body["reply_markup"],
+        serde_json::json!({
+            "force_reply": true,
+            "selective": true,
+            "input_field_placeholder": "number text",
+        })
+    );
+    assert_eq!(sent.body["reply_parameters"]["message_id"], 42);
+    cancel.cancel();
+    drop(timeout(TEST_TIMEOUT, outbox).await);
+    Ok(())
 }
 
 /// Pins that a `Transition { reply: Some(StatusReply { text, keyboard:

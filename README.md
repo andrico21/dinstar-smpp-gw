@@ -2,12 +2,13 @@
 
 A hardened bridge between a Dinstar UC2000-VE-4G gateway and Telegram. SMS that arrive on the SIM lines of the gateway go to the Telegram chat of the line's owner. Replies and `/sms` commands go back out through the SIM line of the conversation, at most once.
 
-**State.** Everything here is tested against fakes of the gateway and of the Bot API, also as the real container (`scripts/container-smoke.sh`). The daemon has not yet run against a real gateway or a real bot. Only the device probe has, see [decision 0001](docs/decisions/0001-device-transport.md).
+**State.** Everything here is tested against fakes of the gateway and of the Bot API, also as the real container (`scripts/container-smoke.sh`). Since January 1, 2027 it also runs with one real gateway, two SIMs and a real bot, see [decision 0001](docs/decisions/0001-device-transport.md) for the device. Long-term experience is still missing.
 
 ## What it does
 
 - Inbound: an SMS is stored, encrypted, before it is confirmed to the gateway. It is then delivered to Telegram, and again after a crash if needed.
 - Outbound: every SMS is written down before it is sent. When the outcome is unclear, you are told "Outcome unknown" and get a Retry button; nothing is sent again by itself.
+- A new SMS starts with `/sms <number> <text>`. `/sms` alone, as the menu of Telegram sends it, makes the bot ask for both; your reply to that question is sent. In a topic just write: the message goes to the contact of the topic.
 - Long SMS in both directions, GSM 7-bit and UCS-2 texts, delivery receipts as reactions on your message.
 - One owner per line. Users, chats, allowed number prefixes and rates are fixed in the configuration. A Telegram forum gets one topic per conversation.
 - Encrypted backup and restore, metrics, health checks, syslog.
