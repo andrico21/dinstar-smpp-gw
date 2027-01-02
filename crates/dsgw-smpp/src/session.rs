@@ -30,7 +30,7 @@ use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter},
     future::pending,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 use std::{
@@ -48,6 +48,7 @@ use dsgw_smpp_codec::{
     KnownCommand, KnownStatus, Pdu, SequenceNumber, SubmitSm, Tlv, encode_pdu_with_length,
 };
 use futures_util::StreamExt as _;
+use portable_atomic::AtomicU64;
 use tokio::{
     io::AsyncWriteExt as _,
     sync::{mpsc, oneshot, watch},

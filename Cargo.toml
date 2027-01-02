@@ -21,6 +21,7 @@ categories = ["command-line-utilities", "network-programming"]
 authors = ["andrico21"]
 
 [workspace.dependencies]
+portable-atomic = { version = "1.15.0", default-features = false, features = ["fallback"] }
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }

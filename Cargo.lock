@@ -817,6 +817,7 @@ dependencies = [
  "dsgw-tls",
  "futures-util",
  "getrandom 0.4.4",
+ "portable-atomic",
  "rcgen",
  "rustls",
  "tempfile",

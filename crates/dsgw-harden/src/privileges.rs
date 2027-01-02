@@ -14,7 +14,7 @@ pub use caps::CapSet;
 use caps::{self, clear};
 use nix::sys::{
     prctl::{set_dumpable, set_no_new_privs},
-    resource::{Resource, setrlimit},
+    resource::{Resource, rlim_t, setrlimit},
     stat::{Mode, umask},
 };
 
@@ -311,7 +311,9 @@ pub(crate) fn drop_from_status(before: &Status) -> Result<DropReport, PrivilegeE
 
     set_no_new_privs().map_err(|source| PrivilegeError::NoNewPrivsRefused { source })?;
     set_dumpable(false).map_err(|source| PrivilegeError::DumpableRefused { source })?;
-    setrlimit(Resource::RLIMIT_CORE, 0_u64, 0_u64)
+    // 32 bits wide with glibc on 32-bit processors, 64 bits elsewhere.
+    let none: rlim_t = 0;
+    setrlimit(Resource::RLIMIT_CORE, none, none)
         .map_err(|source| PrivilegeError::CoreLimitRefused { source })?;
     let _: Mode = umask(Mode::from_bits_truncate(0o077_u32));
 

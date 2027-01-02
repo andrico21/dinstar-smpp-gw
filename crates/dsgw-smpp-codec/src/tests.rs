@@ -682,6 +682,50 @@ fn encode_pdu_round_trips_unknown() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Pins that `encode_pdu` reports the exact mismatch of a frame whose
+/// header length and body length differ: `need` is the octet count the
+/// header declares, `have` the octet count the frame carries.
+#[test]
+fn frame_length_mismatch_reports_declared_and_actual() {
+    let header = Header::new(
+        20,
+        CommandId::Known(KnownCommand::EnquireLink),
+        CommandStatus::Known(KnownStatus::EsmeRok),
+        7,
+    );
+    let command = Command::new(header, Pdu::EnquireLink);
+    let mut out = BytesMut::new();
+    let result = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
+    assert_eq!(
+        result,
+        Err(EncodeError::FrameTooLarge { need: 20, have: 16 })
+    );
+    assert_eq!(out.len(), 16, "the frame carries header only");
+}
+
+/// Pins that `encode_pdu` reports the exact mismatch when the header
+/// declares fewer octets than the frame has: `need` is the declared count,
+/// `have` the actual count.
+#[test]
+fn frame_length_mismatch_reports_declared_and_actual_the_other_way() -> Result<(), Box<dyn Error>> {
+    let original = decode_pdu(&frame(0x0000_0099, 0, 7, b"raw-body"), 66_560)?;
+    let header = Header::new(
+        19,
+        original.header.command_id,
+        original.header.command_status,
+        original.header.sequence_number,
+    );
+    let command = Command::new(header, original.pdu);
+    let mut out = BytesMut::new();
+    let result = encode_pdu(&command, &mut out, EncodeOptions::tlvs());
+    assert_eq!(
+        result,
+        Err(EncodeError::FrameTooLarge { need: 19, have: 24 })
+    );
+    assert_eq!(out.len(), 24, "the frame carries header and body");
+    Ok(())
+}
+
 /// Pins `EncodeOptions::tlvs_allowed == false` rejecting a TLV stream (§R4.1).
 #[test]
 fn tlvs_not_allowed_is_rejected() {
