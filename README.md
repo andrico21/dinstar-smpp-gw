@@ -29,7 +29,7 @@ Telegram stores the messages the bot delivers, and every SMS passes through the 
 
 1. Prepare the gateway and probe it: [docs/device-runbook.md](docs/device-runbook.md).
 2. Write the configuration: [docs/configuration.md](docs/configuration.md), starting from `deploy/config.example.toml`.
-3. Run it with rootless Podman and systemd: [deploy/quadlet/README.md](deploy/quadlet/README.md).
+3. Run it with rootless Podman and systemd: [deploy/quadlet/README.md](deploy/quadlet/README.md). Or run the program directly, also on ARM and MIPS: [docs/operations.md](docs/operations.md#without-a-container).
 
 ## Secrets
 

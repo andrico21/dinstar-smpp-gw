@@ -144,6 +144,28 @@ Suggested alerts:
 - **A reload needs the folder.** Many editors replace a file when they save it. The container therefore mounts the folder of `config.toml`. With only the file mounted, or with the file directly in `/`, the daemon keeps the old settings; then restart.
 - **Telegram is needed at the start.** Without it the daemon ends, and systemd tries again every 10 seconds. SMS wait on the gateway in the meantime (unverified how many it keeps, and for how long).
 
+## Without a container
+
+Each release has one archive for each Linux target. `scripts/build-target.sh <target>` builds the same archive from the repository into `dist/`; it needs rootless Podman on an x86_64 host.
+
+| Target | For | Tried |
+| --- | --- | --- |
+| `x86_64-unknown-linux-musl` | any Linux on a PC or server | yes |
+| `x86_64-unknown-linux-gnu` | the same, with glibc 2.36 or newer | yes |
+| `aarch64-unknown-linux-musl` | 64-bit ARM: newer routers, Raspberry Pi | emulator |
+| `armv7-unknown-linux-musleabihf` | 32-bit ARM | emulator |
+| `armv7-unknown-linux-gnueabihf` | 32-bit ARM, with glibc 2.36 or newer | emulator |
+| `mipsel-unknown-linux-musl` | many home routers, for example MT7621 | emulator |
+| `mips-unknown-linux-musl` | older Atheros routers | emulator |
+
+"Emulator" means: `scripts/container-smoke.sh` passed with QEMU on a PC, without seccomp and without the check for a single thread, because QEMU adds a thread. No such device was tried.
+
+- The program refuses to run as root. Give it a user of its own, and a data folder that belongs to this user, mode 0700.
+- The paths in `config.toml` are the ones of the container. Set `data_dir` and the three secret files to paths of the device, and `health.listen` to `127.0.0.1:9464`.
+- The seccomp profile belongs to the container. Without it only Landlock protects the files, and it needs Linux 5.13 or newer. The start logs whether it works.
+- The data folder is written with every SMS. Put it on a USB drive or a disk, not on the flash memory of a router.
+- macOS and Windows are not supported: the protection of the process uses functions that only Linux has.
+
 ## Settings of the GitHub repository
 
 Made by hand, by the owner:

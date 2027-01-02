@@ -146,3 +146,29 @@ jobs:
           rustc --version
       - name: Build the image and run it against the fakes
         run: scripts/container-smoke.sh
+
+  # The release builds these targets; a break shows here first.
+  targets:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+          - armv7-unknown-linux-gnueabihf
+          - mipsel-unknown-linux-musl
+          - mips-unknown-linux-musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/build-target.sh "${TARGET}"
