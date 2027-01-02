@@ -688,7 +688,10 @@ pub fn encode_pdu(
     let frame_len: usize = out.len();
     let declared: usize = usize::try_from(command.header.command_length).unwrap_or(usize::MAX);
     if frame_len != declared {
-        return Err(EncodeError::FrameTooLarge { need: declared });
+        return Err(EncodeError::FrameTooLarge {
+            need: declared,
+            have: frame_len,
+        });
     }
     Ok(())
 }

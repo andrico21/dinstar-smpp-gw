@@ -88,7 +88,17 @@ check_export() {
     local mount
     mount="$(podman volume inspect --format '{{.Mountpoint}}' "${VOLUME}")" ||
         fail "$1: podman volume inspect"
-    [ -s "${mount}/smoke-$1.age" ] || fail "$1: the export wrote no file"
+    # The folder belongs to the user of the container, mode 0700.
+    local status=0
+    podman unshare test -s "${mount}/smoke-$1.age" || status=$?
+    case "${status}" in
+        0) ;;
+        # `test` exits 1 when the file is missing or empty.
+        1) fail "$1: the export wrote no file" ;;
+        # `podman unshare` failed itself: 127 is a command it did not find,
+        # 125 a flag it does not know, and a user namespace error is its own.
+        *) fail "$1: podman unshare exited ${status}" ;;
+    esac
 }
 
 # write_config <tcp|tls>: the example config, pointed at the fakes.

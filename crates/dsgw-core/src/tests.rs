@@ -8776,6 +8776,7 @@ async fn pipeline_concatenated_out_of_order() {
 /// nothing (one row, one delivery).
 #[tokio::test(start_paused = true)]
 async fn pipeline_repeated_last_part_completes_the_group() {
+    let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
     let scripted = Arc::new(ScriptedStore::new(fixture.handle.clone()));
     scripted.add_fail(|command| {
@@ -8918,6 +8919,9 @@ async fn pipeline_repeated_last_part_completes_the_group() {
         })
         .count();
     assert_eq!(still_delivers, 1, "still one delivery");
+    let log = captured_text();
+    assert_eq!(log.matches("inbound: stored").count(), 1, "{log}");
+    assert!(log.contains("parts=2"), "{log}");
     cancel.cancel();
     drop(pipeline);
     drop(worker);
@@ -12639,6 +12643,7 @@ async fn commit_parts(
 /// minutes of ticks still leave exactly one inbound row (§R5.5).
 #[tokio::test(start_paused = true)]
 async fn reassembly_commit_timeout_leaves_one_row() {
+    let _capture = LogCapture::start();
     let fixture = PipelineFixture::new();
     store_parts(&fixture, &[1_u16, 2_u16], fixture.time.now()).await;
     advance(&fixture, 601);
@@ -12693,6 +12698,10 @@ async fn reassembly_commit_timeout_leaves_one_row() {
             "the ticks must not add a row"
         );
     }
+    // The ticker logs after the commit; 30 rounds later it has.
+    let log = captured_text();
+    assert_eq!(log.matches("inbound: stored").count(), 1, "{log}");
+    assert!(log.contains("parts=2"), "{log}");
     counting_cancel.cancel();
     drop(counter);
     cancel.cancel();
@@ -13145,7 +13154,9 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
     );
     let connector: Arc<dyn dsgw_smpp::Connector> = Arc::new(TestConnector::new(client_stream));
     let cancel = CancellationToken::new();
-    let config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    let metrics = Arc::new(dsgw_observe::Metrics::new("test"));
+    let mut config = SessionConfig::new(Bytes::from_static(b"dsgw"), Bytes::from_static(b"pw"));
+    config.metrics = Some(Arc::clone(&metrics));
     let handle = Session::spawn(config, &connector, cancel.clone());
     // The line carries the `91` routing prefix and `dest_plus = false`:
     // the destination address must be `9179991234567` (§R4.9).
@@ -13156,6 +13167,22 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
     valid.lines[0].routing_prefix = "91"
         .parse::<crate::config::DigitString>()
         .unwrap_or_else(|_err| unreachable!());
+    // The SMS carries `work`, the transport was built with `personal`: the
+    // counter must take the line of the SMS, never the line of the transport.
+    let sms_line: LineId = "work".parse().unwrap_or_else(|_| unreachable!());
+    valid.lines.push(Line {
+        id: sms_line.clone(),
+        port: "1".parse::<PortIndex>().unwrap_or_else(|_| unreachable!()),
+        label: "Work SIM".to_owned(),
+        msisdn: None,
+        imsi: None,
+        routing_prefix: "91".parse().unwrap_or_else(|_| unreachable!()),
+        owner: owner_id(),
+        send_enabled: true,
+        daily_send_cap: 200,
+        national_prefix_8_to_plus7: false,
+        allowlist_to: vec!["+7".to_owned()],
+    });
     let transport = SmppTransport::new(handle, line_id(), Arc::new(valid));
     for _ in 0..100 {
         if matches!(transport.state(), TransportState::Bound { tlvs_allowed: _ }) {
@@ -13170,7 +13197,7 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
     let result = transport
         .submit(OutboundSms {
             outbound_id: Uuid::from_u128(1),
-            line: line_id(),
+            line: sms_line.clone(),
             destination: MsisdnE164::parse("+79991234567").unwrap_or_else(|_| unreachable!()),
             text: SmsText::new("hello"),
             segment: 1,
@@ -13179,6 +13206,20 @@ async fn pipeline_smpp_transport_submit_pdu_decodes() {
         })
         .await;
     assert!(result.is_ok(), "the submit must succeed: {result:?}");
+    let counted = format!(
+        "dsgw_smpp_submit_total{{line=\"{}\",result=\"Accepted\"}} 1",
+        sms_line.as_str()
+    );
+    let text = metrics.encode_text().unwrap_or_else(|_err| unreachable!());
+    assert!(
+        text.contains(&counted),
+        "the label is the line of the SMS: {text}"
+    );
+    let not_counted = format!("dsgw_smpp_submit_total{{line=\"{}\"", line_id().as_str());
+    assert!(
+        !text.contains(&not_counted),
+        "the line of the transport is never counted: {text}"
+    );
     // The FakeSmsc records the received PDU; decode it and assert the
     // addressing and the `data_coding`.
     let received = fake

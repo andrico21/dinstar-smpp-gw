@@ -30,7 +30,7 @@ use alloc::sync::Arc;
 use core::{
     fmt::{self, Formatter},
     future::pending,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
 use std::{
@@ -48,6 +48,7 @@ use dsgw_smpp_codec::{
     KnownCommand, KnownStatus, Pdu, SequenceNumber, SubmitSm, Tlv, encode_pdu_with_length,
 };
 use futures_util::StreamExt as _;
+use portable_atomic::AtomicU64;
 use tokio::{
     io::AsyncWriteExt as _,
     sync::{mpsc, oneshot, watch},
@@ -241,6 +242,8 @@ enum SubmitOutcome {
 /// A pending request: the oneshot the response resolves and the deadline
 /// the session expires it at (plan §R4.8).
 struct PendingRequest {
+    /// The line of the SMS: the label of the submit counter.
+    line: String,
     /// The response sender.
     responder: oneshot::Sender<SubmitOutcome>,
     /// The response deadline: the request expires at this instant.
@@ -320,10 +323,10 @@ impl SessionShared {
         }
     }
 
-    /// Records a submit result in the §R11.4 counters.
-    fn record_submit(&self, result: SubmitResult) {
+    /// Records a submit result of `line` in the §R11.4 counters.
+    fn record_submit(&self, line: &str, result: SubmitResult) {
         if let Some(metrics) = &self.metrics {
-            metrics.record_submit(&self.line, result);
+            metrics.record_submit(line, result);
         }
     }
 
@@ -331,7 +334,7 @@ impl SessionShared {
     ///
     /// [`SubmitOutcome::NotSent`] is not counted at all: the submit was
     /// never written.
-    fn record_submit_outcome(&self, outcome: &SubmitOutcome) {
+    fn record_submit_outcome(&self, line: &str, outcome: &SubmitOutcome) {
         let result = match outcome {
             SubmitOutcome::Responded {
                 status,
@@ -346,7 +349,7 @@ impl SessionShared {
             SubmitOutcome::NotSent => return,
             SubmitOutcome::Ambiguous => SubmitResult::Unknown,
         };
-        self.record_submit(result);
+        self.record_submit(line, result);
     }
 }
 
@@ -361,6 +364,8 @@ const fn observed_command(command_id: CommandId) -> ObservedCommand {
 
 /// One submit request: the PDU plus the response channel.
 struct SubmitRequest {
+    /// The line of the SMS: the label of the submit counter.
+    line: String,
     /// The `submit_sm` body.
     submit: SubmitSm,
     /// The response sender.
@@ -389,6 +394,9 @@ impl fmt::Debug for SessionHandle {
 impl SessionHandle {
     /// Submits one `submit_sm` (plan §R4.8).
     ///
+    /// `line` is the line of the SMS. Several lines share one session, so
+    /// the submit counter takes its label from here, not from the session.
+    ///
     /// The session owns the deadline: this call waits for the answer
     /// without a timeout of its own.
     ///
@@ -403,7 +411,7 @@ impl SessionHandle {
     // SubmitError::Ambiguous through the pending-map cleanup, never "lost"
     // (core section 5).
     #[inline]
-    pub async fn submit(&self, submit: SubmitSm) -> Result<SubmitOk, SubmitError> {
+    pub async fn submit(&self, line: &str, submit: SubmitSm) -> Result<SubmitOk, SubmitError> {
         // The session is not bound: the request is never written. The
         // borrow ends before the await below (no borrow across an await).
         if !matches!(
@@ -417,6 +425,7 @@ impl SessionHandle {
         }
         let (response_tx, response_rx) = oneshot::channel();
         let request = SubmitRequest {
+            line: line.to_owned(),
             submit,
             response_tx,
         };
@@ -1296,7 +1305,7 @@ async fn connection_loop(
 fn drain_pending(shared: &Arc<SessionShared>) {
     let mut pending = lock(&shared.pending);
     for request in pending.drain().map(|(_sequence, request)| request) {
-        shared.record_submit_outcome(&SubmitOutcome::Ambiguous);
+        shared.record_submit_outcome(&request.line, &SubmitOutcome::Ambiguous);
         drop(request.responder.send(SubmitOutcome::Ambiguous));
     }
 }
@@ -1312,7 +1321,7 @@ fn expire_pending(shared: &Arc<SessionShared>) {
         .collect();
     drop(pending);
     for (_sequence, request) in expired {
-        shared.record_submit_outcome(&SubmitOutcome::Ambiguous);
+        shared.record_submit_outcome(&request.line, &SubmitOutcome::Ambiguous);
         drop(request.responder.send(SubmitOutcome::Ambiguous));
     }
     let mut throttle = lock(&shared.throttle_until);
@@ -1683,7 +1692,7 @@ fn dispatch_response(shared: &Arc<SessionShared>, config: &SessionConfig, comman
 fn resolve_pending(shared: &Arc<SessionShared>, sequence: u32, outcome: SubmitOutcome) {
     let mut pending = lock(&shared.pending);
     if let Some(request) = pending.remove(&sequence) {
-        shared.record_submit_outcome(&outcome);
+        shared.record_submit_outcome(&request.line, &outcome);
         let _send = request.responder.send(outcome);
     }
 }
@@ -1735,6 +1744,7 @@ async fn handle_submit(
         let _inserted = pending.insert(
             sequence,
             PendingRequest {
+                line: request.line,
                 responder: request.response_tx,
                 deadline,
             },

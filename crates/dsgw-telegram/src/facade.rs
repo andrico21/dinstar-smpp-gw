@@ -13,8 +13,8 @@ pub use crate::{
     limiter::RateLimiter,
     pq::{CountingObserver, PqFallback},
     types::{
-        ApiResponse, CallbackQuery, Chat, ChatMember, ChatMemberUpdated, ForumTopic,
+        ApiResponse, CallbackQuery, Chat, ChatMember, ChatMemberUpdated, ForceReply, ForumTopic,
         InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageEntity,
-        ReactionType, ReplyParameters, ResponseParameters, Update, User,
+        ReactionType, ReplyMarkup, ReplyParameters, ResponseParameters, Update, User,
     },
 };

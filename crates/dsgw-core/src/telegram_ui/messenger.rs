@@ -30,6 +30,7 @@ use crate::{
     inbound::StorePort,
     messenger::{Messenger, Reaction, RetryButton, TopicId},
     model::{DeliverError, DeliveryIds, Destination, InboundRender},
+    telegram_ui::ingest::ASK_SMS,
 };
 
 /// The maximum number of characters in a forum topic name (§R6.6).
@@ -65,13 +66,14 @@ fn retry_markup(callback_data: &str) -> InlineKeyboardMarkup {
 /// deleted); the Retry button markup stays on both sends.
 #[must_use]
 fn outbox_request(record: &TgOutboxRecord, reply_to: Option<i64>) -> SendMessage {
-    let mut request = SendMessage::new(record.chat, record.text.clone())
+    let request = SendMessage::new(record.chat, record.text.clone())
         .in_thread(record.thread)
         .reply_to(reply_to);
-    if let Some(callback_data) = &record.keyboard {
-        request = request.with_keyboard(retry_markup(callback_data));
+    match &record.keyboard {
+        Some(callback_data) => request.with_keyboard(retry_markup(callback_data)),
+        None if record.text == ASK_SMS => request.asking_for_reply("number text"),
+        None => request,
     }
-    request
 }
 
 /// The result of one outbox round (plan todo 31).

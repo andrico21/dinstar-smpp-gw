@@ -13,6 +13,9 @@
 )]
 #[expect(clippy::panic_in_result_fn, reason = "a test fails by panicking")]
 mod tests {
+    extern crate alloc;
+
+    use alloc::collections::BTreeSet;
     use core::error::Error;
     use std::{
         fs,
@@ -651,9 +654,13 @@ struct F {
     }
 
     /// The last line of each deploy file, exactly as its step wrote it.
-    const DEPLOY_LAST_LINES: [(&str, &str); 7] = [
+    const DEPLOY_LAST_LINES: [(&str, &str); 8] = [
         (
             "deploy/Containerfile",
+            r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
+        ),
+        (
+            "deploy/Containerfile.prebuilt",
             r#"CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]"#,
         ),
         (".containerignore", "**/*.bak"),
@@ -700,6 +707,382 @@ struct F {
         Ok(())
     }
 
+    /// Every line of `text` with its 1-based number.
+    fn numbered(text: &str) -> Vec<Line> {
+        text.lines()
+            .enumerate()
+            .map(|(index, line_text)| Line {
+                number: index.saturating_add(1),
+                text: line_text.to_owned(),
+            })
+            .collect()
+    }
+
+    /// The keyword of a Containerfile line, `#` comment lines skipped.
+    fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+        let trimmed = text.trim_start();
+        !trimmed.starts_with('#') && trimmed.starts_with(keyword)
+    }
+
+    /// The JSON array of the `ENTRYPOINT` line or of the `HEALTHCHECK ... CMD`
+    /// line of a Containerfile, as its arguments.
+    fn json_array_line(text: &str, keyword: &str) -> Result<Vec<String>, BoxError> {
+        let line = numbered(text)
+            .into_iter()
+            .find(|line| starts_with_keyword(&line.text, keyword))
+            .ok_or_else(|| -> BoxError { format!("no {keyword} line").into() })?;
+        let after_keyword = line
+            .text
+            .trim_start()
+            .strip_prefix(keyword)
+            .ok_or_else(|| -> BoxError { format!("the {keyword} line lost its keyword").into() })?
+            .trim();
+        // `HEALTHCHECK` carries its own options before the `CMD`.
+        let arguments = if let Some((_, after_cmd)) = after_keyword.rsplit_once("CMD ") {
+            after_cmd.trim()
+        } else if keyword == "ENTRYPOINT" {
+            after_keyword
+        } else {
+            return Err(format!("the {keyword} line carries no CMD").into());
+        };
+        let value: Value = serde_json::from_str(arguments).map_err(|error| -> BoxError {
+            format!("the {keyword} arguments are not a JSON array: {error}").into()
+        })?;
+        let Some(items) = value.as_array() else {
+            return Err(format!("the {keyword} arguments are not a JSON array").into());
+        };
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("the {keyword} arguments hold a non-string").into())
+            })
+            .collect()
+    }
+
+    /// The subcommand names clap derives from the `Command` enum of `cli.rs`.
+    fn cli_subcommands(text: &str) -> Result<Vec<String>, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| {
+                is_code(&line.text) && starts_with_keyword(&line.text, "pub(crate) enum Command")
+            })
+            .ok_or("the Command enum is missing")?;
+        let mut names = Vec::new();
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if !is_code(&line.text) {
+                continue;
+            }
+            if line.text == "}" {
+                break;
+            }
+            let trimmed = line.text.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            // A variant stands at the four spaces of the enum body.
+            if line.text.len().saturating_sub(trimmed.len()) != 4 {
+                continue;
+            }
+            let name = trimmed
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            names.push(kebab_case(name));
+        }
+        if names.is_empty() {
+            return Err("the Command enum holds no variant".into());
+        }
+        Ok(names)
+    }
+
+    /// `name` as clap spells a subcommand: lower case, `-` before every
+    /// upper-case letter.
+    fn kebab_case(name: &str) -> String {
+        let mut out = String::new();
+        for (index, ch) in name.chars().enumerate() {
+            if ch.is_ascii_uppercase() && index > 0 {
+                out.push('-');
+            }
+            out.extend(ch.to_lowercase());
+        }
+        out
+    }
+
+    /// The `default_value_t` of the `--port` of the `healthcheck` subcommand.
+    fn cli_healthcheck_default_port(text: &str) -> Result<u16, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| {
+                is_code(&line.text) && starts_with_keyword(&line.text, "Healthcheck {")
+            })
+            .ok_or("the Healthcheck variant is missing")?;
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if is_code(&line.text) && line.text.trim_start() == "}," {
+                break;
+            }
+            if let Some((_, value)) = line.text.trim_start().split_once("default_value_t = ") {
+                let digits: String = value
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit() || *ch == '_')
+                    .collect::<String>()
+                    .replace('_', "");
+                return digits.parse::<u16>().map_err(|error| -> BoxError {
+                    format!("the healthcheck port default: {error}").into()
+                });
+            }
+        }
+        Err("the healthcheck port has no default".into())
+    }
+
+    /// The port of `[health] listen` of the example config.
+    fn example_health_port(text: &str) -> Result<u16, BoxError> {
+        let doc: Table = toml::from_str(text)?;
+        let health = doc.get("health").ok_or("[health] listen is missing")?;
+        let listen = health
+            .get("listen")
+            .and_then(|value| value.as_str())
+            .ok_or("[health] listen is missing")?;
+        let (_, port) = listen
+            .rsplit_once(':')
+            .ok_or_else(|| -> BoxError { format!("no port in {listen}").into() })?;
+        port.parse::<u16>().map_err(|error| -> BoxError {
+            format!("the health port of the config: {error}").into()
+        })
+    }
+
+    /// The health check of the image: the program it runs is the entrypoint,
+    /// the subcommand it names exists in the CLI, and the port it probes is
+    /// the port of `[health] listen` (given or defaulted).
+    fn containerfile_healthcheck_violations(
+        containerfile: &str,
+        cli: &str,
+        config: &str,
+    ) -> Result<Vec<Violation>, BoxError> {
+        let mut out = Vec::new();
+        let entrypoint = json_array_line(containerfile, "ENTRYPOINT")?;
+        let program = entrypoint
+            .first()
+            .ok_or("the ENTRYPOINT names no program")?;
+        let healthcheck = json_array_line(containerfile, "HEALTHCHECK")?;
+        let check_program = healthcheck
+            .first()
+            .ok_or("the HEALTHCHECK CMD names no program")?;
+        if check_program != program {
+            out.push(format!(
+                "the health check runs {check_program}, the entrypoint runs {program}"
+            ));
+        }
+        let Some(subcommand) = healthcheck.get(1) else {
+            out.push("the health check names no subcommand".to_owned());
+            return Ok(out);
+        };
+        let names = cli_subcommands(cli)?;
+        if !names.iter().any(|name| name == subcommand) {
+            out.push(format!(
+                "the health check runs the subcommand {subcommand}, the CLI has {names:?}"
+            ));
+        }
+        let port = example_health_port(config)?;
+        let given = healthcheck
+            .iter()
+            .position(|argument| argument == "--port")
+            .and_then(|index| healthcheck.get(index.saturating_add(1)));
+        if let Some(value) = given {
+            let probed = value
+                .parse::<u16>()
+                .map_err(|error| format!("the health check port {value}: {error}"))?;
+            if probed != port {
+                out.push(format!(
+                    "the health check probes port {probed}, the config listens on {port}"
+                ));
+            }
+        } else {
+            let default = cli_healthcheck_default_port(cli)?;
+            if default != port {
+                out.push(format!(
+                    "the health check has no --port and the CLI defaults to {default}, the config listens on {port}"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Pins that the `HEALTHCHECK` of the image runs a subcommand the CLI
+    /// really has and probes the port of `[health] listen`: Docker runs it,
+    /// Podman does not, so a wrong name or port would only show up there.
+    #[test]
+    fn the_image_health_check_matches_the_cli_and_the_config() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let containerfile = fs::read_to_string(root.join("deploy/Containerfile"))?;
+        let cli = fs::read_to_string(root.join("crates/dinstar-smpp-gw/src/cli.rs"))?;
+        let config = fs::read_to_string(root.join("deploy/config.example.toml"))?;
+        let violations = containerfile_healthcheck_violations(&containerfile, &cli, &config)?;
+        assert!(
+            violations.is_empty(),
+            "the image health check: {}",
+            violations.join(", ")
+        );
+        assert_eq!(
+            example_health_port(&config)?,
+            9_464_u16,
+            "the example config listens on the documented port"
+        );
+        assert_eq!(
+            cli_healthcheck_default_port(&cli)?,
+            9_464_u16,
+            "the CLI defaults to the documented port"
+        );
+        Ok(())
+    }
+
+    /// The self-test of the health check guard: a made-up image whose check
+    /// names a subcommand that does not exist and a port nothing listens on.
+    #[test]
+    fn a_made_up_image_health_check_is_found() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let cli = fs::read_to_string(root.join("crates/dinstar-smpp-gw/src/cli.rs"))?;
+        let config = fs::read_to_string(root.join("deploy/config.example.toml"))?;
+        let containerfile = concat!(
+            "ENTRYPOINT [\"/usr/local/bin/dinstar-smpp-gw\"]\n",
+            "CMD [\"run\", \"--config\", \"/etc/dinstar-smpp-gw/config.toml\"]\n",
+            "HEALTHCHECK CMD [\"/usr/local/bin/dinstar-smpp-gw\", \"healthy\", \"--port\", \"1\"]\n",
+        );
+        assert_eq!(
+            containerfile_healthcheck_violations(containerfile, &cli, &config)?,
+            vec![
+                "the health check runs the subcommand healthy, the CLI has [\"run\", \"check-config\", \"healthcheck\", \"probe\", \"export\", \"import\", \"history\", \"version\"]".to_owned(),
+                "the health check probes port 1, the config listens on 9464".to_owned(),
+            ],
+            "both faults of the made-up image"
+        );
+        // The same image with the real subcommand and no `--port` is clean,
+        // because the CLI default is the port of the config.
+        let fixed = concat!(
+            "ENTRYPOINT [\"/usr/local/bin/dinstar-smpp-gw\"]\n",
+            "HEALTHCHECK CMD [\"/usr/local/bin/dinstar-smpp-gw\", \"healthcheck\"]\n",
+        );
+        assert_eq!(
+            containerfile_healthcheck_violations(fixed, &cli, &config)?,
+            Vec::<Violation>::new(),
+            "the fixed image"
+        );
+        Ok(())
+    }
+
+    /// The body of `check_export` in the smoke script: from its definition to
+    /// the closing brace at column zero.
+    fn check_export_body(text: &str) -> Result<String, BoxError> {
+        let lines = numbered(text);
+        let start = lines
+            .iter()
+            .position(|line| is_code(&line.text) && line.text.starts_with("check_export() {"))
+            .ok_or("check_export is missing")?;
+        let mut body = String::new();
+        for line in lines.into_iter().skip(start.saturating_add(1)) {
+            if line.text == "}" {
+                break;
+            }
+            body.push_str(&line.text);
+            body.push('\n');
+        }
+        if body.is_empty() {
+            return Err("check_export has no body".into());
+        }
+        Ok(body)
+    }
+
+    /// The violations of the export check of the smoke script: it reads the
+    /// volume through `podman unshare`, and it tells the exit status of
+    /// `podman unshare` apart from the exit status of `test`.
+    fn check_export_violations(text: &str) -> Result<Vec<Violation>, BoxError> {
+        let body = check_export_body(text)?;
+        let mut out = Vec::new();
+        if !body.contains("podman unshare test -s \"${mount}/smoke-$1.age\"") {
+            out.push("the check does not read the volume through `podman unshare`".to_owned());
+        }
+        if !body.contains("|| status=$?") {
+            out.push("the check does not keep the exit status".to_owned());
+        }
+        let mut missing_branch = true;
+        let mut other_branch = String::new();
+        for line in body.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("1)") && trimmed.contains("the export wrote no file") {
+                missing_branch = false;
+            }
+            if trimmed.starts_with("*)") {
+                other_branch = trimmed.to_owned();
+            }
+        }
+        if missing_branch {
+            out.push("no branch reports the export of status 1".to_owned());
+        }
+        if other_branch.is_empty() {
+            out.push("no branch reports a failure of `podman unshare` itself".to_owned());
+        } else if other_branch.contains("the export wrote no file") {
+            out.push("the `*)` branch reports the export instead of the check".to_owned());
+        } else {
+            // A branch of its own: nothing to report.
+        }
+        Ok(out)
+    }
+
+    /// Pins that the export check of the smoke script tells "the export wrote
+    /// no file" (status 1 of `test`) apart from a `podman unshare` that could
+    /// not run at all.
+    #[test]
+    fn the_smoke_export_check_reports_a_broken_check_apart() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let script = fs::read_to_string(root.join("scripts/container-smoke.sh"))?;
+        let violations = check_export_violations(&script)?;
+        assert!(
+            violations.is_empty(),
+            "the export check: {}",
+            violations.join(", ")
+        );
+        let body = check_export_body(&script)?;
+        assert_eq!(
+            check_export_violations(&format!("check_export() {{\n{body}\n}}\n"))?,
+            Vec::<Violation>::new(),
+            "the body of the real script"
+        );
+        Ok(())
+    }
+
+    /// The self-test of the export check guard: the old one-liner folds every
+    /// failure of `podman unshare` into the export message.
+    #[test]
+    fn a_made_up_smoke_export_check_is_found() -> Result<(), BoxError> {
+        let script = concat!(
+            "check_export() {\n",
+            "    local mount\n",
+            "    mount=\"$(podman volume inspect --format '{{.Mountpoint}}' \"${VOLUME}\")\" ||\n",
+            "        fail \"$1: podman volume inspect\"\n",
+            "    podman unshare test -s \"${mount}/smoke-$1.age\" || fail \"$1: the export wrote no file\"\n",
+            "}\n",
+            "\n",
+            "other() {\n",
+            "    return 0\n",
+            "}\n",
+        );
+        assert_eq!(
+            check_export_violations(script)?,
+            vec![
+                "the check does not keep the exit status".to_owned(),
+                "no branch reports the export of status 1".to_owned(),
+                "no branch reports a failure of `podman unshare` itself".to_owned(),
+            ],
+            "the three faults of the made-up check"
+        );
+        Ok(())
+    }
     /// The `CLONE_NEW*` flags of `clone` (linux/sched.h), including
     /// `CLONE_NEWTIME` (0x80).
     const CLONE_NEW_FLAGS: [u64; 8] = [
@@ -776,6 +1159,7 @@ struct F {
     /// The call names the "Added by hand" table of the document lists.
     fn added_by_hand(doc: &str) -> Vec<String> {
         doc.lines()
+            .take_while(|line| *line != "## Other processors")
             .filter(|line| line.starts_with("| `"))
             .flat_map(|line| {
                 line.split('|')
@@ -789,6 +1173,524 @@ struct F {
             .collect()
     }
 
+    /// The rules of the profile for every processor. The rules for routers,
+    /// which carry `includes`, have a test of their own.
+    fn rules(profile: &Value) -> Result<Vec<&Value>, BoxError> {
+        let list = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .ok_or("the profile has no syscalls list")?;
+        Ok(list
+            .iter()
+            .filter(|rule| rule.get("includes").is_none())
+            .collect())
+    }
+
+    /// Every allowed call once, without `clone`, which the document counts
+    /// as a special rule.
+    fn allowed_names(profile: &Value) -> Result<BTreeSet<&str>, BoxError> {
+        Ok(rules(profile)?
+            .iter()
+            .filter(|rule| rule.get("action").and_then(Value::as_str) == Some("SCMP_ACT_ALLOW"))
+            .filter_map(|rule| rule.get("names").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|name| *name != "clone")
+            .collect())
+    }
+
+    /// The argument checks of every allowing rule for `name`: index,
+    /// operator, value and second value. A rule without a check gives an
+    /// empty string.
+    ///
+    /// The set drops the order of the rules, which seccomp evaluates in
+    /// any order, and a rule with another action.
+    fn argument_checks(profile: &Value, name: &str) -> Result<BTreeSet<String>, BoxError> {
+        let mut found = BTreeSet::new();
+        for rule in rules(profile)? {
+            if rule.get("action").and_then(Value::as_str) != Some("SCMP_ACT_ALLOW") {
+                continue;
+            }
+            let names = rule.get("names").and_then(Value::as_array);
+            if !names.is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(name))) {
+                continue;
+            }
+            let checks: String = rule
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|arg| {
+                    let number = |key: &str| arg.get(key).and_then(Value::as_u64);
+                    format!(
+                        "{:?} {:?} {:?} {:?}",
+                        number("index"),
+                        arg.get("op").and_then(Value::as_str),
+                        number("value"),
+                        number("valueTwo"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let _inserted: bool = found.insert(checks);
+        }
+        Ok(found)
+    }
+
+    /// The argument values the profile allows for `name` at `index`: the
+    /// `value` (or `valueTwo` for a masked comparison) of the arg at that
+    /// index of every allowing rule.
+    fn arg_values(
+        profile: &Value,
+        name: &str,
+        index: u64,
+        key: &str,
+    ) -> Result<BTreeSet<u64>, BoxError> {
+        let mut values = BTreeSet::new();
+        for rule in rules(profile)? {
+            if rule.get("action").and_then(Value::as_str) != Some("SCMP_ACT_ALLOW") {
+                continue;
+            }
+            let names = rule.get("names").and_then(Value::as_array);
+            if !names.is_some_and(|list| list.iter().any(|entry| entry.as_str() == Some(name))) {
+                continue;
+            }
+            for arg in rule
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let at_index = arg.get("index").and_then(Value::as_u64) == Some(index);
+                if let Some(value) = arg.get(key).and_then(Value::as_u64).filter(|_| at_index) {
+                    let _inserted: bool = values.insert(value);
+                }
+            }
+        }
+        Ok(values)
+    }
+
+    /// The line of the document that starts with the bullet for `name`.
+    fn bullet<'doc>(doc: &'doc str, name: &str) -> Result<&'doc str, BoxError> {
+        let prefix = format!("- `{name}`");
+        doc.lines()
+            .find(|line| line.starts_with(prefix.as_str()))
+            .ok_or_else(|| format!("the document has no bullet for {name}").into())
+    }
+
+    /// A number the document names: decimal, or hexadecimal with a `0x`
+    /// prefix.
+    fn parse_number(text: &str) -> Result<u64, BoxError> {
+        text.strip_prefix("0x")
+            .map_or_else(|| text.parse::<u64>(), |hex| u64::from_str_radix(hex, 16))
+            .map_err(|error| error.to_string())
+            .map_err(Into::into)
+    }
+
+    /// The numbers the document names on a bullet line, in brackets.
+    fn document_numbers(line: &str) -> Result<Vec<u64>, BoxError> {
+        let mut numbers = Vec::new();
+        let mut rest = line;
+        while let Some((_, tail)) = rest.split_once('(') {
+            let (value, after) = tail
+                .split_once(')')
+                .ok_or("the bullet has an open bracket")?;
+            numbers.push(parse_number(value.trim())?);
+            rest = after;
+        }
+        Ok(numbers)
+    }
+
+    /// The number a count word stands for.
+    fn count_number(word: &str) -> Result<u64, BoxError> {
+        match word {
+            "one" => Ok(1),
+            "two" => Ok(2),
+            "three" => Ok(3),
+            "four" => Ok(4),
+            "five" => Ok(5),
+            "six" => Ok(6),
+            "seven" => Ok(7),
+            "eight" => Ok(8),
+            "nine" => Ok(9),
+            "ten" => Ok(10),
+            _ => Err(format!("the document states the count as {word}").into()),
+        }
+    }
+
+    /// The count the document states for the operations of a call: the word
+    /// after "has " on the bullet line.
+    fn stated_count(line: &str) -> Result<u64, BoxError> {
+        let after_has = line
+            .split_once("has ")
+            .map(|(_, rest)| rest)
+            .ok_or("the bullet does not state a count")?;
+        let word = after_has
+            .split_whitespace()
+            .next()
+            .ok_or("the bullet states no count word")?
+            .trim_end_matches(|ch: char| !ch.is_alphanumeric());
+        count_number(word)
+    }
+
+    /// Pins the calls that are allowed with some arguments only: no socket
+    /// but TCP, UDP and a Unix pair, no executable memory, six operations
+    /// of `prctl` and three of `ioctl`.
+    #[test]
+    fn seccomp_arguments_stay_limited() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(ROOT).join("deploy/seccomp.json"),
+        )?)?;
+        let equal = |index: u64, value: u64| {
+            format!("Some({index}) Some(\"SCMP_CMP_EQ\") Some({value}) Some(0)")
+        };
+        let masked = |index: u64, mask: u64, value: u64| {
+            format!("Some({index}) Some(\"SCMP_CMP_MASKED_EQ\") Some({mask}) Some({value})")
+        };
+        let socket =
+            |family: u64, kind: u64| format!("{} and {}", equal(0, family), masked(1, 15, kind));
+        let expected: [(&str, BTreeSet<String>); 6] = [
+            (
+                "socket",
+                [socket(2, 1), socket(2, 2), socket(10, 1), socket(10, 2)].into(),
+            ),
+            ("socketpair", [equal(0, 1)].into()),
+            ("mmap", [masked(2, 4, 0)].into()),
+            ("mprotect", [masked(2, 4, 0)].into()),
+            (
+                "prctl",
+                [4, 15, 23, 24, 38, 47]
+                    .map(|value| equal(0, value))
+                    .into_iter()
+                    .collect(),
+            ),
+            (
+                "ioctl",
+                [0x5401, 0x5413, 0x5421]
+                    .map(|value| equal(1, value))
+                    .into_iter()
+                    .collect(),
+            ),
+        ];
+        for (name, checks) in expected {
+            assert_eq!(argument_checks(&profile, name)?, checks, "{name}");
+        }
+        Ok(())
+    }
+
+    /// The rules the profile adds for 32-bit ARM and MIPS: the processors,
+    /// the calls and the compared argument.
+    fn router_rules(profile: &Value) -> Result<Vec<String>, BoxError> {
+        let list = profile
+            .get("syscalls")
+            .and_then(Value::as_array)
+            .ok_or("the profile has no syscalls list")?;
+        Ok(list
+            .iter()
+            .filter_map(|rule| {
+                let arches = rule.pointer("/includes/arches")?;
+                let (names, action) = (rule.get("names")?, rule.get("action")?);
+                let check = rule.get("args").map_or_else(String::new, |args| {
+                    format!(
+                        " {} {} {}",
+                        args.pointer("/0/index").unwrap_or(&Value::Null),
+                        args.pointer("/0/op").unwrap_or(&Value::Null),
+                        args.pointer("/0/value").unwrap_or(&Value::Null),
+                    )
+                });
+                Some(format!("{arches} {action} {names}{check}").replace('"', ""))
+            })
+            .collect())
+    }
+
+    /// Pins the rules for routers, each with both names of little-endian
+    /// MIPS: Podman says `mipsel`, Go and the images say `mipsle`.
+    #[test]
+    fn the_rules_for_routers_are_exact() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(ROOT).join("deploy/seccomp.json"),
+        )?)?;
+        assert_eq!(
+            router_rules(&profile)?,
+            [
+                "[arm,mips,mipsle,mipsel] SCMP_ACT_ALLOW [_llseek,clock_gettime64,clock_nanosleep_time64,fcntl64,fstat64,fstatat64,ftruncate64,futex_time64,ppoll_time64,recv,send,sigreturn,stat64]",
+                "[arm] SCMP_ACT_ALLOW [set_tls]",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [set_thread_area]",
+                "[arm,mips,mipsle,mipsel] SCMP_ACT_ALLOW [mmap2] 2 SCMP_CMP_MASKED_EQ 4",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 21517",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 1074295912",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 26238",
+                "[mips,mipsle,mipsel] SCMP_ACT_ALLOW [ioctl] 1 SCMP_CMP_EQ 1074024960",
+            ]
+        );
+        let processors: Vec<&str> = profile
+            .get("archMap")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.get("architecture").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            processors,
+            [
+                "SCMP_ARCH_X86_64",
+                "SCMP_ARCH_AARCH64",
+                "SCMP_ARCH_ARM",
+                "SCMP_ARCH_MIPS",
+                "SCMP_ARCH_MIPSEL",
+            ]
+        );
+        assert!(
+            profile.get("architectures").is_none(),
+            "Podman refuses a profile with both lists"
+        );
+        Ok(())
+    }
+
+    /// Pins that both images are the same but for the way the program gets
+    /// in: everything from `FROM scratch` on, and the user and data folder.
+    #[test]
+    fn the_image_for_routers_is_the_same() -> Result<(), BoxError> {
+        let read = |name: &str| fs::read_to_string(Path::new(ROOT).join("deploy").join(name));
+        let (image, router) = (read("Containerfile")?, read("Containerfile.prebuilt")?);
+        for start in ["    install -d -m 0755 /rootfs/etc", "FROM scratch\n"] {
+            let tail = |text: &str| text.split_once(start).map(|(_, rest)| rest.to_owned());
+            let expected = tail(&image).ok_or("the image lacks the line")?;
+            assert_eq!(tail(&router), Some(expected), "after {start}");
+        }
+        Ok(())
+    }
+
+    /// Pins that the publish job joins every image the workflow builds:
+    /// the join loop reads one digest file per architecture, and every
+    /// architecture of the `image` and `router-image` jobs is in the loop.
+    #[test]
+    fn publish_joins_every_image_the_workflow_builds() -> Result<(), BoxError> {
+        let workflow = fs::read_to_string(Path::new(ROOT).join(RELEASE_WORKFLOW))?;
+        let mut looped: Vec<&str> = Vec::new();
+        let mut loop_line = None;
+        for line in workflow.lines() {
+            if let Some(rest) = line.trim().strip_prefix("for arch in ") {
+                looped = rest
+                    .split_whitespace()
+                    .map(|word| word.trim_end_matches(';'))
+                    .take_while(|word| !word.is_empty() && !["do", "done"].contains(word))
+                    .collect();
+                loop_line = Some(line.to_owned());
+            }
+        }
+        if loop_line.is_none() {
+            return Err("the publish job has no join loop".into());
+        }
+        assert!(
+            workflow.contains(r#"$(cat "digest-${arch}")"#),
+            "the join loop does not read the digest of each architecture"
+        );
+        let mut built: Vec<String> = Vec::new();
+        for line in workflow.lines() {
+            let trimmed = line.trim();
+            let entry = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            if let Some(rest) = entry.strip_prefix("arch: ") {
+                built.push(rest.trim().to_owned());
+            }
+        }
+        built.sort();
+        let mut looped_sorted: Vec<&str> = looped.into_iter().collect();
+        looped_sorted.sort_unstable();
+        assert_eq!(
+            looped_sorted,
+            built.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the join loop and the image jobs disagree about the architectures"
+        );
+        assert_eq!(built.len(), 5, "the workflow builds five images");
+        Ok(())
+    }
+
+    /// Pins that the router section of the operations page offers both
+    /// runtimes and tells how each one gets the secrets.
+    ///
+    /// The section names Podman and Docker, its command uses Podman's
+    /// `--secret` flags, and the text says Docker's `run` has none of them.
+    #[test]
+    fn the_router_section_serves_both_runtimes() -> Result<(), BoxError> {
+        let page = fs::read_to_string(Path::new(ROOT).join("docs/operations.md"))?;
+        let (_before, section) = page
+            .split_once("## On a router\n")
+            .ok_or("the operations page has no router section")?;
+        let router_section = section
+            .split_once("\n## ")
+            .map_or(section, |(head, _rest)| head);
+        assert!(
+            router_section.contains("Podman") && router_section.contains("Docker"),
+            "the section does not offer both runtimes"
+        );
+        assert!(
+            router_section.contains("--secret dsgw_telegram_bot_token"),
+            "the command does not use Podman's --secret flags"
+        );
+        assert!(
+            router_section.contains("Docker's `run` has no `--secret`"),
+            "the section does not say how Docker gets the secrets"
+        );
+        Ok(())
+    }
+
+    /// Pins that `argument_checks` reads only the allowing rules: a rule
+    /// with another action is invisible, even when the same name stays
+    /// allowed through another rule.
+    #[test]
+    fn an_errno_rule_is_invisible_to_the_argument_checks() -> Result<(), BoxError> {
+        let profile: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["socket"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 2, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["socket"],
+                        "action": "SCMP_ACT_ERRNO",
+                        "args": [{"index": 0, "value": 10, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        let expected: BTreeSet<String> =
+            [r#"Some(0) Some("SCMP_CMP_EQ") Some(2) Some(0)"#.to_owned()].into();
+        assert_eq!(argument_checks(&profile, "socket")?, expected);
+        Ok(())
+    }
+
+    /// Pins that the order of the rules does not matter: two profiles that
+    /// allow the same calls with the same arguments in a different rule
+    /// order give the same argument checks.
+    #[test]
+    fn the_rule_order_does_not_matter() -> Result<(), BoxError> {
+        let first: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 4, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 15, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        let second: Value = serde_json::from_str(
+            r#"{
+                "syscalls": [
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 15, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    },
+                    {
+                        "names": ["prctl"],
+                        "action": "SCMP_ACT_ALLOW",
+                        "args": [{"index": 0, "value": 4, "valueTwo": 0, "op": "SCMP_CMP_EQ"}]
+                    }
+                ]
+            }"#,
+        )?;
+        assert_eq!(
+            argument_checks(&first, "prctl")?,
+            argument_checks(&second, "prctl")?
+        );
+        Ok(())
+    }
+
+    /// Pins that the special-rule bullets of `deploy/seccomp.md` describe
+    /// the profile.
+    ///
+    /// The operations and numbers the document names for `prctl` and
+    /// `ioctl` are the ones the profile allows, and the counts the
+    /// document states match the rule counts. The families, types and the
+    /// executable-memory claim of the `socket`, `socketpair`, `mmap` and
+    /// `mprotect` bullets match the profile too.
+    #[test]
+    fn seccomp_document_matches_the_profile() -> Result<(), BoxError> {
+        let root = Path::new(ROOT);
+        let profile: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
+        let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
+
+        // The socket bullet names the families and the socket types.
+        let socket_line = bullet(&doc, "socket")?;
+        let families = arg_values(&profile, "socket", 0, "value")?;
+        let kinds = arg_values(&profile, "socket", 1, "valueTwo")?;
+        for (family, word) in [(2_u64, "IPv4"), (10_u64, "IPv6")] {
+            assert_eq!(
+                socket_line.contains(word),
+                families.contains(&family),
+                "the socket bullet and the profile disagree about {word}"
+            );
+        }
+        for (kind, word) in [(1_u64, "TCP"), (2_u64, "UDP")] {
+            assert_eq!(
+                socket_line.contains(word),
+                kinds.contains(&kind),
+                "the socket bullet and the profile disagree about {word}"
+            );
+        }
+
+        // The socketpair claim sits on the socket bullet.
+        let socketpair = arg_values(&profile, "socketpair", 0, "value")?;
+        assert_eq!(
+            socket_line.contains("Unix pair"),
+            socketpair.contains(&1_u64),
+            "the socket bullet and the profile disagree about the Unix pair"
+        );
+
+        // The mmap bullet covers mmap and mprotect: neither makes memory
+        // executable, which the profile enforces with the PROT_EXEC mask.
+        let mmap_line = bullet(&doc, "mmap")?;
+        for name in ["mmap", "mprotect"] {
+            let values = arg_values(&profile, name, 2, "value")?;
+            assert_eq!(
+                mmap_line.contains("executable"),
+                values.contains(&4_u64),
+                "the mmap bullet and the profile disagree about {name}"
+            );
+        }
+
+        // The prctl and ioctl bullets name every operation with its number,
+        // decimal for prctl and hexadecimal for ioctl, and state the count.
+        for (name, index, hex) in [("prctl", 0_u64, false), ("ioctl", 1_u64, true)] {
+            let line = bullet(&doc, name)?;
+            let values = arg_values(&profile, name, index, "value")?;
+            for value in &values {
+                let shown = if hex {
+                    format!("({value:#06x})")
+                } else {
+                    format!("({value})")
+                };
+                assert!(
+                    line.contains(&shown),
+                    "the {name} bullet does not name operation {value}"
+                );
+            }
+            for number in document_numbers(line)? {
+                assert!(
+                    values.contains(&number),
+                    "the {name} bullet names {number} but the profile does not allow it"
+                );
+            }
+            assert_eq!(
+                stated_count(line)?,
+                u64::try_from(values.len()).map_err(|error| error.to_string())?,
+                "the {name} bullet states the wrong count"
+            );
+        }
+        Ok(())
+    }
+
     /// Pins that the accounting closes: the profile holds 92 allowed names,
     /// the table lists 44 of them, the 48 that remain are the observed-only
     /// names, and 48 + 12 gives the 60 names the strace run reported.
@@ -797,15 +1699,8 @@ struct F {
         let root = Path::new(ROOT);
         let profile: Value =
             serde_json::from_str(&fs::read_to_string(root.join("deploy/seccomp.json"))?)?;
-        let allowed = profile
-            .get("syscalls")
-            .and_then(Value::as_array)
-            .and_then(|rules| rules.first())
-            .and_then(|rule| rule.get("names"))
-            .and_then(Value::as_array)
-            .ok_or("the profile has no allowed names")?;
-        assert_eq!(allowed.len(), 92, "the allowed name count drifted");
-        let names: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+        let names = allowed_names(&profile)?;
+        assert_eq!(names.len(), 92, "the allowed name count drifted");
         let doc = fs::read_to_string(root.join("deploy/seccomp.md"))?;
         let added = added_by_hand(&doc);
         assert_eq!(added.len(), 44, "the table name count drifted");

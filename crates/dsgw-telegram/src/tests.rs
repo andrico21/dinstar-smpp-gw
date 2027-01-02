@@ -2060,3 +2060,46 @@ fn debug_output_hides_text_and_names() {
     assert!(user_shown.starts_with("User { id: 0, "), "{user_shown}");
     assert!(!user_shown.contains("Alice"), "{user_shown}");
 }
+
+/// Pins the JSON of a message that asks for a reply: the three fields of
+/// the Bot API, and nothing of a keyboard.
+#[test]
+fn a_message_that_asks_for_a_reply() -> Result<(), Box<dyn Error>> {
+    let message = SendMessage::new(5, "question".to_owned()).asking_for_reply("number text");
+    let body = serde_json::to_value(&message)?;
+    assert_eq!(
+        body.get("reply_markup"),
+        Some(&json!({
+            "force_reply": true,
+            "selective": true,
+            "input_field_placeholder": "number text",
+        }))
+    );
+    Ok(())
+}
+
+/// Pins the JSON of a message with a keyboard: the untagged `ReplyMarkup`
+/// serializes the keyboard body exactly as the Bot API expects, so the
+/// Retry button survives any tagging or renaming of the enum.
+#[test]
+fn a_message_with_a_keyboard_keeps_the_button_body() -> Result<(), Box<dyn Error>> {
+    let message =
+        SendMessage::new(5, "question".to_owned()).with_keyboard(InlineKeyboardMarkup::new(vec![
+            vec![InlineKeyboardButton::new(
+                "Retry".to_owned(),
+                Some("retry".to_owned()),
+            )],
+        ]));
+    let body = serde_json::to_value(&message)?;
+    assert_eq!(
+        body.get("reply_markup"),
+        Some(&json!({
+            "inline_keyboard": [[{
+                "text": "Retry",
+                "callback_data": "retry",
+                "url": null,
+            }]],
+        }))
+    );
+    Ok(())
+}

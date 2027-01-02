@@ -15,6 +15,7 @@ version = "0.1.0"
 dsgw-smpp-codec = { version = "0.1.0", path = "../dsgw-smpp-codec" }
 dsgw-tls = { version = "0.1.0", path = "../dsgw-tls" }
 jiff = { workspace = true }
+portable-atomic = { workspace = true }
 prometheus-client = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

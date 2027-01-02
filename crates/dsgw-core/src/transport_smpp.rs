@@ -115,7 +115,7 @@ impl SmppTransport {
         &self.line
     }
 
-    /// Submits one ready `submit_sm` and maps the outcome (todo 28).
+    /// Submits one ready `submit_sm` of `line` and maps the outcome (todo 28).
     ///
     /// The outbound pipeline (todo 29) builds the PDU: the addressing
     /// (§R4.9) and the segments (§R5.4) need the config.
@@ -125,8 +125,16 @@ impl SmppTransport {
     /// The session outcome, mapped 1:1 onto the model [`SubmitError`].
     // NOT cancel-safe: the PDU may be on the wire; the outcome is unknown.
     #[inline]
-    pub async fn submit_pdu(&self, submit: SubmitSm) -> Result<SubmitReceipt, SubmitError> {
-        let receipt = self.session.submit(submit).await.map_err(model_error)?;
+    pub async fn submit_pdu(
+        &self,
+        line: &LineId,
+        submit: SubmitSm,
+    ) -> Result<SubmitReceipt, SubmitError> {
+        let receipt = self
+            .session
+            .submit(line.as_str(), submit)
+            .await
+            .map_err(model_error)?;
         Ok(SubmitReceipt {
             message_id: String::from_utf8_lossy(&receipt.message_id).into_owned(),
         })
@@ -485,7 +493,7 @@ impl DeviceTransport for SmppTransport {
             return Err(SubmitError::NotBound);
         };
         let submit = build_submit(&self.config, &sms, tlvs_allowed)?;
-        self.submit_pdu(submit).await
+        self.submit_pdu(&sms.line, submit).await
     }
 
     #[inline]

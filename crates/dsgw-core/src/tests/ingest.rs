@@ -1566,13 +1566,107 @@ async fn ingest_sms_line_selection_inserts_the_selected_line() -> Result<(), Box
     Ok(())
 }
 
-/// Pins the `/sms` usage and bad-number denials: the exact texts, no rows.
+/// The question after a bare `/sms`, word for word.
+pub(super) const ASK_SMS: &str = "Reply to this message with the number and the text. Write the number without spaces, for example:\n+79991234567 Hello";
+
+/// A reply of the owner to `question`, which was sent by a bot or not.
+fn reply_to_question(message_id: i64, question: &str, is_bot: bool, text: &str) -> Update {
+    let mut update = user_update(message_id, message_id, OWNER, OWNER, Some(7), None, text);
+    if let Some(asked) = update
+        .message
+        .as_mut()
+        .and_then(|message| message.reply_to_message.as_mut())
+    {
+        asked.text = Some(question.to_owned());
+        let mut sender = User::default();
+        sender.id = 1;
+        sender.is_bot = Some(is_bot);
+        asked.from = Some(sender);
+    }
+    update
+}
+
+/// Pins the dialog of a bare `/sms`: the reply to the question is sent as if
+/// it stood behind `/sms`, with or without a line, line breaks included.
+#[tokio::test(start_paused = true)]
+async fn a_reply_to_the_question_is_sent() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+    for (message_id, text) in [
+        (601, "+79991234567 hi\nthere"),
+        (602, "@personal +79991234567 hi\nthere"),
+    ] {
+        let update = reply_to_question(message_id, ASK_SMS, true, text);
+        let outcome = ingester.process(&update).await?.outcome;
+        assert_eq!(outcome, IngestOutcome::Inserted, "{text}");
+    }
+    let outbound = rows(&fixture).await?;
+    assert_eq!(outbound.len(), 2, "one SMS for each reply");
+    for row in &outbound {
+        assert_eq!(row.line, "personal");
+        assert_eq!(row.destination, "+79991234567");
+        assert_eq!(row.text, "hi\nthere");
+    }
+    assert!(outbox(&fixture).await?.is_empty(), "no reply");
+    Ok(())
+}
+
+/// Pins what is no answer to the question: a wrong number, a number alone,
+/// a longer text than the question, and the same text from a person. None
+/// of them sends an SMS.
+#[tokio::test(start_paused = true)]
+async fn only_a_full_answer_to_the_bot_is_sent() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let ingester = ingest(&fixture);
+    let longer = format!("{ASK_SMS}!");
+    let good = "+79991234567 hi";
+    let use_sms = "Use /sms <number> <text>, or reply to a message";
+    let cases = [
+        (611, ASK_SMS, true, "hi there", "Not a valid number: \"hi\""),
+        (
+            612,
+            ASK_SMS,
+            true,
+            "+79991234567",
+            "Usage: /sms <number> <text>",
+        ),
+        (613, longer.as_str(), true, good, use_sms),
+        (614, ASK_SMS, false, good, use_sms),
+    ];
+    for (message_id, question, is_bot, text, expected) in cases {
+        let update = reply_to_question(message_id, question, is_bot, text);
+        let outcome = ingester.process(&update).await?.outcome;
+        assert_eq!(outcome, IngestOutcome::Done);
+        let replies = outbox(&fixture).await?;
+        let reply = replies.last().ok_or("the answer is missing")?;
+        assert_eq!(reply.text, expected);
+    }
+    assert!(rows(&fixture).await?.is_empty(), "no rows");
+    Ok(())
+}
+
+/// Pins that a bare `/sms` in a topic asks nothing: when the user closes the
+/// reply field, the next message would go to the contact of the topic.
+#[tokio::test(start_paused = true)]
+async fn a_bare_sms_in_a_topic_asks_nothing() -> Result<(), Box<dyn Error>> {
+    let fixture = PipelineFixture::new();
+    let update = user_update(621, 620, OWNER, OWNER, None, Some(9), "/sms");
+    let outcome = ingest(&fixture).process(&update).await?.outcome;
+    assert_eq!(outcome, IngestOutcome::Done);
+    let replies = outbox(&fixture).await?;
+    let reply = replies.first().ok_or("the answer is missing")?;
+    assert_eq!(reply.text, "Usage: /sms <number> <text>");
+    Ok(())
+}
+
+/// Pins the `/sms` question, usage and bad-number denials: the exact texts,
+/// no rows.
 #[tokio::test(start_paused = true)]
 async fn ingest_sms_usage_and_bad_number() -> Result<(), Box<dyn Error>> {
     let fixture = PipelineFixture::new();
     let ingester = ingest(&fixture);
     let cases = [
-        (501, 500, "/sms", "Usage: /sms <number> <text>"),
+        (501, 500, "/sms", ASK_SMS),
         (503, 502, "/sms +79991234567", "Usage: /sms <number> <text>"),
         (
             505,

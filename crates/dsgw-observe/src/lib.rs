@@ -23,6 +23,7 @@
     reason = "untrusted 0.7.1 (aws-lc-rs) and windows-sys 0.52.0 (ring) are forced by the §R2 crypto set (OR-28)"
 )]
 
+mod cells;
 mod error;
 mod facade;
 mod logging;

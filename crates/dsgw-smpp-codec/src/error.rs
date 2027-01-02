@@ -96,11 +96,13 @@ pub enum EncodeError {
     /// A TLV value exceeds the 2-octet length field of the wire format.
     #[error("TLV value of {0} octets exceeds the 2-octet length field")]
     TlvValueTooLarge(u32),
-    /// A frame exceeds the buffer it is encoded into.
-    #[error("frame of {need} octets does not fit the buffer")]
+    /// The encoded frame has another length than its header declares.
+    #[error("the header declares {need} octets, the frame has {have}")]
     FrameTooLarge {
-        /// Octets the frame needs.
+        /// Octets the header declares.
         need: usize,
+        /// Octets the frame has.
+        have: usize,
     },
     /// A TLV was requested but the peer's `bind_resp` did not allow TLVs (§R4.1).
     #[error("TLVs not allowed by the negotiated interface version")]

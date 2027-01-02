@@ -1,0 +1,47 @@
+# The image for the processors of routers: 32-bit ARM and MIPS. The builder
+# image of deploy/Containerfile does not exist for them, so the program comes
+# from scripts/build-target.sh and only the image is made here. Nothing of the
+# other processor runs during the build.
+#
+#   scripts/build-target.sh armv7-unknown-linux-musleabihf
+#   podman build -f deploy/Containerfile.prebuilt --platform linux/arm/v7 \
+#     --build-arg TARGET=armv7-unknown-linux-musleabihf -t dsgw:armv7 dist
+#
+# linux/mips goes with mips-unknown-linux-musl, linux/mipsle with
+# mipsel-unknown-linux-musl. From `FROM scratch` on, the file is the same as
+# deploy/Containerfile.
+
+# The same image as the builder of deploy/Containerfile, for its shell.
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.101.0-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS builder
+
+ARG TARGET
+
+COPY dinstar-smpp-gw-${TARGET}.tar.gz /program.tar.gz
+RUN tar -xzf /program.tar.gz -C /tmp dinstar-smpp-gw
+
+# The root of the image: the program, a name for the user and the data folder.
+# A new volume takes the owner and the mode of this folder.
+RUN install -D -m 0755 /tmp/dinstar-smpp-gw /rootfs/usr/local/bin/dinstar-smpp-gw && \
+    install -d -m 0755 /rootfs/etc && \
+    echo 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin' > /rootfs/etc/passwd && \
+    echo 'nonroot:x:65532:' > /rootfs/etc/group && \
+    install -d -m 0700 -o 65532 -g 65532 /rootfs/var/lib/dinstar-smpp-gw
+
+# The TLS root certificates and the time zones are inside the binary.
+FROM scratch
+
+COPY --from=builder /rootfs/ /
+
+USER 65532:65532
+EXPOSE 9464
+# For Docker. Podman ignores it in OCI images; the Quadlet unit has its own.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s CMD ["/usr/local/bin/dinstar-smpp-gw", "healthcheck"]
+ARG DSGW_GIT_SHA=unknown
+LABEL org.opencontainers.image.title="dinstar-smpp-gw" \
+      org.opencontainers.image.description="SMS gateway between a Dinstar device (SMPP) and Telegram." \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/andrico21/dinstar-smpp-gw" \
+      org.opencontainers.image.revision="${DSGW_GIT_SHA}"
+
+ENTRYPOINT ["/usr/local/bin/dinstar-smpp-gw"]
+CMD ["run", "--config", "/etc/dinstar-smpp-gw/config.toml"]

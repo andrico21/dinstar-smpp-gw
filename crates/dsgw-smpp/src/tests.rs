@@ -1309,7 +1309,7 @@ async fn submit_with_tlv_without_negotiation_is_refused() -> Result<(), Box<dyn 
         TlvTag::Known(KnownTag::MessagePayload),
         Bytes::from_static(b"payload"),
     ));
-    let first = handle.submit(with_tlv);
+    let first = handle.submit("test", with_tlv);
     let first_result = timeout(TEST_TIMEOUT, first).await?;
     assert!(
         matches!(
@@ -1318,7 +1318,7 @@ async fn submit_with_tlv_without_negotiation_is_refused() -> Result<(), Box<dyn 
         ),
         "the submit with a TLV is refused with 0xC0: {first_result:?}"
     );
-    let second = handle.submit(submit_sm());
+    let second = handle.submit("test", submit_sm());
     let second_result = timeout(TEST_TIMEOUT, second).await?;
     assert!(
         matches!(
@@ -1663,7 +1663,7 @@ async fn reconnect_after_drop_survives_a_refused_connect() -> Result<(), Box<dyn
     // The submit is spawned: a future does nothing until it is polled, so
     // the test reads the request while the submit task is in flight.
     let submit_handle = handle.clone();
-    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    let submit = tokio::spawn(async move { submit_handle.submit("test", submit_sm()).await });
     let request = server2.read().await?;
     assert!(
         matches!(request.pdu, Pdu::SubmitSm(_)),
@@ -1829,8 +1829,8 @@ async fn scenario_4_window_blocks_second_submit() -> Result<(), Box<dyn Error>> 
     wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
     let first_handle = handle.clone();
     let second_handle = handle.clone();
-    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
-    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
+    let first = tokio::spawn(async move { first_handle.submit("test", submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit("test", submit_sm()).await });
     let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
     assert_eq!(
         first_submit.header.command_id,
@@ -1896,9 +1896,9 @@ async fn window_two_lets_two_out() -> Result<(), Box<dyn Error>> {
     let first_handle = handle.clone();
     let second_handle = handle.clone();
     let third_handle = handle.clone();
-    let first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
-    let second = tokio::spawn(async move { second_handle.submit(submit_sm()).await });
-    let third = tokio::spawn(async move { third_handle.submit(submit_sm()).await });
+    let first = tokio::spawn(async move { first_handle.submit("test", submit_sm()).await });
+    let second = tokio::spawn(async move { second_handle.submit("test", submit_sm()).await });
+    let third = tokio::spawn(async move { third_handle.submit("test", submit_sm()).await });
     let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
     assert_eq!(
         first_submit.header.command_id,
@@ -1979,7 +1979,7 @@ async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
     let _bind = server.accept_bind().await?;
     wait_bound_event(&mut handle.events().ok_or(crate::error::SessionError::Stopped)?).await?;
     let first_handle = handle.clone();
-    let _first = tokio::spawn(async move { first_handle.submit(submit_sm()).await });
+    let _first = tokio::spawn(async move { first_handle.submit("test", submit_sm()).await });
     // The server reads the first submit BEFORE the test goes on: a spawned
     // task starts later than a future the test polls itself.
     let first_submit = timeout(TEST_TIMEOUT, server.read()).await??;
@@ -1992,13 +1992,14 @@ async fn abandoned_submit_is_never_sent() -> Result<(), Box<dyn Error>> {
     // session writes it, so the 100 ms timeout elapses.
     let abandoned = timeout(
         Duration::from_millis(100),
-        handle.submit(submit_sm_to(b"222")),
+        handle.submit("test", submit_sm_to(b"222")),
     )
     .await;
     assert!(abandoned.is_err(), "the abandoned submit is never written");
     // The third submit is written after the first is answered.
     let third_handle = handle.clone();
-    let third = tokio::spawn(async move { third_handle.submit(submit_sm_to(b"333")).await });
+    let third =
+        tokio::spawn(async move { third_handle.submit("test", submit_sm_to(b"333")).await });
     server
         .answer(
             &first_submit,
@@ -2077,7 +2078,7 @@ async fn scenario_5_submit_timeout_is_ambiguous() -> Result<(), Box<dyn Error>> 
         config,
     );
     bind_and_wait(&handle).await?;
-    let result = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let result = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(result, Err(crate::error::SubmitError::Ambiguous(_))),
         "the submit is ambiguous: {result:?}"
@@ -2125,8 +2126,8 @@ async fn scenario_6_drop_with_two_inflight() -> Result<(), Box<dyn Error>> {
         config,
     );
     bind_and_wait(&handle).await?;
-    let first = handle.submit(submit_sm());
-    let second = handle.submit(submit_sm());
+    let first = handle.submit("test", submit_sm());
+    let second = handle.submit("test", submit_sm());
     let first_result = timeout(TEST_TIMEOUT, first).await?;
     let second_result = timeout(TEST_TIMEOUT, second).await?;
     assert!(
@@ -2184,13 +2185,13 @@ async fn scenario_7_throttle_pauses_next_submit() -> Result<(), Box<dyn Error>> 
         config,
     );
     bind_and_wait(&handle).await?;
-    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(first, Err(crate::error::SubmitError::Throttled)),
         "the first submit is throttled: {first:?}"
     );
     let before = Instant::now();
-    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let second = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(second.is_ok(), "the second submit succeeds: {second:?}");
     let elapsed = Instant::now()
         .checked_duration_since(before)
@@ -2249,12 +2250,12 @@ async fn timed_out_submit_frees_the_window() -> Result<(), Box<dyn Error>> {
         config,
     );
     bind_and_wait(&handle).await?;
-    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(first, Err(crate::error::SubmitError::Ambiguous(_))),
         "the first submit is ambiguous: {first:?}"
     );
-    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let second = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
         "the second submit succeeds with message_id msg-2: {second:?}"
@@ -2304,7 +2305,7 @@ async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
     // time, so `bind_and_wait` is not called.
     let mut events = handle.events().ok_or(crate::error::SessionError::Stopped)?;
     wait_bound_event(&mut events).await?;
-    let first = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let first = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(first, Err(crate::error::SubmitError::Throttled)),
         "the first submit is throttled: {first:?}"
@@ -2325,7 +2326,7 @@ async fn throttle_does_not_stop_reading() -> Result<(), Box<dyn Error>> {
         "the deliver arrives during the pause: {since_first:?}"
     );
     ack.ok();
-    let second = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let second = timeout(TEST_TIMEOUT, handle.submit("test", submit_sm())).await?;
     assert!(
         matches!(&second, Ok(ok) if ok.message_id == b"msg-2".to_vec()),
         "the second submit succeeds with message_id msg-2: {second:?}"
@@ -2863,7 +2864,7 @@ async fn stop_waits_for_the_answer_of_a_submit() -> Result<(), Box<dyn Error>> {
     // grace), so the submit resolves `Ok` with `b"msg-1"`. The submit is
     // spawned so the session sends it while the test waits for the records.
     let submit_handle = handle.clone();
-    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    let submit = tokio::spawn(async move { submit_handle.submit("test", submit_sm()).await });
     wait_received(&fake, 2).await?;
     cancel.cancel();
     let result = timeout(TEST_TIMEOUT, submit).await?;
@@ -2943,7 +2944,7 @@ async fn stop_gives_up_after_the_grace() -> Result<(), Box<dyn Error>> {
     // for the record; the stop then gives up after the 3 s grace (the fake
     // answers at 30 s, far past it).
     let submit_handle = handle.clone();
-    let submit = tokio::spawn(async move { submit_handle.submit(submit_sm()).await });
+    let submit = tokio::spawn(async move { submit_handle.submit("test", submit_sm()).await });
     wait_received(&fake, 2).await?;
     let before = Instant::now();
     cancel.cancel();
@@ -3311,7 +3312,7 @@ async fn submit_while_unbound_is_never_sent() -> Result<(), Box<dyn Error>> {
     );
     // The submit runs before any other await: the session is still
     // unbound, so the request is refused at once.
-    let result = handle.submit(submit_sm()).await;
+    let result = handle.submit("test", submit_sm()).await;
     assert!(
         matches!(result, Err(crate::error::SubmitError::NotBound)),
         "the unbound submit is refused: {result:?}"
@@ -3373,7 +3374,7 @@ async fn submit_during_backoff_is_refused_at_once() -> Result<(), Box<dyn Error>
     };
     // The submit is refused at once: no tokio time passes.
     let before = Instant::now();
-    let result = handle.submit(submit_sm()).await;
+    let result = handle.submit("test", submit_sm()).await;
     let elapsed = Instant::now().checked_duration_since(before);
     assert!(
         matches!(result, Err(crate::error::SubmitError::NotBound)),
@@ -3913,7 +3914,8 @@ fn system_jitter_is_bounded_and_nonzero_sometimes() {
 
 /// Pins that an accepted submit counts `result="Accepted"` in
 /// `dsgw_smpp_submit_total` (plan §R11.4): the `ESME_ROK` status is the
-/// accepted branch of `record_submit_outcome`, never the rejected one.
+/// accepted branch of `record_submit_outcome`, never the rejected one. The
+/// label is the line of the SMS, not the one of the session.
 #[tokio::test(start_paused = true)]
 async fn accepted_submit_counts_as_accepted() -> Result<(), Box<dyn Error>> {
     let metrics = Arc::new(Metrics::new("0.1.0-test"));
@@ -3939,7 +3941,7 @@ async fn accepted_submit_counts_as_accepted() -> Result<(), Box<dyn Error>> {
         config,
     );
     bind_and_wait(&handle).await?;
-    let result = timeout(TEST_TIMEOUT, handle.submit(submit_sm())).await?;
+    let result = timeout(TEST_TIMEOUT, handle.submit("second", submit_sm())).await?;
     assert!(
         matches!(result, Ok(crate::SubmitOk { .. })),
         "the submit is accepted: {result:?}"
@@ -3948,8 +3950,12 @@ async fn accepted_submit_counts_as_accepted() -> Result<(), Box<dyn Error>> {
         .encode_text()
         .map_err(|error| io::Error::other(error.to_string()))?;
     assert!(
-        encoded.contains(r#"dsgw_smpp_submit_total{line="test",result="Accepted"} 1"#),
+        encoded.contains(r#"dsgw_smpp_submit_total{line="second",result="Accepted"} 1"#),
         "the accepted submit is counted as Accepted: {encoded}"
+    );
+    assert!(
+        !encoded.contains(r#"dsgw_smpp_submit_total{line="test""#),
+        "nothing is counted for the line of the session: {encoded}"
     );
     let done = timeout(TEST_TIMEOUT, fake.done()).await?;
     assert!(done.is_ok(), "the script completes: {done:?}");
