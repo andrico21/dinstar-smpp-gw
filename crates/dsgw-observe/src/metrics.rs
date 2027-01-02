@@ -20,12 +20,16 @@ use std::sync::Mutex;
 use dsgw_smpp_codec::KnownCommand;
 use prometheus_client::{
     encoding::{EncodeLabelKey, EncodeLabelSet, EncodeLabelValue, LabelSetEncoder, text},
-    metrics::{counter::Counter, family::Family, gauge::Gauge, info::Info},
+    metrics::{family::Family, info::Info},
     registry::Registry,
 };
 use rustls::NamedGroup;
 
-use crate::{error::ObserveError, syslog::SyslogSender};
+use crate::{
+    cells::{Counter, Gauge},
+    error::ObserveError,
+    syslog::SyslogSender,
+};
 
 /// The SMPP direction a PDU travels in.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, EncodeLabelValue)]
@@ -458,33 +462,33 @@ pub struct Metrics {
     /// The registry every family is registered in.
     registry: Registry,
     /// `dsgw_smpp_pdus_total{direction,command}`.
-    smpp_pdus: Family<PduLabels, Counter<u64>>,
+    smpp_pdus: Family<PduLabels, Counter>,
     /// `dsgw_smpp_session_state{line}`.
-    smpp_session_state: Family<LineLabels, Gauge<i64>>,
+    smpp_session_state: Family<LineLabels, Gauge>,
     /// `dsgw_smpp_submit_total{line,result}`.
-    smpp_submit: Family<SubmitLabels, Counter<u64>>,
+    smpp_submit: Family<SubmitLabels, Counter>,
     /// `dsgw_sms_inbound_total{line,kind}`.
-    sms_inbound: Family<InboundSmsLabels, Counter<u64>>,
+    sms_inbound: Family<InboundSmsLabels, Counter>,
     /// `dsgw_sms_outbound_total{line,final_state}`.
-    sms_outbound: Family<OutboundSmsLabels, Counter<u64>>,
+    sms_outbound: Family<OutboundSmsLabels, Counter>,
     /// `dsgw_telegram_requests_total{method,result}`.
-    telegram_requests: Family<TelegramLabels, Counter<u64>>,
+    telegram_requests: Family<TelegramLabels, Counter>,
     /// `dsgw_destination_paused{line}`.
-    destination_paused: Family<LineLabels, Gauge<i64>>,
+    destination_paused: Family<LineLabels, Gauge>,
     /// `dsgw_inbound_backlog`.
-    inbound_backlog: Gauge<i64>,
+    inbound_backlog: Gauge,
     /// `dsgw_inbound_backlog_full_total`.
-    inbound_backlog_full: Counter<u64>,
+    inbound_backlog_full: Counter,
     /// `dsgw_dlr_unmatched_total`.
-    dlr_unmatched: Counter<u64>,
+    dlr_unmatched: Counter,
     /// `dsgw_tls_kx_completed_total{endpoint,group}`.
-    tls_kx_completed: Family<KxLabels, Counter<u64>>,
+    tls_kx_completed: Family<KxLabels, Counter>,
     /// `dsgw_tls_pq_fallback_total{endpoint}`.
-    tls_pq_fallback: Family<EndpointLabels, Counter<u64>>,
+    tls_pq_fallback: Family<EndpointLabels, Counter>,
     /// `dsgw_syslog_dropped_total`.
-    syslog_dropped: Counter<u64>,
+    syslog_dropped: Counter,
     /// `dsgw_store_errors_total{op}`.
-    store_errors: Family<StoreOpLabels, Counter<u64>>,
+    store_errors: Family<StoreOpLabels, Counter>,
     /// The version label of `dsgw_build_info{version}`.
     build_info: BuildLabels,
     /// The syslog sender whose drop counter feeds
@@ -496,22 +500,18 @@ pub struct Metrics {
 }
 
 /// Registers one counter family and returns its handle.
-fn register_counter_family<S>(
-    registry: &mut Registry,
-    name: &str,
-    help: &str,
-) -> Family<S, Counter<u64>>
+fn register_counter_family<S>(registry: &mut Registry, name: &str, help: &str) -> Family<S, Counter>
 where
     S: Clone + Debug + Eq + Hash + Send + Sync + EncodeLabelSet + 'static,
 {
-    let family = Family::<S, Counter<u64>>::default();
+    let family = Family::<S, Counter>::default();
     registry.register(name, help, family.clone());
     family
 }
 
 /// Registers one plain counter and returns its handle.
-fn register_counter(registry: &mut Registry, name: &str, help: &str) -> Counter<u64> {
-    let counter = Counter::<u64>::default();
+fn register_counter(registry: &mut Registry, name: &str, help: &str) -> Counter {
+    let counter = Counter::default();
     registry.register(name, help, counter.clone());
     counter
 }
@@ -520,33 +520,33 @@ fn register_counter(registry: &mut Registry, name: &str, help: &str) -> Counter<
 /// of `dsgw_build_info`.
 struct Families {
     /// `dsgw_smpp_pdus_total{direction,command}`.
-    smpp_pdus: Family<PduLabels, Counter<u64>>,
+    smpp_pdus: Family<PduLabels, Counter>,
     /// `dsgw_smpp_session_state{line}`.
-    smpp_session_state: Family<LineLabels, Gauge<i64>>,
+    smpp_session_state: Family<LineLabels, Gauge>,
     /// `dsgw_smpp_submit_total{line,result}`.
-    smpp_submit: Family<SubmitLabels, Counter<u64>>,
+    smpp_submit: Family<SubmitLabels, Counter>,
     /// `dsgw_sms_inbound_total{line,kind}`.
-    sms_inbound: Family<InboundSmsLabels, Counter<u64>>,
+    sms_inbound: Family<InboundSmsLabels, Counter>,
     /// `dsgw_sms_outbound_total{line,final_state}`.
-    sms_outbound: Family<OutboundSmsLabels, Counter<u64>>,
+    sms_outbound: Family<OutboundSmsLabels, Counter>,
     /// `dsgw_telegram_requests_total{method,result}`.
-    telegram_requests: Family<TelegramLabels, Counter<u64>>,
+    telegram_requests: Family<TelegramLabels, Counter>,
     /// `dsgw_destination_paused{line}`.
-    destination_paused: Family<LineLabels, Gauge<i64>>,
+    destination_paused: Family<LineLabels, Gauge>,
     /// `dsgw_inbound_backlog`.
-    inbound_backlog: Gauge<i64>,
+    inbound_backlog: Gauge,
     /// `dsgw_inbound_backlog_full_total`.
-    inbound_backlog_full: Counter<u64>,
+    inbound_backlog_full: Counter,
     /// `dsgw_dlr_unmatched_total`.
-    dlr_unmatched: Counter<u64>,
+    dlr_unmatched: Counter,
     /// `dsgw_tls_kx_completed_total{endpoint,group}`.
-    tls_kx_completed: Family<KxLabels, Counter<u64>>,
+    tls_kx_completed: Family<KxLabels, Counter>,
     /// `dsgw_tls_pq_fallback_total{endpoint}`.
-    tls_pq_fallback: Family<EndpointLabels, Counter<u64>>,
+    tls_pq_fallback: Family<EndpointLabels, Counter>,
     /// `dsgw_syslog_dropped_total`.
-    syslog_dropped: Counter<u64>,
+    syslog_dropped: Counter,
     /// `dsgw_store_errors_total{op}`.
-    store_errors: Family<StoreOpLabels, Counter<u64>>,
+    store_errors: Family<StoreOpLabels, Counter>,
 }
 
 /// Registers every §R11.4 metric family in `registry` and returns the
@@ -585,7 +585,7 @@ fn register_families(registry: &mut Registry) -> Families {
         "dsgw_destination_paused",
         "Destinations currently paused, by line",
     );
-    let inbound_backlog = Gauge::<i64>::default();
+    let inbound_backlog = Gauge::default();
     registry.register(
         "dsgw_inbound_backlog",
         "Current inbound backlog depth",
@@ -637,15 +637,11 @@ fn register_families(registry: &mut Registry) -> Families {
 }
 
 /// Registers one gauge family and returns its handle.
-fn register_gauge_family<S>(
-    registry: &mut Registry,
-    name: &str,
-    help: &str,
-) -> Family<S, Gauge<i64>>
+fn register_gauge_family<S>(registry: &mut Registry, name: &str, help: &str) -> Family<S, Gauge>
 where
     S: Clone + Debug + Eq + Hash + Send + Sync + EncodeLabelSet + 'static,
 {
-    let family = Family::<S, Gauge<i64>>::default();
+    let family = Family::<S, Gauge>::default();
     registry.register(name, help, family.clone());
     family
 }

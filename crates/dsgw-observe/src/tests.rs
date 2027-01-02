@@ -1534,3 +1534,68 @@ fn every_final_state_has_a_label() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// Pins that a counter and a gauge go on beyond 32 bits, on 32-bit MIPS too,
+/// and that each call returns the value before the change.
+#[test]
+fn metric_cells_count_with_64_bits() {
+    let limit = u64::from(u32::MAX);
+    let counter = crate::cells::Counter::default();
+    assert_eq!(counter.inc_by(limit), 0_u64);
+    assert_eq!(counter.inc(), limit);
+    assert_eq!(counter.get(), 0x1_0000_0000_u64);
+
+    let low = i64::from(i32::MIN);
+    let gauge = crate::cells::Gauge::default();
+    assert_eq!(gauge.set(low), 0_i64);
+    assert_eq!(gauge.dec(), low);
+    assert_eq!(gauge.dec_by(2_i64), -0x8000_0001_i64);
+    assert_eq!(gauge.inc(), -0x8000_0003_i64);
+    assert_eq!(gauge.inc_by(5_i64), -0x8000_0002_i64);
+    assert_eq!(gauge.get(), -0x7FFF_FFFD_i64);
+}
+
+/// Pins that the `[dependencies]` of this manifest stay in alphabetical
+/// order, the order every other manifest follows.
+#[test]
+fn dependencies_are_sorted() -> Result<(), Box<dyn Error>> {
+    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))?;
+    let mut section = false;
+    let mut names: Vec<String> = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[dependencies]" {
+            section = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            section = false;
+            continue;
+        }
+        if section && let Some((name, _)) = trimmed.split_once('=') {
+            names.push(name.trim().to_owned());
+        }
+    }
+    assert_eq!(
+        names,
+        [
+            "dsgw-smpp-codec",
+            "dsgw-tls",
+            "jiff",
+            "portable-atomic",
+            "prometheus-client",
+            "rustls",
+            "rustls-pki-types",
+            "thiserror",
+            "tokio",
+            "tokio-rustls",
+            "tokio-util",
+            "tracing",
+            "tracing-subscriber",
+        ]
+    );
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted);
+    Ok(())
+}

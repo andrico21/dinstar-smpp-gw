@@ -793,6 +793,7 @@ dependencies = [
  "dsgw-smpp-codec",
  "dsgw-tls",
  "jiff",
+ "portable-atomic",
  "prometheus-client",
  "rcgen",
  "rustls",

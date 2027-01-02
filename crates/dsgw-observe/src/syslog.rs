@@ -15,17 +15,14 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
-use core::{
-    net::SocketAddr,
-    sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{net::SocketAddr, sync::atomic::Ordering, time::Duration};
 use std::{
     io::{Error as IoError, ErrorKind as IoErrorKind},
     sync::{Mutex, PoisonError},
 };
 
 use jiff::Timestamp;
+use portable_atomic::AtomicU64;
 use rustls_pki_types::ServerName;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
